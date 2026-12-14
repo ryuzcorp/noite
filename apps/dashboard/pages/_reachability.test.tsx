@@ -127,7 +127,7 @@ test("probeRunner classifies answers without touching the session", async () => 
   await expect(probeRunner(`${base}/refused`)).resolves.toBe("refused");
   await expect(probeRunner(`${base}/edge`)).resolves.toBe("down");
   await expect(probeRunner(`${base}/denied`)).resolves.toBe("up");
-  await expect(probeRunner(`${base}/v2/projects?limit=1`)).resolves.toBe("up");
+  await expect(probeRunner(`${base}/api/v1/projects?limit=1`)).resolves.toBe("up");
   // Classification alone never ends the session.
   expect(snapshotReachability().refused).toBe(false);
 });

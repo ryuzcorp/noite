@@ -1,7 +1,7 @@
 import { expect, test } from "vite-plus/test";
 
 import { targetDisplayName } from "./env.tsx";
-import type { TargetSummary } from "./_lib/v2.ts";
+import type { TargetSummary } from "./_lib/api.ts";
 
 const production: TargetSummary = {
   id: "tgt-prod",

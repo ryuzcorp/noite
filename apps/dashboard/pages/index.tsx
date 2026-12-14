@@ -1,5 +1,5 @@
 // Home: connect to a Noite runner via OAuth 2.1 Passkey, direct Operator Grant
-// (for hosted /v2-only HTTPS or SSH tunnels), or headless Break-Glass pairing.
+// (for hosted /api/v1-only HTTPS or SSH tunnels), or headless Break-Glass pairing.
 // Credentials live in module closure RAM only — never persisted to disk.
 
 import { Link } from "@ilha/void";
@@ -268,7 +268,7 @@ function SignInFlow() {
       <div class={stylex.attrs(styles.shell).class}>
         <PageHeader
           title={pageTitle}
-          description="Browser-direct connection to the runner's /v2 API — no proxy, no standing credentials."
+          description="Browser-direct connection to the runner's /api/v1 API — no proxy, no standing credentials."
         />
         <section aria-label="Signed in" class={card()}>
           <div class={cardHeader()}>
@@ -501,8 +501,8 @@ function SignInFlow() {
             <div class={cardHeader()}>
               <h2 class={cardTitle()}>Operator bearer grant</h2>
               <p class={cardDescription()}>
-                Connect to a hosted runner over a /v2-only HTTPS tunnel or SSH loopback tunnel with
-                a minted operator grant.
+                Connect to a hosted runner over a /api/v1-only HTTPS tunnel or SSH loopback tunnel
+                with a minted operator grant.
               </p>
             </div>
             <div class={cardContent()}>

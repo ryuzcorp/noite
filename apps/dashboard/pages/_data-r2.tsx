@@ -48,7 +48,7 @@ import {
   uploadObject,
 } from "./_lib/runner.ts";
 import { hasScope } from "./_lib/session.ts";
-import type { R2File, R2Preview } from "./_lib/v2.ts";
+import type { R2File, R2Preview } from "./_lib/api.ts";
 import { DataDenied, Note, Row, Subtle } from "./_ui.tsx";
 
 const styles = stylex.create({

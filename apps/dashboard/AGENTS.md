@@ -11,10 +11,10 @@ scopes, resource, and the was-signed-in flag live in localStorage.
 
 ## Start here
 
-- Runner contract: `pages/_lib/v2.ts` mirrors `apps/runner/openapi/v2.json`
+- Runner contract: `pages/_lib/api/v1.ts` mirrors `apps/runner/openapi/v1.json`
   (compared by the runner's `openapi_snapshot` test — it never rewrites the
   file; regen with `UPDATE_OPENAPI=1 cargo test --locked openapi_snapshot`).
-  After a runner change, regen the snapshot and update `v2.ts` — `v2.test.ts` fails otherwise.
+  After a runner change, regen the snapshot and update `api.ts` — `api.test.ts` fails otherwise.
 - Lifecycles are closed `Data.TaggedEnum` machines (`pages/_lib/machines.ts`)
   with table tests; adding a variant updates its table first.
 - Adding a page is one route file plus one line in `pages/_nav.ts`.

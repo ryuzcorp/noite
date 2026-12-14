@@ -23,7 +23,7 @@ import {
 import { hasScope, sessionGrantLabel } from "./_lib/session.ts";
 import { readActiveProject, readSession } from "./_lib/store.ts";
 import { ProjectWorkspaceHeader } from "./_project-chrome.tsx";
-import type { ReplayDiff, ReplayDisplay, ReplayRunSummary, SchemaDump } from "./_lib/v2.ts";
+import type { ReplayDiff, ReplayDisplay, ReplayRunSummary, SchemaDump } from "./_lib/api.ts";
 import { Mono, Note, PageHeader, Row, StatusBadge, Subtle, Unpaired } from "./_ui.tsx";
 
 const styles = stylex.create({

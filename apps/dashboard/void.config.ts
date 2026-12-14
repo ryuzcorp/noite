@@ -61,7 +61,7 @@ export default defineConfig({
     // The Worker name the app is served as.
     name: "noite-dashboard",
     // No bindings: the Void server only serves the shell and static assets.
-    // The browser talks straight to the runner's /v2 API with a pairing
+    // The browser talks straight to the runner's /api/v1 API with a pairing
     // grant (see pages/_lib/runner.ts), so no loader or action ever touches
     // the runner and no secret ever passes through this Worker.
     // vice:bindings — add_example inserts bindings above this line

@@ -32,7 +32,7 @@ import {
 import { hasScope, sessionGrantLabel } from "./_lib/session.ts";
 import { readActiveProject, readSession } from "./_lib/store.ts";
 import { ProjectWorkspaceHeader } from "./_project-chrome.tsx";
-import type { Project, TargetAttempt } from "./_lib/v2.ts";
+import type { Project, TargetAttempt } from "./_lib/api.ts";
 import { Mono, Note, PageHeader, Row, StatusBadge, Subtle, Unpaired } from "./_ui.tsx";
 
 const styles = stylex.create({
@@ -163,7 +163,7 @@ function DeployPanel({
     try {
       for await (const frame of readStream(
         runnerUrl,
-        `/v2/projects/${encodeURIComponent(made.projectId)}/deployments/${encodeURIComponent(made.id)}/stream`,
+        `/api/v1/projects/${encodeURIComponent(made.projectId)}/deployments/${encodeURIComponent(made.id)}/stream`,
         { signal: next.signal },
       )) {
         push(`[${frame.event}] ${frame.data}`);

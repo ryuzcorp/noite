@@ -31,7 +31,7 @@ import { getErrorDetail, listErrors, RunnerError, triageError } from "./_lib/run
 import { hasScope, sessionGrantLabel } from "./_lib/session.ts";
 import { readActiveProject, readSession } from "./_lib/store.ts";
 import { ProjectWorkspaceHeader } from "./_project-chrome.tsx";
-import type { ErrorIssueDetail, ErrorIssueList } from "./_lib/v2.ts";
+import type { ErrorIssueDetail, ErrorIssueList } from "./_lib/api.ts";
 import { Mono, NeedsScope, Note, PageHeader, Row, StatusBadge, Subtle, Unpaired } from "./_ui.tsx";
 
 const styles = stylex.create({

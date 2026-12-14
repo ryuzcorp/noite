@@ -33,7 +33,7 @@ import { deleteEnv, listEnv, listTargets, RunnerError, setEnv } from "./_lib/run
 import { hasScope, sessionGrantLabel } from "./_lib/session.ts";
 import { readActiveProject, readSession } from "./_lib/store.ts";
 import { ProjectWorkspaceHeader } from "./_project-chrome.tsx";
-import type { EnvVarView, TargetSummary } from "./_lib/v2.ts";
+import type { EnvVarView, TargetSummary } from "./_lib/api.ts";
 import { NeedsScope, Note, PageHeader, Row, Subtle, Unpaired } from "./_ui.tsx";
 
 const styles = stylex.create({

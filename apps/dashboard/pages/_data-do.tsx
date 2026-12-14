@@ -20,7 +20,7 @@ import { atom, watch } from "ilha";
 
 import { inspectDoClass, listDoClasses, RunnerError } from "./_lib/runner.ts";
 import { hasScope } from "./_lib/session.ts";
-import type { DoInspect } from "./_lib/v2.ts";
+import type { DoInspect } from "./_lib/api.ts";
 import { DataDenied, Note, Row, Subtle } from "./_ui.tsx";
 
 const styles = stylex.create({

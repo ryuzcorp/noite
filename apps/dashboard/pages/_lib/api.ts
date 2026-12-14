@@ -1,8 +1,8 @@
-// Hand-maintained TypeScript mirror of the runner's v2 DTOs.
+// Hand-maintained TypeScript mirror of the runner's API DTOs.
 //
 // These types are checked against the committed OpenAPI snapshot
-// (`apps/runner/openapi/v2.json`, dumped by the runner's
-// `openapi_snapshot` test) by `v2.test.ts`: every route this dashboard
+// (`apps/runner/openapi/v1.json`, dumped by the runner's
+// `openapi_snapshot` test) by `api.test.ts`: every route this dashboard
 // calls must exist in the snapshot, and every field read below must exist
 // on the snapshot schema. When the runner changes a DTO, regenerate the
 // snapshot (`cargo test -p noite-runner openapi_snapshot`) and update this
@@ -11,9 +11,9 @@
 // Why hand-maintained instead of openapi-typescript: the snapshot documents
 // the exact contract (readable diffs in review), the generated output for
 // utoipa's camelCase DTOs is noisier than the source, and the test pins the
-// two together. Revisit if the v2 surface grows past ~30 DTOs.
+// two together. Revisit if the API surface grows past ~30 DTOs.
 
-/** `GET /v2/projects` page. `nextCursor` is absent on the last page. */
+/** `GET /api/v1/projects` page. `nextCursor` is absent on the last page. */
 export interface ProjectPage {
   projects: Project[];
   nextCursor?: string;
@@ -86,7 +86,7 @@ export interface ProjectSyncStatus {
   currentGeneration: number;
 }
 
-/** `POST /v2/pairing/token` success body. The bearer appears here once. */
+/** `POST /api/v1/pairing/token` success body. The bearer appears here once. */
 export interface TokenResponse {
   access_token: string;
   token_type: string;
@@ -113,7 +113,7 @@ export interface OAuthTokenResponse {
   refresh_token?: string;
 }
 
-/** `POST /v2/invites` body. The resource pins exactly what the invite may
+/** `POST /api/v1/invites` body. The resource pins exactly what the invite may
  * mint: `instance` takes no ids, `project` takes `project_id`, `target`
  * takes both. `ttl_secs` defaults to 7 days (60..2592000). */
 export interface InviteRequest {
@@ -127,7 +127,7 @@ export interface InviteRequest {
   ttl_secs?: number;
 }
 
-/** `POST /v2/invites` success body. The token-bearing URL shows once here —
+/** `POST /api/v1/invites` success body. The token-bearing URL shows once here —
  * the list endpoint never returns it. */
 export interface InviteResponse {
   id: string;
@@ -136,7 +136,7 @@ export interface InviteResponse {
   expires_at: string;
 }
 
-/** `GET /v2/invites` row: digests and labels only, never token values. */
+/** `GET /api/v1/invites` row: digests and labels only, never token values. */
 export interface InviteSummary {
   id: string;
   label: string;
@@ -147,7 +147,7 @@ export interface InviteSummary {
   consumed_at: string | null;
 }
 
-/** `POST /v2/replays` body. */
+/** `POST /api/v1/replays` body. */
 export interface StartReplayBody {
   projectId: string;
   baseSha: string;
@@ -199,7 +199,7 @@ export interface ReplayStepDiff {
   name: string;
 }
 
-/** NOTE: `TableDiff` is snake_case on the wire (unlike the rest of v2). */
+/** NOTE: `TableDiff` is snake_case on the wire (unlike the rest of the API). */
 export interface ReplayTableDiff {
   name: string;
   binding: string;
@@ -210,7 +210,7 @@ export interface ReplayTableDiff {
   changed_columns: string[];
 }
 
-/** `GET /v2/replays/{id}/display`. */
+/** `GET /api/v1/replays/{id}/display`. */
 export interface ReplayDisplay {
   replayId: string;
   status: string;

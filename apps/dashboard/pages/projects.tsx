@@ -46,7 +46,7 @@ import {
   setActiveProject,
   setSidebarProjects,
 } from "./_lib/store.ts";
-import type { Project, ProjectSyncStatus } from "./_lib/v2.ts";
+import type { Project, ProjectSyncStatus } from "./_lib/api.ts";
 import { ProjectWorkspaceHeader, queryProjectId, shortSha } from "./_project-chrome.tsx";
 import {
   CopyChip,
@@ -200,7 +200,7 @@ function ProjectOverview({ projectId, runnerUrl }: { projectId: string; runnerUr
     try {
       for await (const frame of readStream(
         runnerUrl,
-        `/v2/projects/${encodeURIComponent(projectId)}/logs/stream`,
+        `/api/v1/projects/${encodeURIComponent(projectId)}/logs/stream`,
         { signal: controller.signal },
       )) {
         stream.set(streamFrameReceived(stream()));
@@ -229,7 +229,7 @@ function ProjectOverview({ projectId, runnerUrl }: { projectId: string; runnerUr
     try {
       for await (const frame of readStream(
         runnerUrl,
-        `/v2/events/stream?projectId=${encodeURIComponent(projectId)}`,
+        `/api/v1/events/stream?projectId=${encodeURIComponent(projectId)}`,
         { signal: controller.signal },
       )) {
         events.push(`[${frame.event}] ${frame.data}`);

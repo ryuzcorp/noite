@@ -8,7 +8,7 @@
 import { atom, watch } from "ilha";
 
 import { getSession, type Session } from "./session.ts";
-import type { Project } from "./v2.ts";
+import type { Project } from "./api.ts";
 
 export interface ActiveProject {
   readonly id: string;

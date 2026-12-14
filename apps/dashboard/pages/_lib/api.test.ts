@@ -1,17 +1,17 @@
-// Contract pin: the hand-maintained `v2.ts` types must match the committed
-// OpenAPI snapshot (`apps/runner/openapi/v2.json`, dumped by the runner's
+// Contract pin: the hand-maintained `api.ts` types must match the committed
+// OpenAPI snapshot (`apps/runner/openapi/v1.json`, dumped by the runner's
 // `openapi_snapshot` test from the exact document served at
-// `GET /v2/openapi.json`). Every route this dashboard calls must exist with
+// `GET /api/v1/openapi.json`). Every route this dashboard calls must exist with
 // the right method, and every schema field it reads must exist on the
 // snapshot schema. After a runner change, regenerate the snapshot
 // (`cargo test --locked openapi_snapshot` in apps/runner) and update
-// `v2.ts` to match — this test fails otherwise.
+// `api.ts` to match — this test fails otherwise.
 
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, test } from "vite-plus/test";
 
-const snapshotPath = path.resolve(import.meta.dirname, "../../../runner/openapi/v2.json");
+const snapshotPath = path.resolve(import.meta.dirname, "../../../runner/openapi/v1.json");
 const snapshot = JSON.parse(readFileSync(snapshotPath, "utf-8")) as {
   paths: Record<string, Record<string, PathOperation>>;
   components: {
@@ -76,23 +76,23 @@ describe("routes the dashboard calls", () => {
   test("pairing: public token, authenticated revoke", () => {
     // The public token endpoint carries an empty requirement (`[{}]`);
     // every other route names the `grant` scheme.
-    expect(pathItem("/v2/pairing/token").post?.security).toEqual([{}]);
-    expect(pathItem("/v2/pairing/revoke").post?.security).toEqual([{ grant: [] }]);
+    expect(pathItem("/api/v1/pairing/token").post?.security).toEqual([{}]);
+    expect(pathItem("/api/v1/pairing/revoke").post?.security).toEqual([{ grant: [] }]);
   });
 
   test("invites: mint, list, revoke (instance:admin)", () => {
-    expectMethod("/v2/invites", "post");
-    expectMethod("/v2/invites", "get");
-    expectMethod("/v2/invites/{id}", "delete");
+    expectMethod("/api/v1/invites", "post");
+    expectMethod("/api/v1/invites", "get");
+    expectMethod("/api/v1/invites/{id}", "delete");
   });
 
   test("projects, sync status, and production deploys", () => {
     for (const path of [
-      "/v2/projects",
-      "/v2/projects/{project_id}",
-      "/v2/projects/{project_id}/sync-status",
-      "/v2/projects/{project_id}/deployments/{deployment_id}",
-      "/v2/projects/{project_id}/deployments/{deployment_id}/log",
+      "/api/v1/projects",
+      "/api/v1/projects/{project_id}",
+      "/api/v1/projects/{project_id}/sync-status",
+      "/api/v1/projects/{project_id}/deployments/{deployment_id}",
+      "/api/v1/projects/{project_id}/deployments/{deployment_id}/log",
     ]) {
       expectMethod(path, "get");
     }
@@ -100,112 +100,112 @@ describe("routes the dashboard calls", () => {
 
   test("streams the dashboard follows", () => {
     for (const path of [
-      "/v2/events/stream",
-      "/v2/projects/{project_id}/logs/stream",
-      "/v2/projects/{project_id}/deployments/{deployment_id}/stream",
+      "/api/v1/events/stream",
+      "/api/v1/projects/{project_id}/logs/stream",
+      "/api/v1/projects/{project_id}/deployments/{deployment_id}/stream",
     ]) {
       expectMethod(path, "get");
     }
   });
 
   test("Replay reads and lifecycle", () => {
-    expectMethod("/v2/replays", "post");
+    expectMethod("/api/v1/replays", "post");
     for (const path of [
-      "/v2/replays/{replay_id}",
-      "/v2/replays/{replay_id}/diff",
-      "/v2/replays/{replay_id}/display",
-      "/v2/projects/{project_id}/d1/schema",
+      "/api/v1/replays/{replay_id}",
+      "/api/v1/replays/{replay_id}/diff",
+      "/api/v1/replays/{replay_id}/display",
+      "/api/v1/projects/{project_id}/d1/schema",
     ]) {
       expectMethod(path, "get");
     }
-    expectMethod("/v2/replays/{replay_id}/cancel", "post");
+    expectMethod("/api/v1/replays/{replay_id}/cancel", "post");
   });
 
   test("CI runs", () => {
     for (const path of [
-      "/v2/projects/{project_id}/ci/runs",
-      "/v2/projects/{project_id}/ci/runs/{run_id}",
-      "/v2/projects/{project_id}/ci/runs/{run_id}/log",
+      "/api/v1/projects/{project_id}/ci/runs",
+      "/api/v1/projects/{project_id}/ci/runs/{run_id}",
+      "/api/v1/projects/{project_id}/ci/runs/{run_id}/log",
     ]) {
       expectMethod(path, "get");
     }
-    expectMethod("/v2/projects/{project_id}/ci/runs/{run_id}/rerun", "post");
-    expectMethod("/v2/projects/{project_id}/ci/runs/{run_id}/cancel", "post");
+    expectMethod("/api/v1/projects/{project_id}/ci/runs/{run_id}/rerun", "post");
+    expectMethod("/api/v1/projects/{project_id}/ci/runs/{run_id}/cancel", "post");
   });
 
   test("ops history: deployments, targets, metrics, logs", () => {
     for (const path of [
-      "/v2/projects/{project_id}/deployments",
-      "/v2/projects/{project_id}/targets",
-      "/v2/projects/{project_id}/metrics",
-      "/v2/projects/{project_id}/metrics/breakdown",
-      "/v2/projects/{project_id}/metrics/version",
-      "/v2/projects/{project_id}/logs",
+      "/api/v1/projects/{project_id}/deployments",
+      "/api/v1/projects/{project_id}/targets",
+      "/api/v1/projects/{project_id}/metrics",
+      "/api/v1/projects/{project_id}/metrics/breakdown",
+      "/api/v1/projects/{project_id}/metrics/version",
+      "/api/v1/projects/{project_id}/logs",
     ]) {
       expectMethod(path, "get");
     }
   });
 
   test("ops errors: list, detail, triage", () => {
-    expectMethod("/v2/projects/{project_id}/errors", "get");
-    expectMethod("/v2/projects/{project_id}/errors/{fingerprint}", "get");
-    expectMethod("/v2/projects/{project_id}/errors/{fingerprint}", "patch");
+    expectMethod("/api/v1/projects/{project_id}/errors", "get");
+    expectMethod("/api/v1/projects/{project_id}/errors/{fingerprint}", "get");
+    expectMethod("/api/v1/projects/{project_id}/errors/{fingerprint}", "patch");
   });
 
   test("ops env: masked list, set, delete", () => {
-    expectMethod("/v2/projects/{project_id}/env", "get");
-    expectMethod("/v2/projects/{project_id}/env", "post");
-    expectMethod("/v2/projects/{project_id}/env/{name}", "delete");
+    expectMethod("/api/v1/projects/{project_id}/env", "get");
+    expectMethod("/api/v1/projects/{project_id}/env", "post");
+    expectMethod("/api/v1/projects/{project_id}/env/{name}", "delete");
   });
 
   test("ops settings: identity, domains, limits", () => {
-    expectMethod("/v2/projects/{project_id}/settings", "get");
-    expectMethod("/v2/projects/{project_id}/settings", "patch");
-    expectMethod("/v2/projects/{project_id}/domains", "get");
-    expectMethod("/v2/projects/{project_id}/domains", "post");
-    expectMethod("/v2/projects/{project_id}/domains/verify", "post");
-    expectMethod("/v2/projects/{project_id}/domains/{hostname}", "delete");
-    expectMethod("/v2/projects/{project_id}/limits", "get");
-    expectMethod("/v2/projects/{project_id}/limits", "put");
+    expectMethod("/api/v1/projects/{project_id}/settings", "get");
+    expectMethod("/api/v1/projects/{project_id}/settings", "patch");
+    expectMethod("/api/v1/projects/{project_id}/domains", "get");
+    expectMethod("/api/v1/projects/{project_id}/domains", "post");
+    expectMethod("/api/v1/projects/{project_id}/domains/verify", "post");
+    expectMethod("/api/v1/projects/{project_id}/domains/{hostname}", "delete");
+    expectMethod("/api/v1/projects/{project_id}/limits", "get");
+    expectMethod("/api/v1/projects/{project_id}/limits", "put");
   });
 
   test("data D1: databases, tables, schema, rows, writes, query", () => {
-    expectMethod("/v2/projects/{project_id}/data/d1", "get");
-    expectMethod("/v2/projects/{project_id}/data/d1/{database}/tables", "get");
-    expectMethod("/v2/projects/{project_id}/data/d1/{database}/tables/{table}/schema", "get");
-    expectMethod("/v2/projects/{project_id}/data/d1/{database}/tables/{table}/rows", "post");
-    expectMethod("/v2/projects/{project_id}/data/d1/{database}/write", "post");
-    expectMethod("/v2/projects/{project_id}/data/d1/{database}/delete-rows", "post");
-    expectMethod("/v2/projects/{project_id}/data/d1/{database}/query", "post");
-    expectQueryParams("/v2/projects/{project_id}/data/d1", "get", ["target"]);
+    expectMethod("/api/v1/projects/{project_id}/data/d1", "get");
+    expectMethod("/api/v1/projects/{project_id}/data/d1/{database}/tables", "get");
+    expectMethod("/api/v1/projects/{project_id}/data/d1/{database}/tables/{table}/schema", "get");
+    expectMethod("/api/v1/projects/{project_id}/data/d1/{database}/tables/{table}/rows", "post");
+    expectMethod("/api/v1/projects/{project_id}/data/d1/{database}/write", "post");
+    expectMethod("/api/v1/projects/{project_id}/data/d1/{database}/delete-rows", "post");
+    expectMethod("/api/v1/projects/{project_id}/data/d1/{database}/query", "post");
+    expectQueryParams("/api/v1/projects/{project_id}/data/d1", "get", ["target"]);
   });
 
   test("data DO: classes and read-only inspection", () => {
-    expectMethod("/v2/projects/{project_id}/data/do", "get");
-    expectMethod("/v2/projects/{project_id}/data/do/{class}", "get");
-    expectQueryParams("/v2/projects/{project_id}/data/do", "get", ["target"]);
-    expectQueryParams("/v2/projects/{project_id}/data/do/{class}", "get", ["target"]);
+    expectMethod("/api/v1/projects/{project_id}/data/do", "get");
+    expectMethod("/api/v1/projects/{project_id}/data/do/{class}", "get");
+    expectQueryParams("/api/v1/projects/{project_id}/data/do", "get", ["target"]);
+    expectQueryParams("/api/v1/projects/{project_id}/data/do/{class}", "get", ["target"]);
   });
 
   test("data R2: buckets, listing, preview, download, upload, deletes", () => {
-    expectMethod("/v2/projects/{project_id}/data/r2", "get");
-    expectMethod("/v2/projects/{project_id}/data/r2/{bucket}", "get");
-    expectMethod("/v2/projects/{project_id}/data/r2/{bucket}/object", "get");
-    expectMethod("/v2/projects/{project_id}/data/r2/{bucket}/object", "put");
-    expectMethod("/v2/projects/{project_id}/data/r2/{bucket}/object", "delete");
-    expectMethod("/v2/projects/{project_id}/data/r2/{bucket}/object/raw", "get");
-    expectMethod("/v2/projects/{project_id}/data/r2/{bucket}/delete", "post");
-    expectQueryParams("/v2/projects/{project_id}/data/r2/{bucket}", "get", [
+    expectMethod("/api/v1/projects/{project_id}/data/r2", "get");
+    expectMethod("/api/v1/projects/{project_id}/data/r2/{bucket}", "get");
+    expectMethod("/api/v1/projects/{project_id}/data/r2/{bucket}/object", "get");
+    expectMethod("/api/v1/projects/{project_id}/data/r2/{bucket}/object", "put");
+    expectMethod("/api/v1/projects/{project_id}/data/r2/{bucket}/object", "delete");
+    expectMethod("/api/v1/projects/{project_id}/data/r2/{bucket}/object/raw", "get");
+    expectMethod("/api/v1/projects/{project_id}/data/r2/{bucket}/delete", "post");
+    expectQueryParams("/api/v1/projects/{project_id}/data/r2/{bucket}", "get", [
       "prefix",
       "cursor",
       "limit",
       "target",
     ]);
-    expectQueryParams("/v2/projects/{project_id}/data/r2/{bucket}/object", "get", [
+    expectQueryParams("/api/v1/projects/{project_id}/data/r2/{bucket}/object", "get", [
       "key",
       "target",
     ]);
-    expectQueryParams("/v2/projects/{project_id}/data/r2/{bucket}/object/raw", "get", [
+    expectQueryParams("/api/v1/projects/{project_id}/data/r2/{bucket}/object/raw", "get", [
       "key",
       "target",
     ]);

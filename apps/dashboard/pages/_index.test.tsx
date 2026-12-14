@@ -62,7 +62,7 @@ test("an instance resource leaves the Project field empty", async () => {
   ui.unmount();
 });
 
-test("disconnecting an operator bearer session clears RAM without calling /v2/pairing/revoke", async () => {
+test("disconnecting an operator bearer session clears RAM without calling /api/v1/pairing/revoke", async () => {
   const realFetch = globalThis.fetch;
   let called = false;
   globalThis.fetch = (async () => {

@@ -132,7 +132,7 @@ test("deploy history carries cursor, status, and target filters", async () => {
   expect(seen.length).toBe(1);
   const url = seen[0]?.url ?? "";
   expect(url).toBe(
-    "https://runner.example/v2/projects/p1/deployments?cursor=c1&limit=10&status=serving&targetId=t1",
+    "https://runner.example/api/v1/projects/p1/deployments?cursor=c1&limit=10&status=serving&targetId=t1",
   );
 });
 
@@ -141,7 +141,7 @@ test("targets list needs no query", async () => {
   pair();
   nextBody = [];
   await listTargets("https://runner.example", "p1");
-  expect(seen[0]?.url).toBe("https://runner.example/v2/projects/p1/targets");
+  expect(seen[0]?.url).toBe("https://runner.example/api/v1/projects/p1/targets");
 });
 
 test("metrics and log history carry the window", async () => {
@@ -149,9 +149,9 @@ test("metrics and log history carry the window", async () => {
   pair();
   nextBody = [];
   await getMetrics("https://runner.example", "p1", { hours: 6 });
-  expect(seen[0]?.url).toBe("https://runner.example/v2/projects/p1/metrics?hours=6");
+  expect(seen[0]?.url).toBe("https://runner.example/api/v1/projects/p1/metrics?hours=6");
   await getLogHistory("https://runner.example", "p1", { hours: 6, limit: 50 });
-  expect(seen[1]?.url).toBe("https://runner.example/v2/projects/p1/logs?hours=6&limit=50");
+  expect(seen[1]?.url).toBe("https://runner.example/api/v1/projects/p1/logs?hours=6&limit=50");
 });
 
 test("triage sends PATCH with the status body", async () => {
@@ -159,7 +159,7 @@ test("triage sends PATCH with the status body", async () => {
   pair();
   nextBody = { ok: true };
   await triageError("https://runner.example", "p1", "fp1", { status: "resolved" });
-  expect(seen[0]?.url).toBe("https://runner.example/v2/projects/p1/errors/fp1");
+  expect(seen[0]?.url).toBe("https://runner.example/api/v1/projects/p1/errors/fp1");
   expect(seen[0]?.init.method).toBe("PATCH");
   expect(seen[0]?.init.body).toBe(JSON.stringify({ status: "resolved" }));
 });
@@ -172,7 +172,7 @@ test("env set posts the value, delete sends DELETE", async () => {
   expect(seen[0]?.init.method).toBe("POST");
   expect(seen[0]?.init.body).toBe(JSON.stringify({ name: "A", value: "s3cr3t" }));
   await deleteEnv("https://runner.example", "p1", "A");
-  expect(seen[1]?.url).toBe("https://runner.example/v2/projects/p1/env/A");
+  expect(seen[1]?.url).toBe("https://runner.example/api/v1/projects/p1/env/A");
   expect(seen[1]?.init.method).toBe("DELETE");
 });
 
@@ -181,7 +181,7 @@ test("limits replace sends PUT with explicit nulls", async () => {
   pair();
   nextBody = {};
   await putLimits("https://runner.example", "p1", { appRpm: null, memoryMb: 512 });
-  expect(seen[0]?.url).toBe("https://runner.example/v2/projects/p1/limits");
+  expect(seen[0]?.url).toBe("https://runner.example/api/v1/projects/p1/limits");
   expect(seen[0]?.init.method).toBe("PUT");
   expect(seen[0]?.init.body).toBe(JSON.stringify({ appRpm: null, memoryMb: 512 }));
 });
@@ -191,11 +191,15 @@ test("rows post the page body to the table path", async () => {
   pair();
   nextBody = { columns: [], page: 0, pageSize: 25, rows: [], table: "users", total: 0 };
   await tableRows("https://runner.example", "p1", "db", "users", { page: 1, search: "a@" });
-  expect(seen[0]?.url).toBe("https://runner.example/v2/projects/p1/data/d1/db/tables/users/rows");
+  expect(seen[0]?.url).toBe(
+    "https://runner.example/api/v1/projects/p1/data/d1/db/tables/users/rows",
+  );
   expect(seen[0]?.init.method).toBe("POST");
   expect(seen[0]?.init.body).toBe(JSON.stringify({ page: 1, search: "a@" }));
   await tableSchema("https://runner.example", "p1", "db", "users");
-  expect(seen[1]?.url).toBe("https://runner.example/v2/projects/p1/data/d1/db/tables/users/schema");
+  expect(seen[1]?.url).toBe(
+    "https://runner.example/api/v1/projects/p1/data/d1/db/tables/users/schema",
+  );
 });
 
 test("raw query and curated writes post their bodies", async () => {
@@ -203,7 +207,7 @@ test("raw query and curated writes post their bodies", async () => {
   pair();
   nextBody = { columns: ["n"], rows: [["1"]], truncated: false };
   await d1Query("https://runner.example", "p1", "db", { sql: "SELECT 1" });
-  expect(seen[0]?.url).toBe("https://runner.example/v2/projects/p1/data/d1/db/query");
+  expect(seen[0]?.url).toBe("https://runner.example/api/v1/projects/p1/data/d1/db/query");
   expect(seen[0]?.init.method).toBe("POST");
   expect(seen[0]?.init.body).toBe(JSON.stringify({ sql: "SELECT 1" }));
   nextBody = { deleted: 0, ok: true };
@@ -213,7 +217,7 @@ test("raw query and curated writes post their bodies", async () => {
     table: "users",
     values: { email: "b@c.d" },
   });
-  expect(seen[1]?.url).toBe("https://runner.example/v2/projects/p1/data/d1/db/write");
+  expect(seen[1]?.url).toBe("https://runner.example/api/v1/projects/p1/data/d1/db/write");
   expect(seen[1]?.init.body).toBe(
     JSON.stringify({ key: { id: "7" }, op: "update", table: "users", values: { email: "b@c.d" } }),
   );
@@ -221,7 +225,7 @@ test("raw query and curated writes post their bodies", async () => {
     keys: [{ id: "7" }],
     table: "users",
   });
-  expect(seen[2]?.url).toBe("https://runner.example/v2/projects/p1/data/d1/db/delete-rows");
+  expect(seen[2]?.url).toBe("https://runner.example/api/v1/projects/p1/data/d1/db/delete-rows");
 });
 
 test("DO inspection and bucket listing hit the data paths", async () => {
@@ -229,14 +233,14 @@ test("DO inspection and bucket listing hit the data paths", async () => {
   pair();
   nextBody = { classes: [] };
   await listDatabases("https://runner.example", "p1");
-  expect(seen[0]?.url).toBe("https://runner.example/v2/projects/p1/data/d1");
+  expect(seen[0]?.url).toBe("https://runner.example/api/v1/projects/p1/data/d1");
   await listDoClasses("https://runner.example", "p1");
-  expect(seen[1]?.url).toBe("https://runner.example/v2/projects/p1/data/do");
+  expect(seen[1]?.url).toBe("https://runner.example/api/v1/projects/p1/data/do");
   nextBody = { className: "C", instances: [], truncated: false };
   await inspectDoClass("https://runner.example", "p1", "C");
-  expect(seen[2]?.url).toBe("https://runner.example/v2/projects/p1/data/do/C");
+  expect(seen[2]?.url).toBe("https://runner.example/api/v1/projects/p1/data/do/C");
   await listBuckets("https://runner.example", "p1");
-  expect(seen[3]?.url).toBe("https://runner.example/v2/projects/p1/data/r2");
+  expect(seen[3]?.url).toBe("https://runner.example/api/v1/projects/p1/data/r2");
 });
 
 test("data calls address a preview target with ?target=", async () => {
@@ -244,13 +248,13 @@ test("data calls address a preview target with ?target=", async () => {
   pair();
   nextBody = { databases: [] };
   await listDatabases("https://runner.example", "p1", "t-preview");
-  expect(seen[0]?.url).toBe("https://runner.example/v2/projects/p1/data/d1?target=t-preview");
+  expect(seen[0]?.url).toBe("https://runner.example/api/v1/projects/p1/data/d1?target=t-preview");
   nextBody = { classes: [] };
   await listDoClasses("https://runner.example", "p1", "t-preview");
-  expect(seen[1]?.url).toBe("https://runner.example/v2/projects/p1/data/do?target=t-preview");
+  expect(seen[1]?.url).toBe("https://runner.example/api/v1/projects/p1/data/do?target=t-preview");
   nextBody = [] as unknown as Record<string, unknown>;
   await listEnv("https://runner.example", "p1", "t-preview");
-  expect(seen[2]?.url).toBe("https://runner.example/v2/projects/p1/env?target=t-preview");
+  expect(seen[2]?.url).toBe("https://runner.example/api/v1/projects/p1/env?target=t-preview");
 });
 
 test("object listing carries prefix, cursor, and limit", async () => {
@@ -263,12 +267,12 @@ test("object listing carries prefix, cursor, and limit", async () => {
     prefix: "a/b ",
   });
   expect(seen[0]?.url).toBe(
-    "https://runner.example/v2/projects/p1/data/r2/bkt?prefix=a%2Fb+&cursor=c1&limit=50",
+    "https://runner.example/api/v1/projects/p1/data/r2/bkt?prefix=a%2Fb+&cursor=c1&limit=50",
   );
   nextBody = { key: "a/b.txt", size: 3, text: "hi", truncated: false };
   await objectPreview("https://runner.example", "p1", "bkt", "a/b.txt");
   expect(seen[1]?.url).toBe(
-    "https://runner.example/v2/projects/p1/data/r2/bkt/object?key=a%2Fb.txt",
+    "https://runner.example/api/v1/projects/p1/data/r2/bkt/object?key=a%2Fb.txt",
   );
 });
 
@@ -288,7 +292,7 @@ test("download fetches bytes with the bearer, never a token URL", async () => {
   expect(init.redirect).toBe("error");
   expect(init.credentials).toBe("omit");
   expect(seen[0]?.url).toBe(
-    "https://runner.example/v2/projects/p1/data/r2/bkt/object/raw?key=a%2Fb.bin",
+    "https://runner.example/api/v1/projects/p1/data/r2/bkt/object/raw?key=a%2Fb.bin",
   );
   expect(seen[0]?.url).not.toContain("secret-grant");
   expect(await blob.text()).toBe("hi");
@@ -301,7 +305,9 @@ test("upload PUTs the file itself with the content type, no duplex wrapper", asy
   const file = new File(["hello"], "a.txt", { type: "text/plain" });
   const result = await uploadObject("https://runner.example", "p1", "bkt", "a.txt", file);
   expect(result).toEqual({ bytes: 5, key: "a.txt", ok: true });
-  expect(seen[0]?.url).toBe("https://runner.example/v2/projects/p1/data/r2/bkt/object?key=a.txt");
+  expect(seen[0]?.url).toBe(
+    "https://runner.example/api/v1/projects/p1/data/r2/bkt/object?key=a.txt",
+  );
   const init = seen[0]?.init ?? {};
   expect(init.method).toBe("PUT");
   // The `File` itself is the body so the browser streams it from disk:
@@ -327,10 +333,12 @@ test("deletes hit the object and multi-delete paths", async () => {
   pair();
   nextBody = { deleted: 1, ok: true };
   await deleteObject("https://runner.example", "p1", "bkt", "a.txt");
-  expect(seen[0]?.url).toBe("https://runner.example/v2/projects/p1/data/r2/bkt/object?key=a.txt");
+  expect(seen[0]?.url).toBe(
+    "https://runner.example/api/v1/projects/p1/data/r2/bkt/object?key=a.txt",
+  );
   expect(seen[0]?.init.method).toBe("DELETE");
   await deleteManyObjects("https://runner.example", "p1", "bkt", { keys: ["a.txt", "b.txt"] });
-  expect(seen[1]?.url).toBe("https://runner.example/v2/projects/p1/data/r2/bkt/delete");
+  expect(seen[1]?.url).toBe("https://runner.example/api/v1/projects/p1/data/r2/bkt/delete");
   expect(seen[1]?.init.method).toBe("POST");
   expect(seen[1]?.init.body).toBe(JSON.stringify({ keys: ["a.txt", "b.txt"] }));
 });

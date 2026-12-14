@@ -50,7 +50,7 @@ test("a newline-free flood fails as protocol_error", async () => {
   const controller = new AbortController();
   const error = await (async () => {
     try {
-      for await (const _frame of readStream("https://runner.example", "/v2/events/stream", {
+      for await (const _frame of readStream("https://runner.example", "/api/v1/events/stream", {
         retries: 0,
         signal: controller.signal,
       })) {
@@ -76,7 +76,7 @@ test("a reconnect starts with empty framing state", async () => {
   }) as unknown as typeof fetch;
   const controller = new AbortController();
   const frames: Array<{ data: string; event: string }> = [];
-  for await (const frame of readStream("https://runner.example", "/v2/events/stream", {
+  for await (const frame of readStream("https://runner.example", "/api/v1/events/stream", {
     signal: controller.signal,
   })) {
     frames.push(frame);
@@ -108,7 +108,7 @@ test("aborting during connect drops the body and ends the stream", async () => {
     )) as unknown as typeof fetch;
   const controller = new AbortController();
   const done = (async () => {
-    for await (const _frame of readStream("https://runner.example", "/v2/events/stream", {
+    for await (const _frame of readStream("https://runner.example", "/api/v1/events/stream", {
       signal: controller.signal,
     })) {
       // A never-ending stream yields nothing before the abort.
@@ -144,7 +144,7 @@ test("aborting a parked read cancels the reader and ends the stream", async () =
     )) as unknown as typeof fetch;
   const controller = new AbortController();
   const done = (async () => {
-    for await (const _frame of readStream("https://runner.example", "/v2/events/stream", {
+    for await (const _frame of readStream("https://runner.example", "/api/v1/events/stream", {
       signal: controller.signal,
     })) {
       // A never-ending stream yields nothing before the abort.

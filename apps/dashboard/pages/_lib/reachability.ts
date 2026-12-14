@@ -139,7 +139,7 @@ export async function probeRunner(runnerUrl: string): Promise<ProbeOutcome> {
   }
   let res: Response;
   try {
-    res = await fetch(`${runnerUrl}/v2/projects?limit=1`, {
+    res = await fetch(`${runnerUrl}/api/v1/projects?limit=1`, {
       headers: { authorization: `Bearer ${grant}` },
       redirect: "error",
       credentials: "omit",

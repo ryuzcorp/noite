@@ -29,7 +29,7 @@ import {
 import { readActiveProject, readSession } from "./_lib/store.ts";
 import { ProjectWorkspaceHeader, shortSha } from "./_project-chrome.tsx";
 import { sessionGrantLabel } from "./_lib/session.ts";
-import type { DeploymentPage, TargetAttempt, TargetSummary } from "./_lib/v2.ts";
+import type { DeploymentPage, TargetAttempt, TargetSummary } from "./_lib/api.ts";
 import {
   CopyChip,
   Mono,

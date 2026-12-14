@@ -1,5 +1,5 @@
 // Browser-direct runner client: every call is a browser `fetch` straight
-// to the runner's /v2 API with the session bearer in the `Authorization`
+// to the runner's /api/v1 API with the session bearer in the `Authorization`
 // header. The Void server never sees the bearer and serves no runner data:
 // no loader or action in this app may import this module.
 //
@@ -79,10 +79,10 @@ import type {
   TriggerRollbackBody,
   UploadResult,
   VerifyDomainBody,
-} from "./v2.ts";
+} from "./api.ts";
 
-/** How long one v2 call may take. The runner bounds handling at 15 s. */
-export const V2_TIMEOUT_MS = 30_000;
+/** How long one API call may take. The runner bounds handling at 15 s. */
+export const API_TIMEOUT_MS = 30_000;
 
 /** Re-auth starts this far before the bearer dies, so expiry never wins a
  * race with a call in flight. */
@@ -247,7 +247,7 @@ async function call<T>(runnerUrl: string, path: string, options: CallOptions = {
       redirect: "error",
       credentials: "omit",
       cache: "no-store",
-      signal: options.signal ?? AbortSignal.timeout(V2_TIMEOUT_MS),
+      signal: options.signal ?? AbortSignal.timeout(API_TIMEOUT_MS),
     });
   } catch (error) {
     if (options.signal?.aborted === true) {
@@ -324,7 +324,7 @@ export interface ExchangeInput {
 export async function exchangeCode(input: ExchangeInput): Promise<void> {
   let res: Response;
   try {
-    res = await fetch(`${input.runnerUrl}/v2/pairing/token`, {
+    res = await fetch(`${input.runnerUrl}/api/v1/pairing/token`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
@@ -335,7 +335,7 @@ export async function exchangeCode(input: ExchangeInput): Promise<void> {
       redirect: "error",
       credentials: "omit",
       cache: "no-store",
-      signal: AbortSignal.timeout(V2_TIMEOUT_MS),
+      signal: AbortSignal.timeout(API_TIMEOUT_MS),
     });
   } catch (error) {
     throw new RunnerError(
@@ -383,13 +383,13 @@ export interface OperatorGrantInput {
 
 /**
  * Connect directly to a runner (e.g. a hosted `NOITE_TENANCY=hosted` instance
- * reached over a `/v2`-only HTTPS tunnel or an SSH loopback tunnel where
+ * reached over a `/api/v1`-only HTTPS tunnel or an SSH loopback tunnel where
  * pairing is disabled) using an operator bearer minted via
  * `noite-runner admin grant create`.
  *
  * Security invariants:
  * - Enforces canonical HTTPS origins (or plain HTTP on loopback only).
- * - Verifies the bearer live against `GET /v2/projects?limit=1` with
+ * - Verifies the bearer live against `GET /api/v1/projects?limit=1` with
  *   `redirect: "error"`, `credentials: "omit"`, `cache: "no-store"`.
  * - Keeps the bearer strictly in memory (`setSession`) and never writes
  *   anything to browser storage.
@@ -409,7 +409,7 @@ export async function connectOperatorGrant(input: OperatorGrantInput): Promise<v
   }
   let res: Response;
   try {
-    res = await fetch(`${runnerUrl}/v2/projects?limit=1`, {
+    res = await fetch(`${runnerUrl}/api/v1/projects?limit=1`, {
       method: "GET",
       headers: {
         authorization: `Bearer ${token}`,
@@ -417,7 +417,7 @@ export async function connectOperatorGrant(input: OperatorGrantInput): Promise<v
       redirect: "error",
       credentials: "omit",
       cache: "no-store",
-      signal: AbortSignal.timeout(V2_TIMEOUT_MS),
+      signal: AbortSignal.timeout(API_TIMEOUT_MS),
     });
   } catch (error) {
     throw new RunnerError(
@@ -441,7 +441,7 @@ export async function connectOperatorGrant(input: OperatorGrantInput): Promise<v
     throw new RunnerError(
       502,
       "unexpected_response",
-      "The endpoint did not answer like a Noite runner (/v2/projects).",
+      "The endpoint did not answer like a Noite runner (/api/v1/projects).",
     );
   }
   const uiScopes =
@@ -467,7 +467,7 @@ export async function connectOperatorGrant(input: OperatorGrantInput): Promise<v
 /** Revoke the caller's own grant, then drop the session either way. */
 export async function unpair(runnerUrl: string): Promise<void> {
   try {
-    await call<{ revoked: boolean }>(runnerUrl, "/v2/pairing/revoke", { method: "POST" });
+    await call<{ revoked: boolean }>(runnerUrl, "/api/v1/pairing/revoke", { method: "POST" });
   } finally {
     clearSession();
   }
@@ -477,17 +477,17 @@ export async function unpair(runnerUrl: string): Promise<void> {
 
 /** Mint an operator invite. The token-bearing URL is in the response once. */
 export function createInvite(runnerUrl: string, body: InviteRequest): Promise<InviteResponse> {
-  return call<InviteResponse>(runnerUrl, "/v2/invites", { method: "POST", body });
+  return call<InviteResponse>(runnerUrl, "/api/v1/invites", { method: "POST", body });
 }
 
 /** List this runner's invites, newest first (digests only, never tokens). */
 export function listInvites(runnerUrl: string): Promise<InviteSummary[]> {
-  return call<InviteSummary[]>(runnerUrl, "/v2/invites");
+  return call<InviteSummary[]>(runnerUrl, "/api/v1/invites");
 }
 
 /** Revoke an invite before it is redeemed. */
 export function revokeInvite(runnerUrl: string, id: string): Promise<{ revoked: boolean }> {
-  return call<{ revoked: boolean }>(runnerUrl, `/v2/invites/${encodeURIComponent(id)}`, {
+  return call<{ revoked: boolean }>(runnerUrl, `/api/v1/invites/${encodeURIComponent(id)}`, {
     method: "DELETE",
   });
 }
@@ -507,17 +507,17 @@ export function listProjects(
     query.set("limit", String(limit));
   }
   const suffix = query.size === 0 ? "" : `?${query.toString()}`;
-  return call<ProjectPage>(runnerUrl, `/v2/projects${suffix}`);
+  return call<ProjectPage>(runnerUrl, `/api/v1/projects${suffix}`);
 }
 
 export function getProject(runnerUrl: string, projectId: string): Promise<Project> {
-  return call<Project>(runnerUrl, `/v2/projects/${encodeURIComponent(projectId)}`);
+  return call<Project>(runnerUrl, `/api/v1/projects/${encodeURIComponent(projectId)}`);
 }
 
 export function getSyncStatus(runnerUrl: string, projectId: string): Promise<ProjectSyncStatus> {
   return call<ProjectSyncStatus>(
     runnerUrl,
-    `/v2/projects/${encodeURIComponent(projectId)}/sync-status`,
+    `/api/v1/projects/${encodeURIComponent(projectId)}/sync-status`,
   );
 }
 
@@ -528,7 +528,7 @@ export function deploymentStatus(
 ): Promise<TargetAttempt> {
   return call<TargetAttempt>(
     runnerUrl,
-    `/v2/projects/${encodeURIComponent(projectId)}/deployments/${encodeURIComponent(deploymentId)}`,
+    `/api/v1/projects/${encodeURIComponent(projectId)}/deployments/${encodeURIComponent(deploymentId)}`,
   );
 }
 
@@ -539,7 +539,7 @@ export function deploymentLog(
 ): Promise<DeploymentLog> {
   return call<DeploymentLog>(
     runnerUrl,
-    `/v2/projects/${encodeURIComponent(projectId)}/deployments/${encodeURIComponent(deploymentId)}/log`,
+    `/api/v1/projects/${encodeURIComponent(projectId)}/deployments/${encodeURIComponent(deploymentId)}/log`,
   );
 }
 
@@ -560,7 +560,7 @@ export function triggerDeployment(
 ): Promise<TargetAttempt> {
   return call<TargetAttempt>(
     runnerUrl,
-    `/v2/projects/${encodeURIComponent(projectId)}/deployments`,
+    `/api/v1/projects/${encodeURIComponent(projectId)}/deployments`,
     {
       body,
       method: "POST",
@@ -573,35 +573,41 @@ export function rollbackTarget(
   projectId: string,
   body: TriggerRollbackBody,
 ): Promise<TargetAttempt> {
-  return call<TargetAttempt>(runnerUrl, `/v2/projects/${encodeURIComponent(projectId)}/rollback`, {
-    body,
-    method: "POST",
-  });
+  return call<TargetAttempt>(
+    runnerUrl,
+    `/api/v1/projects/${encodeURIComponent(projectId)}/rollback`,
+    {
+      body,
+      method: "POST",
+    },
+  );
 }
 
 // --- Replay ----------------------------------------------------------------
 
 export function startReplay(runnerUrl: string, body: StartReplayBody): Promise<StartReplayResult> {
-  return call<StartReplayResult>(runnerUrl, "/v2/replays", { body, method: "POST" });
+  return call<StartReplayResult>(runnerUrl, "/api/v1/replays", { body, method: "POST" });
 }
 
 export function replayStatus(runnerUrl: string, replayId: string): Promise<ReplayRunSummary> {
-  return call<ReplayRunSummary>(runnerUrl, `/v2/replays/${encodeURIComponent(replayId)}`);
+  return call<ReplayRunSummary>(runnerUrl, `/api/v1/replays/${encodeURIComponent(replayId)}`);
 }
 
 export function replayDiff(runnerUrl: string, replayId: string): Promise<ReplayDiff> {
-  return call<ReplayDiff>(runnerUrl, `/v2/replays/${encodeURIComponent(replayId)}/diff`);
+  return call<ReplayDiff>(runnerUrl, `/api/v1/replays/${encodeURIComponent(replayId)}/diff`);
 }
 
 export function replayDisplay(runnerUrl: string, replayId: string): Promise<ReplayDisplay> {
-  return call<ReplayDisplay>(runnerUrl, `/v2/replays/${encodeURIComponent(replayId)}/display`);
+  return call<ReplayDisplay>(runnerUrl, `/api/v1/replays/${encodeURIComponent(replayId)}/display`);
 }
 
 export function cancelReplay(
   runnerUrl: string,
   replayId: string,
 ): Promise<{ replayId: string; status: string }> {
-  return call(runnerUrl, `/v2/replays/${encodeURIComponent(replayId)}/cancel`, { method: "POST" });
+  return call(runnerUrl, `/api/v1/replays/${encodeURIComponent(replayId)}/cancel`, {
+    method: "POST",
+  });
 }
 
 export function dumpSchema(
@@ -613,7 +619,7 @@ export function dumpSchema(
     database === undefined || database === "" ? "" : `?database=${encodeURIComponent(database)}`;
   return call<SchemaDump>(
     runnerUrl,
-    `/v2/projects/${encodeURIComponent(projectId)}/d1/schema${suffix}`,
+    `/api/v1/projects/${encodeURIComponent(projectId)}/d1/schema${suffix}`,
   );
 }
 
@@ -639,7 +645,7 @@ export function listCiRuns(
   const suffix = query.size === 0 ? "" : `?${query.toString()}`;
   return call<CiRunPage>(
     runnerUrl,
-    `/v2/projects/${encodeURIComponent(projectId)}/ci/runs${suffix}`,
+    `/api/v1/projects/${encodeURIComponent(projectId)}/ci/runs${suffix}`,
   );
 }
 
@@ -648,7 +654,7 @@ export function queueCiRun(
   projectId: string,
   body: QueueCiRunBody,
 ): Promise<CiRun> {
-  return call<CiRun>(runnerUrl, `/v2/projects/${encodeURIComponent(projectId)}/ci/runs`, {
+  return call<CiRun>(runnerUrl, `/api/v1/projects/${encodeURIComponent(projectId)}/ci/runs`, {
     body,
     method: "POST",
   });
@@ -657,21 +663,21 @@ export function queueCiRun(
 export function ciRunStatus(runnerUrl: string, projectId: string, runId: string): Promise<CiRun> {
   return call<CiRun>(
     runnerUrl,
-    `/v2/projects/${encodeURIComponent(projectId)}/ci/runs/${encodeURIComponent(runId)}`,
+    `/api/v1/projects/${encodeURIComponent(projectId)}/ci/runs/${encodeURIComponent(runId)}`,
   );
 }
 
 export function ciRunLog(runnerUrl: string, projectId: string, runId: string): Promise<CiRunLog> {
   return call<CiRunLog>(
     runnerUrl,
-    `/v2/projects/${encodeURIComponent(projectId)}/ci/runs/${encodeURIComponent(runId)}/log`,
+    `/api/v1/projects/${encodeURIComponent(projectId)}/ci/runs/${encodeURIComponent(runId)}/log`,
   );
 }
 
 export function rerunCi(runnerUrl: string, projectId: string, runId: string): Promise<CiRun> {
   return call<CiRun>(
     runnerUrl,
-    `/v2/projects/${encodeURIComponent(projectId)}/ci/runs/${encodeURIComponent(runId)}/rerun`,
+    `/api/v1/projects/${encodeURIComponent(projectId)}/ci/runs/${encodeURIComponent(runId)}/rerun`,
     { method: "POST" },
   );
 }
@@ -683,7 +689,7 @@ export function cancelCiRun(
 ): Promise<{ runId: string; status: string }> {
   return call(
     runnerUrl,
-    `/v2/projects/${encodeURIComponent(projectId)}/ci/runs/${encodeURIComponent(runId)}/cancel`,
+    `/api/v1/projects/${encodeURIComponent(projectId)}/ci/runs/${encodeURIComponent(runId)}/cancel`,
     {
       method: "POST",
     },
@@ -724,12 +730,15 @@ export function listDeployments(
   const suffix = query.size === 0 ? "" : `?${query.toString()}`;
   return call<DeploymentPage>(
     runnerUrl,
-    `/v2/projects/${encodeURIComponent(projectId)}/deployments${suffix}`,
+    `/api/v1/projects/${encodeURIComponent(projectId)}/deployments${suffix}`,
   );
 }
 
 export function listTargets(runnerUrl: string, projectId: string): Promise<TargetSummary[]> {
-  return call<TargetSummary[]>(runnerUrl, `/v2/projects/${encodeURIComponent(projectId)}/targets`);
+  return call<TargetSummary[]>(
+    runnerUrl,
+    `/api/v1/projects/${encodeURIComponent(projectId)}/targets`,
+  );
 }
 
 export interface MetricsWindowInput {
@@ -759,7 +768,7 @@ export function getMetrics(
 ): Promise<AppMetric[]> {
   return call<AppMetric[]>(
     runnerUrl,
-    `/v2/projects/${encodeURIComponent(projectId)}/metrics${windowQuery(input)}`,
+    `/api/v1/projects/${encodeURIComponent(projectId)}/metrics${windowQuery(input)}`,
   );
 }
 
@@ -770,7 +779,7 @@ export function getBreakdown(
 ): Promise<MetricsBreakdown> {
   return call<MetricsBreakdown>(
     runnerUrl,
-    `/v2/projects/${encodeURIComponent(projectId)}/metrics/breakdown${windowQuery(input)}`,
+    `/api/v1/projects/${encodeURIComponent(projectId)}/metrics/breakdown${windowQuery(input)}`,
   );
 }
 
@@ -782,7 +791,7 @@ export function getMetricsVersion(
   const input: MetricsWindowInput = environmentId === undefined ? {} : { environmentId };
   return call<MetricsVersion>(
     runnerUrl,
-    `/v2/projects/${encodeURIComponent(projectId)}/metrics/version${windowQuery(input)}`,
+    `/api/v1/projects/${encodeURIComponent(projectId)}/metrics/version${windowQuery(input)}`,
   );
 }
 
@@ -793,7 +802,7 @@ export function getLogHistory(
 ): Promise<string[]> {
   return call<string[]>(
     runnerUrl,
-    `/v2/projects/${encodeURIComponent(projectId)}/logs${windowQuery(input)}`,
+    `/api/v1/projects/${encodeURIComponent(projectId)}/logs${windowQuery(input)}`,
   );
 }
 
@@ -813,7 +822,7 @@ export function listErrors(
   const suffix = query.size === 0 ? "" : `?${query.toString()}`;
   return call<ErrorIssueList>(
     runnerUrl,
-    `/v2/projects/${encodeURIComponent(projectId)}/errors${suffix}`,
+    `/api/v1/projects/${encodeURIComponent(projectId)}/errors${suffix}`,
   );
 }
 
@@ -824,7 +833,7 @@ export function getErrorDetail(
 ): Promise<ErrorIssueDetail> {
   return call<ErrorIssueDetail>(
     runnerUrl,
-    `/v2/projects/${encodeURIComponent(projectId)}/errors/${encodeURIComponent(fingerprint)}`,
+    `/api/v1/projects/${encodeURIComponent(projectId)}/errors/${encodeURIComponent(fingerprint)}`,
   );
 }
 
@@ -836,7 +845,7 @@ export function triageError(
 ): Promise<{ ok: boolean }> {
   return call(
     runnerUrl,
-    `/v2/projects/${encodeURIComponent(projectId)}/errors/${encodeURIComponent(fingerprint)}`,
+    `/api/v1/projects/${encodeURIComponent(projectId)}/errors/${encodeURIComponent(fingerprint)}`,
     { body, method: "PATCH" },
   );
 }
@@ -846,7 +855,7 @@ export function listEnv(
   projectId: string,
   targetId?: string,
 ): Promise<EnvVarView[]> {
-  const base = `/v2/projects/${encodeURIComponent(projectId)}/env`;
+  const base = `/api/v1/projects/${encodeURIComponent(projectId)}/env`;
   const path =
     targetId === undefined || targetId === ""
       ? base
@@ -860,7 +869,7 @@ export function setEnv(
   body: SetEnvBody,
   targetId?: string,
 ): Promise<EnvVarView> {
-  const base = `/v2/projects/${encodeURIComponent(projectId)}/env`;
+  const base = `/api/v1/projects/${encodeURIComponent(projectId)}/env`;
   const path =
     targetId === undefined || targetId === ""
       ? base
@@ -877,7 +886,7 @@ export function deleteEnv(
   name: string,
   targetId?: string,
 ): Promise<{ ok: boolean }> {
-  const base = `/v2/projects/${encodeURIComponent(projectId)}/env/${encodeURIComponent(name)}`;
+  const base = `/api/v1/projects/${encodeURIComponent(projectId)}/env/${encodeURIComponent(name)}`;
   const path =
     targetId === undefined || targetId === ""
       ? base
@@ -886,7 +895,10 @@ export function deleteEnv(
 }
 
 export function getSettings(runnerUrl: string, projectId: string): Promise<ProjectSettings> {
-  return call<ProjectSettings>(runnerUrl, `/v2/projects/${encodeURIComponent(projectId)}/settings`);
+  return call<ProjectSettings>(
+    runnerUrl,
+    `/api/v1/projects/${encodeURIComponent(projectId)}/settings`,
+  );
 }
 
 export function patchSettings(
@@ -896,13 +908,16 @@ export function patchSettings(
 ): Promise<ProjectSettings> {
   return call<ProjectSettings>(
     runnerUrl,
-    `/v2/projects/${encodeURIComponent(projectId)}/settings`,
+    `/api/v1/projects/${encodeURIComponent(projectId)}/settings`,
     { body, method: "PATCH" },
   );
 }
 
 export function listDomains(runnerUrl: string, projectId: string): Promise<SettingsDomain[]> {
-  return call<SettingsDomain[]>(runnerUrl, `/v2/projects/${encodeURIComponent(projectId)}/domains`);
+  return call<SettingsDomain[]>(
+    runnerUrl,
+    `/api/v1/projects/${encodeURIComponent(projectId)}/domains`,
+  );
 }
 
 export function addDomain(
@@ -912,7 +927,7 @@ export function addDomain(
 ): Promise<SettingsDomain[]> {
   return call<SettingsDomain[]>(
     runnerUrl,
-    `/v2/projects/${encodeURIComponent(projectId)}/domains`,
+    `/api/v1/projects/${encodeURIComponent(projectId)}/domains`,
     { body, method: "POST" },
   );
 }
@@ -924,7 +939,7 @@ export function verifyDomain(
 ): Promise<SettingsDomain[]> {
   return call<SettingsDomain[]>(
     runnerUrl,
-    `/v2/projects/${encodeURIComponent(projectId)}/domains/verify`,
+    `/api/v1/projects/${encodeURIComponent(projectId)}/domains/verify`,
     { body, method: "POST" },
   );
 }
@@ -936,13 +951,16 @@ export function removeDomain(
 ): Promise<SettingsDomain[]> {
   return call<SettingsDomain[]>(
     runnerUrl,
-    `/v2/projects/${encodeURIComponent(projectId)}/domains/${encodeURIComponent(hostname)}`,
+    `/api/v1/projects/${encodeURIComponent(projectId)}/domains/${encodeURIComponent(hostname)}`,
     { method: "DELETE" },
   );
 }
 
 export function getLimits(runnerUrl: string, projectId: string): Promise<SettingsLimits> {
-  return call<SettingsLimits>(runnerUrl, `/v2/projects/${encodeURIComponent(projectId)}/limits`);
+  return call<SettingsLimits>(
+    runnerUrl,
+    `/api/v1/projects/${encodeURIComponent(projectId)}/limits`,
+  );
 }
 
 export function putLimits(
@@ -950,10 +968,14 @@ export function putLimits(
   projectId: string,
   body: PutLimitsBody,
 ): Promise<SettingsLimits> {
-  return call<SettingsLimits>(runnerUrl, `/v2/projects/${encodeURIComponent(projectId)}/limits`, {
-    body,
-    method: "PUT",
-  });
+  return call<SettingsLimits>(
+    runnerUrl,
+    `/api/v1/projects/${encodeURIComponent(projectId)}/limits`,
+    {
+      body,
+      method: "PUT",
+    },
+  );
 }
 // --- Data: D1 / Durable Objects / R2 -------------------------------------------
 //
@@ -965,7 +987,7 @@ export function putLimits(
 // `RunnerError` in `readError`.
 
 function dataPath(projectId: string, suffix: string, targetId?: string): string {
-  const base = `/v2/projects/${encodeURIComponent(projectId)}/data${suffix}`;
+  const base = `/api/v1/projects/${encodeURIComponent(projectId)}/data${suffix}`;
   return targetId === undefined || targetId === ""
     ? base
     : `${base}?target=${encodeURIComponent(targetId)}`;
@@ -1181,7 +1203,7 @@ export async function downloadObject(
         redirect: "error",
         credentials: "omit",
         cache: "no-store",
-        signal: signal ?? AbortSignal.timeout(V2_TIMEOUT_MS),
+        signal: signal ?? AbortSignal.timeout(API_TIMEOUT_MS),
       },
     );
   } catch (error) {
@@ -1215,7 +1237,7 @@ const UPLOAD_TIMEOUT_MAX_MS = 300_000;
  * per-size allowance, capped so a stalled body still reaches Failed. */
 export function uploadTimeoutMs(size: number): number {
   const steps = Math.floor(Math.max(0, size) / UPLOAD_TIMEOUT_STEP_BYTES);
-  return Math.min(UPLOAD_TIMEOUT_MAX_MS, V2_TIMEOUT_MS + steps * UPLOAD_TIMEOUT_STEP_MS);
+  return Math.min(UPLOAD_TIMEOUT_MAX_MS, API_TIMEOUT_MS + steps * UPLOAD_TIMEOUT_STEP_MS);
 }
 
 /** One object PUT. The `File`/`Blob` itself is the body so the browser

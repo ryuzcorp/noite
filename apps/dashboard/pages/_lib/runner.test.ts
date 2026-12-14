@@ -243,7 +243,7 @@ describe("connectOperatorGrant", () => {
     }
   });
 
-  test("verifies HTTPS and loopback origins live against /v2/projects?limit=1 in memory only", async () => {
+  test("verifies HTTPS and loopback origins live against /api/v1/projects?limit=1 in memory only", async () => {
     const realFetch = globalThis.fetch;
     for (const [rawUrl, expectedOrigin] of [
       ["https://runner.example.com/", "https://runner.example.com"],
@@ -263,7 +263,7 @@ describe("connectOperatorGrant", () => {
           grant: "  nt_secret_operator  ",
           runnerUrl: rawUrl,
         });
-        expect(seenUrl).toBe(`${expectedOrigin}/v2/projects?limit=1`);
+        expect(seenUrl).toBe(`${expectedOrigin}/api/v1/projects?limit=1`);
         expect(seenInit?.method).toBe("GET");
         expect(new Headers(seenInit?.headers).get("authorization")).toBe(
           "Bearer nt_secret_operator",

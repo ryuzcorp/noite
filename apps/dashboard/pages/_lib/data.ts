@@ -1,8 +1,8 @@
 // Pure helpers for the data views (D1 / R2 / domains): no JSX, no ilha,
 // no fetch — unit-tested in `data.test.ts` against the runner wire
-// contract (`apps/runner/openapi/v2.json`).
+// contract (`apps/runner/openapi/v1.json`).
 
-import type { D1Column } from "./v2.ts";
+import type { D1Column } from "./api.ts";
 
 /** Mirrors the runner's `RUNNER_FAROL_R2_UPLOAD_CAP` default (100 MiB).
  * The server stays authoritative (it answers 413 past its own configured

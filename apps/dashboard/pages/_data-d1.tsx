@@ -57,7 +57,7 @@ import {
   tableSchema,
 } from "./_lib/runner.ts";
 import { hasScope } from "./_lib/session.ts";
-import type { D1Column, D1Rows, D1TableInfo, D1TableSchema, RawQueryResult } from "./_lib/v2.ts";
+import type { D1Column, D1Rows, D1TableInfo, D1TableSchema, RawQueryResult } from "./_lib/api.ts";
 import { DataDenied, Note, Row, Subtle } from "./_ui.tsx";
 
 const styles = stylex.create({

@@ -3,18 +3,18 @@
 Thin browser client for a Noite Farol runner (`app.noite.now` M1). The Void
 server only serves the shell and static assets — **no loader or action ever
 calls the runner**. Every runner call is a browser `fetch` straight to the
-runner's `/v2` API with the pairing grant in the `Authorization` header.
+runner's `/api/v1` API with the pairing grant in the `Authorization` header.
 
 - Pairing: OAuth 2.0 + S256 PKCE. The operator approves the challenge over
   the runner admin socket (`noite-runner admin approve create …`), the
-  browser exchanges the one-use `ap_…` code via `POST /v2/pairing/token`,
-  unpairing revokes via `POST /v2/pairing/revoke`.
+  browser exchanges the one-use `ap_…` code via `POST /api/v1/pairing/token`,
+  unpairing revokes via `POST /api/v1/pairing/revoke`.
 - The grant lives in memory only (`pages/_lib/session.ts`) — never
   `localStorage`, `sessionStorage`, cookies, or URLs. Reload = re-pair.
-- Types in `pages/_lib/v2.ts` are hand-maintained and pinned to the
-  committed OpenAPI snapshot (`apps/runner/openapi/v2.json`, compared — never rewritten — by the runner's `openapi_snapshot` test) by `pages/_lib/v2.test.ts`. After a
+- Types in `pages/_lib/api/v1.ts` are hand-maintained and pinned to the
+  committed OpenAPI snapshot (`apps/runner/openapi/v1.json`, compared — never rewritten — by the runner's `openapi_snapshot` test) by `pages/_lib/api/v1.test.ts`. After a
   runner change: `UPDATE_OPENAPI=1 cargo test --locked openapi_snapshot` in
-  `apps/runner`, then update `v2.ts` to match.
+  `apps/runner`, then update `api.ts` to match.
 - Lifecycles (pairing, deploy request, stream connection) are closed
   `Data.TaggedEnum` machines with guarded transitions in
   `pages/_lib/machines.ts`, table-tested in `machines.test.ts`.

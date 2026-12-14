@@ -15,7 +15,7 @@ import { createInvite, listInvites, revokeInvite, RunnerError } from "./_lib/run
 import { SCOPES } from "./_lib/scopes.ts";
 import { hasScope } from "./_lib/session.ts";
 import { readSession } from "./_lib/store.ts";
-import type { InviteResponse, InviteSummary } from "./_lib/v2.ts";
+import type { InviteResponse, InviteSummary } from "./_lib/api.ts";
 import { Mono, Note, PageHeader, Row, Subtle, Unpaired } from "./_ui.tsx";
 
 const styles = stylex.create({
