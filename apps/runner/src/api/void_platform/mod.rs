@@ -21,6 +21,7 @@
 //! which.
 
 pub(crate) mod auth;
+mod builds;
 mod deploy;
 mod discovery;
 mod domains;
@@ -128,6 +129,11 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .route(
             "/projects/{id}/revalidate",
             post(revalidate::revalidate_handler),
+        )
+        .route("/projects/{id}/builds", get(builds::list_handler))
+        .route(
+            "/projects/{id}/builds/{build_id}/logs",
+            get(builds::logs_handler),
         )
         .route("/projects/{id}/logs", get(logs::logs_handler))
         .route("/projects/{id}/migrations", get(remotedb::status_handler))

@@ -1,31 +1,37 @@
 //! `GET /projects/:id/requests`: the project's edge request feed for
-//! `void project requests [--status 5xx] [--range]`.
+//! `void project requests [--status 5xx] [--range] [--json]`.
 //!
-//! Wire (stock `void` 1.13.1): `GET /projects/:id/requests?since&limit&status`
-//! → `{data: [{timestamp, type, method, status, bytes, durationMs}]}`,
-//! oldest first. `since` is a range (`15m`, `2h`, `3d`, default `1h`);
-//! `status` is `all` (or absent), a class (`5xx`) or an exact code
+//! Wire (stock `void` 1.15.0): `GET /projects/:id/requests?since&limit&status`
+//! → `{data: [{timestamp, type, method, status, bytes, durationMs, host,
+//! path, userAgent}], runtimeLogs?}` oldest first. `since` is a range (`15m`,
+//! `2h`, `3d`, default `1h`); `status` is `all` (or absent), a class (`5xx`)
+//! or an exact code; `host`/`path`/`userAgent` are the visitor request's
+//! host, query-less path and raw user agent (`""` when not recorded).
+//! `runtimeLogs: "minimal"` is returned when the instance's `runtime_logs`
+//! setting is `minimal`, in which case only the host is kept and path/user
+//! agent read empty.
 //!
 //! The source is the runner's own Caddy access log — the same file the
 //! metrics ingest tails — read per request and attributed by Host to this
-//! app's tenant, legacy environment, and canonical flat preview hosts.
-//! Edge-generated responses count:
-//! unlike the metrics counters (which only fold lines the fleet's
+//! app's tenant, legacy environment, canonical flat preview hosts and
+//! verified custom domains (`app_domain`, the edge's routing source of truth;
+//! `domain_cf` only tracks the Cloudflare object). Edge-generated responses
+//! count: unlike the metrics counters (which only fold lines the fleet's
 //! `reverse_proxy` answered), this feed includes gate refusals, edge 429s
 //! and error pages, which is exactly the CLI's contract (edge-generated 5xx
-//! included). A flat host is attributed only when it is exactly the hostname
-//! computed from this app's own environment rows and no tenant slug or
-//! verified custom domain owns it (the edge serves that owner there), so a
-//! sibling project's host never leaks in. Custom domains are not attributed
-//! yet: traffic on a verified custom hostname reads as no requests rather
-//! than another app's.
+//! included). Tenant and legacy-environment hosts win over custom domains and
+//! flat preview hosts, matching the edge's precedence. A flat host is
+//! attributed only when it is exactly the hostname computed from this app's
+//! own environment rows and no tenant slug or verified custom domain owns it
+//! (the edge serves that owner there), so a sibling project's host never
+//! leaks in.
 //!
 //! Bounded: the read takes the file's last megabyte, skips unparseable
 //! lines, caps scanned lines, and clamps `limit` into `1..=1000`. A missing
 //! or unreadable access log reads as no requests, never a 500 — the edge
 //! may legitimately have no log in some installs.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use axum::{
     extract::{Extension, Path, Query, State},
@@ -41,7 +47,7 @@ use crate::{
     db,
     host::edge::{normalize_edge_host, parse_edge_slug, parse_env_host},
     host::preview_auth::{flat_host_shadowed, unique_flat_hosts, FlatHostEnv},
-    AppState,
+    models, AppState,
 };
 
 use super::{
@@ -56,12 +62,24 @@ const TAIL_BYTES: u64 = 1024 * 1024;
 /// Cap on parsed lines per request: one malformed-JSON skip each, and the
 /// filter below is a single pass.
 const MAX_SCANNED_LINES: usize = 10_000;
+/// Instance setting that switches runtime logs to minimal mode (paths and
+/// user agents are not recorded/returned).
+const RUNTIME_LOGS_SETTING: &str = "runtime_logs";
 
 #[derive(Deserialize)]
 pub(crate) struct RequestsQuery {
     since: Option<String>,
     limit: Option<String>,
     status: Option<String>,
+}
+
+/// Whether the instance's runtime-logs setting hides paths/user agents.
+pub(super) async fn runtime_logs_minimal(pool: &sqlx::SqlitePool) -> bool {
+    db::get_setting(pool, RUNTIME_LOGS_SETTING)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("minimal"))
 }
 
 struct StatusFilter {
@@ -103,18 +121,38 @@ fn parse_status_filter(raw: Option<&str>) -> Result<StatusFilter, String> {
     Err("invalid status parameter, use a class like 5xx or an exact code like 500".to_string())
 }
 
-/// One Caddy access-log line attributed to this app, or `None` for another
-/// host, an unparseable line, or a line missing the fields the entry needs.
-fn parse_request_line(
-    line: &str,
-    app_slug: &str,
-    tenant_bases: &[String],
-    flat_hosts: &HashSet<String>,
-    cutoff_ms: i64,
-    filter: &StatusFilter,
-) -> Option<serde_json::Value> {
+/// One parsed Caddy access-log line, independent of attribution.
+pub(super) struct AccessRecord {
+    pub ts_ms: i64,
+    pub host: String,
+    pub path: Option<String>,
+    pub user_agent: Option<String>,
+    pub method: String,
+    pub status: i64,
+    pub bytes: i64,
+    pub duration_ms: Option<i64>,
+}
+
+/// First value of a Caddy JSON header (arrays) or the plain string.
+fn first_header<'a>(value: &'a serde_json::Value, name: &str) -> Option<&'a str> {
+    let header = value.pointer(&format!("/request/headers/{name}"))?;
+    let raw = if let Some(arr) = header.as_array() {
+        arr.first().and_then(|v| v.as_str())
+    } else {
+        header.as_str()
+    }?;
+    if raw.is_empty() {
+        None
+    } else {
+        Some(raw)
+    }
+}
+
+/// Parse the fields the Void request/log surfaces read. Missing a valid
+/// timestamp or status drops the line; malformed authorities drop it too.
+pub(super) fn parse_access_record(line: &str) -> Option<AccessRecord> {
     let value: serde_json::Value = serde_json::from_str(line).ok()?;
-    let host = value
+    let raw_host = value
         .pointer("/request/host")
         .and_then(|v| v.as_str())
         .unwrap_or("");
@@ -123,49 +161,18 @@ fn parse_request_line(
     // read as another app's (or a flat preview's) line, while a malformed
     // authority (leading dot, repeated terminal dots, extra colon,
     // whitespace) names no served route and is skipped.
-    let host = normalize_edge_host(host)?;
-    let host = host.as_str();
-    // This app's tenant host, one of its legacy environment hosts
-    // (`<label>.<slug>.<base>`), or one of the canonical flat preview hosts
-    // computed from its own environment rows; anything else belongs to
-    // another app and is skipped. A flat host is a single label, so the slug
-    // parser already claims its shape: the exact set decides, never a prefix.
-    let ours = flat_hosts.contains(host)
-        || match parse_edge_slug(host, tenant_bases) {
-            Some(slug) => slug == app_slug,
-            None => match parse_env_host(host, tenant_bases) {
-                Some((slug, _)) => slug == app_slug,
-                None => false,
-            },
-        };
-    if !ours {
-        return None;
-    }
+    let host = normalize_edge_host(raw_host)?;
     let ts = value.pointer("/ts").and_then(|v| v.as_f64()).unwrap_or(0.0);
     if ts <= 0.0 {
         return None;
     }
     let ts_ms = (ts * 1000.0).round() as i64;
-    if ts_ms < cutoff_ms {
-        return None;
-    }
     let status = value
         .pointer("/status")
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
     if status <= 0 {
         return None;
-    }
-    let status_text = status.to_string();
-    if let Some(exact) = &filter.exact {
-        if *exact != status_text {
-            return None;
-        }
-    }
-    if let Some(class) = filter.class {
-        if !status_text.starts_with(class) {
-            return None;
-        }
     }
     let method = value
         .pointer("/request/method")
@@ -183,7 +190,186 @@ fn parse_request_line(
         .and_then(|v| v.as_i64())
         .unwrap_or(0)
         .max(0);
-    let timestamp = chrono::DateTime::from_timestamp_millis(ts_ms)
+    let path = value
+        .pointer("/request/uri")
+        .and_then(|v| v.as_str())
+        .map(|uri| {
+            let path = uri.split('?').next().unwrap_or("");
+            let path = if path.is_empty() { "/" } else { path };
+            path.chars().take(2048).collect::<String>()
+        });
+    let user_agent =
+        first_header(&value, "User-Agent").map(|ua| ua.chars().take(1024).collect::<String>());
+    Some(AccessRecord {
+        ts_ms,
+        host,
+        path,
+        user_agent,
+        method,
+        status,
+        bytes,
+        duration_ms,
+    })
+}
+
+/// Routed hosts owned by this app: tenant/legacy-env bases, canonical flat
+/// preview hosts (per environment too, for log scope isolation), and
+/// verified custom domains.
+pub(super) struct OwnedHosts {
+    slug: String,
+    bases: Vec<String>,
+    custom: HashSet<String>,
+    flat: HashSet<String>,
+    flat_by_env: HashMap<String, HashSet<String>>,
+}
+
+impl OwnedHosts {
+    /// Whether `host` is any host this app serves (tenant, legacy env,
+    /// verified custom domain, or a unique unshadowed flat preview host).
+    /// Precedence matches the edge: tenant, legacy environment, custom,
+    /// flat.
+    pub(super) fn owns(&self, raw_host: &str) -> bool {
+        let Some(host) = normalize_edge_host(raw_host) else {
+            return false;
+        };
+        // A canonical flat host parses as a single-label slug shape, so the
+        // exact flat set check comes before the tenant parse. A host shadowed
+        // by a real tenant or verified custom domain is already absent from
+        // the flat set (`owned_hosts`), so the tenant parse still wins there.
+        if self.flat.contains(&host) {
+            return true;
+        }
+        if self.custom.contains(&host) {
+            return true;
+        }
+        if let Some(slug) = parse_edge_slug(&host, &self.bases) {
+            return slug == self.slug;
+        }
+        if let Some((slug, _label)) = parse_env_host(&host, &self.bases) {
+            return slug == self.slug;
+        }
+        false
+    }
+
+    /// Production hosts only: the tenant host and verified custom domains
+    /// (never preview environments or flat preview hosts).
+    pub(super) fn owns_production(&self, raw_host: &str) -> bool {
+        let Some(host) = normalize_edge_host(raw_host) else {
+            return false;
+        };
+        if let Some(slug) = parse_edge_slug(&host, &self.bases) {
+            return slug == self.slug;
+        }
+        if parse_env_host(&host, &self.bases).is_some() {
+            return false;
+        }
+        self.custom.contains(&host)
+    }
+
+    /// One preview environment's own hosts: its legacy environment hostname
+    /// and its canonical flat preview hostname(s). Tenant and custom routes
+    /// win over flat preview hosts on the edge.
+    pub(super) fn owns_env(&self, raw_host: &str, env_id: &str, env_label: &str) -> bool {
+        let Some(host) = normalize_edge_host(raw_host) else {
+            return false;
+        };
+        if self
+            .flat_by_env
+            .get(env_id)
+            .is_some_and(|hosts| hosts.contains(&host))
+        {
+            return true;
+        }
+        if parse_edge_slug(&host, &self.bases).is_some() {
+            // Tenant hosts are production, never a preview env.
+            return false;
+        }
+        if let Some((slug, label)) = parse_env_host(&host, &self.bases) {
+            return slug == self.slug && label == env_label;
+        }
+        // Custom domains are production even when they collide with a
+        // shadowed flat label.
+        false
+    }
+}
+
+/// Build this app's owned host inventory. Ownership of flat hosts comes from
+/// the whole routed inventory (every environment row, parked ones included):
+/// a hostname another row renders — a same-ref duplicate, or two projects
+/// whose slug prefix and 32-bit hash coincide — is ambiguous and excluded, so
+/// neither project can select the same log lines. A host a tenant slug or
+/// verified custom domain owns is excluded the same way the edge gives it
+/// precedence (`flat_host_shadowed`). One environment-route read plus one
+/// shadow check per owned host per read.
+pub(super) async fn owned_hosts(state: &AppState, app: &models::App) -> OwnedHosts {
+    let bases = state.config.tenant_bases();
+    let mut flat = HashSet::new();
+    let mut flat_by_env: HashMap<String, HashSet<String>> = HashMap::new();
+    if let Ok(envs) = db::list_environment_routes(&state.pool).await {
+        let rows: Vec<FlatHostEnv<'_>> = envs
+            .iter()
+            .map(|env| FlatHostEnv {
+                slug: &env.app_slug,
+                app_id: &env.app_id,
+                environment_id: &env.id,
+                git_ref: &env.git_ref,
+            })
+            .collect();
+        for (host, (owner, environment)) in unique_flat_hosts(&rows, &bases) {
+            if owner != app.id {
+                continue;
+            }
+            // A read failure fails closed: an unattributed flat host reads as
+            // no requests/logs, never as another owner's traffic.
+            if flat_host_shadowed(&state.pool, &bases, &host)
+                .await
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            flat.insert(host.clone());
+            flat_by_env.entry(environment).or_default().insert(host);
+        }
+    }
+    let custom = db::list_domains_for(&state.pool, &app.id)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|domain| domain.is_verified())
+        .filter_map(|domain| normalize_edge_host(&domain.hostname))
+        .collect();
+    OwnedHosts {
+        slug: app.slug.clone(),
+        bases,
+        custom,
+        flat,
+        flat_by_env,
+    }
+}
+
+/// One attributed access record as the CLI's `RequestEntry` object.
+fn request_entry(
+    record: &AccessRecord,
+    owner: &str,
+    cutoff_ms: i64,
+    filter: &StatusFilter,
+    minimal: bool,
+) -> Option<serde_json::Value> {
+    if record.ts_ms < cutoff_ms {
+        return None;
+    }
+    let status_text = record.status.to_string();
+    if let Some(exact) = &filter.exact {
+        if *exact != status_text {
+            return None;
+        }
+    }
+    if let Some(class) = filter.class {
+        if !status_text.starts_with(class) {
+            return None;
+        }
+    }
+    let timestamp = chrono::DateTime::from_timestamp_millis(record.ts_ms)
         .map(|ts| ts.format("%Y-%m-%d %H:%M:%S").to_string())
         .unwrap_or_default();
     Some(json!({
@@ -191,93 +377,21 @@ fn parse_request_line(
         // The platform classifies request kinds server-side; the runner has
         // no equivalent taxonomy, so every line reads as a plain request.
         "type": "request",
-        "method": method,
+        "method": record.method,
         "status": status_text,
-        "bytes": bytes,
-        "durationMs": duration_ms,
+        "bytes": record.bytes,
+        "durationMs": record.duration_ms,
+        "host": owner,
+        "path": if minimal { "" } else { record.path.as_deref().unwrap_or("") },
+        "userAgent": if minimal { "" } else { record.user_agent.as_deref().unwrap_or("") },
     }))
 }
 
-/// The selected app's own canonical flat preview hosts, normalized. Ownership
-/// comes from the whole routed inventory (every environment row, parked ones
-/// included): a hostname another row renders — a same-ref duplicate, or two
-/// projects whose slug prefix and 32-bit hash coincide — is ambiguous and
-/// excluded, so neither project can select the same log lines. A host a
-/// tenant slug or verified custom domain owns is excluded the same way the
-/// edge gives it precedence (`flat_host_shadowed`); a generated flat host can
-/// never spell a platform host because it always carries the `-p-<hash8>`
-/// seam. One environment-route read plus one shadow check per owned host per
-/// read; the log lines are filtered against this set in a single pass.
-async fn owned_flat_hosts(state: &AppState, app_id: &str, bases: &[String]) -> HashSet<String> {
-    let Ok(envs) = db::list_environment_routes(&state.pool).await else {
-        return HashSet::new();
-    };
-    let rows: Vec<FlatHostEnv<'_>> = envs
-        .iter()
-        .map(|env| FlatHostEnv {
-            slug: &env.app_slug,
-            app_id: &env.app_id,
-            environment_id: &env.id,
-            git_ref: &env.git_ref,
-        })
-        .collect();
-    let mut owned = HashSet::new();
-    for (host, (owner, _environment)) in unique_flat_hosts(&rows, bases) {
-        if owner != app_id {
-            continue;
-        }
-        // A read failure fails closed: an unattributed flat host reads as no
-        // requests, never as another owner's traffic.
-        if flat_host_shadowed(&state.pool, bases, &host)
-            .await
-            .unwrap_or(true)
-        {
-            continue;
-        }
-        // `unique_flat_hosts` renders the canonical lowercase hostname, so
-        // it is already the key `parse_request_line` normalizes to.
-        owned.insert(host);
-    }
-    owned
-}
-
-pub async fn requests_handler(
-    State(state): State<AppState>,
-    Extension(access): Extension<Access>,
-    Path(id): Path<String>,
-    Query(query): Query<RequestsQuery>,
-) -> impl IntoResponse {
-    let app = match app_scoped(&state.pool, &access, Scope::ProjectRead, &id).await {
-        Ok(app) => app,
-        Err(res) => return res,
-    };
-    let tenant_bases = state.config.tenant_bases();
-    let flat_hosts = owned_flat_hosts(&state, &app.id, &tenant_bases).await;
-    let Some(range_ms) = parse_range_ms(query.since.as_deref().unwrap_or("1h")) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "invalid since parameter, use format like 15m, 2h, 3d"})),
-        )
-            .into_response();
-    };
-    let Some(limit) = parse_limit(query.limit.as_deref(), 200) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "invalid limit parameter, use a positive integer"})),
-        )
-            .into_response();
-    };
-    let filter = match parse_status_filter(query.status.as_deref()) {
-        Ok(filter) => filter,
-        Err(message) => {
-            return (StatusCode::BAD_REQUEST, Json(json!({"error": message}))).into_response()
-        }
-    };
-    let cutoff_ms = chrono::Utc::now().timestamp_millis() - range_ms;
-    let path = crate::host::accesslog::access_log_path(&state.config);
-    // The log is a plain file append; blocking I/O stays off the async
-    // workers, and only the tail is ever buffered.
-    let bytes = tokio::task::spawn_blocking(move || -> Vec<u8> {
+/// Read the last bounded chunk of the Caddy access log off the async workers.
+/// A missing/unreadable log reads as empty, never a request failure.
+pub(super) async fn read_access_log(cfg: &crate::config::Config) -> Vec<u8> {
+    let path = crate::host::accesslog::access_log_path(cfg);
+    tokio::task::spawn_blocking(move || -> Vec<u8> {
         let meta = std::fs::metadata(&path).ok();
         let len = meta.map(|m| m.len()).unwrap_or(0);
         if len == 0 {
@@ -298,29 +412,72 @@ pub async fn requests_handler(
         buf
     })
     .await
-    .unwrap_or_default();
-    // A missing or unreadable log reads as no requests: the edge may have
-    // no log in some installs, and that is not a request failure.
-    if bytes.is_empty() {
-        return (StatusCode::OK, Json(json!({"data": []}))).into_response();
-    }
-    let text = String::from_utf8_lossy(&bytes);
-    let mut entries = Vec::new();
-    // Chronological file, oldest first: skip a leading partial line (the
-    // tail cut lands mid-line), then filter in one pass.
+    .unwrap_or_default()
+}
+
+/// Iterate the complete lines of a tail buffer, dropping a leading partial
+/// line when the read started mid-file.
+pub(super) fn tail_lines(bytes: &[u8]) -> impl Iterator<Item = &str> {
+    let text = std::str::from_utf8(bytes).unwrap_or("");
     let mut lines = text.lines();
     if (bytes.len() as u64) >= TAIL_BYTES && !text.starts_with('{') {
         lines.next();
     }
-    for line in lines.take(MAX_SCANNED_LINES) {
-        if let Some(entry) = parse_request_line(
-            line,
-            &app.slug,
-            &tenant_bases,
-            &flat_hosts,
-            cutoff_ms,
-            &filter,
-        ) {
+    lines.take(MAX_SCANNED_LINES)
+}
+
+pub async fn requests_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(id): Path<String>,
+    Query(query): Query<RequestsQuery>,
+) -> impl IntoResponse {
+    let app = match app_scoped(&state.pool, &access, Scope::ProjectRead, &id).await {
+        Ok(app) => app,
+        Err(res) => return res,
+    };
+    let Some(range_ms) = parse_range_ms(query.since.as_deref().unwrap_or("1h")) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid since parameter, use format like 15m, 2h, 3d"})),
+        )
+            .into_response();
+    };
+    let Some(limit) = parse_limit(query.limit.as_deref(), 200) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid limit parameter, use a positive integer"})),
+        )
+            .into_response();
+    };
+    let filter = match parse_status_filter(query.status.as_deref()) {
+        Ok(filter) => filter,
+        Err(message) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": message}))).into_response()
+        }
+    };
+    let minimal = runtime_logs_minimal(&state.pool).await;
+    let cutoff_ms = chrono::Utc::now().timestamp_millis() - range_ms;
+    let ownership = owned_hosts(&state, &app).await;
+    let bytes = read_access_log(&state.config).await;
+    let mut response = json!({"data": []});
+    if minimal {
+        response["runtimeLogs"] = json!("minimal");
+    }
+    if bytes.is_empty() {
+        return (StatusCode::OK, Json(response)).into_response();
+    }
+    let mut entries = Vec::new();
+    // Chronological file, oldest first: skip a leading partial line (the
+    // tail cut lands mid-line), then filter in one pass.
+    for line in tail_lines(&bytes) {
+        let Some(record) = parse_access_record(line) else {
+            continue;
+        };
+        if !ownership.owns(&record.host) {
+            continue;
+        }
+        if let Some(entry) = request_entry(&record, &record.host, cutoff_ms, &filter, minimal) {
             entries.push(entry);
         }
     }
@@ -328,7 +485,8 @@ pub async fn requests_handler(
     if entries.len() > limit as usize {
         entries.drain(..entries.len() - limit as usize);
     }
-    (StatusCode::OK, Json(json!({"data": entries}))).into_response()
+    response["data"] = json!(entries);
+    (StatusCode::OK, Json(response)).into_response()
 }
 
 #[cfg(test)]
@@ -348,9 +506,38 @@ mod tests {
             "status": status,
             "duration": 0.012,
             "size": 512,
-            "request": {"host": host, "method": "GET", "uri": "/x?q=1"},
+            "request": {
+                "host": host,
+                "method": "GET",
+                "uri": "/x?q=1",
+                "headers": {"User-Agent": ["curl/8.0"]},
+            },
         })
         .to_string()
+    }
+
+    fn ownership(slug: &str, bases: &[String], flat: HashSet<String>) -> OwnedHosts {
+        OwnedHosts {
+            slug: slug.to_string(),
+            bases: bases.to_vec(),
+            custom: HashSet::new(),
+            flat,
+            flat_by_env: HashMap::new(),
+        }
+    }
+
+    fn parse(
+        line: &str,
+        ownership: &OwnedHosts,
+        cutoff_ms: i64,
+        filter: &StatusFilter,
+        minimal: bool,
+    ) -> Option<serde_json::Value> {
+        let record = parse_access_record(line)?;
+        if !ownership.owns(&record.host) {
+            return None;
+        }
+        request_entry(&record, &record.host, cutoff_ms, filter, minimal)
     }
 
     #[test]
@@ -370,32 +557,46 @@ mod tests {
     #[test]
     fn tenant_host_attributes_and_filters() {
         let bases = vec!["localhost".to_string()];
-        let entry = parse_request_line(
+        let owner = ownership("my-app", &bases, HashSet::new());
+        let entry = parse(
             &line("my-app.localhost", 502, 1_800_000_000.0),
-            "my-app",
-            &bases,
-            &HashSet::new(),
+            &owner,
             0,
             &StatusFilter {
                 class: Some('5'),
                 exact: None,
             },
+            false,
         )
         .expect("tenant 5xx passes the class filter");
         assert_eq!(entry["method"], "GET");
         assert_eq!(entry["status"], "502");
         assert_eq!(entry["type"], "request");
+        assert_eq!(entry["host"], "my-app.localhost");
+        assert_eq!(entry["path"], "/x");
+        assert_eq!(entry["userAgent"], "curl/8.0");
+        // Minimal logs keep host but hide path/user agent.
+        let minimal = parse(
+            &line("my-app.localhost", 200, 1_800_000_000.0),
+            &owner,
+            0,
+            &no_filter(),
+            true,
+        )
+        .expect("minimal entry");
+        assert_eq!(minimal["host"], "my-app.localhost");
+        assert_eq!(minimal["path"], "");
+        assert_eq!(minimal["userAgent"], "");
         // The edge normalizes a trailing dot before matching, so the same
         // dotted tenant host belongs to this app (and a port changes nothing).
         for host in ["my-app.localhost.", "my-app.localhost.:9443"] {
             assert!(
-                parse_request_line(
+                parse(
                     &line(host, 200, 1_800_000_000.0),
-                    "my-app",
-                    &bases,
-                    &HashSet::new(),
+                    &owner,
                     0,
                     &no_filter(),
+                    false,
                 )
                 .is_some(),
                 "the dotted tenant host attributes: {host}"
@@ -412,39 +613,36 @@ mod tests {
             "my-app.localhost ",
         ] {
             assert!(
-                parse_request_line(
+                parse(
                     &line(host, 200, 1_800_000_000.0),
-                    "my-app",
-                    &bases,
-                    &HashSet::new(),
+                    &owner,
                     0,
                     &no_filter(),
+                    false,
                 )
                 .is_none(),
                 "malformed authority never attributes: {host:?}"
             );
         }
         // Another app's host never attributes.
-        assert!(parse_request_line(
+        assert!(parse(
             &line("other.localhost", 502, 1_800_000_000.0),
-            "my-app",
-            &bases,
-            &HashSet::new(),
+            &owner,
             0,
             &no_filter(),
+            false,
         )
         .is_none());
         // The class filter drops non-matching statuses.
-        assert!(parse_request_line(
+        assert!(parse(
             &line("my-app.localhost", 200, 1_800_000_000.0),
-            "my-app",
-            &bases,
-            &HashSet::new(),
+            &owner,
             0,
             &StatusFilter {
                 class: Some('5'),
                 exact: None,
             },
+            false,
         )
         .is_none());
     }
@@ -452,15 +650,39 @@ mod tests {
     #[test]
     fn env_host_attributes_to_the_app() {
         let bases = vec!["localhost".to_string()];
-        assert!(parse_request_line(
+        let owner = ownership("my-app", &bases, HashSet::new());
+        assert!(parse(
             &line("preview.my-app.localhost", 200, 1_800_000_000.0),
-            "my-app",
-            &bases,
-            &HashSet::new(),
+            &owner,
             0,
             &no_filter(),
+            false,
         )
         .is_some());
+    }
+
+    #[test]
+    fn verified_custom_domain_attributes_with_edge_precedence() {
+        let bases = vec!["localhost".to_string()];
+        let mut owner = ownership("my-app", &bases, HashSet::new());
+        owner.custom.insert("www.example.com".to_string());
+        assert!(parse(
+            &line("www.example.com", 200, 1_800_000_000.0),
+            &owner,
+            0,
+            &no_filter(),
+            false,
+        )
+        .is_some());
+        assert!(owner.owns_production("www.example.com"));
+        assert!(owner.owns_production("my-app.localhost"));
+        assert!(owner.owns("www.example.com."));
+        assert!(!owner.owns_production("feat.my-app.localhost"));
+        // Preview env ownership includes env hosts/flat only; custom and
+        // tenant hosts are never a preview env's.
+        assert!(owner.owns_env("feat.my-app.localhost", "env-1", "feat"));
+        assert!(!owner.owns_env("www.example.com", "env-1", "feat"));
+        assert!(!owner.owns_env("my-app.localhost", "env-1", "feat"));
     }
 
     #[test]
@@ -486,16 +708,16 @@ mod tests {
             base,
         );
         let own_set = HashSet::from([own.clone()]);
+        let owner = ownership("my-app", &bases, own_set);
         // The exact canonical host is this app's, with or without a port.
         for host in [own.clone(), format!("{own}:9443")] {
             assert!(
-                parse_request_line(
+                parse(
                     &line(&host, 200, 1_800_000_000.0),
-                    "my-app",
-                    &bases,
-                    &own_set,
+                    &owner,
                     0,
                     &no_filter(),
+                    false,
                 )
                 .is_some(),
                 "own flat host attributes: {host}"
@@ -503,35 +725,33 @@ mod tests {
         }
         for host in [&sibling, &unknown] {
             assert!(
-                parse_request_line(
+                parse(
                     &line(host, 200, 1_800_000_000.0),
-                    "my-app",
-                    &bases,
-                    &own_set,
+                    &owner,
                     0,
                     &no_filter(),
+                    false,
                 )
                 .is_none(),
                 "a sibling or unknown flat host never attributes: {host}"
             );
         }
         // A sibling project's read never sees this app's host either.
-        let sibling_set = HashSet::from([sibling.clone()]);
-        assert!(parse_request_line(
+        let sibling_owner = ownership("other", &bases, HashSet::from([sibling.clone()]));
+        assert!(parse(
             &line(&own, 200, 1_800_000_000.0),
-            "other",
-            &bases,
-            &sibling_set,
+            &sibling_owner,
             0,
             &no_filter(),
+            false,
         )
         .is_none());
     }
 
     #[test]
     fn a_shadowed_flat_host_is_not_this_apps() {
-        // The set `owned_flat_hosts` builds leaves out a host a tenant slug
-        // or verified custom domain owns; the parser must then skip it even
+        // The set `owned_hosts` builds leaves out a host a tenant slug or
+        // verified custom domain owns; the parser must then skip it even
         // though it is the canonical hostname for our own environment row.
         let bases = vec!["localhost".to_string()];
         let base = bases.first().expect("base");
@@ -541,14 +761,32 @@ mod tests {
             "refs/heads/feat-x",
             base,
         );
-        assert!(parse_request_line(
+        let owner = ownership("my-app", &bases, HashSet::new());
+        assert!(parse(
             &line(&shadowed, 200, 1_800_000_000.0),
-            "my-app",
-            &bases,
-            &HashSet::new(),
+            &owner,
             0,
             &no_filter(),
+            false,
         )
         .is_none());
+    }
+
+    #[tokio::test]
+    async fn runtime_logs_setting_switches_minimal_mode() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("pool");
+        sqlx::raw_sql(include_str!("../../../schema.sql"))
+            .execute(&pool)
+            .await
+            .expect("schema");
+        assert!(!runtime_logs_minimal(&pool).await);
+        db::set_setting(&pool, RUNTIME_LOGS_SETTING, "minimal")
+            .await
+            .expect("setting");
+        assert!(runtime_logs_minimal(&pool).await);
     }
 }

@@ -2,12 +2,21 @@
 //! entries. Tenant logs are lines, not requests, so each line becomes one
 //! entry on `/` — an honest approximation the CLI renders as a tail.
 //!
-//! Wire (stock `void` 1.13.1): `GET
+//! Wire (stock `void` 1.15.0): `GET
 //! /projects/:id/logs?since&limit&deploymentId&level` → `{data:
 //! [{timestamp, outcome, logs: [{level, message[], timestamp}],
-//! exceptions[], url, method, status}]}` (`--filter` is client-side).
-//! `since` is a range (`15m`, `2h`, `3d`, default `1h`); `level` is one of
-//! `error`, `warn`, `info`, `log`, `debug`, `all`.
+//! exceptions[], url, method, status}], runtimeLogs?}` (`--filter` is
+//! client-side). `since` is a range (`15m`, `2h`, `3d`, default `1h`);
+//! `level` is one of `error`, `warn`, `info`, `log`, `debug`, `all`.
+//!
+//! Level classification uses the persistent fleet journal's stored level
+//! where present (and the body's embedded tracing/console prefix when a
+//! journal row has none or the OTel ring is the only source). `--level
+//! error` also surfaces edge 5xx responses from the access log and stored
+//! error occurrences as Void log entries — a 5xx with no worker log and an
+//! exception summary still match the CLI's error predicate. `runtimeLogs:
+//! "minimal"` (instance setting `runtime_logs=minimal`) strips messages,
+//! exception messages and URLs, keeping levels.
 //!
 //! Per-attempt attribution comes from the target rows, not the log lines
 //! (which carry no deployment id): `deploymentId` resolves to one of this
@@ -36,6 +45,7 @@ use crate::{
 use super::{
     projects::app_scoped,
     remotedb::{parse_limit, since_ms},
+    requests,
 };
 
 #[derive(Deserialize)]
@@ -48,19 +58,257 @@ pub(crate) struct LogsQuery {
 }
 
 const LOG_LEVELS: &[&str] = &["error", "warn", "info", "log", "debug", "all"];
+
+/// Drop leading ANSI CSI sequences for classification only; the stored body
+/// keeps them verbatim.
+fn skip_ansi_sequences(mut rest: &str) -> &str {
+    while let Some(stripped) = rest.strip_prefix("\u{1b}[") {
+        match stripped.find(|c: char| ('@'..='~').contains(&c)) {
+            Some(end) => match stripped.get(end + 1..) {
+                Some(tail) => rest = tail.trim_start(),
+                None => break,
+            },
+            None => break,
+        }
+    }
+    rest
+}
+
+/// The embedded level word of one line, mapped to Void's levels. Handles the
+/// optional ISO timestamp, the tracing `LEVEL target: msg` shape, and the
+/// `cell_console` console-method word (which overrides the tracing level),
+/// mirroring `db::log_journal::classify_level`.
+fn parse_prefix_level(body: &str) -> Option<&'static str> {
+    let mut rest = skip_ansi_sequences(body.trim_start());
+    let bytes = rest.as_bytes();
+    if bytes.len() > 20
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[10] == b'T'
+        && bytes[13] == b':'
+        && bytes[16] == b':'
+        && bytes[0..4].iter().all(u8::is_ascii_digit)
+    {
+        if let Some(end) = rest.find(char::is_whitespace) {
+            rest = skip_ansi_sequences(rest[end..].trim_start());
+        }
+    }
+    let map = |word: &str| match word {
+        "ERROR" => "error",
+        "WARN" => "warn",
+        "INFO" => "info",
+        "DEBUG" | "TRACE" => "debug",
+        "LOG" => "log",
+        _ => "log",
+    };
+    for word in ["TRACE", "DEBUG", "INFO", "WARN", "ERROR"] {
+        let Some(after) = rest.strip_prefix(word) else {
+            continue;
+        };
+        if !after.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let mut msg = after.trim_start();
+        if let Some(idx) = msg.find(": ") {
+            let (target, tail) = msg.split_at(idx);
+            if !target.contains(char::is_whitespace) {
+                msg = tail[2..].trim_start();
+                if target == "cell_console" {
+                    for console in ["ERROR", "WARN", "INFO", "LOG", "DEBUG"] {
+                        if let Some(m) = msg.strip_prefix(console) {
+                            if m.starts_with(char::is_whitespace) {
+                                return Some(map(console));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return Some(map(word));
+    }
+    None
+}
+
+/// One line's Void level. A structured journal row already knows error/warn
+/// (its `level` column); an explicit info/debug/log prefix still refines
+/// the catch-all, and plain unprefixed lines stay `log` (the historical
+/// Void rendering for plain console output).
+fn classify_level(body: &str, stored: Option<&str>) -> &'static str {
+    // A structured journal row has already classified the line into
+    // error/warn/info; trust it. Only rows without a stored level (older
+    // journal rows or the OTel ring) need prefix parsing, which keeps the
+    // finer Void levels (`debug`, `log`) where the body names them.
+    match stored {
+        Some("error") => return "error",
+        Some("warn") => return "warn",
+        Some("info") => return "info",
+        _ => {}
+    }
+    parse_prefix_level(body).unwrap_or("log")
+}
+
 /// One tenant log line as a Void log entry on `/`: the CLI renders each
 /// entry's `logs` block under its method/url/status line.
-fn entry_for_line(line: &str, timestamp_ms: i64) -> serde_json::Value {
+fn entry_for_line(line: &str, timestamp_ms: i64, level: &str, minimal: bool) -> serde_json::Value {
+    let message: Vec<&str> = if minimal { Vec::new() } else { vec![line] };
     json!({
         "timestamp": timestamp_ms,
         "outcome": "ok",
-        "logs": [{ "level": "log", "message": [line], "timestamp": timestamp_ms }],
+        "logs": [{ "level": level, "message": message, "timestamp": timestamp_ms }],
         "exceptions": [],
-        "url": "/",
+        "url": if minimal { "" } else { "/" },
         "method": "-",
         "status": "-",
     })
 }
+
+fn edge_entry(record: &requests::AccessRecord, minimal: bool) -> serde_json::Value {
+    json!({
+        "timestamp": record.ts_ms,
+        "outcome": "ok",
+        "logs": [],
+        "exceptions": [],
+        "url": if minimal {
+            ""
+        } else {
+            record.path.as_deref().unwrap_or("/")
+        },
+        "method": record.method,
+        "status": record.status.to_string(),
+    })
+}
+
+fn exception_entry(
+    ts_us: i64,
+    kind: &str,
+    message: &str,
+    method: &str,
+    path: &str,
+    http_status: i64,
+    minimal: bool,
+) -> serde_json::Value {
+    let ts_ms = ts_us / 1000;
+    let status = if http_status > 0 {
+        http_status.to_string()
+    } else {
+        "-".to_string()
+    };
+    json!({
+        "timestamp": ts_ms,
+        "outcome": "exception",
+        "logs": [],
+        "exceptions": [{
+            "name": kind,
+            "message": if minimal { "" } else { message },
+            "timestamp": ts_ms,
+        }],
+        "url": if minimal {
+            ""
+        } else if path.is_empty() {
+            "/"
+        } else {
+            path
+        },
+        "method": if method.is_empty() { "-" } else { method },
+        "status": status,
+    })
+}
+
+/// Mirrors the CLI's `filterLogEntries` level predicate, so server-side
+/// filtering never disagrees with the client's own filter.
+fn entry_matches_level(entry: &serde_json::Value, level: &str) -> bool {
+    if level == "all" {
+        return true;
+    }
+    if level == "error" {
+        if entry.get("outcome").and_then(|v| v.as_str()) != Some("ok") {
+            return true;
+        }
+        if entry
+            .get("exceptions")
+            .and_then(|v| v.as_array())
+            .is_some_and(|ex| !ex.is_empty())
+        {
+            return true;
+        }
+        if entry
+            .get("status")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<i64>().ok())
+            .is_some_and(|s| s >= 500)
+        {
+            return true;
+        }
+        return entry
+            .get("logs")
+            .and_then(|v| v.as_array())
+            .is_some_and(|logs| {
+                logs.iter()
+                    .any(|l| l.get("level").and_then(|v| v.as_str()) == Some("error"))
+            });
+    }
+    entry
+        .get("logs")
+        .and_then(|v| v.as_array())
+        .is_some_and(|logs| {
+            logs.iter()
+                .any(|l| l.get("level").and_then(|v| v.as_str()) == Some(level))
+        })
+}
+
+/// Structured persistent journal rows for one scope/window: `(ts_us, level,
+/// body)`. Empty when the journal has nothing (older installs / OTel-only
+/// captures), in which case the caller falls back to the OTel ring.
+async fn journal_rows(
+    pool: &sqlx::SqlitePool,
+    app_id: &str,
+    environment_id: &str,
+    start_ms: i64,
+    end_ms: i64,
+) -> Vec<(i64, String, String)> {
+    let start_us = start_ms.max(0).saturating_mul(1000);
+    let end_us = end_ms.max(0).saturating_mul(1000);
+    sqlx::query_as::<_, (i64, String, String)>(
+        "SELECT ts_us, level, body FROM metrics.app_log_journal \
+         WHERE app_id = ? AND environment_id = ? AND ts_us >= ? AND ts_us <= ? \
+         ORDER BY ts_us ASC LIMIT 2000",
+    )
+    .bind(app_id)
+    .bind(environment_id)
+    .bind(start_us)
+    .bind(end_us)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default()
+}
+
+/// Stored error occurrences for one scope/window, used to surface exception
+/// summaries in the `error` filter.
+async fn exception_rows(
+    pool: &sqlx::SqlitePool,
+    app_id: &str,
+    environment_id: &str,
+    start_ms: i64,
+    end_ms: i64,
+    limit: i64,
+) -> Vec<(i64, String, String, String, String, i64)> {
+    let start_us = start_ms.max(0).saturating_mul(1000);
+    let end_us = end_ms.max(0).saturating_mul(1000);
+    sqlx::query_as::<_, (i64, String, String, String, String, i64)>(
+        "SELECT ts_us, kind, message, method, path, http_status FROM metrics.app_error_event \
+         WHERE app_id = ? AND environment_id = ? AND ts_us >= ? AND ts_us <= ? \
+         ORDER BY ts_us DESC LIMIT ?",
+    )
+    .bind(app_id)
+    .bind(environment_id)
+    .bind(start_us)
+    .bind(end_us)
+    .bind(limit.clamp(1, 200))
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default()
+}
+
 /// What a `deploymentId` resolved to: its serving window plus whether its
 /// target is a preview (and then its environment, when its storage still
 /// exists). `None` reads as "no such attempt in this project" — unknown
@@ -179,15 +427,6 @@ pub async fn logs_handler(
         )
             .into_response();
     }
-    let needle = if level == "all" {
-        None
-    } else {
-        Some(level.to_uppercase())
-    };
-    let matches = |line: &str| match &needle {
-        Some(needle) => line.to_uppercase().contains(needle.as_str()),
-        None => true,
-    };
     let now_ms = chrono::Utc::now().timestamp_millis();
     let cutoff_ms = now_ms - range_ms;
     // A deployment filter narrows the read to the attempt's window; the
@@ -240,16 +479,35 @@ pub async fn logs_handler(
         _ => None,
     };
     let start_ms = window_start.max(cutoff_ms);
-    let mut entries = Vec::new();
+    let minimal = requests::runtime_logs_minimal(&state.pool).await;
+    let mut entries: Vec<(i64, serde_json::Value)> = Vec::new();
     let environment_id = attempt
         .as_ref()
         .and_then(|scope| scope.env.as_ref())
         .map(|env| env.id.clone());
+    let env_id_for_scope = environment_id.clone().unwrap_or_default();
     // A preview with no storage left reads nothing (but keeps its marker);
     // every other filtered read addresses its own target's telemetry.
     let readable = !matches!(&attempt, Some(scope) if scope.preview && scope.env.is_none());
     if readable {
-        if let Ok(scope) =
+        let journal = journal_rows(
+            &state.pool,
+            &app.id,
+            &env_id_for_scope,
+            start_ms,
+            window_end,
+        )
+        .await;
+        if !journal.is_empty() {
+            for (ts_us, stored_level, body) in journal {
+                let ts_ms = ts_us / 1000;
+                if ts_ms < start_ms || ts_ms > window_end {
+                    continue;
+                }
+                let level = classify_level(&body, Some(&stored_level));
+                entries.push((ts_ms, entry_for_line(&body, ts_ms, level, minimal)));
+            }
+        } else if let Ok(scope) =
             service::observe::telemetry_scope(&state.pool, &app.id, environment_id.as_deref()).await
         {
             let since_us = start_ms.max(0).saturating_mul(1000);
@@ -267,10 +525,8 @@ pub async fn logs_handler(
                     if ts_ms < start_ms || ts_ms > window_end {
                         continue;
                     }
-                    if !matches(&body) {
-                        continue;
-                    }
-                    entries.push((ts_ms, entry_for_line(&body, ts_ms)));
+                    let level = classify_level(&body, None);
+                    entries.push((ts_ms, entry_for_line(&body, ts_ms, level, minimal)));
                 }
             }
         }
@@ -279,12 +535,55 @@ pub async fn logs_handler(
         if serving {
             let tail = crate::host::logs::tail(&state.logs, tail_key, limit as usize * 2).await;
             for line in tail {
-                if !matches(&line) {
-                    continue;
-                }
-                entries.push((now_ms, entry_for_line(&line, now_ms)));
+                let level = classify_level(&line, None);
+                entries.push((now_ms, entry_for_line(&line, now_ms, level, minimal)));
             }
         }
+        // Error-filter summaries: edge 5xx responses and stored exception
+        // occurrences that the worker's log lines alone would miss.
+        if level == "error" {
+            let ownership = requests::owned_hosts(&state, &app).await;
+            let bytes = requests::read_access_log(&state.config).await;
+            let env_scope = attempt
+                .as_ref()
+                .filter(|scope| scope.preview)
+                .and_then(|scope| scope.env.as_ref());
+            for line in requests::tail_lines(&bytes) {
+                let Some(record) = requests::parse_access_record(line) else {
+                    continue;
+                };
+                if record.ts_ms < start_ms || record.ts_ms > window_end || record.status < 500 {
+                    continue;
+                }
+                let owned = match env_scope {
+                    Some(env) => ownership.owns_env(&record.host, &env.id, &env.label),
+                    None => ownership.owns_production(&record.host),
+                };
+                if owned {
+                    entries.push((record.ts_ms, edge_entry(&record, minimal)));
+                }
+            }
+            let errors = exception_rows(
+                &state.pool,
+                &app.id,
+                &env_id_for_scope,
+                start_ms,
+                window_end,
+                limit,
+            )
+            .await;
+            for (ts_us, kind, message, method, path, http_status) in errors {
+                entries.push((
+                    ts_us / 1000,
+                    exception_entry(ts_us, &kind, &message, &method, &path, http_status, minimal),
+                ));
+            }
+        }
+    }
+    // Server-side level filter mirrors the CLI's own predicate so sparse
+    // matching rows are not hidden by the newest-N limit.
+    if level != "all" {
+        entries.retain(|(_, entry)| entry_matches_level(entry, level));
     }
     // Oldest first; the newest `limit` wins when the window overflows.
     entries.sort_by_key(|(ts, _)| *ts);
@@ -292,12 +591,90 @@ pub async fn logs_handler(
         entries.drain(..entries.len() - limit as usize);
     }
     let data: Vec<serde_json::Value> = entries.into_iter().map(|(_, entry)| entry).collect();
-    match deployment {
-        Some(deployment) => (
-            StatusCode::OK,
-            Json(json!({ "data": data, "deployment": deployment })),
-        )
-            .into_response(),
-        None => (StatusCode::OK, Json(json!({ "data": data }))).into_response(),
+    let mut body = json!({ "data": data });
+    if minimal {
+        body["runtimeLogs"] = json!("minimal");
+    }
+    if let Some(deployment) = deployment {
+        body["deployment"] = deployment;
+    }
+    (StatusCode::OK, Json(body)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_structured_and_prefixed_levels() {
+        assert_eq!(
+            classify_level("ERROR cello::x: boom", Some("error")),
+            "error"
+        );
+        assert_eq!(
+            classify_level("2026-01-01T00:00:00.000Z WARN cello::x: careful", None),
+            "warn"
+        );
+        assert_eq!(
+            classify_level("INFO cell_console: ERROR SyntaxError: x", None),
+            "error"
+        );
+        assert_eq!(
+            classify_level("INFO cell_console: WARN careful", None),
+            "warn"
+        );
+        assert_eq!(classify_level("INFO cello::x: hello", None), "info");
+        assert_eq!(classify_level("INFO cell_console: LOG hello", None), "log");
+        assert_eq!(
+            classify_level("INFO cell_console: DEBUG hello", None),
+            "debug"
+        );
+        assert_eq!(classify_level("DEBUG cello::x: dbg", None), "debug");
+        assert_eq!(classify_level("TRACE cello::x: trc", None), "debug");
+        assert_eq!(classify_level("plain error happened", None), "log");
+        assert_eq!(
+            classify_level("\u{1b}[31mERROR cello::x: boom", None),
+            "error"
+        );
+        // Structured stored levels are trusted even when the body has no
+        // prefix (journal.catch-all info/plain lines).
+        assert_eq!(classify_level("hello", Some("info")), "info");
+        assert_eq!(classify_level("hello", Some("warn")), "warn");
+        assert_eq!(classify_level("hello", Some("error")), "error");
+    }
+
+    #[test]
+    fn level_filter_matches_cli_predicate() {
+        let error_entry = entry_for_line("ERROR boom", 1, "error", false);
+        let warn_entry = entry_for_line("WARN careful", 1, "warn", false);
+        let plain_entry = entry_for_line("hello", 1, "log", false);
+        let edge_5xx = json!({
+            "timestamp": 1, "outcome": "ok", "logs": [], "exceptions": [],
+            "url": "/", "method": "GET", "status": "502",
+        });
+        let exception = exception_entry(1000, "TypeError", "bad", "GET", "/x", 0, false);
+        assert!(entry_matches_level(&error_entry, "error"));
+        assert!(entry_matches_level(&edge_5xx, "error"));
+        assert!(entry_matches_level(&exception, "error"));
+        assert!(!entry_matches_level(&warn_entry, "error"));
+        assert!(!entry_matches_level(&plain_entry, "error"));
+        assert!(entry_matches_level(&warn_entry, "warn"));
+        assert!(!entry_matches_level(&error_entry, "warn"));
+        assert!(entry_matches_level(&plain_entry, "log"));
+        assert!(!entry_matches_level(&warn_entry, "log"));
+        assert!(entry_matches_level(&plain_entry, "all"));
+    }
+
+    #[test]
+    fn minimal_entries_keep_levels_but_hide_messages_and_urls() {
+        let entry = entry_for_line("ERROR boom", 1, "error", true);
+        assert_eq!(entry["logs"][0]["level"], "error");
+        assert_eq!(entry["logs"][0]["message"], json!([]));
+        assert_eq!(entry["url"], "");
+        let ex = exception_entry(1000, "TypeError", "bad", "GET", "/x", 500, true);
+        assert_eq!(ex["exceptions"][0]["name"], "TypeError");
+        assert_eq!(ex["exceptions"][0]["message"], "");
+        assert_eq!(ex["url"], "");
+        assert_eq!(ex["status"], "500");
     }
 }
