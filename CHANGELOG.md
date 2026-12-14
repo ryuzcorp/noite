@@ -10,6 +10,36 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 <!-- Pending release notes live in ## [Unreleased] directly; new notes go in changelog.d/<topic>.md and the release PR assembles both with `bun docker/changelog-release.ts`. -->
 
+## [0.3.0-beta.4] - 2026-12-14
+
+### Operator action required
+
+- Farol API canonical prefix: Farol routes are now served canonically under `/api/v1/*` on the runner (`/v1/*` versioned API), with `/v2/*` kept as a temporary compatibility alias for one release. Update API clients, scripts, and bookmarks to `/api/v1/*` before the alias retires; existing `/v2/*` callers keep working during this release. No configuration change is required.
+- Optional: set `NOITE_CF_FALLBACK_HOST` (a DNS hostname, e.g. the Cloudflare for SaaS fallback origin) to expose `cnameTarget` on domain rows. Unset stays absent — no target is derived from any other setting. An invalid value refuses the boot.
+- Usage consumers (e.g. Outer billing): `log_bytes` values are corrected by this release — fleet journal bytes are now counted, multibyte lines count UTF-8 bytes instead of characters, and hours previously truncated by the read cap report their full totals. The corrections reuse the same `recordId`s with larger values, so a consumer that dedupes on `(project, kind, window, recordId)` must accept a changed value for an existing `log_bytes` record from a pre-upgrade read (re-reading the affected hours and replacing the stored totals), or the correction will be dropped as a duplicate. No runner configuration changes are needed; on the first boot the runner backfills the durable aggregates once from the log lines still retained in its rings.
+- Upgrade from 0.3.0-beta.3 in place by re-running the installer: `.env` and data volumes stay — no wipe/reinstall and no credential reissue. The runner and every tenant fleet cold-boot behind the edge on restart, so expect a brief boot window. Tunnel installs keep their hand-placed `compose.tunnel.yaml` overlay automatically.
+
+### Added
+
+- Dashboard workspace overhaul (`apps/dashboard/`): wide control-plane layout with a coatx sidebar carrying the live project list and a runner connection pill; tabbed sign-in around Passkey, Operator grant, and Break-glass; and a shared project workspace header with project switcher, serving-SHA copy chip, and tabs across all nine project pages. Project reads auto-load on mount and project switch, D1/DO/R2 panels load on open, and cached session state resets when the runner origin or session changes.
+- Dashboard operator-grant sign-in for hosted runners: the Advanced sign-in path connects to any canonical HTTPS runner origin (or plain-HTTP loopback only), verifies the grant live, and keeps the bearer strictly in memory — nothing is written to local storage, and Disconnect clears it without revoking the grant.
+- Domain rows now carry their authoritative DNS targets: `challengeName` (the exact `_noite-challenge.<hostname>` TXT name verification looks up) on every row, and `cnameTarget` when the instance sets `NOITE_CF_FALLBACK_HOST`. `project:read` holders see the targets but never the pending claim's verification token, which still rides only to `instance:domains` managers.
+- Zero-dependency Rust host operational CLI (`noite`, `apps/cli/`): `start`, `stop`, `restart`, `update`, `status` (with `--json`), `doctor`, `backup`, `restore`, `logs`, `usage`, `uninstall`, and `version`. It owns host/instance operations only and redirects app workflows (`init`, `deploy`, `connect`, `db`, `project`, `github`, …) to the stock Void CLI. Build with `cargo build --manifest-path apps/cli/Cargo.toml --release`.
+
+### Changed
+
+- Farol routes now mount canonically at `/api/v1{path}` (dropping the bare `/v1{path}` Farol duplicate) while keeping the temporary `/v2{path}` alias for one release. `/api/v1/openapi.json`, `/api/v1/mcp`, and `/api/v1/preview-auth` are now served (with `/v2/*` aliases retained). `apps/runner/openapi/v1.json` now emits canonical `/api/v1/*` paths.
+- The bundled Cello runtime is now **0.4.0** (`ghcr.io/ryuzcorp/cello:0.4.0@sha256:c975fc474b1b7162c0e84fa1edb246dcb1b0fb8544ba8f8be7e747eab625b426`), the image published by `publish.yml` for tag `v0.4.0`.
+- Dashboard adopts coatx beta.3, `@ilha/ui-sdk` beta.2, Geist/Geist Mono type, the Noite teal brand identity and geometric SVG logo, and Vite+ (`vp`) for dev, build, lint, format, and tests.
+- `GET /v2/projects/{id}/domains` now also admits `instance:domains` (previously `project:read` only), so the service plane can read a project's domain claims back with the same scope it manages them under. Settings reads are unchanged.
+
+### Fixed
+
+- Audit read: `GET /v2/audit` entries now carry `label`, the label of the grant named by `grantId` — for a minted project grant, the label passed at mint (such as `mcp:commit`) — so project actions are attributable to the Outer operation that minted for them. Rows whose grant is unknown or unlabeled omit `label`; no bearer or token digest is ever exposed.
+- Usage metering: `GET /v2/usage` `log_bytes` now counts every ingested log byte per project-hour — both the OTel `app_log` lines and the fleet stdout/stderr journal — instead of only the OTel ring. Totals come from durable hourly aggregates written with the lines themselves, so pruning either raw ring (24 h / 2,000 lines, or a project's log retention) no longer un-counts metered bytes, replayed ingest windows never double count, and deep-replay windows older than the ring still meter. Counts are UTF-8 bytes of the stored bodies (multibyte lines were previously undercounted by character count).
+- Usage paging: `log_bytes` pages are now bounded oldest-first in SQL by `since`, the cursor floor and the full `(window, project, kind)` keyset. The previous read scanned only the newest rows of the OTel ring, so a busy project's oldest hours in a window could be skipped entirely and its newest hour reported partial.
+- Transfer export: orphaned export spool directories (which hold plaintext `project.json` env and the Git bundle during an export) are now prefixed `export-` to avoid colliding with `import-*` spools, swept immediately on runner boot before requests are admitted, and age-swept before subsequent exports.
+
 ## [0.3.0-beta.3] - 2026-12-12
 
 ### Operator action required
