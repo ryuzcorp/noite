@@ -10,9 +10,9 @@ Noite (`v0.3`) is a single-container, self-hostable Workers-compatible PaaS and 
 
 | Layer | Location | Role |
 | --- | --- | --- |
-| Headless runner (`noite-runner`) | `apps/runner/` | PID 1 supervisor, SQLite control store, `/v2`, `/v1`, and Void platform APIs (`apps/runner/src/api/`), scoped grants (`authority/`), generation-fenced deploys (`deployment_target/`), transfer/snapshot spools, and fleet orchestration (`host/`). |
+| Headless runner (`noite-runner`) | `apps/runner/` | PID 1 supervisor, SQLite control store, `/api/v1`, `/v1`, and Void platform APIs (`apps/runner/src/api/`), scoped grants (`authority/`), generation-fenced deploys (`deployment_target/`), transfer/snapshot spools, and fleet orchestration (`host/`). |
 | Edge ingress | `edge/` | Custom Caddy module enforcing host routing, TLS/ACME, and optional `edge-auth` / `publish-gate` checks. |
-| Dashboard | `apps/dashboard/` | Browser-direct VICE web UI (`app.noite.now`) talking to the runner `/v2` API with scoped grants and pairing. |
+| Dashboard | `apps/dashboard/` | Browser-direct VICE web UI (`app.noite.now`) talking to the runner `/api/v1` API with scoped grants and pairing. |
 | Operational host CLI | `apps/cli/` | Zero-dependency Rust `noite` binary for host lifecycle (`start`, `update`, `status`, `doctor`, `backup`, `restore`, etc.); app workflows stay in the Void CLI (`https://void.cloud/reference/cli`). |
 | Container & ops scripts | `docker/` | `Dockerfile`, Compose overlays (`compose*.yaml`), `lib.sh`, `install.sh`, `uninstall.sh`, `doctor.sh`, `backup.sh`, `restore.sh`, `usage.sh`, and CI/e2e runners. |
 | Docs & agent guides | `apps/website/`, `docs/agents/` | Self-hosting docs, CI/Replay/Sandbox specs, and agent instructions. |

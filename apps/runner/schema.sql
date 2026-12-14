@@ -43,7 +43,7 @@ CREATE TABLE IF NOT EXISTS app (
 
 );
 
--- Commit idempotency receipts (`POST /v2/projects/{id}/commits`,
+-- Commit idempotency receipts (`POST /api/v1/projects/{id}/commits`,
 -- `.../promote` with `idempotencyKey`): one row per `(project_id, key)`
 -- naming the sha the first request committed, plus a hash of the request
 -- body so a reused key with a different body is a 409 instead of a replay.
@@ -58,7 +58,7 @@ CREATE TABLE IF NOT EXISTS commit_idempotency (
   PRIMARY KEY (project_id, idem_key)
 );
 
--- Build-only receipts (`POST /v2/projects/{id}/builds`, stack spec §4.6):
+-- Build-only receipts (`POST /api/v1/projects/{id}/builds`, stack spec §4.6):
 -- one row per accepted non-serving build. `input_key` names the immutable,
 -- runner-owned copy of the exact commit the row pinned at admission (a
 -- per-build bundle under `build-checks/<slug>/`), so a later ref move or
@@ -947,7 +947,7 @@ CREATE TABLE IF NOT EXISTS webauthn_challenge (
 -- One row per live runner session (SPEC-V2 §4.4): the cookie
 -- `__Host-noite_session` carries the bearer, only its SHA-256 digest is
 -- stored. A session authorizes the runner's own `/auth` (and later
--- `/oauth`) endpoints only — never `/v2` API calls. `last_seen_at` drives
+-- `/oauth`) endpoints only — never `/api/v1` API calls. `last_seen_at` drives
 -- the 12 h idle expiry, `created_at` the 7 d absolute expiry.
 -- `revoked_at` is the synchronous kill on logout, passkey removal,
 -- principal disable, or admin revocation.
@@ -963,7 +963,7 @@ CREATE INDEX IF NOT EXISTS idx_auth_session_principal ON auth_session(principal_
 CREATE INDEX IF NOT EXISTS idx_auth_session_digest ON auth_session(token_digest);
 -- Private preview browser sign-in (SPEC-V2 §5.3): one-time codes plus
 -- host-bound preview sessions. A code is minted by
--- `GET /v2/preview-auth` for one session-authenticated principal and
+-- `GET /api/v1/preview-auth` for one session-authenticated principal and
 -- exchanged once on the preview host for a `preview_session` row; the
 -- `__noite_preview` cookie carries that row's bearer. Only digests are
 -- stored. Codes bind (host, env, target, principal) with a 60 s TTL and

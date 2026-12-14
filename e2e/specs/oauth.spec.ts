@@ -5,7 +5,7 @@ import { expect, test } from "@playwright/test";
 // OAuth 2.1 authorization server (SPEC-V2 §4.4) end to end in a real
 // browser against the lane runner: DCR-register a public client, enroll a
 // passkey on a CDP virtual authenticator, run authorize → consent → code →
-// token, prove the bearer authorizes `/v2/mcp`, then prove `prompt=none`
+// token, prove the bearer authorizes `/api/v1/mcp`, then prove `prompt=none`
 // re-authorizes silently on the stored consent and that refresh rotation
 // hands over while replay burns the family. Untagged on purpose like the
 // passkey spec: joining the release suite is decided separately.
@@ -38,7 +38,7 @@ test("oauth code flow, silent re-auth, and refresh rotation", async ({
 }) => {
   // Throwaway invite, instance-scoped: the lane grant's `instance:admin`
   // satisfies the exactness check.
-  const inviteRes = await request.post(`${apiBase}/v2/invites`, {
+  const inviteRes = await request.post(`${apiBase}/api/v1/invites`, {
     data: {
       label: "e2e-oauth",
       resource: { type: "instance" },
@@ -184,7 +184,7 @@ test("oauth code flow, silent re-auth, and refresh rotation", async ({
     expect(tokens.scope).toBe("project:read");
 
     // The OAuth bearer authorizes the MCP endpoint.
-    const mcpRes = await page.request.post(`${origin}/v2/mcp`, {
+    const mcpRes = await page.request.post(`${origin}/api/v1/mcp`, {
       data: {
         jsonrpc: "2.0",
         id: 7,
@@ -203,7 +203,7 @@ test("oauth code flow, silent re-auth, and refresh rotation", async ({
     ).toBeDefined();
 
     // And the MCP 401 advertises the protected-resource discovery URL.
-    const anonRes = await request.post(`${origin}/v2/mcp`, { data: {} });
+    const anonRes = await request.post(`${origin}/api/v1/mcp`, { data: {} });
 
     expect(anonRes.status()).toBe(401);
     expect(anonRes.headers()["www-authenticate"] ?? "").toContain(
@@ -274,7 +274,7 @@ test("oauth code flow, silent re-auth, and refresh rotation", async ({
     await context.close();
     // Hygiene: the invite row is spent; remove it so the lane lists stay
     // clean for the next file.
-    await request.delete(`${apiBase}/v2/invites/${invite.id}`, {
+    await request.delete(`${apiBase}/api/v1/invites/${invite.id}`, {
       headers: { authorization: `Bearer ${grant()}` },
     });
   }

@@ -1,6 +1,6 @@
 //! Operator transfer import (stack spec §7 per-app move).
 //!
-//! `POST /v2/projects/{id}/transfer/import` installs one project's portable
+//! `POST /api/v1/projects/{id}/transfer/import` installs one project's portable
 //! state from an artifact produced by the transfer exporter. It is a
 //! project-scoped operation (`project:deploy` on the destination project);
 //! the artifact store credentials are supplied explicitly in the request and
@@ -4192,7 +4192,7 @@ mod tests {
         });
         let (status, receipt) = post(
             h,
-            &format!("/v2/projects/{}/transfer/export", source.id),
+            &format!("/api/v1/projects/{}/transfer/export", source.id),
             Some(&instance),
             body,
         )
@@ -4255,7 +4255,7 @@ mod tests {
         }
         post(
             h,
-            &format!("/v2/projects/{}/transfer/import", dest.id),
+            &format!("/api/v1/projects/{}/transfer/import", dest.id),
             Some(token),
             body,
         )
@@ -4564,7 +4564,7 @@ mod tests {
         let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
         let (status, error) = post(
             &h,
-            &format!("/v2/projects/{}/transfer/import", dest.id),
+            &format!("/api/v1/projects/{}/transfer/import", dest.id),
             Some(&token),
             import_body(&endpoint, &receipt),
         )
@@ -4593,7 +4593,7 @@ mod tests {
         body["operationKey"] = json!("someone-else");
         let (status, error) = post(
             &h,
-            &format!("/v2/projects/{}/transfer/import", dest.id),
+            &format!("/api/v1/projects/{}/transfer/import", dest.id),
             Some(&token),
             body,
         )
@@ -4616,7 +4616,7 @@ mod tests {
         let objects = h.s3_objects.clone();
         let (_, dest, _) = export_fixture(&h, &endpoint, &objects).await;
         let token = grant(&h, &["instance:projects"], "instance", None).await;
-        let request = Request::delete(format!("/v2/projects/{}", dest.id))
+        let request = Request::delete(format!("/api/v1/projects/{}", dest.id))
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .body(Body::empty())
             .unwrap();
@@ -4939,7 +4939,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        let path = format!("/v2/projects/{}/transfer/import/abandon", dest.id);
+        let path = format!("/api/v1/projects/{}/transfer/import/abandon", dest.id);
         let (status, error) =
             post(&h, &path, Some(&token), json!({"operationKey": "import-1"})).await;
         assert_eq!(status, StatusCode::OK, "{error}");
@@ -5628,7 +5628,7 @@ mod tests {
         .unwrap();
         stage_embargo(&h, &dest, "another-operation", "2026-01-01T00:00:00.000Z").await;
 
-        let path = format!("/v2/projects/{}/transfer/import/abandon", dest.id);
+        let path = format!("/api/v1/projects/{}/transfer/import/abandon", dest.id);
         let (status, error) = post(&h, &path, Some(&token), json!({"operationKey": "stuck"})).await;
         assert_eq!(status, StatusCode::CONFLICT, "{error}");
         assert_eq!(error["code"], "transfer_destination_embargoed", "{error}");
@@ -5670,7 +5670,7 @@ mod tests {
         .await
         .unwrap();
 
-        let path = format!("/v2/projects/{}/transfer/import/abandon", dest.id);
+        let path = format!("/api/v1/projects/{}/transfer/import/abandon", dest.id);
         let (status, error) = post(&h, &path, Some(&token), json!({"operationKey": "stuck"})).await;
         assert_eq!(status, StatusCode::CONFLICT, "{error}");
         assert_eq!(error["code"], "transfer_claim_unsettled", "{error}");
@@ -5719,7 +5719,7 @@ mod tests {
         );
         h.state.wal.init_repo("shop").await.unwrap();
 
-        let path = format!("/v2/projects/{}/transfer/import/abandon", dest.id);
+        let path = format!("/api/v1/projects/{}/transfer/import/abandon", dest.id);
         let (status, abandoned) =
             post(&h, &path, Some(&token), json!({"operationKey": "stuck"})).await;
         assert_eq!(status, StatusCode::OK, "{abandoned}");
@@ -5910,7 +5910,7 @@ mod tests {
         );
 
         // The abort refuses before any delete; the typed answer says so.
-        let path = format!("/v2/projects/{}/transfer/import/abandon", dest.id);
+        let path = format!("/api/v1/projects/{}/transfer/import/abandon", dest.id);
         let (status, error) = post(&h, &path, Some(&token), json!({"operationKey": "stuck"})).await;
         assert_eq!(status, StatusCode::CONFLICT, "{error}");
         assert_eq!(error["code"], "transfer_claim_unsettled");
@@ -5931,7 +5931,7 @@ mod tests {
         let (h, endpoint, artifacts) = artifact_harness().await;
         let (_receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
         let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
-        let path = format!("/v2/projects/{}/transfer/import/abandon", dest.id);
+        let path = format!("/api/v1/projects/{}/transfer/import/abandon", dest.id);
         let key = "stuck";
         let claim = "2020-01-01T00:00:00.000Z";
         sqlx::query(

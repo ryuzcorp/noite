@@ -1,6 +1,6 @@
 //! Read-only transfer verification projection (stack spec §7).
 //!
-//! `GET /v2/projects/{id}/transfer/verification` answers exactly what the
+//! `GET /api/v1/projects/{id}/transfer/verification` answers exactly what the
 //! journal already durably holds, in one SQLite read snapshot: the app row,
 //! its production `deployment_target`, the target's serving
 //! `target_deployment`, its recorded domain claims and Cloudflare

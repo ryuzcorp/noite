@@ -197,7 +197,7 @@ mod tests {
         let (status, _) = call(
             &h,
             "PUT",
-            &format!("/v2/projects/{}/sandbox-policy", app.id),
+            &format!("/api/v1/projects/{}/sandbox-policy", app.id),
             Some(&admin),
             Some(serde_json::json!({"enabled": true})),
             None,
@@ -208,7 +208,7 @@ mod tests {
         let (status, _) = call(
             &h,
             "POST",
-            &format!("/v2/projects/{}/sandboxes", app.id),
+            &format!("/api/v1/projects/{}/sandboxes", app.id),
             Some(&admin),
             Some(serde_json::json!({"sha": "abc", "image": "img"})),
             None,
@@ -219,7 +219,7 @@ mod tests {
         let (status, _) = call(
             &h,
             "GET",
-            &format!("/v2/projects/{}/sandboxes", app.id),
+            &format!("/api/v1/projects/{}/sandboxes", app.id),
             Some(&admin),
             None,
             None,
@@ -237,7 +237,7 @@ mod tests {
         let (status, body) = call(
             &h,
             "POST",
-            "/v2/mcp",
+            "/api/v1/mcp",
             Some(&admin),
             Some(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})),
             None, None,
@@ -256,7 +256,7 @@ mod tests {
         let (status, _) = call(
             &h,
             "POST",
-            "/v2/replays",
+            "/api/v1/replays",
             Some(&admin),
             Some(serde_json::json!({"projectId": app.id, "baseSha": "a", "headSha": "b", "scenario": "s"})),
             None, None,
@@ -264,7 +264,16 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         // The public replay-link reader refuses too.
-        let (status, _) = call(&h, "GET", "/v2/replay-links/rt_123", None, None, None, None).await;
+        let (status, _) = call(
+            &h,
+            "GET",
+            "/api/v1/replay-links/rt_123",
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         h.finish().await;
     }
@@ -275,7 +284,7 @@ mod tests {
         let (status, _) = call(
             &h,
             "POST",
-            "/v2/pairing/token",
+            "/api/v1/pairing/token",
             None,
             Some(serde_json::json!({"grant_type": "authorization_code", "code": "ap_x", "code_verifier": "v"})),
             None, None,
@@ -286,7 +295,7 @@ mod tests {
         let (status, _) = call(
             &h,
             "POST",
-            "/v2/pairing/revoke",
+            "/api/v1/pairing/revoke",
             Some(&admin),
             None,
             None,
@@ -313,8 +322,8 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
         let admin = instance_grant(&h, r#"["instance:admin"]"#).await;
         for (method, path) in [
-            ("POST", "/v2/oidc-trust".to_string()),
-            ("GET", "/v2/oidc-trust".to_string()),
+            ("POST", "/api/v1/oidc-trust".to_string()),
+            ("GET", "/api/v1/oidc-trust".to_string()),
         ] {
             let (status, _) = call(
                 &h,
@@ -395,7 +404,7 @@ mod tests {
         let (status, _) = call(
             &h,
             "POST",
-            "/v2/grants",
+            "/api/v1/grants",
             Some(&minter),
             Some(serde_json::json!({
                 "projectId": app.id,
@@ -443,7 +452,7 @@ mod tests {
         let (status, _) = call(
             &h,
             "POST",
-            "/v2/mcp",
+            "/api/v1/mcp",
             Some(&admin),
             Some(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})),
             None, None,

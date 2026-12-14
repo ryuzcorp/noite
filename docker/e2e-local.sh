@@ -383,7 +383,7 @@ while [ "$attempt" -lt 100 ]; do
       exit 1
     fi
     echo "==> lane grant (instance-scoped, via the runner admin socket)"
-    # No control UI, no API keys since 0.3: specs push and call `/v2/*`
+    # No control UI, no API keys since 0.3: specs push and call `/api/v1/*`
     # with one lane grant minted here through the runner's local admin
     # socket — the same channel an operator uses (`noite-runner admin
     # grant create` inside the container). The bearer travels in one shell

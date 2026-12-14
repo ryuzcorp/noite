@@ -4,7 +4,7 @@ import { changedSpecPatterns } from "./specs/changed-specs";
 
 // Headless lane (Farol, 0.3.0): the edge serves no control UI on the bare
 // base, so specs drive the runner API direct on localhost:8080 (`/v1/*` with
-// the lane's operator token), git smart-HTTP and `/v2/*` with the lane's
+// the lane's operator token), git smart-HTTP and `/api/v1/*` with the lane's
 // scoped grant (`E2E_GRANT_TOKEN`), and tenant apps through the edge's Host
 // routing. No Caddy site per app, no /etc/hosts entry: the lane's base is
 // `*.localhost`, which the browser resolves to loopback (the resolver rule

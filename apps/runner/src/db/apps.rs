@@ -785,7 +785,7 @@ pub struct NewCreatePending<'a> {
 
 /// A transfer-destination write embargo written in the create transaction.
 /// The generic kind keeps the primitive reusable; the first kind is the
-/// `/v2` transfer destination.
+/// `/api/v1` transfer destination.
 pub struct NewWriteEmbargo<'a> {
     pub kind: &'a str,
     pub operation_key: &'a str,

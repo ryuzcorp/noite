@@ -2386,7 +2386,7 @@ mod tests {
     }
 
     fn commits_url(id: &str) -> String {
-        format!("/v2/projects/{id}/commits")
+        format!("/api/v1/projects/{id}/commits")
     }
 
     /// Every route's scope gate: writes need `project:deploy` on the project,
@@ -2413,7 +2413,7 @@ mod tests {
             req(
                 &h,
                 "GET",
-                &format!("/v2/projects/{}/tree", app.id),
+                &format!("/api/v1/projects/{}/tree", app.id),
                 None,
                 None
             )
@@ -2439,7 +2439,7 @@ mod tests {
             req(
                 &h,
                 "GET",
-                &format!("/v2/projects/{}/tree", app.id),
+                &format!("/api/v1/projects/{}/tree", app.id),
                 Some(&deploy),
                 None
             )
@@ -2464,7 +2464,7 @@ mod tests {
             req(
                 &h,
                 "GET",
-                &format!("/v2/projects/{}/tree", other.id),
+                &format!("/api/v1/projects/{}/tree", other.id),
                 Some(&read),
                 None
             )
@@ -2480,7 +2480,7 @@ mod tests {
         let (status, tree) = req(
             &h,
             "GET",
-            &format!("/v2/projects/{}/tree", app.id),
+            &format!("/api/v1/projects/{}/tree", app.id),
             Some(&both),
             None,
         )
@@ -2518,7 +2518,7 @@ mod tests {
         let (status, tree) = req(
             &h,
             "GET",
-            &format!("/v2/projects/{}/tree?ref={s2}", app.id),
+            &format!("/api/v1/projects/{}/tree?ref={s2}", app.id),
             Some(&rw),
             None,
         )
@@ -2530,7 +2530,7 @@ mod tests {
         let (status, file) = req(
             &h,
             "GET",
-            &format!("/v2/projects/{}/files/src/a.ts?ref={s2}", app.id),
+            &format!("/api/v1/projects/{}/files/src/a.ts?ref={s2}", app.id),
             Some(&rw),
             None,
         )
@@ -2542,7 +2542,7 @@ mod tests {
         let (status, log) = req(
             &h,
             "GET",
-            &format!("/v2/projects/{}/history?ref=main", app.id),
+            &format!("/api/v1/projects/{}/history?ref=main", app.id),
             Some(&rw),
             None,
         )
@@ -2553,7 +2553,7 @@ mod tests {
         let (status, detail) = req(
             &h,
             "GET",
-            &format!("/v2/projects/{}/commits/{s1}", app.id),
+            &format!("/api/v1/projects/{}/commits/{s1}", app.id),
             Some(&rw),
             None,
         )
@@ -2564,7 +2564,7 @@ mod tests {
         let (status, diff) = req(
             &h,
             "GET",
-            &format!("/v2/projects/{}/diff?base={s1}&head={s2}", app.id),
+            &format!("/api/v1/projects/{}/diff?base={s1}&head={s2}", app.id),
             Some(&rw),
             None,
         )
@@ -2603,7 +2603,7 @@ mod tests {
         let (_, file) = req(
             &h,
             "GET",
-            &format!("/v2/projects/{}/files/src/index.ts", app.id),
+            &format!("/api/v1/projects/{}/files/src/index.ts", app.id),
             Some(&rw),
             None,
         )
@@ -2628,7 +2628,7 @@ mod tests {
         let (_, file) = req(
             &h,
             "GET",
-            &format!("/v2/projects/{}/files/src/index.ts", app.id),
+            &format!("/api/v1/projects/{}/files/src/index.ts", app.id),
             Some(&rw),
             None,
         )
@@ -2704,7 +2704,7 @@ mod tests {
         let (_, tree) = req(
             &h,
             "GET",
-            &format!("/v2/projects/{}/tree", app.id),
+            &format!("/api/v1/projects/{}/tree", app.id),
             Some(&rw),
             None,
         )
@@ -2714,7 +2714,7 @@ mod tests {
         let (_, targets) = req(
             &h,
             "GET",
-            &format!("/v2/projects/{}/targets", app.id),
+            &format!("/api/v1/projects/{}/targets", app.id),
             Some(&rw),
             None,
         )
@@ -2724,7 +2724,7 @@ mod tests {
         let (status, dtree) = req(
             &h,
             "GET",
-            &format!("/v2/projects/{}/tree?ref=refs/drafts/d1", app.id),
+            &format!("/api/v1/projects/{}/tree?ref=refs/drafts/d1", app.id),
             Some(&rw),
             None,
         )
@@ -2736,7 +2736,7 @@ mod tests {
         let (status, preview) = req(
             &h,
             "POST",
-            &format!("/v2/projects/{}/previews", app.id),
+            &format!("/api/v1/projects/{}/previews", app.id),
             Some(&preview_tok),
             Some(json!({"sourceRef": "refs/drafts/d1"})),
         )
@@ -2748,7 +2748,7 @@ mod tests {
         let (status, promoted) = req(
             &h,
             "POST",
-            &format!("/v2/projects/{}/promote", app.id),
+            &format!("/api/v1/projects/{}/promote", app.id),
             Some(&rw),
             Some(json!({"draft": "d1", "parent": t0})),
         )
@@ -2760,7 +2760,7 @@ mod tests {
         let (_, tree) = req(
             &h,
             "GET",
-            &format!("/v2/projects/{}/tree", app.id),
+            &format!("/api/v1/projects/{}/tree", app.id),
             Some(&rw),
             None,
         )
@@ -2771,7 +2771,7 @@ mod tests {
         let (status, _) = req(
             &h,
             "GET",
-            &format!("/v2/projects/{}/tree?ref=refs/drafts/d1", app.id),
+            &format!("/api/v1/projects/{}/tree?ref=refs/drafts/d1", app.id),
             Some(&rw),
             None,
         )
@@ -2780,7 +2780,7 @@ mod tests {
         let (status, _) = req(
             &h,
             "POST",
-            &format!("/v2/projects/{}/promote", app.id),
+            &format!("/api/v1/projects/{}/promote", app.id),
             Some(&rw),
             Some(json!({"draft": "d1"})),
         )
@@ -2842,7 +2842,7 @@ mod tests {
         let (status, dtree) = req(
             &h,
             "GET",
-            &format!("/v2/projects/{}/tree?ref=refs/drafts/ap1", app.id),
+            &format!("/api/v1/projects/{}/tree?ref=refs/drafts/ap1", app.id),
             Some(&rw),
             None,
         )
@@ -2855,7 +2855,7 @@ mod tests {
             &h,
             "GET",
             &format!(
-                "/v2/projects/{}/files/src/two.ts?ref=refs/drafts/ap1",
+                "/api/v1/projects/{}/files/src/two.ts?ref=refs/drafts/ap1",
                 app.id
             ),
             Some(&rw),
@@ -2866,7 +2866,7 @@ mod tests {
         let (_, main_tree) = req(
             &h,
             "GET",
-            &format!("/v2/projects/{}/tree", app.id),
+            &format!("/api/v1/projects/{}/tree", app.id),
             Some(&rw),
             None,
         )
@@ -2894,7 +2894,7 @@ mod tests {
         let (_, after) = req(
             &h,
             "GET",
-            &format!("/v2/projects/{}/tree?ref=refs/drafts/ap1", app.id),
+            &format!("/api/v1/projects/{}/tree?ref=refs/drafts/ap1", app.id),
             Some(&rw),
             None,
         )
@@ -2916,7 +2916,7 @@ mod tests {
         let (_, after) = req(
             &h,
             "GET",
-            &format!("/v2/projects/{}/tree?ref=refs/drafts/ap1", app.id),
+            &format!("/api/v1/projects/{}/tree?ref=refs/drafts/ap1", app.id),
             Some(&rw),
             None,
         )
@@ -2970,7 +2970,7 @@ mod tests {
         let (status, body) = req(
             &h,
             "POST",
-            &format!("/v2/projects/{}/promote", app.id),
+            &format!("/api/v1/projects/{}/promote", app.id),
             Some(&rw),
             Some(json!({"draft": "dd", "parent": t0})),
         )
@@ -2981,7 +2981,7 @@ mod tests {
         let (status, _) = req(
             &h,
             "POST",
-            &format!("/v2/projects/{}/promote", app.id),
+            &format!("/api/v1/projects/{}/promote", app.id),
             Some(&rw),
             Some(json!({"draft": "dd"})),
         )
@@ -3009,7 +3009,7 @@ mod tests {
         let (status, _) = req(
             &h,
             "DELETE",
-            &format!("/v2/projects/{}/drafts/g1", app.id),
+            &format!("/api/v1/projects/{}/drafts/g1", app.id),
             Some(&rw),
             None,
         )
@@ -3019,7 +3019,7 @@ mod tests {
             req(
                 &h,
                 "GET",
-                &format!("/v2/projects/{}/tree?ref=refs/drafts/g1", app.id),
+                &format!("/api/v1/projects/{}/tree?ref=refs/drafts/g1", app.id),
                 Some(&rw),
                 None,
             )
@@ -3031,7 +3031,7 @@ mod tests {
             req(
                 &h,
                 "POST",
-                &format!("/v2/projects/{}/promote", app.id),
+                &format!("/api/v1/projects/{}/promote", app.id),
                 Some(&rw),
                 Some(json!({"draft": "g1"})),
             )
@@ -3196,7 +3196,7 @@ mod tests {
                 .0,
             StatusCode::CREATED
         );
-        let search = |q: &str| format!("/v2/projects/{}/search{q}", app.id);
+        let search = |q: &str| format!("/api/v1/projects/{}/search{q}", app.id);
         let (status, hits) = req(&h, "GET", &search("?query=needle"), Some(&rw), None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(hits["matches"].as_array().map(Vec::len), Some(3));
@@ -3267,7 +3267,7 @@ mod tests {
             req(
                 &h,
                 "POST",
-                &format!("/v2/projects/{}/archives", app.id),
+                &format!("/api/v1/projects/{}/archives", app.id),
                 Some(&read),
                 Some(json!({})),
             )
@@ -3278,7 +3278,7 @@ mod tests {
         let (status, archive) = req(
             &h,
             "POST",
-            &format!("/v2/projects/{}/archives", app.id),
+            &format!("/api/v1/projects/{}/archives", app.id),
             Some(&deploy),
             Some(json!({})),
         )
@@ -3315,7 +3315,7 @@ mod tests {
             req(
                 &h,
                 "GET",
-                &format!("/v2/projects/{}/tree?ref=refs/drafts/..", app.id),
+                &format!("/api/v1/projects/{}/tree?ref=refs/drafts/..", app.id),
                 Some(&rw),
                 None,
             )
@@ -3327,7 +3327,7 @@ mod tests {
             req(
                 &h,
                 "GET",
-                &format!("/v2/projects/{}/tree?ref=never-pushed", app.id),
+                &format!("/api/v1/projects/{}/tree?ref=never-pushed", app.id),
                 Some(&rw),
                 None,
             )
@@ -3339,7 +3339,7 @@ mod tests {
             req(
                 &h,
                 "GET",
-                &format!("/v2/projects/{}/commits/deadbeef", app.id),
+                &format!("/api/v1/projects/{}/commits/deadbeef", app.id),
                 Some(&rw),
                 None,
             )
@@ -3391,7 +3391,7 @@ mod tests {
         // Separated `**` segments (consecutive runs collapse to one `**`,
         // which is why this pattern interleaves literals): five is over cap.
         let uri = format!(
-            "/v2/projects/{}/search?query=index&paths=**/a/**/b/**/c/**/d/**/e",
+            "/api/v1/projects/{}/search?query=index&paths=**/a/**/b/**/c/**/d/**/e",
             app.id
         );
         assert_eq!(
@@ -3470,7 +3470,7 @@ mod tests {
             req(
                 &h,
                 "GET",
-                &format!("/v2/projects/{}/tree?prefix=a%0Ab", app.id),
+                &format!("/api/v1/projects/{}/tree?prefix=a%0Ab", app.id),
                 Some(&rw),
                 None,
             )
@@ -3495,7 +3495,7 @@ mod tests {
                 req(
                     &h,
                     "POST",
-                    &format!("/v2/projects/{}/archives", app.id),
+                    &format!("/api/v1/projects/{}/archives", app.id),
                     Some(&deploy),
                     Some(bad_archive.clone()),
                 )
@@ -3507,7 +3507,7 @@ mod tests {
         let (status, _) = req(
             &h,
             "POST",
-            &format!("/v2/projects/{}/archives", app.id),
+            &format!("/api/v1/projects/{}/archives", app.id),
             Some(&deploy),
             Some(bad_archive),
         )
@@ -3548,7 +3548,7 @@ mod tests {
         let (status, _) = req(
             &h,
             "POST",
-            &format!("/v2/projects/{}/archives", app.id),
+            &format!("/api/v1/projects/{}/archives", app.id),
             Some(&rw),
             Some(json!({})),
         )
@@ -3608,7 +3608,7 @@ mod tests {
         let (status, log) = req(
             &h,
             "GET",
-            &format!("/v2/projects/{}/history?ref=main", app.id),
+            &format!("/api/v1/projects/{}/history?ref=main", app.id),
             Some(&rw),
             None,
         )
@@ -3632,7 +3632,7 @@ mod tests {
         let (status, detail) = req(
             &h,
             "GET",
-            &format!("/v2/projects/{}/commits/{s1}", app.id),
+            &format!("/api/v1/projects/{}/commits/{s1}", app.id),
             Some(&rw),
             None,
         )
@@ -3671,7 +3671,7 @@ mod tests {
         let plain = req(
             &h,
             "GET",
-            &format!("/v2/projects/{}/tree?ref=main", app.id),
+            &format!("/api/v1/projects/{}/tree?ref=main", app.id),
             Some(&rw),
             None,
         )
@@ -3688,7 +3688,7 @@ mod tests {
         let counted = req(
             &h,
             "GET",
-            &format!("/v2/projects/{}/tree?ref=main&lines=true", app.id),
+            &format!("/api/v1/projects/{}/tree?ref=main&lines=true", app.id),
             Some(&rw),
             None,
         )
@@ -3710,7 +3710,7 @@ mod tests {
             &h,
             "GET",
             &format!(
-                "/v2/projects/{}/tree?ref=main&lines=true&prefix=src",
+                "/api/v1/projects/{}/tree?ref=main&lines=true&prefix=src",
                 app.id
             ),
             Some(&rw),
@@ -3736,7 +3736,7 @@ mod tests {
             &h,
             "GET",
             &format!(
-                "/v2/projects/{}/files/src/two.ts?ref=main&lines=true&prefix=src",
+                "/api/v1/projects/{}/files/src/two.ts?ref=main&lines=true&prefix=src",
                 app.id
             ),
             Some(&rw),
@@ -3786,7 +3786,7 @@ mod tests {
         let (status, log) = req(
             &h,
             "GET",
-            &format!("/v2/projects/{}/history?ref=main", app.id),
+            &format!("/api/v1/projects/{}/history?ref=main", app.id),
             Some(&rw),
             None,
         )
@@ -3823,7 +3823,7 @@ mod tests {
             let (status, detail) = req(
                 &h,
                 "GET",
-                &format!("/v2/projects/{}/commits/{sha}", app.id),
+                &format!("/api/v1/projects/{}/commits/{sha}", app.id),
                 Some(&rw),
                 None,
             )
@@ -3838,7 +3838,7 @@ mod tests {
             &h,
             "GET",
             &format!(
-                "/v2/projects/{}/diff?base={t0}&head={s1}&mode=two-dot",
+                "/api/v1/projects/{}/diff?base={t0}&head={s1}&mode=two-dot",
                 app.id
             ),
             Some(&rw),
@@ -3888,7 +3888,7 @@ mod tests {
                 req(
                     &h,
                     "GET",
-                    &format!("/v2/projects/{}/diff{}", app.id, format!($($arg)*)),
+                    &format!("/api/v1/projects/{}/diff{}", app.id, format!($($arg)*)),
                     Some(&rw),
                     None,
                 )

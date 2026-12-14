@@ -166,10 +166,35 @@ async fn session_cookie_for(harness: &Harness, principal: &str) -> String {
     format!("{}={token}", authority::SESSION_COOKIE)
 }
 
-/// `GET /v2/preview-auth?host=&return=` (`return` pre-encoded by the
+/// The temporary `/v2/preview-auth` alias mounts the same challenge handler.
+#[tokio::test]
+async fn legacy_v2_preview_auth_alias_still_serves_challenge() {
+    let h = Harness::new().await;
+    let res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v2/preview-auth?host=feature.test.localhost&return=%2F")
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("preview-auth alias");
+    assert_eq!(res.status(), StatusCode::FOUND);
+    assert!(
+        location(&res).starts_with("/auth/signin?next="),
+        "{}",
+        location(&res)
+    );
+    h.finish().await;
+}
+
+/// `GET /api/v1/preview-auth?host=&return=` (`return` pre-encoded by the
 /// caller), optionally carrying the session cookie.
 async fn issue(harness: &Harness, host: &str, ret: &str, cookie: Option<&str>) -> Response {
-    let mut builder = Request::builder().uri(format!("/v2/preview-auth?host={host}&return={ret}"));
+    let mut builder =
+        Request::builder().uri(format!("/api/v1/preview-auth?host={host}&return={ret}"));
     if let Some(cookie) = cookie {
         builder = builder.header("cookie", cookie);
     }
@@ -301,7 +326,7 @@ async fn the_gate_redirects_unauthenticated_visitors() {
     assert_eq!(
         location(&resp),
         format!(
-            "http://api.localhost:9080/v2/preview-auth?host={ENV_HOST}&return=%2Fdash%3Ftab%3D1"
+            "http://api.localhost:9080/api/v1/preview-auth?host={ENV_HOST}&return=%2Fdash%3Ftab%3D1"
         )
     );
     // A tampered or foreign cookie is the same as none.
@@ -571,7 +596,9 @@ async fn flat_preview_hostname_serves_through_gate_and_auth() {
     assert_eq!(resp.status(), StatusCode::FOUND);
     assert_eq!(
         location(&resp),
-        format!("http://api.localhost:9080/v2/preview-auth?host={flat}&return=%2Fdash%3Ftab%3D1")
+        format!(
+            "http://api.localhost:9080/api/v1/preview-auth?host={flat}&return=%2Fdash%3Ftab%3D1"
+        )
     );
     let mut headers = caddy_headers(&flat, "/dash");
     headers.insert(
@@ -626,7 +653,7 @@ async fn flat_preview_hostname_serves_through_gate_and_auth() {
     assert_eq!(resp.status(), StatusCode::FOUND);
     let dest = location(&resp);
     assert!(
-        dest.starts_with("/auth/signin?next=%2Fv2%2Fpreview-auth"),
+        dest.starts_with("/auth/signin?next=%2Fapi%2Fv1%2Fpreview-auth"),
         "{dest}"
     );
     assert!(!dest.contains("://"), "no absolute URL in next: {dest}");
@@ -935,7 +962,9 @@ async fn preview_issue_refuses_without_entitlement_and_ignores_bearers() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri(format!("/v2/preview-auth?host={ENV_HOST}&return=%2Fdash"))
+                .uri(format!(
+                    "/api/v1/preview-auth?host={ENV_HOST}&return=%2Fdash"
+                ))
                 .header("authorization", format!("Bearer {bearer}"))
                 .body(Body::empty())
                 .expect("request"),

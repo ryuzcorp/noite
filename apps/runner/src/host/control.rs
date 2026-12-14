@@ -5,7 +5,7 @@
 //! boot, and routed on the control hosts. Farol deletes that fleet
 //! outright — the container no longer builds, deploys, supervises, or
 //! routes any local control UI. The runner boots straight to reconcile
-//! and serves only the versioned public API (`/v2/...`), MCP, and Git;
+//! and serves only the versioned public API (`/api/v1/...`), MCP, and Git;
 //! the optional dashboard is an external browser-direct client.
 //!
 //! First-boot admin bootstrap and break-glass recovery live on the local

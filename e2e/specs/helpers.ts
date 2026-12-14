@@ -11,7 +11,7 @@ import type { APIRequestContext } from "@playwright/test";
 // and no API keys. Specs authenticate two ways — the lane's operator runner
 // token (`E2E_RUNNER_TOKEN`, raw-port `/v1/*` on `:8080`) and the lane's
 // scoped grant (`E2E_GRANT_TOKEN`, minted after boot by `docker/e2e-local.sh`
-// through the runner's local admin socket: git smart-HTTP and `/v2/*`).
+// through the runner's local admin socket: git smart-HTTP and `/api/v1/*`).
 
 export const E2E_EMAIL = "e2e@noite.local";
 export const E2E_NAME = "E2E";
@@ -130,7 +130,7 @@ const runnerToken = (): string => {
 };
 
 /** The lane's scoped grant (see the header): git push credential and the
- * `/v2/*` bearer. Minted once per lane boot, shared by every spec the way
+ * `/api/v1/*` bearer. Minted once per lane boot, shared by every spec the way
  * the old suite shared the registered session.
  */
 export const grantToken = (): string => {
@@ -225,8 +225,8 @@ export const runnerApi = async <T>(
   return (await res.json()) as T;
 };
 
-/** Authenticated versioned-API call with the lane grant bearer (`/v2/*` and
- * `/v2/mcp`). The runner is the platform's API here the same way `/v1/*`
+/** Authenticated versioned-API call with the lane grant bearer (`/api/v1/*` and
+ * `/api/v1/mcp`). The runner is the platform's API here the same way `/v1/*`
  * is under the operator token above — except this credential is the scoped
  * grant, so these reads prove what a headless operator or agent may do. */
 export const grantCall = async (
@@ -282,7 +282,7 @@ export const grantJson = async <T>(
     throw new Error(`grant ${path}: ${res.status()} ${await res.text()}`);
   }
 
-  // SAFETY: `/v2/*` answers raw JSON objects (OpenAPI DTOs, never an envelope).
+  // SAFETY: `/api/v1/*` answers raw JSON objects (OpenAPI DTOs, never an envelope).
   return (await res.json()) as T;
 };
 

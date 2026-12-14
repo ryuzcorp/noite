@@ -3,7 +3,7 @@ title: Create an app
 description: Create an app in the paired dashboard or over the API — then push to its Git remote.
 ---
 
-Create the app in the paired dashboard, or with `POST /v2/projects` carrying a grant that may create for the install. Every app gets its Git remote at creation, with `main` as the default branch. Name and slug are the only required fields.
+Create the app in the paired dashboard, or with `POST /api/v1/projects` carrying a grant that may create for the install. Every app gets its Git remote at creation, with `main` as the default branch. Name and slug are the only required fields.
 
 Start blank and push when you are ready, or point the creation at an existing repository: the runner clones a public `https://github.com/<owner>/<repo>` once (history included) and that copy becomes the source of truth — later upstream commits don't land on their own. The clone needs outbound HTTPS to `github.com` from the runner host ([Prerequisites](/self-hosting/install#prerequisites)); only that host is ever fetched, redirects are not followed, no credentials are sent, and each import is capped at **500 MiB** and **10 minutes**. An instance with no internet access still creates blank apps and serves pushes.
 

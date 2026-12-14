@@ -480,7 +480,7 @@ mod tests {
     ) -> (StatusCode, serde_json::Value, HeaderMap) {
         let req = Request::builder()
             .method(Method::POST)
-            .uri("/v2/pairing/token")
+            .uri("/api/v1/pairing/token")
             .header(header::CONTENT_TYPE, "application/json")
             .body(axum::body::Body::from(body.to_string()))
             .expect("request");
@@ -586,7 +586,7 @@ mod tests {
             async move {
                 let req = Request::builder()
                     .method(Method::POST)
-                    .uri("/v2/pairing/token")
+                    .uri("/api/v1/pairing/token")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(axum::body::Body::from(raw))
                     .expect("request");
@@ -654,7 +654,7 @@ mod tests {
         let (code, verifier) = approval(&h, vec![Scope::ProjectRead], Resource::Instance).await;
         let req = Request::builder()
             .method(Method::POST)
-            .uri("/v2/pairing/token")
+            .uri("/api/v1/pairing/token")
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ORIGIN, "https://evil.example")
             .body(axum::body::Body::from(
@@ -695,7 +695,7 @@ mod tests {
             async move {
                 let req = Request::builder()
                     .method(Method::POST)
-                    .uri("/v2/pairing/revoke")
+                    .uri("/api/v1/pairing/revoke")
                     .body(axum::body::Body::empty())
                     .expect("request");
                 let res = router.oneshot(req).await.expect("router call");
@@ -761,7 +761,7 @@ mod tests {
             .expect("live grant");
         let req = Request::builder()
             .method(Method::POST)
-            .uri("/v2/pairing/revoke")
+            .uri("/api/v1/pairing/revoke")
             .body(axum::body::Body::empty())
             .expect("request");
         let res = authenticated_router()
@@ -796,7 +796,7 @@ mod tests {
         let h = Harness::new().await;
         let req = Request::builder()
             .method(Method::POST)
-            .uri("/v2/pairing/revoke")
+            .uri("/api/v1/pairing/revoke")
             .body(axum::body::Body::empty())
             .expect("request");
         let res = authenticated_router()

@@ -1278,7 +1278,7 @@ mod tests {
         let h = Harness::new().await;
         let app = h.seed_app("usage-auth").await;
 
-        let (status, _) = http(&h, "/v2/usage", None).await;
+        let (status, _) = http(&h, "/api/v1/usage", None).await;
         assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
 
         let principal = new_id();
@@ -1299,12 +1299,12 @@ mod tests {
         )
         .await
         .expect("mint");
-        let (status, _) = http(&h, "/v2/usage", Some(&bearer)).await;
+        let (status, _) = http(&h, "/api/v1/usage", Some(&bearer)).await;
         assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
 
         // Unknown kinds are 400, never silently empty.
         let (_, service) = instance_grant(&h.state.pool, &[Scope::InstanceUsage]).await;
-        let (status, _) = http(&h, "/v2/usage?kind=bogus", Some(&service)).await;
+        let (status, _) = http(&h, "/api/v1/usage?kind=bogus", Some(&service)).await;
         assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
         h.finish().await;
     }
@@ -1331,7 +1331,7 @@ mod tests {
         }
         let (status, page) = http(
             &h,
-            &format!("/v2/usage?project={}&kind=requests&limit=1", app.id),
+            &format!("/api/v1/usage?project={}&kind=requests&limit=1", app.id),
             Some(&service),
         )
         .await;
@@ -1356,7 +1356,10 @@ mod tests {
             .expect("cursor");
         let (status, next) = http(
             &h,
-            &format!("/v2/usage?project={}&kind=requests&cursor={cursor}", app.id),
+            &format!(
+                "/api/v1/usage?project={}&kind=requests&cursor={cursor}",
+                app.id
+            ),
             Some(&service),
         )
         .await;
@@ -1376,8 +1379,12 @@ mod tests {
             "last page carries no cursor"
         );
         // Unknown projects read as empty pages, never errors.
-        let (status, empty) =
-            http(&h, "/v2/usage?project=nope&kind=requests", Some(&service)).await;
+        let (status, empty) = http(
+            &h,
+            "/api/v1/usage?project=nope&kind=requests",
+            Some(&service),
+        )
+        .await;
         assert_eq!(status, axum::http::StatusCode::OK);
         assert_eq!(
             empty
@@ -1423,7 +1430,7 @@ mod tests {
         .expect("seed in-flight deploy");
         let (status, page) = http(
             &h,
-            &format!("/v2/usage?project={}&kind=build_ms", app.id),
+            &format!("/api/v1/usage?project={}&kind=build_ms", app.id),
             Some(&service),
         )
         .await;
@@ -1491,10 +1498,10 @@ mod tests {
         for _ in 0..3 {
             let uri = match &cursor {
                 Some(cursor) => format!(
-                    "/v2/usage?project={}&kind=build_ms&limit=1&cursor={cursor}",
+                    "/api/v1/usage?project={}&kind=build_ms&limit=1&cursor={cursor}",
                     app.id
                 ),
-                None => format!("/v2/usage?project={}&kind=build_ms&limit=1", app.id),
+                None => format!("/api/v1/usage?project={}&kind=build_ms&limit=1", app.id),
             };
             let (status, page) = http(&h, &uri, Some(&service)).await;
             assert_eq!(status, axum::http::StatusCode::OK);
@@ -1556,9 +1563,9 @@ mod tests {
         let mut cursor: Option<String> = None;
         for _ in 0..4 {
             let uri = match &cursor {
-                None => format!("/v2/usage?project={}&kind=build_ms&limit=2", app.id),
+                None => format!("/api/v1/usage?project={}&kind=build_ms&limit=2", app.id),
                 Some(c) => format!(
-                    "/v2/usage?project={}&kind=build_ms&limit=2&cursor={c}",
+                    "/api/v1/usage?project={}&kind=build_ms&limit=2&cursor={c}",
                     app.id
                 ),
             };
@@ -1616,7 +1623,7 @@ mod tests {
         .expect("seed log");
         let (status, page) = http(
             &h,
-            &format!("/v2/usage?project={}&kind=cpu_ms", app.id),
+            &format!("/api/v1/usage?project={}&kind=cpu_ms", app.id),
             Some(&service),
         )
         .await;
@@ -1631,7 +1638,7 @@ mod tests {
         let (status, page) = http(
             &h,
             &format!(
-                "/v2/usage?project={}&kind=cpu_ms&since=2026-01-01T00:00:00Z",
+                "/api/v1/usage?project={}&kind=cpu_ms&since=2026-01-01T00:00:00Z",
                 app.id
             ),
             Some(&service),
@@ -1646,7 +1653,7 @@ mod tests {
         assert_eq!(records[0].get("value").and_then(|v| v.as_i64()), Some(120));
         let (status, page) = http(
             &h,
-            &format!("/v2/usage?project={}&kind=log_bytes", app.id),
+            &format!("/api/v1/usage?project={}&kind=log_bytes", app.id),
             Some(&service),
         )
         .await;
@@ -1726,7 +1733,10 @@ mod tests {
         .expect("seed journal env");
         let expected =
             (otel_prod.len() + otel_env.len() + journal_prod.len() + journal_env.len()) as i64;
-        let uri = format!("/v2/usage?project={}&kind=log_bytes&since={bucket}", app.id);
+        let uri = format!(
+            "/api/v1/usage?project={}&kind=log_bytes&since={bucket}",
+            app.id
+        );
         let (status, page) = http(&h, &uri, Some(&service)).await;
         assert_eq!(status, axum::http::StatusCode::OK);
         let records = page
@@ -1819,8 +1829,8 @@ mod tests {
         let mut cursor: Option<String> = None;
         for _ in 0..10 {
             let uri = match &cursor {
-                None => format!("/v2/usage?kind=log_bytes&limit=2&since={since}"),
-                Some(c) => format!("/v2/usage?kind=log_bytes&limit=2&since={since}&cursor={c}"),
+                None => format!("/api/v1/usage?kind=log_bytes&limit=2&since={since}"),
+                Some(c) => format!("/api/v1/usage?kind=log_bytes&limit=2&since={since}&cursor={c}"),
             };
             let (status, page) = http(&h, &uri, Some(&service)).await;
             assert_eq!(status, axum::http::StatusCode::OK);
@@ -1938,11 +1948,11 @@ mod tests {
         for _ in 0..4 {
             let uri = match &cursor {
                 Some(c) => format!(
-                    "/v2/usage?project={}&kind=build_ms&limit=2&since={since}&cursor={c}",
+                    "/api/v1/usage?project={}&kind=build_ms&limit=2&since={since}&cursor={c}",
                     app.id
                 ),
                 None => format!(
-                    "/v2/usage?project={}&kind=build_ms&limit=2&since={since}",
+                    "/api/v1/usage?project={}&kind=build_ms&limit=2&since={since}",
                     app.id
                 ),
             };
@@ -2007,7 +2017,7 @@ mod tests {
         let (status, again) = http(
             &h,
             &format!(
-                "/v2/usage?project={}&kind=build_ms&limit=2&since={since}&cursor={}",
+                "/api/v1/usage?project={}&kind=build_ms&limit=2&since={since}&cursor={}",
                 app.id,
                 page2_cursor.expect("page 2 was reached through nextCursor")
             ),
@@ -2133,7 +2143,7 @@ mod tests {
     async fn d1_records(h: &Harness, token: &str, app_id: &str) -> serde_json::Value {
         let (status, page) = http(
             h,
-            &format!("/v2/usage?project={app_id}&kind=d1_bytes"),
+            &format!("/api/v1/usage?project={app_id}&kind=d1_bytes"),
             Some(token),
         )
         .await;
@@ -2248,7 +2258,7 @@ mod tests {
         let restarted = crate::api::router::router_for_tests(h.state.clone());
         let request = axum::http::Request::builder()
             .method("GET")
-            .uri(format!("/v2/usage?project={}&kind=d1_bytes", app.id))
+            .uri(format!("/api/v1/usage?project={}&kind=d1_bytes", app.id))
             .header("authorization", format!("Bearer {token}"))
             .body(axum::body::Body::empty())
             .expect("request");
@@ -2368,8 +2378,10 @@ mod tests {
         let mut final_resume: Option<String> = None;
         for _ in 0..4 {
             let uri = match &cursor {
-                Some(c) => format!("/v2/usage?kind=d1_bytes&limit=1&cursor={c}"),
-                None => "/v2/usage?kind=d1_bytes&limit=1&since=2026-12-01T00:00:00Z".to_string(),
+                Some(c) => format!("/api/v1/usage?kind=d1_bytes&limit=1&cursor={c}"),
+                None => {
+                    "/api/v1/usage?kind=d1_bytes&limit=1&since=2026-12-01T00:00:00Z".to_string()
+                }
             };
             let (status, page) = http(&h, &uri, Some(&token)).await;
             assert_eq!(status, axum::http::StatusCode::OK);
@@ -2402,7 +2414,7 @@ mod tests {
         let (status, page) = http(
             &h,
             &format!(
-                "/v2/usage?kind=d1_bytes&limit=1&since=2026-12-01T00:00:00Z&cursor={}",
+                "/api/v1/usage?kind=d1_bytes&limit=1&since=2026-12-01T00:00:00Z&cursor={}",
                 final_resume.expect("final resume")
             ),
             Some(&token),
@@ -2438,15 +2450,17 @@ mod tests {
             .expect("seed deploy");
             let _ = value;
         }
-        let uri = |cursor: Option<&str>| match cursor {
+        let uri = |cursor: Option<&str>| {
+            match cursor {
             Some(c) => format!(
-                "/v2/usage?project={}&kind=build_ms&limit=1&since=2026-12-09T00:00:00Z&cursor={c}",
+                "/api/v1/usage?project={}&kind=build_ms&limit=1&since=2026-12-09T00:00:00Z&cursor={c}",
                 app.id
             ),
             None => format!(
-                "/v2/usage?project={}&kind=build_ms&limit=1&since=2026-12-09T00:00:00Z",
+                "/api/v1/usage?project={}&kind=build_ms&limit=1&since=2026-12-09T00:00:00Z",
                 app.id
             ),
+        }
         };
         let (status, first) = http(&h, &uri(None), Some(&service)).await;
         assert_eq!(status, axum::http::StatusCode::OK);
@@ -2507,7 +2521,7 @@ mod tests {
         .expect("seed build");
         let (status, page) = http(
             &h,
-            &format!("/v2/usage?project={}&kind=build_ms", app.id),
+            &format!("/api/v1/usage?project={}&kind=build_ms", app.id),
             Some(&service),
         )
         .await;
@@ -2562,7 +2576,7 @@ mod tests {
         let (_, page) = http(
             &h,
             &format!(
-                "/v2/usage?kind=d1_bytes&since=2026-12-01T00:00:00Z&project={}",
+                "/api/v1/usage?kind=d1_bytes&since=2026-12-01T00:00:00Z&project={}",
                 first.expect("app").id
             ),
             Some(&token),
@@ -2580,7 +2594,7 @@ mod tests {
         let app = h.seed_app("d1-auth").await;
         let (status, _) = http(
             &h,
-            &format!("/v2/usage?kind=d1_bytes&project={}", app.id),
+            &format!("/api/v1/usage?kind=d1_bytes&project={}", app.id),
             None,
         )
         .await;
@@ -2605,7 +2619,7 @@ mod tests {
         .expect("mint");
         let (status, _) = http(
             &h,
-            &format!("/v2/usage?kind=d1_bytes&project={}", app.id),
+            &format!("/api/v1/usage?kind=d1_bytes&project={}", app.id),
             Some(&bearer),
         )
         .await;

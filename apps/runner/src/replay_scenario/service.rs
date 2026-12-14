@@ -1,7 +1,7 @@
 //! Auth-checked Replay operations shared by REST and MCP (SPEC-V2 §7, §10).
 //!
 //! Every operation here enforces the same policy whether it arrives over
-//! `POST /v2/replays` or the `replay_run` MCP tool: `project:replay` on
+//! `POST /api/v1/replays` or the `replay_run` MCP tool: `project:replay` on
 //! the project for run lifecycle and links, `project:data:read` for live
 //! schema dumps, and `project:replay` *or* `project:read` for the
 //! error→replay bridge. Scope is verified before existence details beyond
@@ -402,7 +402,7 @@ pub async fn issue_link(
     .await;
     Ok(ReportLink {
         link_id,
-        path: format!("/v2/replay-links/{token}"),
+        path: format!("/api/v1/replay-links/{token}"),
         expires_at,
     })
 }

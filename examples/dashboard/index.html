@@ -76,10 +76,11 @@
   </h1>
   <p class="muted">
     Thin browser client talking <strong>directly</strong> to a runner
-    <code>/v2</code> API — same contract as <code>app.noite.now</code>, no proxy
-    server. Project reads only (<code>GET /v2/projects</code>, get one); not ops
-    parity: no deploys, env, D1/R2/DO, logs, or MCP here. The grant lives in a
-    JS variable only — never in storage, a URL, or a server log.
+    <code>/api/v1</code> API — same contract as <code>app.noite.now</code>, no
+    proxy server. Project reads only (<code>GET /api/v1/projects</code>, get
+    one); not ops parity: no deploys, env, D1/R2/DO, logs, or MCP here. The
+    grant lives in a JS variable only — never in storage, a URL, or a server
+    log.
   </p>
 
   <section id="s-connect">
@@ -162,8 +163,8 @@
     <h2>Request log <span class="muted">(browser connection proof)</span></h2>
     <p class="muted">
       Every runner call made by this page, in order. A green
-      <code>GET /v2/projects → 200</code> entry with real project JSON is the
-      proof the browser reached the runner directly.
+      <code>GET /api/v1/projects → 200</code> entry with real project JSON is
+      the proof the browser reached the runner directly.
     </p>
     <pre id="req-log">— no requests yet —</pre>
   </section>
@@ -333,7 +334,7 @@
       el.textContent = "Exchanging…";
       $("btn-exchange").disabled = true;
       $("btn-challenge").disabled = true;
-      const url = `${apiBase}/v2/pairing/token`;
+      const url = `${apiBase}/api/v1/pairing/token`;
       try {
         const { res, ms } = await timedFetch(url, {
           method: "POST",
@@ -387,7 +388,7 @@
       );
       const q = new URLSearchParams({ limit: String(limit) });
       if (cursor) q.set("cursor", cursor);
-      const url = `${apiBase}/v2/projects?${q}`;
+      const url = `${apiBase}/api/v1/projects?${q}`;
       const { res, ms } = await timedFetch(url, { headers: authHeaders() });
       const body = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -454,7 +455,7 @@
     $("project-rows").addEventListener("click", async (ev) => {
       const tr = ev.target.closest("tr[data-id]");
       if (!tr) return;
-      const url = `${apiBase}/v2/projects/${encodeURIComponent(tr.dataset.id)}`;
+      const url = `${apiBase}/api/v1/projects/${encodeURIComponent(tr.dataset.id)}`;
       $("project-detail").textContent = "Loading…";
       try {
         const { res, ms } = await timedFetch(url, { headers: authHeaders() });
@@ -475,7 +476,7 @@
 
     $("btn-revoke").addEventListener("click", async () => {
       if (!accessToken) return;
-      const url = `${apiBase}/v2/pairing/revoke`;
+      const url = `${apiBase}/api/v1/pairing/revoke`;
       $("btn-revoke").disabled = true;
       try {
         const { res, ms } = await timedFetch(url, {

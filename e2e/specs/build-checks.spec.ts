@@ -55,17 +55,20 @@ const commitDraft = async (
   parent: string | null,
   puts: { path: string; content: string }[]
 ): Promise<DraftCommit> => {
-  const res = await request.post(`${apiBase}/v2/projects/${appId}/commits`, {
-    data: {
-      author: { email: "e2e@noite.local", name: "E2E" },
-      draft,
-      message: `build check ${draft}`,
-      mode: "draft",
-      parent,
-      puts,
-    },
-    headers: auth(),
-  });
+  const res = await request.post(
+    `${apiBase}/api/v1/projects/${appId}/commits`,
+    {
+      data: {
+        author: { email: "e2e@noite.local", name: "E2E" },
+        draft,
+        message: `build check ${draft}`,
+        mode: "draft",
+        parent,
+        puts,
+      },
+      headers: auth(),
+    }
+  );
 
   expect(res.status(), await res.text()).toBe(201);
 
@@ -79,7 +82,7 @@ const startBuild = async (
   ref: string,
   key: string
 ): Promise<{ status: number; build: Build }> => {
-  const res = await request.post(`${apiBase}/v2/projects/${appId}/builds`, {
+  const res = await request.post(`${apiBase}/api/v1/projects/${appId}/builds`, {
     data: { idempotencyKey: key, ref },
     headers: auth(),
   });
@@ -103,7 +106,7 @@ const waitForBuild = async (
     .poll(
       async () => {
         const res = await request.get(
-          `${apiBase}/v2/projects/${appId}/builds/${id}`,
+          `${apiBase}/api/v1/projects/${appId}/builds/${id}`,
           { headers: auth() }
         );
 
@@ -133,7 +136,7 @@ const buildLog = async (
   id: string
 ): Promise<BuildLog> => {
   const res = await request.get(
-    `${apiBase}/v2/projects/${appId}/builds/${id}/log?offset=0`,
+    `${apiBase}/api/v1/projects/${appId}/builds/${id}/log?offset=0`,
     { headers: auth() }
   );
 
@@ -246,9 +249,12 @@ test(
         `/v1/apps/${appId}/deploys`
       );
 
-      const projectRes = await request.get(`${apiBase}/v2/projects/${appId}`, {
-        headers: auth(),
-      });
+      const projectRes = await request.get(
+        `${apiBase}/api/v1/projects/${appId}`,
+        {
+          headers: auth(),
+        }
+      );
 
       // SAFETY: the project read answers the Project DTO (raw JSON).
       const v2 = (await projectRes.json()) as V2Project;

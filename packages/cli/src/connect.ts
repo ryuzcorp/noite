@@ -1,6 +1,6 @@
 /** What every command shares: one line to stdout. Effect's own logger writes
  * to stderr with a level prefix, which reads as noise in CI. Commands that
- * need more (the git-push deploy's flags, the `/v2` reads) define it next to
+ * need more (the git-push deploy's flags, the `/api/v1` reads) define it next to
  * the command itself, so this file stays dependency-free. */
 import { Effect } from "effect";
 

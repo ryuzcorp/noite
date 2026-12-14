@@ -3924,7 +3924,7 @@ mod tests {
         let (status, body) = http(
             &harness,
             "POST",
-            "/v2/projects",
+            "/api/v1/projects",
             Some(&service),
             Some(create.clone()),
         )
@@ -3945,7 +3945,7 @@ mod tests {
         let (status, again) = http(
             &harness,
             "POST",
-            "/v2/projects",
+            "/api/v1/projects",
             Some(&service),
             Some(create),
         )
@@ -3957,7 +3957,7 @@ mod tests {
         let (status, _) = http(
             &harness,
             "POST",
-            "/v2/projects",
+            "/api/v1/projects",
             Some(&service),
             Some(serde_json::json!({"slug": "no-key", "name": "No Key"})),
         )
@@ -3967,7 +3967,7 @@ mod tests {
         let (status, page) = http(
             &harness,
             "GET",
-            "/v2/projects?label=outer.owner=user-1",
+            "/api/v1/projects?label=outer.owner=user-1",
             Some(&service),
             None,
         )
@@ -3987,7 +3987,7 @@ mod tests {
         let (status, page) = http(
             &harness,
             "GET",
-            "/v2/projects?label=outer.owner=user-2",
+            "/api/v1/projects?label=outer.owner=user-2",
             Some(&service),
             None,
         )
@@ -4003,7 +4003,7 @@ mod tests {
         let (status, patched) = http(
             &harness,
             "PATCH",
-            &format!("/v2/projects/{id}/labels"),
+            &format!("/api/v1/projects/{id}/labels"),
             Some(&service),
             Some(serde_json::json!({"set": {"tier": "hot"}, "unset": ["outer.owner"]})),
         )
@@ -4016,7 +4016,7 @@ mod tests {
         let (status, _) = http(
             &harness,
             "PATCH",
-            &format!("/v2/projects/{id}/labels"),
+            &format!("/api/v1/projects/{id}/labels"),
             Some(&service),
             Some(serde_json::json!({"set": {"BAD KEY!": "x"}})),
         )
@@ -4026,7 +4026,7 @@ mod tests {
         let (status, _) = http(
             &harness,
             "DELETE",
-            &format!("/v2/projects/{id}"),
+            &format!("/api/v1/projects/{id}"),
             Some(&service),
             None,
         )
@@ -4043,7 +4043,7 @@ mod tests {
             let (status, _) = http(
                 &harness,
                 "GET",
-                &format!("/v2/projects/{id}"),
+                &format!("/api/v1/projects/{id}"),
                 Some(&service),
                 None,
             )
@@ -4077,7 +4077,7 @@ mod tests {
         let (status, body) = http(
             &harness,
             "POST",
-            "/v2/projects",
+            "/api/v1/projects",
             Some(&service),
             Some(create("req-active", "req-1")),
         )
@@ -4091,7 +4091,7 @@ mod tests {
         let (status, _) = http(
             &harness,
             "POST",
-            "/v2/projects",
+            "/api/v1/projects",
             Some(&service),
             Some(create("req-quiet", "req-2")),
         )
@@ -4111,7 +4111,7 @@ mod tests {
         let (status, one) = http(
             &harness,
             "GET",
-            &format!("/v2/projects/{id}"),
+            &format!("/api/v1/projects/{id}"),
             Some(&service),
             None,
         )
@@ -4124,7 +4124,8 @@ mod tests {
         );
         // The list carries the same minute for the counted project and no
         // key at all for the quiet one.
-        let (status, filtered) = http(&harness, "GET", "/v2/projects", Some(&service), None).await;
+        let (status, filtered) =
+            http(&harness, "GET", "/api/v1/projects", Some(&service), None).await;
         assert_eq!(status, StatusCode::OK);
         let projects = filtered
             .get("projects")
@@ -4203,7 +4204,8 @@ mod tests {
             "labels": {}, "idempotencyKey": "refuse-1",
         }));
         for bearer in [Some(member_bearer.as_str()), Some(narrow.as_str()), None] {
-            let (status, _) = http(&harness, "POST", "/v2/projects", bearer, create.clone()).await;
+            let (status, _) =
+                http(&harness, "POST", "/api/v1/projects", bearer, create.clone()).await;
             assert_eq!(
                 status,
                 if bearer.is_none() {
@@ -4215,7 +4217,7 @@ mod tests {
             let (status, _) = http(
                 &harness,
                 "PATCH",
-                &format!("/v2/projects/{}/labels", seed.id),
+                &format!("/api/v1/projects/{}/labels", seed.id),
                 bearer,
                 Some(serde_json::json!({"set": {"a": "b"}})),
             )
@@ -4231,7 +4233,7 @@ mod tests {
             let (status, _) = http(
                 &harness,
                 "DELETE",
-                &format!("/v2/projects/{}", seed.id),
+                &format!("/api/v1/projects/{}", seed.id),
                 bearer,
                 None,
             )
@@ -4248,7 +4250,7 @@ mod tests {
             let (status, _) = http(
                 &harness,
                 "GET",
-                "/v2/projects/no-such-project",
+                "/api/v1/projects/no-such-project",
                 bearer,
                 None,
             )
@@ -4266,7 +4268,7 @@ mod tests {
         let (status, _) = http(
             &harness,
             "GET",
-            &format!("/v2/projects/{}", seed.id),
+            &format!("/api/v1/projects/{}", seed.id),
             Some(&service),
             None,
         )
@@ -4309,7 +4311,7 @@ mod tests {
         let (status, _) = http(
             &harness,
             "PATCH",
-            &format!("/v2/projects/{}/labels", seed.id),
+            &format!("/api/v1/projects/{}/labels", seed.id),
             Some(&bearer),
             Some(serde_json::json!({"set": {"a": "b"}})),
         )
@@ -4319,7 +4321,7 @@ mod tests {
         let (status, _) = http(
             &harness,
             "POST",
-            "/v2/projects",
+            "/api/v1/projects",
             Some(&bearer),
             Some(serde_json::json!({
                 "slug": "rogue-new", "name": "Rogue",
@@ -4332,7 +4334,7 @@ mod tests {
         let (status, _) = http(
             &harness,
             "DELETE",
-            &format!("/v2/projects/{}", seed.id),
+            &format!("/api/v1/projects/{}", seed.id),
             Some(&bearer),
             None,
         )
@@ -4371,7 +4373,7 @@ mod tests {
                 .oneshot(
                     axum::http::Request::builder()
                         .method("POST")
-                        .uri("/v2/projects")
+                        .uri("/api/v1/projects")
                         .header("authorization", format!("Bearer {bearer}"))
                         .header("content-type", "application/json")
                         .body(axum::body::Body::from(body.to_string()))
@@ -4429,7 +4431,7 @@ mod tests {
         let (status, _) = http(
             &harness,
             "GET",
-            &format!("/v2/projects/{id}"),
+            &format!("/api/v1/projects/{id}"),
             Some(&first),
             None,
         )
@@ -4464,7 +4466,14 @@ mod tests {
         bearer: &str,
         body: serde_json::Value,
     ) -> (StatusCode, String, serde_json::Value) {
-        let (status, value) = http(harness, "POST", "/v2/projects", Some(bearer), Some(body)).await;
+        let (status, value) = http(
+            harness,
+            "POST",
+            "/api/v1/projects",
+            Some(bearer),
+            Some(body),
+        )
+        .await;
         let id = value
             .get("id")
             .and_then(|v| v.as_str())
@@ -4495,7 +4504,7 @@ mod tests {
         let (status, limits) = http(
             &harness,
             "GET",
-            &format!("/v2/projects/{id}/limits"),
+            &format!("/api/v1/projects/{id}/limits"),
             Some(&bearer),
             None,
         )
@@ -4521,7 +4530,7 @@ mod tests {
         let (status, state) = http(
             &harness,
             "GET",
-            &format!("/v2/projects/{id}/state"),
+            &format!("/api/v1/projects/{id}/state"),
             Some(&bearer),
             None,
         )
@@ -4576,7 +4585,7 @@ mod tests {
         let (status, limits) = http(
             &harness,
             "GET",
-            &format!("/v2/projects/{id}/limits"),
+            &format!("/api/v1/projects/{id}/limits"),
             Some(&bearer),
             None,
         )
@@ -4595,7 +4604,7 @@ mod tests {
         let (status, state) = http(
             &harness,
             "GET",
-            &format!("/v2/projects/{id}/state"),
+            &format!("/api/v1/projects/{id}/state"),
             Some(&bearer),
             None,
         )
@@ -4630,7 +4639,7 @@ mod tests {
         let (status, limits) = http(
             &harness,
             "GET",
-            &format!("/v2/projects/{defaults_id}/limits"),
+            &format!("/api/v1/projects/{defaults_id}/limits"),
             Some(&bearer),
             None,
         )
@@ -4641,7 +4650,7 @@ mod tests {
         let (status, state) = http(
             &harness,
             "GET",
-            &format!("/v2/projects/{defaults_id}/state"),
+            &format!("/api/v1/projects/{defaults_id}/state"),
             Some(&bearer),
             None,
         )
@@ -4849,7 +4858,7 @@ mod tests {
         let (status, _) = http(
             &harness,
             "PUT",
-            &format!("/v2/projects/{id}/limits"),
+            &format!("/api/v1/projects/{id}/limits"),
             Some(&bearer),
             Some(serde_json::json!({"clientRpm": 500})),
         )
@@ -4858,7 +4867,7 @@ mod tests {
         let (status, _) = http(
             &harness,
             "PUT",
-            &format!("/v2/projects/{id}/state"),
+            &format!("/api/v1/projects/{id}/state"),
             Some(&bearer),
             Some(serde_json::json!({"state": "active"})),
         )
@@ -4870,7 +4879,7 @@ mod tests {
         let (status, limits) = http(
             &harness,
             "GET",
-            &format!("/v2/projects/{id}/limits"),
+            &format!("/api/v1/projects/{id}/limits"),
             Some(&bearer),
             None,
         )
@@ -4883,7 +4892,7 @@ mod tests {
         let (status, state) = http(
             &harness,
             "GET",
-            &format!("/v2/projects/{id}/state"),
+            &format!("/api/v1/projects/{id}/state"),
             Some(&bearer),
             None,
         )
@@ -4937,7 +4946,7 @@ mod tests {
                     .oneshot(
                         Request::builder()
                             .method("POST")
-                            .uri("/v2/projects")
+                            .uri("/api/v1/projects")
                             .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
                             .header(header::CONTENT_TYPE, "application/json")
                             .body(axum::body::Body::from(body.to_string()))
@@ -4984,7 +4993,7 @@ mod tests {
         let (status, limits) = http(
             &harness,
             "GET",
-            &format!("/v2/projects/{}/limits", app.id),
+            &format!("/api/v1/projects/{}/limits", app.id),
             Some(&bearer),
             None,
         )
@@ -4995,7 +5004,7 @@ mod tests {
         let (status, project) = http(
             &harness,
             "GET",
-            &format!("/v2/projects/{}", app.id),
+            &format!("/api/v1/projects/{}", app.id),
             Some(&bearer),
             None,
         )
@@ -5015,7 +5024,7 @@ mod tests {
         harness.finish().await;
     }
 
-    /// Fire one `/v2/projects` POST on the real router in its own task, so a
+    /// Fire one `/api/v1/projects` POST on the real router in its own task, so a
     /// test can race two requests or drop one mid-flight.
     fn post_project(
         harness: &Harness,
@@ -5029,7 +5038,7 @@ mod tests {
                 .oneshot(
                     axum::http::Request::builder()
                         .method("POST")
-                        .uri("/v2/projects")
+                        .uri("/api/v1/projects")
                         .header(
                             axum::http::header::AUTHORIZATION,
                             format!("Bearer {bearer}"),
@@ -5522,7 +5531,7 @@ mod tests {
         let (status, limits) = http(
             &harness,
             "GET",
-            &format!("/v2/projects/{}/limits", app.id),
+            &format!("/api/v1/projects/{}/limits", app.id),
             Some(&bearer),
             None,
         )
@@ -5601,7 +5610,7 @@ mod tests {
         let (status, state) = http(
             &harness,
             "GET",
-            &format!("/v2/projects/{}/state", app.id),
+            &format!("/api/v1/projects/{}/state", app.id),
             Some(&bearer),
             None,
         )
@@ -5661,7 +5670,7 @@ mod tests {
         let (status, suspended) = http(
             &harness,
             "PUT",
-            &format!("/v2/projects/{}/state", app.id),
+            &format!("/api/v1/projects/{}/state", app.id),
             Some(&bearer),
             Some(serde_json::json!({"state": "suspended"})),
         )
@@ -5678,8 +5687,14 @@ mod tests {
             "suspended",
             "finalize must not restore the create body's held state"
         );
-        let (status, replayed) =
-            http(&harness, "POST", "/v2/projects", Some(&bearer), Some(body)).await;
+        let (status, replayed) = http(
+            &harness,
+            "POST",
+            "/api/v1/projects",
+            Some(&bearer),
+            Some(body),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{replayed}");
         assert_eq!(replayed["id"], app.id, "{replayed}");
         assert_eq!(
@@ -5820,7 +5835,7 @@ mod tests {
         let (status, held) = http(
             &harness,
             "PUT",
-            &format!("/v2/projects/{}/state", app.id),
+            &format!("/api/v1/projects/{}/state", app.id),
             Some(&bearer),
             Some(serde_json::json!({"state": "held"})),
         )
@@ -5837,8 +5852,14 @@ mod tests {
             "held",
             "finalize must not restore the create body's active state"
         );
-        let (status, replayed) =
-            http(&harness, "POST", "/v2/projects", Some(&bearer), Some(body)).await;
+        let (status, replayed) = http(
+            &harness,
+            "POST",
+            "/api/v1/projects",
+            Some(&bearer),
+            Some(body),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{replayed}");
         assert_eq!(
             db::get_project_state(pool, &app.id).await.expect("state"),
@@ -5976,7 +5997,7 @@ mod tests {
         let (status, refused) = http(
             &harness,
             "PUT",
-            &format!("/v2/projects/{}/state", app.id),
+            &format!("/api/v1/projects/{}/state", app.id),
             Some(&bearer),
             Some(serde_json::json!({"state": "active"})),
         )
@@ -5998,7 +6019,7 @@ mod tests {
         let (status, replayed) = http(
             &harness,
             "POST",
-            "/v2/projects",
+            "/api/v1/projects",
             Some(&bearer),
             Some(body.clone()),
         )
@@ -6019,7 +6040,7 @@ mod tests {
         let (status, mismatch) = http(
             &harness,
             "POST",
-            "/v2/projects",
+            "/api/v1/projects",
             Some(&bearer),
             Some(changed),
         )
@@ -6083,7 +6104,7 @@ mod tests {
         let (status, refused) = http(
             &harness,
             "POST",
-            "/v2/projects",
+            "/api/v1/projects",
             Some(&bearer),
             Some(serde_json::json!({
                 "slug": "embargo-adopt",
@@ -6205,7 +6226,7 @@ mod tests {
         let (status, limits) = http(
             &harness,
             "GET",
-            &format!("/v2/projects/{}/limits", app.id),
+            &format!("/api/v1/projects/{}/limits", app.id),
             Some(&bearer),
             None,
         )
@@ -6218,8 +6239,14 @@ mod tests {
         assert_eq!(limits["backupsKeep"], 2, "{limits}");
         // A same-key retry neither creates a second project nor rewrites the
         // committed policy.
-        let (status, replayed) =
-            http(&harness, "POST", "/v2/projects", Some(&bearer), Some(body)).await;
+        let (status, replayed) = http(
+            &harness,
+            "POST",
+            "/api/v1/projects",
+            Some(&bearer),
+            Some(body),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{replayed}");
         assert_eq!(replayed["id"], app.id, "{replayed}");
         let projects: (i64,) = sqlx::query_as("SELECT count(*) FROM app WHERE slug = ?")
@@ -6268,8 +6295,14 @@ mod tests {
             },
             "idempotencyKey": key,
         });
-        let (status, refused) =
-            http(&harness, "POST", "/v2/projects", Some(&bearer), Some(body)).await;
+        let (status, refused) = http(
+            &harness,
+            "POST",
+            "/api/v1/projects",
+            Some(&bearer),
+            Some(body),
+        )
+        .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
         assert!(
             db::get_app_by_slug(pool, "embargo-bad-limits")

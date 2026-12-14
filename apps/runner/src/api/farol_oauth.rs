@@ -2964,7 +2964,7 @@ mod tests {
         let tokens: serde_json::Value = serde_json::from_slice(&body).expect("json");
         let access = tokens["access_token"].as_str().expect("access").to_string();
         // tools/list with the OAuth bearer: authorized, not a 401/403.
-        let rpc = axum::http::Request::post("/v2/mcp")
+        let rpc = axum::http::Request::post("/api/v1/mcp")
             .header(header::AUTHORIZATION, format!("Bearer {access}"))
             .header(header::CONTENT_TYPE, "application/json")
             .body(axum::body::Body::from(
@@ -2982,7 +2982,7 @@ mod tests {
         let listed: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
         assert!(listed.get("result").is_some(), "{listed}");
         // Without the bearer the same endpoint advertises discovery.
-        let anon = axum::http::Request::post("/v2/mcp")
+        let anon = axum::http::Request::post("/api/v1/mcp")
             .header(header::CONTENT_TYPE, "application/json")
             .body(axum::body::Body::from("{}"))
             .expect("rpc");
@@ -3382,7 +3382,7 @@ mod tests {
             .uri(uri)
             // The default allowlist carries the first-party dashboard
             // origin; the trust routes sit behind the origin check like
-            // every `/v2/*` route, so tests present it.
+            // every `/api/v1/*` route, so tests present it.
             .header(header::ORIGIN, "https://app.noite.now");
         if let Some(b) = bearer {
             builder = builder.header(header::AUTHORIZATION, format!("Bearer {b}"));
@@ -3608,19 +3608,20 @@ mod tests {
     async fn trust_crud_gates_and_ceiling() {
         let h = Harness::new().await;
         // Anonymous and non-admin bearers refuse.
-        let (status, _) = bearer_req(&h, "POST", "/v2/oidc-trust", None, Some(trust_body())).await;
+        let (status, _) =
+            bearer_req(&h, "POST", "/api/v1/oidc-trust", None, Some(trust_body())).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         let limited = limited_bearer(&h).await;
         let (status, _) = bearer_req(
             &h,
             "POST",
-            "/v2/oidc-trust",
+            "/api/v1/oidc-trust",
             Some(&limited),
             Some(trust_body()),
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
-        let (status, _) = bearer_req(&h, "GET", "/v2/oidc-trust", Some(&limited), None).await;
+        let (status, _) = bearer_req(&h, "GET", "/api/v1/oidc-trust", Some(&limited), None).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         // Non-admins stop at the first gate; the per-scope ceiling below it
         // (`trust_exceeds_grant`) is defense-in-depth — an instance admin
@@ -3630,15 +3631,21 @@ mod tests {
         // Shape failures refuse with 400.
         let mut bad_repo = trust_body();
         bad_repo["repository"] = serde_json::json!("o/*");
-        let (status, _) =
-            bearer_req(&h, "POST", "/v2/oidc-trust", Some(&admin), Some(bad_repo)).await;
+        let (status, _) = bearer_req(
+            &h,
+            "POST",
+            "/api/v1/oidc-trust",
+            Some(&admin),
+            Some(bad_repo),
+        )
+        .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let mut admin_scope = trust_body();
         admin_scope["scopes"] = serde_json::json!(["instance:admin"]);
         let (status, _) = bearer_req(
             &h,
             "POST",
-            "/v2/oidc-trust",
+            "/api/v1/oidc-trust",
             Some(&admin),
             Some(admin_scope),
         )
@@ -3647,19 +3654,26 @@ mod tests {
         let mut instance = trust_body();
         instance["type"] = serde_json::json!("instance");
         instance.as_object_mut().expect("obj").remove("project_id");
-        let (status, _) =
-            bearer_req(&h, "POST", "/v2/oidc-trust", Some(&admin), Some(instance)).await;
+        let (status, _) = bearer_req(
+            &h,
+            "POST",
+            "/api/v1/oidc-trust",
+            Some(&admin),
+            Some(instance),
+        )
+        .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         // Bare repository binding (neither ref nor workflow pin) refuses.
         let mut bare = trust_body();
         bare.as_object_mut().expect("obj").remove("ref_pattern");
-        let (status, _) = bearer_req(&h, "POST", "/v2/oidc-trust", Some(&admin), Some(bare)).await;
+        let (status, _) =
+            bearer_req(&h, "POST", "/api/v1/oidc-trust", Some(&admin), Some(bare)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         // Create, list, delete.
         let (status, bytes) = bearer_req(
             &h,
             "POST",
-            "/v2/oidc-trust",
+            "/api/v1/oidc-trust",
             Some(&admin),
             Some(trust_body()),
         )
@@ -3675,14 +3689,14 @@ mod tests {
             created.get("repository").and_then(|v| v.as_str()),
             Some("ryuzcorp/noite")
         );
-        let (status, bytes) = bearer_req(&h, "GET", "/v2/oidc-trust", Some(&admin), None).await;
+        let (status, bytes) = bearer_req(&h, "GET", "/api/v1/oidc-trust", Some(&admin), None).await;
         assert_eq!(status, StatusCode::OK);
         let listed: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
         assert_eq!(listed.as_array().map(|a| a.len()), Some(1));
         let (status, _) = bearer_req(
             &h,
             "DELETE",
-            &format!("/v2/oidc-trust/{id}"),
+            &format!("/api/v1/oidc-trust/{id}"),
             Some(&admin),
             None,
         )
@@ -3691,13 +3705,13 @@ mod tests {
         let (status, _) = bearer_req(
             &h,
             "DELETE",
-            "/v2/oidc-trust/does-not-exist",
+            "/api/v1/oidc-trust/does-not-exist",
             Some(&admin),
             None,
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        let (status, bytes) = bearer_req(&h, "GET", "/v2/oidc-trust", Some(&admin), None).await;
+        let (status, bytes) = bearer_req(&h, "GET", "/api/v1/oidc-trust", Some(&admin), None).await;
         assert_eq!(status, StatusCode::OK);
         let listed: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
         assert_eq!(listed.as_array().map(|a| a.len()), Some(0));

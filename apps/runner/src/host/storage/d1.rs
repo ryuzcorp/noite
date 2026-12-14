@@ -35,7 +35,7 @@ pub const MIN_PAGE_SIZE: i64 = 1;
 pub const MAX_PAGE_SIZE: i64 = 100;
 
 // ---------------------------------------------------------------------------
-// Outputs (camelCase JSON, as documented in `apps/runner/openapi/v2.json`)
+// Outputs (camelCase JSON, as documented in `apps/runner/openapi/v1.json`)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]

@@ -8,7 +8,7 @@
 //! identified principal, [`principal_info`] reports standing, and
 //! [`live_grants_for_principal`] supplies the held scopes the consent page
 //! intersects the request against. Sessions authorize `/auth` and `/oauth`
-//! only — never `/v2` API calls, which stay bearer-only and CSRF-free.
+//! only — never `/api/v1` API calls, which stay bearer-only and CSRF-free.
 
 use sqlx::{SqliteConnection, SqlitePool};
 

@@ -13,7 +13,7 @@ import {
   waitForDeploy,
 } from "./helpers";
 
-// MCP (headless agent surface): every call goes through POST /v2/mcp with
+// MCP (headless agent surface): every call goes through POST /api/v1/mcp with
 // the lane grant — list/get the project, queue a production attempt for a
 // pinned SHA, follow its status/log, roll back, read sync status. The same
 // reads over REST back the MCP tools, so HTTP and MCP cannot disagree. A
@@ -67,7 +67,7 @@ const callMcp = async (
   grant: string,
   message: { id: number; method: string; params?: Json }
 ): Promise<{ body: McpBody; status: number }> => {
-  const res = await request.post(`${apiBase}/v2/mcp`, {
+  const res = await request.post(`${apiBase}/api/v1/mcp`, {
     data: { jsonrpc: "2.0", ...message },
     headers: { authorization: `Bearer ${grant}` },
   });
@@ -297,10 +297,10 @@ test("an MCP client lists, reads, triggers, follows and queues a rollback", asyn
   // The transport itself: GET is refused, never served — anonymous reads as
   // missing auth (the grant gate runs before method routing), a grant reads
   // as the wrong method.
-  const anonymousGet = await request.get(`${apiBase}/v2/mcp`);
+  const anonymousGet = await request.get(`${apiBase}/api/v1/mcp`);
   expect(anonymousGet.status()).toBe(401);
 
-  const grantedGet = await request.get(`${apiBase}/v2/mcp`, {
+  const grantedGet = await request.get(`${apiBase}/api/v1/mcp`, {
     headers: { authorization: `Bearer ${grant}` },
   });
 
@@ -310,7 +310,7 @@ test("an MCP client lists, reads, triggers, follows and queues a rollback", asyn
 test("a wrong bearer and an unknown project are refused", async ({
   request,
 }) => {
-  const noKey = await request.post(`${apiBase}/v2/mcp`, {
+  const noKey = await request.post(`${apiBase}/api/v1/mcp`, {
     data: { id: 1, jsonrpc: "2.0", method: "ping" },
   });
 

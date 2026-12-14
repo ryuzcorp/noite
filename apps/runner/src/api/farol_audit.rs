@@ -345,7 +345,7 @@ mod tests {
         harness.finish().await;
     }
 
-    /// `GET /v2/audit` exposes the label of the grant each row names:
+    /// `GET /api/v1/audit` exposes the label of the grant each row names:
     /// the mint row carries the minted grant's label, and a later
     /// project action made with that grant carries the same label, so
     /// Outer can attribute every action to the operation it minted for.
@@ -614,7 +614,7 @@ mod tests {
             .await
             .expect("mint");
         }
-        let (status, first) = http(&harness, "/v2/audit?limit=1", Some(&service)).await;
+        let (status, first) = http(&harness, "/api/v1/audit?limit=1", Some(&service)).await;
         assert_eq!(status, axum::http::StatusCode::OK);
         assert_eq!(
             first
@@ -629,7 +629,7 @@ mod tests {
             .expect("more rows remain");
         let (status, second) = http(
             &harness,
-            &format!("/v2/audit?cursor={cursor}"),
+            &format!("/api/v1/audit?cursor={cursor}"),
             Some(&service),
         )
         .await;
@@ -658,7 +658,7 @@ mod tests {
         // The project filter narrows to the project's own mints.
         let (status, filtered) = http(
             &harness,
-            &format!("/v2/audit?project={}", app.id),
+            &format!("/api/v1/audit?project={}", app.id),
             Some(&service),
         )
         .await;
@@ -696,9 +696,9 @@ mod tests {
         )
         .await
         .expect("mint narrow grant");
-        let (status, _) = http(&harness, "/v2/audit", Some(&narrow)).await;
+        let (status, _) = http(&harness, "/api/v1/audit", Some(&narrow)).await;
         assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
-        let (status, _) = http(&harness, "/v2/audit", None).await;
+        let (status, _) = http(&harness, "/api/v1/audit", None).await;
         assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
         harness.finish().await;
     }

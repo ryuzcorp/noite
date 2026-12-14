@@ -1175,7 +1175,7 @@ async fn mutate_in(
             // grant over the closed service set (stack spec §4.3). It never
             // holds `instance:admin` (refused above), never `project:sandbox`,
             // and never a project/target grant from this channel — those are
-            // minted by itself through `POST /v2/grants`, scoped to the call.
+            // minted by itself through `POST /api/v1/grants`, scoped to the call.
             if kind == "service" {
                 if g.scopes.contains(&Scope::ProjectSandbox) {
                     bail!("project:sandbox is never granted to a service principal");
@@ -1183,7 +1183,7 @@ async fn mutate_in(
                 if g.resource != Resource::Instance {
                     bail!(
                         "service principals hold instance grants; project grants are minted \
-                         via POST /v2/grants"
+                         via POST /api/v1/grants"
                     );
                 }
                 for scope in &g.scopes {
@@ -1950,7 +1950,7 @@ mod tests {
         .expect("parse");
         assert!(exec_op(&pool, &sandbox, "t", None, None).await.is_err());
         // A project-scoped grant is refused even with an inoffensive scope:
-        // service project grants come from `POST /v2/grants`, not the admin
+        // service project grants come from `POST /api/v1/grants`, not the admin
         // channel.
         let scoped = parse_op(&args(&[
             "grant",

@@ -351,7 +351,7 @@ pub(crate) async fn init_repos(state: &AppState, slug: &str) -> anyhow::Result<(
 /// it, and the Git advertisement and fetch paths hide it.
 pub const PREVIEW_REF_PREFIX: &str = "refs/previews/";
 
-/// The draft namespace (`POST /v2/projects/{id}/commits` with a draft
+/// The draft namespace (`POST /api/v1/projects/{id}/commits` with a draft
 /// target). Drafts move only through the v2 commits API (compare-and-swap
 /// writes, promotion to `main`); the Git advertisement and fetch paths hide
 /// them exactly like the retired preview namespace, and the push policy

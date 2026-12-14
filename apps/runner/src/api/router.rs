@@ -273,7 +273,7 @@ pub fn router_with_github(
         ))
         // The large-body v2 commits route carries its own middleware stack
         // (scoped grant, response policy, dashboard CORS + origin check)
-        // with a 25 MiB-decoded body budget instead of the `/v2` 64 KiB one.
+        // with a 25 MiB-decoded body budget instead of the `/api/v1` 64 KiB one.
         .merge(api::farol_commits::commit_router(&state))
         .merge(api::farol_ingest::router().layer(CorsLayer::permissive()))
         // Stock-`void`-CLI compatibility (SPEC-V2 §13, spike): Void platform
@@ -319,7 +319,7 @@ pub fn router_with_github(
         // OAuth 2.1 fetch surface (SPEC-V2 §4.4): metadata, registration,
         // token, and revocation are `fetch`ed cross-origin by the browser
         // dashboard, so they ride the same dashboard-origins CORS +
-        // `check_origin` posture as `/v2`. (The invites API already rides
+        // `check_origin` posture as `/api/v1`. (The invites API already rides
         // it: `authenticated_router` merges inside `farol::router`.) The
         // OAuth session router (authorize/consent navigations) stays
         // unlayered per above. Stack spec §4.10: operator-only over

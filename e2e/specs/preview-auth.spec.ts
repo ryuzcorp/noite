@@ -17,7 +17,7 @@ import {
 
 // Private preview browser sign-in (SPEC-V2 §5.3): an unauthenticated hit to
 // a private preview challenges to the runner-owned
-// `GET /v2/preview-auth?host=&return=`; a session whose principal holds
+// `GET /api/v1/preview-auth?host=&return=`; a session whose principal holds
 // `project:preview` mints a one-time host-bound code; the preview host
 // exchanges it for a host-only `__noite_preview` cookie; the cookie serves
 // the preview; tearing the preview down denies the cookie. Untagged on
@@ -155,11 +155,11 @@ test("private preview sign-in lands on the preview and dies with it", async ({
       edgeBase
     );
 
-    expect(authorizeUrl.pathname).toBe("/v2/preview-auth");
+    expect(authorizeUrl.pathname).toBe("/api/v1/preview-auth");
     expect(authorizeUrl.searchParams.get("host")).toBe(previewHost);
 
     // --- invite with project:preview, redeem with a virtual passkey --------
-    const inviteRes = await request.post(`${apiBase}/v2/invites`, {
+    const inviteRes = await request.post(`${apiBase}/api/v1/invites`, {
       data: {
         label: "e2e-preview-auth",
         resource: { project_id: appId, type: "project" },
@@ -300,7 +300,7 @@ test("private preview sign-in lands on the preview and dies with it", async ({
     }
   } finally {
     if (inviteId !== "") {
-      await request.delete(`${apiBase}/v2/invites/${inviteId}`, {
+      await request.delete(`${apiBase}/api/v1/invites/${inviteId}`, {
         headers: { authorization: `Bearer ${grant}` },
       });
     }

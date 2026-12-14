@@ -214,10 +214,10 @@ mod tests {
     }
 
     fn quiesce_path(id: &str) -> String {
-        format!("/v2/projects/{id}/quiesce")
+        format!("/api/v1/projects/{id}/quiesce")
     }
     fn resume_path(id: &str) -> String {
-        format!("/v2/projects/{id}/resume")
+        format!("/api/v1/projects/{id}/resume")
     }
 
     #[tokio::test]
@@ -463,7 +463,7 @@ mod tests {
         let (status, body) = http(
             &h,
             "PUT",
-            &format!("/v2/projects/{}/state", app.id),
+            &format!("/api/v1/projects/{}/state", app.id),
             Some(&admin),
             Some(json!({"state":"active"})),
         )
@@ -474,7 +474,7 @@ mod tests {
         let (status, body) = http(
             &h,
             "PATCH",
-            &format!("/v2/projects/{}/settings", app.id),
+            &format!("/api/v1/projects/{}/settings", app.id),
             Some(&admin),
             Some(json!({"desiredState":"running"})),
         )
@@ -485,7 +485,7 @@ mod tests {
         let (status, body) = http(
             &h,
             "POST",
-            &format!("/v2/projects/{}/deployments", app.id),
+            &format!("/api/v1/projects/{}/deployments", app.id),
             Some(&admin),
             Some(json!({"sha":"0123456789abcdef0123456789abcdef01234567"})),
         )
@@ -496,7 +496,7 @@ mod tests {
         let (status, body) = http(
             &h,
             "POST",
-            &format!("/v2/projects/{}/commits", app.id),
+            &format!("/api/v1/projects/{}/commits", app.id),
             Some(&admin),
             Some(json!({"message":"x","author":{"name":"T","email":"t@example.com"},"puts":[{"path":"a.txt","text":"x"}]})),
         )
@@ -507,7 +507,7 @@ mod tests {
         let (status, body) = http(
             &h,
             "POST",
-            &format!("/v2/projects/{}/look-tokens", app.id),
+            &format!("/api/v1/projects/{}/look-tokens", app.id),
             Some(&admin),
             Some(json!({})),
         )
@@ -518,7 +518,7 @@ mod tests {
         let (status, body) = http(
             &h,
             "POST",
-            &format!("/v2/projects/{}/data/d1/db/write", app.id),
+            &format!("/api/v1/projects/{}/data/d1/db/write", app.id),
             Some(&admin),
             Some(json!({"table":"t","op":"insert","values":{}})),
         )
@@ -529,7 +529,7 @@ mod tests {
         let (status, _) = http(
             &h,
             "PUT",
-            &format!("/v2/projects/{}/data/r2/b/object?key=k", app.id),
+            &format!("/api/v1/projects/{}/data/r2/b/object?key=k", app.id),
             Some(&admin),
             Some(json!({})),
         )
@@ -607,7 +607,7 @@ mod tests {
         let (status, _) = http(
             &h,
             "PUT",
-            &format!("/v2/projects/{}/state", app.id),
+            &format!("/api/v1/projects/{}/state", app.id),
             Some(&admin),
             Some(json!({"state":"active"})),
         )

@@ -2621,7 +2621,7 @@ mod tests {
                 .bind(id).bind(env).bind(body).execute(pool).await.unwrap();
         }
         let get = |token: &str, id: &str, path: &str| {
-            let req = Request::get(format!("/v2/projects/{id}/{path}"))
+            let req = Request::get(format!("/api/v1/projects/{id}/{path}"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
                 .body(Body::empty())
                 .unwrap();
@@ -4312,7 +4312,7 @@ mod tests {
         let (bearer, _) = grant_token(pool, &[Scope::InstanceAdmin], Resource::Instance).await;
         // The fake resolver holds no TXT records, so verification fails —
         // but the hint must arrive as JSON, not the edge's generic code.
-        let request = Request::post(format!("/v2/projects/{}/domains/verify", app.id))
+        let request = Request::post(format!("/api/v1/projects/{}/domains/verify", app.id))
             .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
@@ -4492,7 +4492,7 @@ mod tests {
         let (reader, _) = grant_token(pool, &[Scope::ProjectRead], project.clone()).await;
         let (writer, _) = grant_token(pool, &[Scope::ProjectDeploy], project).await;
         let patch = |token: &str, id: &str, query: &str, fps: serde_json::Value| {
-            let req = Request::patch(format!("/v2/projects/{id}/errors{query}"))
+            let req = Request::patch(format!("/api/v1/projects/{id}/errors{query}"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
@@ -4573,7 +4573,7 @@ mod tests {
         )
         .await;
         let patch = |bearer: &str, body: serde_json::Value| {
-            Request::patch(format!("/v2/projects/{}/settings", app.id))
+            Request::patch(format!("/api/v1/projects/{}/settings", app.id))
                 .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(body.to_string()))
@@ -4682,7 +4682,7 @@ mod tests {
         let (admin_bearer, _) =
             grant_token(pool, &[Scope::InstanceAdmin], Resource::Instance).await;
         let put = |bearer: &str, state: &str| {
-            Request::put(format!("/v2/projects/{}/state", app.id))
+            Request::put(format!("/api/v1/projects/{}/state", app.id))
                 .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(serde_json::json!({"state": state}).to_string()))
@@ -4755,7 +4755,7 @@ mod tests {
         let (limits_bearer, _) =
             grant_token(pool, &[Scope::InstanceLimits], Resource::Instance).await;
         let put = |bearer: &str, state: &str| {
-            Request::put(format!("/v2/projects/{}/state", app.id))
+            Request::put(format!("/api/v1/projects/{}/state", app.id))
                 .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(serde_json::json!({"state": state}).to_string()))
@@ -4984,7 +4984,7 @@ mod tests {
         )
         .await;
         let mint = |project: &str, bearer: &str, body: serde_json::Value| {
-            Request::post(format!("/v2/projects/{project}/look-tokens"))
+            Request::post(format!("/api/v1/projects/{project}/look-tokens"))
                 .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(body.to_string()))

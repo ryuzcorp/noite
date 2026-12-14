@@ -739,7 +739,7 @@ fn error_verdict(on_error: PublishGateOnError, what: String) -> GateVerdict {
 
 /// One audit row per consultation: decision and latency only. The manifest,
 /// the hook's reason and every credential stay out (the audit trail is
-/// readable through `GET /v2/audit`, so it carries outcomes, never
+/// readable through `GET /api/v1/audit`, so it carries outcomes, never
 /// content).
 pub async fn audit_gate(
     pool: &sqlx::SqlitePool,

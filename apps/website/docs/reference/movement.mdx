@@ -12,7 +12,7 @@ checks, and the edge hold plus the stop are consequences applied with it.
 
 ## Quiesce
 
-`POST /v2/projects/{id}/quiesce` (`instance:state` on an **instance** grant)
+`POST /api/v1/projects/{id}/quiesce` (`instance:state` on an **instance** grant)
 with a stable key:
 
 ```json
@@ -122,7 +122,7 @@ write and is refused.
 
 ## Resume
 
-`POST /v2/projects/{id}/resume` with the exact `fenceId` the quiesce
+`POST /api/v1/projects/{id}/resume` with the exact `fenceId` the quiesce
 returned:
 
 ```json
@@ -186,7 +186,7 @@ is empty" gate. The corrected migration plan (vault/stack/spec.md §7) requires:
 
 Both operator copy paths exist:
 
-- `POST /v2/projects/{id}/transfer/export` requires the exact certified
+- `POST /api/v1/projects/{id}/transfer/export` requires the exact certified
   `fenceId`, preserves metadata, writes blank `own.json` records at the source
   epoch, copies the two portable KV blob namespaces, copies no wake data, and
   records each deployed D1 declaration's binding, display name, canonical
@@ -195,7 +195,7 @@ Both operator copy paths exist:
   fence cannot reach the backend after it (the mutation guard plus the durable
   intent), but a write whose acknowledgement was lost stays ambiguous as
   above, so re-verify the destination before cutover.
-- `POST /v2/projects/{id}/transfer/import` is the destination half. It requires
+- `POST /api/v1/projects/{id}/transfer/import` is the destination half. It requires
   the create's `writeEmbargo` for this exact `operationKey`, then claims the
   operation after proving the database held and empty, spools and verifies
   every artifact object, installs it with preserved headers and read-back

@@ -3,13 +3,13 @@ title: Agents (MCP)
 description: Point an MCP client at a Noite install — the endpoint, the grant, copyable setup, and the tool list.
 ---
 
-Noite runs a hosted [Model Context Protocol](https://modelcontextprotocol.io/) server on the runner itself, so a coding agent can list projects, follow a deploy, debug it and set variables. The agent runs as the grant its bearer belongs to, with that grant's scopes — project tools take a `projectId`, and every call is scoped exactly like the same route over `/v2`.
+Noite runs a hosted [Model Context Protocol](https://modelcontextprotocol.io/) server on the runner itself, so a coding agent can list projects, follow a deploy, debug it and set variables. The agent runs as the grant its bearer belongs to, with that grant's scopes — project tools take a `projectId`, and every call is scoped exactly like the same route over `/api/v1`.
 
 ## Endpoint
 
 | | |
 | --- | --- |
-| URL | `https://api.<domain>/v2/mcp` (the runner API origin plus `/v2/mcp`) |
+| URL | `https://api.<domain>/api/v1/mcp` (the runner API origin plus `/api/v1/mcp`) |
 | Method | `POST`, one JSON-RPC 2.0 message per request |
 | Transport | Streamable HTTP in its plain-JSON mode — stateless, no session, no SSE |
 | Auth | `Authorization: Bearer <grant>` |
@@ -21,7 +21,7 @@ The server implements protocol revision `2025-06-18` and reports itself as `noit
 Mint a grant for the agent on the server (`noite-runner admin grant create --principal <id> --scope project:read --scope project:deploy --project <id>`), narrowed to the project it works on. The key is shown once at creation; keep it secret, since anyone holding it can act with its scopes. A `project:deploy` ceiling keeps an agent out of nothing it needs to ship, while `project:read` alone is enough to observe; data tools need `project:data:write`, previews need `project:preview`, sandboxes need `project:sandbox`.
 
 :::tip
-Every tool takes `projectId` and resolves the grant's scopes on that project exactly as the `/v2` routes do. `list_projects` returns only the projects the grant may act on. A revoked grant stops working everywhere at once.
+Every tool takes `projectId` and resolves the grant's scopes on that project exactly as the `/api/v1` routes do. `list_projects` returns only the projects the grant may act on. A revoked grant stops working everywhere at once.
 :::
 
 ## Setup
@@ -31,7 +31,7 @@ Paste the one for your client, with the bearer filled in:
 **Claude Code** — one terminal command:
 
 ```bash
-claude mcp add --transport http noite https://api.<domain>/v2/mcp --header "Authorization: Bearer <grant>"
+claude mcp add --transport http noite https://api.<domain>/api/v1/mcp --header "Authorization: Bearer <grant>"
 ```
 
 **Cursor** — `.cursor/mcp.json` in the project (or `~/.cursor/mcp.json` for every project):
@@ -43,7 +43,7 @@ claude mcp add --transport http noite https://api.<domain>/v2/mcp --header "Auth
       "headers": {
         "Authorization": "Bearer <grant>"
       },
-      "url": "https://api.<domain>/v2/mcp"
+      "url": "https://api.<domain>/api/v1/mcp"
     }
   }
 }
@@ -53,7 +53,7 @@ claude mcp add --transport http noite https://api.<domain>/v2/mcp --header "Auth
 
 ```toml
 [mcp_servers.noite]
-url = "https://api.<domain>/v2/mcp"
+url = "https://api.<domain>/api/v1/mcp"
 http_headers = { Authorization = "Bearer <grant>" }
 ```
 

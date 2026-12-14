@@ -100,7 +100,7 @@ const storageJson = async <T>(
   return { body: res.body as T, status: res.status };
 };
 
-/** Mutating `/v2` calls under the lane grant (snapshots need
+/** Mutating `/api/v1` calls under the lane grant (snapshots need
  * `project:data:write`, which the runner token lane does not carry). */
 const grantCall = async <T>(
   request: APIRequestContext,
@@ -379,7 +379,7 @@ test(
     expect(ready.status, ready.log).toBe("success");
 
     const marker = "e2e-snapshot-probe";
-    const base = `/v2/projects/${appId}/data/d1/demo/snapshots`;
+    const base = `/api/v1/projects/${appId}/data/d1/demo/snapshots`;
 
     const snapJson = async <T>(
       path: string,

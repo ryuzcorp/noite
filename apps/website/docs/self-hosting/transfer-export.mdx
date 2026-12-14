@@ -3,7 +3,7 @@ title: Transfer export
 description: Move one project's portable state to another S3-compatible destination under an exact certified migration fence, with verified hashes and a manifest.
 ---
 
-`POST /v2/projects/{id}/transfer/export` copies one project's portable state to an operator-supplied S3 endpoint. It is an instance-level operation: the caller needs `instance:state` (or `instance:admin`) on an instance-scoped grant. A project grant carrying `instance:state` is refused.
+`POST /api/v1/projects/{id}/transfer/export` copies one project's portable state to an operator-supplied S3 endpoint. It is an instance-level operation: the caller needs `instance:state` (or `instance:admin`) on an instance-scoped grant. A project grant carrying `instance:state` is refused.
 
 The destination keys are never in the request. Set them on the runner:
 
@@ -18,7 +18,7 @@ NOITE_TRANSFER_DEST_REGION=us-east-1        # optional, defaults to AWS_REGION
 The request names only the fence, endpoint, bucket and prefix. The endpoint must be the configured endpoint's origin: scheme/host case, a trailing slash and a default port normalize, but a non-root path, query, fragment or userinfo is refused rather than silently dropped. Every store request, destination lock, receipt and idempotency hash uses the configured canonical endpoint, never the request spelling. The destination must not be the source store, and the destination prefix must not already hold objects.
 
 ```bash
-curl -X POST "$API/v2/projects/$PROJECT_ID/transfer/export" \
+curl -X POST "$API/api/v1/projects/$PROJECT_ID/transfer/export" \
   -H "authorization: Bearer $INSTANCE_STATE_GRANT" \
   -H "content-type: application/json" \
   -d '{
@@ -33,7 +33,7 @@ curl -X POST "$API/v2/projects/$PROJECT_ID/transfer/export" \
 A `held` edge page is not a fence. Quiesce the project, then use the fence id only when the answer says the stop is certified:
 
 ```bash
-curl -X POST "$API/v2/projects/$PROJECT_ID/quiesce" \
+curl -X POST "$API/api/v1/projects/$PROJECT_ID/quiesce" \
   -H "authorization: Bearer $INSTANCE_STATE_GRANT" \
   -H "content-type: application/json" \
   -d '{"idempotencyKey":"move-shop-2026-12-10"}'

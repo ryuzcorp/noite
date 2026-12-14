@@ -7,7 +7,7 @@ import { grantToken, runnerApi } from "./helpers";
 // runner's local admin socket) and hands it over as `E2E_GRANT_TOKEN`. This
 // project proves both lane credentials before any spec runs: the operator
 // runner token on raw-port `/v1/*`, the grant on git smart-HTTP and
-// `/v2/*`. No browser session is persisted — there is no control UI to be
+// `/api/v1/*`. No browser session is persisted — there is no control UI to be
 // signed into — so the `e2e` project carries no `storageState`.
 setup("lane grant reaches git and the versioned API", async ({ request }) => {
   const grant = grantToken();
@@ -22,14 +22,14 @@ setup("lane grant reaches git and the versioned API", async ({ request }) => {
   expect(Array.isArray(apps)).toBe(true);
 
   const projects = await request.get(
-    `${process.env.E2E_API_BASE ?? "http://localhost:8080"}/v2/projects`,
+    `${process.env.E2E_API_BASE ?? "http://localhost:8080"}/api/v1/projects`,
     { headers: { authorization: `Bearer ${grant}` } }
   );
 
   expect(projects.status()).toBe(200);
 
   const anonymous = await request.get(
-    `${process.env.E2E_API_BASE ?? "http://localhost:8080"}/v2/projects`
+    `${process.env.E2E_API_BASE ?? "http://localhost:8080"}/api/v1/projects`
   );
 
   expect(anonymous.status()).toBe(401);

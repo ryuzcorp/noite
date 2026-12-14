@@ -1013,9 +1013,9 @@ mod tests {
         let harness = crate::api::tests::Harness::new().await;
         let router = combined(&harness.state);
         for uri in [
-            "/v2/events/stream?project_id=x",
-            "/v2/projects/x/logs/stream",
-            "/v2/projects/x/deployments/d/stream",
+            "/api/v1/events/stream?project_id=x",
+            "/api/v1/projects/x/logs/stream",
+            "/api/v1/projects/x/deployments/d/stream",
         ] {
             assert_eq!(
                 status(&router, plain(uri)).await.0,
@@ -1038,14 +1038,19 @@ mod tests {
         let router = combined(&harness.state);
         // Missing entirely …
         assert_eq!(
-            status(&router, grant.authed("/v2/events/stream")).await.0,
+            status(&router, grant.authed("/api/v1/events/stream"))
+                .await
+                .0,
             StatusCode::BAD_REQUEST
         );
         // … and blank both refuse before any project lookup.
         assert_eq!(
-            status(&router, grant.authed("/v2/events/stream?project_id=%20"))
-                .await
-                .0,
+            status(
+                &router,
+                grant.authed("/api/v1/events/stream?project_id=%20")
+            )
+            .await
+            .0,
             StatusCode::BAD_REQUEST
         );
         harness.finish().await;
@@ -1064,7 +1069,7 @@ mod tests {
         )
         .await;
         let router = combined(&harness.state);
-        let uri = format!("/v2/events/stream?project_id={}", app.id);
+        let uri = format!("/api/v1/events/stream?project_id={}", app.id);
         let (code, content_type) = status(&router, grant.authed(&uri)).await;
         assert_eq!(code, StatusCode::OK, "a live grant opens the stream");
         assert_eq!(content_type, "text/event-stream", "the open stream is SSE");
@@ -1110,9 +1115,9 @@ mod tests {
         // Scope is checked before existence: a foreign project never reaches
         // the lookup.
         for uri in [
-            format!("/v2/events/stream?project_id={}", other.id),
-            format!("/v2/projects/{}/logs/stream", other.id),
-            "/v2/events/stream?project_id=no-such-project".to_string(),
+            format!("/api/v1/events/stream?project_id={}", other.id),
+            format!("/api/v1/projects/{}/logs/stream", other.id),
+            "/api/v1/events/stream?project_id=no-such-project".to_string(),
         ] {
             assert_eq!(
                 status(&router, grant.authed(&uri)).await.0,
@@ -1130,7 +1135,7 @@ mod tests {
         assert_eq!(
             status(
                 &router,
-                admin.authed("/v2/events/stream?project_id=no-such-project")
+                admin.authed("/api/v1/events/stream?project_id=no-such-project")
             )
             .await
             .0,
@@ -1179,7 +1184,7 @@ mod tests {
         assert_eq!(
             status(
                 &router,
-                grant.authed(&format!("/v2/events/stream?project_id={}", app.id))
+                grant.authed(&format!("/api/v1/events/stream?project_id={}", app.id))
             )
             .await
             .0,
@@ -1190,7 +1195,7 @@ mod tests {
         assert_eq!(
             status(
                 &router,
-                grant.authed(&format!("/v2/projects/{}/logs/stream", app.id))
+                grant.authed(&format!("/api/v1/projects/{}/logs/stream", app.id))
             )
             .await
             .0,
@@ -1200,7 +1205,7 @@ mod tests {
             status(
                 &router,
                 grant.authed(&format!(
-                    "/v2/projects/{}/deployments/{prod_deploy}/stream",
+                    "/api/v1/projects/{}/deployments/{prod_deploy}/stream",
                     app.id
                 ))
             )
@@ -1212,7 +1217,7 @@ mod tests {
         let (code, content_type) = status(
             &router,
             grant.authed(&format!(
-                "/v2/projects/{}/logs/stream?target_id={}",
+                "/api/v1/projects/{}/logs/stream?target_id={}",
                 app.id, env.id
             )),
         )
@@ -1223,7 +1228,7 @@ mod tests {
             status(
                 &router,
                 grant.authed(&format!(
-                    "/v2/projects/{}/deployments/{env_deploy}/stream",
+                    "/api/v1/projects/{}/deployments/{env_deploy}/stream",
                     app.id
                 ))
             )
@@ -1236,7 +1241,7 @@ mod tests {
             status(
                 &router,
                 grant.authed(&format!(
-                    "/v2/projects/{}/logs/stream?target_id=other-target",
+                    "/api/v1/projects/{}/logs/stream?target_id=other-target",
                     app.id
                 ))
             )
@@ -1276,7 +1281,7 @@ mod tests {
             status(
                 &router,
                 grant.authed(&format!(
-                    "/v2/projects/{}/deployments/{deploy_id}/stream",
+                    "/api/v1/projects/{}/deployments/{deploy_id}/stream",
                     app.id
                 ))
             )
@@ -1291,7 +1296,7 @@ mod tests {
             status(
                 &router,
                 grant.authed(&format!(
-                    "/v2/projects/{}/deployments/{deploy_id}/stream",
+                    "/api/v1/projects/{}/deployments/{deploy_id}/stream",
                     other.id
                 ))
             )
@@ -1302,7 +1307,10 @@ mod tests {
         assert_eq!(
             status(
                 &router,
-                grant.authed(&format!("/v2/projects/{}/deployments/nope/stream", app.id))
+                grant.authed(&format!(
+                    "/api/v1/projects/{}/deployments/nope/stream",
+                    app.id
+                ))
             )
             .await
             .0,
@@ -1327,9 +1335,9 @@ mod tests {
         let router = combined(&harness.state);
         let slug = crate::host::control::SLUG;
         for uri in [
-            format!("/v2/events/stream?project_id={slug}"),
-            format!("/v2/projects/{slug}/logs/stream"),
-            format!("/v2/projects/{slug}/deployments/d/stream"),
+            format!("/api/v1/events/stream?project_id={slug}"),
+            format!("/api/v1/projects/{slug}/logs/stream"),
+            format!("/api/v1/projects/{slug}/deployments/d/stream"),
         ] {
             assert_eq!(
                 status(&router, admin.authed(&uri)).await.0,
@@ -1395,7 +1403,7 @@ mod tests {
         )
         .await;
         let router = combined(&harness.state);
-        let uri = format!("/v2/events/stream?project_id={}", app.id);
+        let uri = format!("/api/v1/events/stream?project_id={}", app.id);
         let res = router
             .clone()
             .oneshot(grant.authed(&uri))
@@ -1618,7 +1626,7 @@ mod tests {
         )
         .await;
         let router = combined(&harness.state);
-        let base = format!("/v2/projects/{}/events", app.id);
+        let base = format!("/api/v1/projects/{}/events", app.id);
 
         // Bad cursors refuse before any read.
         assert_eq!(
@@ -1629,7 +1637,7 @@ mod tests {
         );
         // Unknown projects 404 for a grant that passes scope.
         assert_eq!(
-            get_json(&router, grant.authed("/v2/projects/no-such/events"))
+            get_json(&router, grant.authed("/api/v1/projects/no-such/events"))
                 .await
                 .0,
             StatusCode::NOT_FOUND
@@ -1698,15 +1706,18 @@ mod tests {
         let router = combined(&harness.state);
         // No bearer is 401 on the REST feed too.
         assert_eq!(
-            get_json(&router, plain(&format!("/v2/projects/{}/events", own.id)))
-                .await
-                .0,
+            get_json(
+                &router,
+                plain(&format!("/api/v1/projects/{}/events", own.id))
+            )
+            .await
+            .0,
             StatusCode::UNAUTHORIZED
         );
         // A foreign project is 403 before any existence check.
         for uri in [
-            format!("/v2/projects/{}/events", other.id),
-            "/v2/events/stream?project_id=no-such-project".to_string(),
+            format!("/api/v1/projects/{}/events", other.id),
+            "/api/v1/events/stream?project_id=no-such-project".to_string(),
         ] {
             assert_eq!(
                 status(&router, grant.authed(&uri)).await.0,
@@ -1730,7 +1741,7 @@ mod tests {
         )
         .await;
         let router = combined(&harness.state);
-        let uri = format!("/v2/events/stream?project_id={}&cursor=bogus", app.id);
+        let uri = format!("/api/v1/events/stream?project_id={}&cursor=bogus", app.id);
         assert_eq!(
             status(&router, grant.authed(&uri)).await.0,
             StatusCode::BAD_REQUEST,
@@ -1740,7 +1751,7 @@ mod tests {
         // junk there refuses the same way.
         let req = Request::builder()
             .method("GET")
-            .uri(format!("/v2/events/stream?project_id={}", app.id))
+            .uri(format!("/api/v1/events/stream?project_id={}", app.id))
             .header("authorization", format!("Bearer {}", grant.bearer))
             .header("last-event-id", "bogus")
             .body(Body::empty())

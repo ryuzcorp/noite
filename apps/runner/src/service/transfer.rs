@@ -1,6 +1,6 @@
 //! Operator transfer export (stack spec §7 per-app move).
 //!
-//! `POST /v2/projects/{id}/transfer/export` copies a project's portable state
+//! `POST /api/v1/projects/{id}/transfer/export` copies a project's portable state
 //! from this instance's store to an operator-supplied S3 destination. It is
 //! an instance-level operator operation (`instance:state`, or
 //! `instance:admin`), so a project grant carrying the scope authorizes

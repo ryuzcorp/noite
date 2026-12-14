@@ -4146,7 +4146,7 @@ mod tests {
                 "region": region.clone(),
             }
         });
-        let path = format!("/v2/projects/{}/transfer/import", dest.id);
+        let path = format!("/api/v1/projects/{}/transfer/import", dest.id);
         let token = grant_token(&h.state.pool, &dest.id, &["project:deploy"]).await;
         let (status, imported) = post_bearer(&h, &path, &token, body.clone()).await;
         assert_eq!(status, axum::http::StatusCode::OK, "{imported}");

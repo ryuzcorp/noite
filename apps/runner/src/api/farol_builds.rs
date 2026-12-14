@@ -861,7 +861,7 @@ mod tests {
         let (app, sha) = seed_draft(&h, "builds-bad", "d1").await;
         let reader = grant_token(&h, r#"["project:read"]"#, &app.id).await;
         let deploy = grant_token(&h, r#"["project:deploy"]"#, &app.id).await;
-        let base = format!("/v2/projects/{}/builds", app.id);
+        let base = format!("/api/v1/projects/{}/builds", app.id);
 
         // Scope first: project:read cannot admit a build.
         let (status, _) = req(&h, "POST", &base, &reader, Some(start_body("d1", "k1"))).await;
@@ -918,7 +918,7 @@ mod tests {
         let h = Harness::new().await;
         let (app, sha) = seed_draft(&h, "builds-pin", "d1").await;
         let token = grant_token(&h, r#"["project:deploy"]"#, &app.id).await;
-        let base = format!("/v2/projects/{}/builds", app.id);
+        let base = format!("/api/v1/projects/{}/builds", app.id);
 
         let (status, body) = req(&h, "POST", &base, &token, Some(start_body("d1", "pin-1"))).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
@@ -979,7 +979,7 @@ mod tests {
         let (app, _) = seed_draft(&h, "builds-conflict", "d1").await;
         let (_, _) = seed_draft(&h, "builds-conflict-d2", "d2").await;
         let token = grant_token(&h, r#"["project:deploy"]"#, &app.id).await;
-        let base = format!("/v2/projects/{}/builds", app.id);
+        let base = format!("/api/v1/projects/{}/builds", app.id);
         // Publish d2 on the same app.
         let bare = crate::host::forge::read_mirror(&h.state, &app.slug)
             .await
@@ -1003,7 +1003,7 @@ mod tests {
         let h = Harness::new().await;
         let (app, sha) = seed_draft(&h, "builds-cap", "d1").await;
         let token = grant_token(&h, r#"["project:deploy"]"#, &app.id).await;
-        let base = format!("/v2/projects/{}/builds", app.id);
+        let base = format!("/api/v1/projects/{}/builds", app.id);
 
         let (status, body) = req(&h, "POST", &base, &token, Some(start_body("d1", "cap-1"))).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
@@ -1032,7 +1032,7 @@ mod tests {
         let (status, _) = req(
             &h,
             "GET",
-            &format!("/v2/projects/{}/builds/{build_id}", other.id),
+            &format!("/api/v1/projects/{}/builds/{build_id}", other.id),
             &other_token,
             None,
         )
@@ -1366,7 +1366,7 @@ mod tests {
         let h = Harness::new().await;
         let (app, _) = seed_draft(&h, "builds-expire", "d1").await;
         let token = grant_token(&h, r#"["project:deploy"]"#, &app.id).await;
-        let base = format!("/v2/projects/{}/builds", app.id);
+        let base = format!("/api/v1/projects/{}/builds", app.id);
         let (status, body) = req(&h, "POST", &base, &token, Some(start_body("d1", "exp-1"))).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         let id = body["id"].as_str().unwrap().to_string();

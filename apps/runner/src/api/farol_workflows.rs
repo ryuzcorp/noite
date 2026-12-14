@@ -809,7 +809,7 @@ mod tests {
         let sha = "a".repeat(40);
         let (bad, _) = post(
             &h,
-            &format!("/v2/projects/{}/ci/runs", app.id),
+            &format!("/api/v1/projects/{}/ci/runs", app.id),
             &token,
             serde_json::json!({"sha": "short"}),
         )
@@ -818,7 +818,7 @@ mod tests {
         let body = serde_json::json!({"sha": sha, "trigger": "push", "idempotencyKey": "k1"});
         let (first_status, first) = post(
             &h,
-            &format!("/v2/projects/{}/ci/runs", app.id),
+            &format!("/api/v1/projects/{}/ci/runs", app.id),
             &token,
             body.clone(),
         )
@@ -828,7 +828,7 @@ mod tests {
         assert_eq!(first["commitSha"], serde_json::Value::from(sha.clone()));
         let (second_status, second) = post(
             &h,
-            &format!("/v2/projects/{}/ci/runs", app.id),
+            &format!("/api/v1/projects/{}/ci/runs", app.id),
             &token,
             body,
         )
@@ -847,7 +847,7 @@ mod tests {
         let token = deploy_token(&h, &app.id).await;
         let (set_status, set) = post(
             &h,
-            &format!("/v2/projects/{}/ci/required-checks", app.id),
+            &format!("/api/v1/projects/{}/ci/required-checks", app.id),
             &token,
             serde_json::json!({"checksCsv": "lint, test"}),
         )
@@ -857,7 +857,7 @@ mod tests {
         let gha = "on: push\njobs:\n  lint:\n    runs-on: ubuntu-latest\n    steps:\n      - run: bun test\n";
         let (mig_status, mig) = post(
             &h,
-            &format!("/v2/projects/{}/ci/migrate", app.id),
+            &format!("/api/v1/projects/{}/ci/migrate", app.id),
             &token,
             serde_json::json!({"workflow": gha}),
         )
@@ -869,7 +869,7 @@ mod tests {
         );
         let (refused, _) = post(
             &h,
-            &format!("/v2/projects/{}/ci/migrate", app.id),
+            &format!("/api/v1/projects/{}/ci/migrate", app.id),
             &token,
             serde_json::json!({"workflow": "on: push\njobs:\n  a:\n    steps:\n      - uses: docker/setup-buildx@v3\n"}),
         )
@@ -885,7 +885,7 @@ mod tests {
         let sha = "b".repeat(40);
         let (_, queued) = post(
             &h,
-            &format!("/v2/projects/{}/ci/runs", app.id),
+            &format!("/api/v1/projects/{}/ci/runs", app.id),
             &deploy,
             serde_json::json!({"sha": sha}),
         )
@@ -915,7 +915,7 @@ mod tests {
             .router
             .clone()
             .oneshot(
-                Request::get(format!("/v2/projects/{}/ci/runs/{run_id}", app.id))
+                Request::get(format!("/api/v1/projects/{}/ci/runs/{run_id}", app.id))
                     .header(
                         axum::http::header::AUTHORIZATION,
                         format!("Bearer {reader}"),
@@ -929,7 +929,7 @@ mod tests {
         // ...but a reader cannot queue or rerun.
         let (forbidden, _) = post(
             &h,
-            &format!("/v2/projects/{}/ci/runs/{run_id}/rerun", app.id),
+            &format!("/api/v1/projects/{}/ci/runs/{run_id}/rerun", app.id),
             &reader,
             serde_json::json!({}),
         )

@@ -3924,8 +3924,9 @@ mod tests {
     #[test]
     fn route_budgets_cover_slow_backends() {
         use axum::http::Method;
-        // Slow bodies and mutations get budgets above the 15 s default on both /v1 and /v2 …
-        for prefix in ["/v1", "/v2"] {
+        // Slow bodies and mutations get budgets above the 15 s default on canonical /api/v1,
+        // legacy /v1, and the temporary /v2 alias.
+        for prefix in ["/v1", "/api/v1", "/v2"] {
             assert_eq!(
                 route_budget(
                     &Method::PUT,
@@ -3980,15 +3981,15 @@ mod tests {
         assert!(DOWNLOAD_BUDGET.as_secs() > 15);
         // … everything else keeps the 15 s edge default.
         assert_eq!(
-            route_budget(&Method::GET, "/v2/projects/p/data/d1"),
+            route_budget(&Method::GET, "/api/v1/projects/p/data/d1"),
             Duration::from_secs(15)
         );
         assert_eq!(
-            route_budget(&Method::POST, "/v2/mcp"),
+            route_budget(&Method::POST, "/api/v1/mcp"),
             Duration::from_secs(15)
         );
         assert_eq!(
-            route_budget(&Method::GET, "/v2/projects/p/data/r2/b/object"),
+            route_budget(&Method::GET, "/api/v1/projects/p/data/r2/b/object"),
             Duration::from_secs(15)
         );
     }

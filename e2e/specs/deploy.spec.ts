@@ -58,7 +58,7 @@ test(
     // The versioned API reports the same reality: running, serving this SHA.
     const project = await grantJson<V2Project>(
       request,
-      `/v2/projects/${appId}`
+      `/api/v1/projects/${appId}`
     );
 
     expect(project.slug).toBe(E2E_SLUG);

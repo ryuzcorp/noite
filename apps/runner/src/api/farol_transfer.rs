@@ -266,7 +266,9 @@ mod tests {
         token: Option<&str>,
         project_id: &str,
     ) -> (StatusCode, Value) {
-        let mut builder = Request::get(format!("/v2/projects/{project_id}/transfer/verification"));
+        let mut builder = Request::get(format!(
+            "/api/v1/projects/{project_id}/transfer/verification"
+        ));
         if let Some(token) = token {
             builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
         }
@@ -290,7 +292,7 @@ mod tests {
         project_id: &str,
         body: Value,
     ) -> (StatusCode, Value) {
-        let mut builder = Request::post(format!("/v2/projects/{project_id}/transfer/export"))
+        let mut builder = Request::post(format!("/api/v1/projects/{project_id}/transfer/export"))
             .header(header::CONTENT_TYPE, "application/json");
         if let Some(token) = token {
             builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
@@ -1216,7 +1218,7 @@ mod tests {
         let body = export_body(&endpoint, "op-race", "fence-race").to_string();
         let export_token = token.clone();
         let export = tokio::spawn(async move {
-            let request = Request::post(format!("/v2/projects/{app_id}/transfer/export"))
+            let request = Request::post(format!("/api/v1/projects/{app_id}/transfer/export"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::AUTHORIZATION, format!("Bearer {export_token}"))
                 .body(Body::from(body))
@@ -1225,7 +1227,7 @@ mod tests {
         });
         gate.entered.notified().await;
 
-        let resume_request = Request::post(format!("/v2/projects/{}/resume", app.id))
+        let resume_request = Request::post(format!("/api/v1/projects/{}/resume", app.id))
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .body(Body::from(json!({"fenceId": "fence-race"}).to_string()))
@@ -1600,7 +1602,7 @@ mod tests {
         let export_token = token.clone();
         let router = h.router.clone();
         let caller = tokio::spawn(async move {
-            let request = Request::post(format!("/v2/projects/{app_id}/transfer/export"))
+            let request = Request::post(format!("/api/v1/projects/{app_id}/transfer/export"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::AUTHORIZATION, format!("Bearer {export_token}"))
                 .body(Body::from(body))

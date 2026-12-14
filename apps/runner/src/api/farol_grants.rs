@@ -689,7 +689,7 @@ mod tests {
         let (status, minted) = http(
             &harness,
             "POST",
-            "/v2/grants",
+            "/api/v1/grants",
             Some(&service),
             Some(serde_json::json!({
                 "projectId": app_a.id,
@@ -709,7 +709,7 @@ mod tests {
         let (status, _) = http(
             &harness,
             "GET",
-            &format!("/v2/projects/{}", app_a.id),
+            &format!("/api/v1/projects/{}", app_a.id),
             Some(&bearer),
             None,
         )
@@ -718,7 +718,7 @@ mod tests {
         let (status, _) = http(
             &harness,
             "GET",
-            &format!("/v2/projects/{}", app_b.id),
+            &format!("/api/v1/projects/{}", app_b.id),
             Some(&bearer),
             None,
         )
@@ -728,7 +728,7 @@ mod tests {
         let (status, _) = http(
             &harness,
             "POST",
-            "/v2/grants",
+            "/api/v1/grants",
             Some(&bearer),
             Some(serde_json::json!({
                 "projectId": app_a.id,
@@ -746,7 +746,7 @@ mod tests {
             let (status, _) = http(
                 &harness,
                 "POST",
-                "/v2/grants",
+                "/api/v1/grants",
                 Some(&service),
                 Some(serde_json::json!({
                     "projectId": app_a.id,
@@ -762,7 +762,7 @@ mod tests {
         let (status, _) = http(
             &harness,
             "POST",
-            "/v2/grants",
+            "/api/v1/grants",
             Some(&narrow),
             Some(serde_json::json!({
                 "projectId": app_a.id,
@@ -796,7 +796,7 @@ mod tests {
         let (status, _) = http(
             &harness,
             "GET",
-            &format!("/v2/projects/{}", app_a.id),
+            &format!("/api/v1/projects/{}", app_a.id),
             Some(&stale),
             None,
         )
@@ -807,7 +807,7 @@ mod tests {
         let (status, _) = http(
             &harness,
             "POST",
-            "/v2/invites",
+            "/api/v1/invites",
             Some(&service),
             Some(serde_json::json!({"scopes": ["project:read"]})),
         )
@@ -816,7 +816,7 @@ mod tests {
         let (status, _) = http(
             &harness,
             "POST",
-            "/v2/oidc-trust",
+            "/api/v1/oidc-trust",
             Some(&service),
             Some(serde_json::json!({
                 "repository": "o/r",
@@ -847,7 +847,7 @@ mod tests {
                 .oneshot(
                     axum::http::Request::builder()
                         .method("POST")
-                        .uri("/v2/grants")
+                        .uri("/api/v1/grants")
                         .header("authorization", format!("Bearer {service}"))
                         .header("content-type", "application/json")
                         .body(axum::body::Body::from(

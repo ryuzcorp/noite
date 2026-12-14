@@ -11,15 +11,15 @@ Base: the runner listens on `127.0.0.1:8080` in-container; Caddy serves it at `a
 | --- | --- | --- |
 | `RUNNER_TOKEN` | `Authorization: Bearer <token>` (or `x-runner-token` / `x-host-token` / `x-agent-token` fallback) | Runner `/v1` operator API |
 | Grant bearer | Git Basic `git:<bearer>` | `git push` (needs `project:deploy`) / `git fetch` (needs `project:read`) on smart-HTTP remotes |
-| Grant bearer | `Authorization: Bearer <bearer>` | Runner `/v2` API (pairing, projects, storage, MCP) — scoped per grant |
+| Grant bearer | `Authorization: Bearer <bearer>` | Runner `/api/v1` API (pairing, projects, storage, MCP) — scoped per grant |
 
 ```bash
 curl -H "Authorization: Bearer $RUNNER_TOKEN" https://api.<domain>/v1/apps
 ```
 
-The browser dashboard pairs over `/v2/pairing` and keeps its grant in memory only — it never sees `RUNNER_TOKEN`. Git smart-HTTP authenticates the bearer against the runner database and enforces one scope per operation. Unknown slugs 404 at auth, and pushing to one never creates an app.
+The browser dashboard pairs over `/api/v1/pairing` and keeps its grant in memory only — it never sees `RUNNER_TOKEN`. Git smart-HTTP authenticates the bearer against the runner database and enforces one scope per operation. Unknown slugs 404 at auth, and pushing to one never creates an app.
 
-A revoked grant stops working everywhere at once: git, `/v2`, and event ingest refuse it, and un-revoking is impossible — mint a new one.
+A revoked grant stops working everywhere at once: git, `/api/v1`, and event ingest refuse it, and un-revoking is impossible — mint a new one.
 
 Public (no credential): `/health`, `/ready`, `/v1/git/*`, `/v1/edge/*`.
 
@@ -40,16 +40,16 @@ That closed scope set is the whole service privilege: project lifecycle, limits,
 
 | Method | Route | Notes |
 | --- | --- | --- |
-| `POST` | `/v2/projects` | Create a project: `slug`, `name`, optional `labels` (`outer.owner`, …), and a required `idempotencyKey` — retrying with the same key returns the first call's project (`200`) instead of a second one (`201`) |
-| `GET` | `/v2/projects?label=k=v` | List, optionally narrowed to projects carrying the label entry |
-| `GET` / `DELETE` | `/v2/projects/{id}` | One project; delete purges git, fleets, data, domains, and cache (`204` done, `202` still purging — `GET` reads `404` once the purge lands) |
-| `PATCH` | `/v2/projects/{id}/labels` | `set` upserts entries, `unset` removes them; at most 16 entries, keys `[a-z0-9.-]{1,64}`, values ≤ 128 bytes |
-| `POST` | `/v2/grants` | `instance:grants` delegates project scopes without requiring the caller to hold them directly. Pass `projectId`, `scopes` (never `project:sandbox` or instance scopes), a required `label` (e.g. `mcp:commit`), and `ttlSecs` (default and ceiling 900 s, never outliving the caller's grant). The bearer is shown once; the mint and every refusal are audited |
-| `GET` | `/v2/audit` | Cursor-paged (`cursor`, `limit`, `project`). Includes the grant `label` when available, never the bearer or its digest. The read itself is audited |
+| `POST` | `/api/v1/projects` | Create a project: `slug`, `name`, optional `labels` (`outer.owner`, …), and a required `idempotencyKey` — retrying with the same key returns the first call's project (`200`) instead of a second one (`201`) |
+| `GET` | `/api/v1/projects?label=k=v` | List, optionally narrowed to projects carrying the label entry |
+| `GET` / `DELETE` | `/api/v1/projects/{id}` | One project; delete purges git, fleets, data, domains, and cache (`204` done, `202` still purging — `GET` reads `404` once the purge lands) |
+| `PATCH` | `/api/v1/projects/{id}/labels` | `set` upserts entries, `unset` removes them; at most 16 entries, keys `[a-z0-9.-]{1,64}`, values ≤ 128 bytes |
+| `POST` | `/api/v1/grants` | `instance:grants` delegates project scopes without requiring the caller to hold them directly. Pass `projectId`, `scopes` (never `project:sandbox` or instance scopes), a required `label` (e.g. `mcp:commit`), and `ttlSecs` (default and ceiling 900 s, never outliving the caller's grant). The bearer is shown once; the mint and every refusal are audited |
+| `GET` | `/api/v1/audit` | Cursor-paged (`cursor`, `limit`, `project`). Includes the grant `label` when available, never the bearer or its digest. The read itself is audited |
 
 ## Scopes
 
-Every `/v2` route below names `security: [{grant: []}]` in the OpenAPI
+Every `/api/v1` route below names `security: [{grant: []}]` in the OpenAPI
 snapshot; the scope it actually enforces lives in the handler's
 `require_*` / `allows` check, which this table transcribes. Scope is
 verified before existence: a grant that may not act gets `403` whether or
@@ -61,45 +61,45 @@ when the edge never counted a request).
 
 | Method | Route | Scope |
 | --- | --- | --- |
-| `POST` | `/v2/grants` | `instance:grants` |
-| `GET` | `/v2/usage` | `instance:usage` |
-| `GET` | `/v2/audit` | `instance:audit` |
-| `POST` | `/v2/projects` | `instance:projects` |
-| `GET` | `/v2/projects` (and `?label=k=v`) | `instance:projects` (list) or `project:read` (own project) |
-| `GET` | `/v2/projects/{id}` | `project:read` (or `instance:projects`) |
-| `DELETE` | `/v2/projects/{id}` | `instance:projects` |
-| `PATCH` | `/v2/projects/{id}/labels` | `instance:projects` |
-| `GET` | `/v2/projects/{id}/settings` | `project:read` |
-| `PATCH` | `/v2/projects/{id}/settings` | `project:deploy`, plus `instance:limits` when limit fields are present |
-| `GET` | `/v2/projects/{id}/limits` | `project:read` |
-| `PUT` | `/v2/projects/{id}/limits` | `instance:limits` |
-| `GET` | `/v2/projects/{id}/state` | `project:read` |
-| `PUT` | `/v2/projects/{id}/state` | `instance:state` |
-| `GET` | `/v2/projects/{id}/domains` | `project:read` or `instance:domains`. Lists the TXT `challengeName` and, when `NOITE_CF_FALLBACK_HOST` is configured, `cnameTarget`. Only domain managers see the pending `verificationToken` |
-| `POST` / `POST …/verify` / `DELETE …/{host}` | `/v2/projects/{id}/domains…` | `instance:domains` |
-| `GET` | `/v2/projects/{id}/deployments`, `…/deployments/{deployment_id}`, `…/log`, `…/sync-status` | `project:read` |
-| `POST` | `/v2/projects/{id}/deployments`, `…/rollback` | `project:deploy` |
-| `POST` | `/v2/projects/{id}/commits` | `project:deploy` |
-| `GET` | `/v2/projects/{id}/tree`, `…/files/{path}`, `…/search`, `…/history`, `…/commits/{sha}`, `…/diff` | `project:read` |
-| `POST` | `/v2/projects/{id}/archives` | `project:deploy` |
-| `POST` | `/v2/projects/{id}/promote` | `project:deploy` |
-| `DELETE` | `/v2/projects/{id}/drafts/{draft_id}` | `project:deploy` |
-| `POST` / `GET` / `DELETE` | `/v2/projects/{id}/previews…` | `project:preview` (read also `project:read`) |
-| `GET` / `POST` / `DELETE` | `/v2/projects/{id}/env…` | read `project:read`, write `project:deploy` (secrets sealed, masked on read) |
-| `POST` | `/v2/projects/{id}/look-tokens` | `project:read` |
-| `GET` / `POST` | `/v2/projects/{id}/data/d1…` (databases, tables, schema, rows, query) | `project:data:read` |
-| `POST` | `/v2/projects/{id}/data/d1/{db}/write`, `…/delete-rows` | `project:data:write` |
-| `GET` / `POST` | `/v2/projects/{id}/data/d1/{db}/snapshots` | list `project:data:read`, create `project:data:write` |
-| `GET` / `DELETE` | `/v2/projects/{id}/data/d1/{db}/snapshots/{snapshot_id}` | download `project:data:read`, delete `project:data:write` |
-| `POST` | `/v2/projects/{id}/data/d1/{db}/snapshots/{snapshot_id}/restore` | `project:data:write` |
-| `GET` | `/v2/projects/{id}/data/do…`, `/v2/projects/{id}/data/r2…` (buckets, objects, download) | `project:data:read` |
-| `PUT` / `DELETE` / `POST` | `/v2/projects/{id}/data/r2/{bucket}/object`, `…/object/raw`, `…/delete` | `project:data:write` |
-| `GET` | `/v2/projects/{id}/logs`, `…/logs/entries`, `…/errors…`, `…/metrics…` (including `…/metrics/summary`) and streams | `project:read` |
-| `PATCH` | `/v2/projects/{id}/errors/{fingerprint}` (triage) | `project:deploy` |
-| `PATCH` | `/v2/projects/{id}/errors` (bulk triage) | `project:deploy` |
-| `GET` | `/v2/projects/{id}/events`, `/v2/events/stream` | `project:read` |
+| `POST` | `/api/v1/grants` | `instance:grants` |
+| `GET` | `/api/v1/usage` | `instance:usage` |
+| `GET` | `/api/v1/audit` | `instance:audit` |
+| `POST` | `/api/v1/projects` | `instance:projects` |
+| `GET` | `/api/v1/projects` (and `?label=k=v`) | `instance:projects` (list) or `project:read` (own project) |
+| `GET` | `/api/v1/projects/{id}` | `project:read` (or `instance:projects`) |
+| `DELETE` | `/api/v1/projects/{id}` | `instance:projects` |
+| `PATCH` | `/api/v1/projects/{id}/labels` | `instance:projects` |
+| `GET` | `/api/v1/projects/{id}/settings` | `project:read` |
+| `PATCH` | `/api/v1/projects/{id}/settings` | `project:deploy`, plus `instance:limits` when limit fields are present |
+| `GET` | `/api/v1/projects/{id}/limits` | `project:read` |
+| `PUT` | `/api/v1/projects/{id}/limits` | `instance:limits` |
+| `GET` | `/api/v1/projects/{id}/state` | `project:read` |
+| `PUT` | `/api/v1/projects/{id}/state` | `instance:state` |
+| `GET` | `/api/v1/projects/{id}/domains` | `project:read` or `instance:domains`. Lists the TXT `challengeName` and, when `NOITE_CF_FALLBACK_HOST` is configured, `cnameTarget`. Only domain managers see the pending `verificationToken` |
+| `POST` / `POST …/verify` / `DELETE …/{host}` | `/api/v1/projects/{id}/domains…` | `instance:domains` |
+| `GET` | `/api/v1/projects/{id}/deployments`, `…/deployments/{deployment_id}`, `…/log`, `…/sync-status` | `project:read` |
+| `POST` | `/api/v1/projects/{id}/deployments`, `…/rollback` | `project:deploy` |
+| `POST` | `/api/v1/projects/{id}/commits` | `project:deploy` |
+| `GET` | `/api/v1/projects/{id}/tree`, `…/files/{path}`, `…/search`, `…/history`, `…/commits/{sha}`, `…/diff` | `project:read` |
+| `POST` | `/api/v1/projects/{id}/archives` | `project:deploy` |
+| `POST` | `/api/v1/projects/{id}/promote` | `project:deploy` |
+| `DELETE` | `/api/v1/projects/{id}/drafts/{draft_id}` | `project:deploy` |
+| `POST` / `GET` / `DELETE` | `/api/v1/projects/{id}/previews…` | `project:preview` (read also `project:read`) |
+| `GET` / `POST` / `DELETE` | `/api/v1/projects/{id}/env…` | read `project:read`, write `project:deploy` (secrets sealed, masked on read) |
+| `POST` | `/api/v1/projects/{id}/look-tokens` | `project:read` |
+| `GET` / `POST` | `/api/v1/projects/{id}/data/d1…` (databases, tables, schema, rows, query) | `project:data:read` |
+| `POST` | `/api/v1/projects/{id}/data/d1/{db}/write`, `…/delete-rows` | `project:data:write` |
+| `GET` / `POST` | `/api/v1/projects/{id}/data/d1/{db}/snapshots` | list `project:data:read`, create `project:data:write` |
+| `GET` / `DELETE` | `/api/v1/projects/{id}/data/d1/{db}/snapshots/{snapshot_id}` | download `project:data:read`, delete `project:data:write` |
+| `POST` | `/api/v1/projects/{id}/data/d1/{db}/snapshots/{snapshot_id}/restore` | `project:data:write` |
+| `GET` | `/api/v1/projects/{id}/data/do…`, `/api/v1/projects/{id}/data/r2…` (buckets, objects, download) | `project:data:read` |
+| `PUT` / `DELETE` / `POST` | `/api/v1/projects/{id}/data/r2/{bucket}/object`, `…/object/raw`, `…/delete` | `project:data:write` |
+| `GET` | `/api/v1/projects/{id}/logs`, `…/logs/entries`, `…/errors…`, `…/metrics…` (including `…/metrics/summary`) and streams | `project:read` |
+| `PATCH` | `/api/v1/projects/{id}/errors/{fingerprint}` (triage) | `project:deploy` |
+| `PATCH` | `/api/v1/projects/{id}/errors` (bulk triage) | `project:deploy` |
+| `GET` | `/api/v1/projects/{id}/events`, `/api/v1/events/stream` | `project:read` |
 
-`GET /v2/projects/{id}/errors` defaults to open issues. Use `status=all` to
+`GET /api/v1/projects/{id}/errors` defaults to open issues. Use `status=all` to
 include resolved and ignored issues. `source=server` groups all non-browser
 sources. With a source filter, `counts` follows it and `totalCounts` covers
 all sources. `s5xxLastHour` counts fleet-served 5xx responses from the cutoff
@@ -107,7 +107,7 @@ minute through the current minute, independent of filters. Collection starts
 at upgrade. Issue detail returns `hourlyStartMs`, the UTC start of the first
 hourly bucket in Unix milliseconds.
 
-To triage several issues atomically, PATCH `/v2/projects/{id}/errors` with
+To triage several issues atomically, PATCH `/api/v1/projects/{id}/errors` with
 `{"status":"resolved","fingerprints":["abc","def"]}`. Use `open`, `resolved`
 or `ignored` and 1–100 fingerprints of 1–64 bytes each. The response
 `{"updated":2}` counts each matching issue once and skips unknown fingerprints.
@@ -195,16 +195,16 @@ Server-side commits without a git client (stack contract §4.6): Outer's stage/c
 
 | Method | Route | Notes |
 | --- | --- | --- |
-| `POST` | `/v2/projects/{id}/commits` | Create a commit: `message` (1–500 bytes), `author` (`name`, `email`), `puts` (full-file writes, `content` or `contentBase64`, one required; writes `100644` unless the entry is `100755`, never a symlink/gitlink mode), `deletes`, `renames`, `copyTreeFrom` (rollback in one commit — never mixed with changes), `parent` (expected tip), `ref` (direct mode, default `refs/heads/main`), `mode: "draft"` + `draft` id (writes `refs/drafts/<id>`), per-file `expectBlob` pins, `idempotencyKey`. Answers `201` (`200` on idempotent replay). Shares a per-principal 60/min budget with archives (`429` past it) |
-| `POST` | `/v2/projects/{id}/promote` | Fast-forward `main` to a draft's tip through the normal deploy path and delete the draft (`draft`, optional `parent`, `idempotencyKey`). Refused `409` when `main` moved |
-| `DELETE` | `/v2/projects/{id}/drafts/{draft_id}` | Discard a draft (`204`); a live preview on it is torn down with the ref |
-| `GET` | `/v2/projects/{id}/tree?ref=&prefix=` | File tree at `ref` (branch, tag, `refs/drafts/<id>` or sha; default `main`'s tip), optionally under one directory |
-| `GET` | `/v2/projects/{id}/files/{path}?ref=` | File contents at `ref`, with the blob id for `expectBlob` pins |
-| `GET` | `/v2/projects/{id}/search?ref=&query=&regex=&paths=&context=&caseInsensitive=&word=&includeGenerated=&limit=` | Bounded code search (`git grep`; one glob per repeated `paths` key, at most 20, each at most 4 `**` segments with consecutive runs collapsed, 5 s filter budget; `limit` default 50, at most 200; generated files skipped unless asked). Answers matches in grep order plus `truncated` |
-| `GET` | `/v2/projects/{id}/history?ref=&path=&skip=&limit=` | One page of history (default 50, at most 100 commits, `nextSkip` cursor), optionally for one file |
-| `GET` | `/v2/projects/{id}/commits/{sha}` | One commit: metadata, body, per-file stats and the patch against its first parent (or the empty tree) |
-| `GET` | `/v2/projects/{id}/diff?base=&head=` | `base..head` commits, the three-dot diff, and whether a squash merge would conflict |
-| `POST` | `/v2/projects/{id}/archives` | Zip of `ref` (default `main`'s tip) uploaded to the store, answered as a one-hour presigned URL (`sha`, `sizeBytes`, `url`, `expiresAt`); needs `project:deploy`. Trees over 64 MiB are refused. Shares a per-principal 60/min budget with commits (`429` past it) |
+| `POST` | `/api/v1/projects/{id}/commits` | Create a commit: `message` (1–500 bytes), `author` (`name`, `email`), `puts` (full-file writes, `content` or `contentBase64`, one required; writes `100644` unless the entry is `100755`, never a symlink/gitlink mode), `deletes`, `renames`, `copyTreeFrom` (rollback in one commit — never mixed with changes), `parent` (expected tip), `ref` (direct mode, default `refs/heads/main`), `mode: "draft"` + `draft` id (writes `refs/drafts/<id>`), per-file `expectBlob` pins, `idempotencyKey`. Answers `201` (`200` on idempotent replay). Shares a per-principal 60/min budget with archives (`429` past it) |
+| `POST` | `/api/v1/projects/{id}/promote` | Fast-forward `main` to a draft's tip through the normal deploy path and delete the draft (`draft`, optional `parent`, `idempotencyKey`). Refused `409` when `main` moved |
+| `DELETE` | `/api/v1/projects/{id}/drafts/{draft_id}` | Discard a draft (`204`); a live preview on it is torn down with the ref |
+| `GET` | `/api/v1/projects/{id}/tree?ref=&prefix=` | File tree at `ref` (branch, tag, `refs/drafts/<id>` or sha; default `main`'s tip), optionally under one directory |
+| `GET` | `/api/v1/projects/{id}/files/{path}?ref=` | File contents at `ref`, with the blob id for `expectBlob` pins |
+| `GET` | `/api/v1/projects/{id}/search?ref=&query=&regex=&paths=&context=&caseInsensitive=&word=&includeGenerated=&limit=` | Bounded code search (`git grep`; one glob per repeated `paths` key, at most 20, each at most 4 `**` segments with consecutive runs collapsed, 5 s filter budget; `limit` default 50, at most 200; generated files skipped unless asked). Answers matches in grep order plus `truncated` |
+| `GET` | `/api/v1/projects/{id}/history?ref=&path=&skip=&limit=` | One page of history (default 50, at most 100 commits, `nextSkip` cursor), optionally for one file |
+| `GET` | `/api/v1/projects/{id}/commits/{sha}` | One commit: metadata, body, per-file stats and the patch against its first parent (or the empty tree) |
+| `GET` | `/api/v1/projects/{id}/diff?base=&head=` | `base..head` commits, the three-dot diff, and whether a squash merge would conflict |
+| `POST` | `/api/v1/projects/{id}/archives` | Zip of `ref` (default `main`'s tip) uploaded to the store, answered as a one-hour presigned URL (`sha`, `sizeBytes`, `url`, `expiresAt`); needs `project:deploy`. Trees over 64 MiB are refused. Shares a per-principal 60/min budget with commits (`429` past it) |
 
 Compare-and-set everywhere a ref moves: `parent` pins the tip the caller read, and a ref that moved first is refused `409` with code `tip_moved` (retry against the fresh tip, don't re-read the world). Per-file `expectBlob` pins do the same for single files — a stale file fails the whole commit with `409` code `blob_conflict` naming the current blob, while untouched files never conflict. `idempotencyKey` (at most 128 bytes) makes create and promote safe to retry: the same key + principal + body replays the first call's sha (`200`), the same key with a different body is `409`. Commits and archives share a per-principal 60/min mutation budget; past it both answer `429` with `Retry-After`. Paths reject control characters (including newlines) with `400`. Unknown refs read `404`, malformed ones `400`.
 
@@ -230,16 +230,16 @@ Per-project data, metering and the event feed behind scoped grants (`project:dat
 
 | Method | Route | Notes |
 | --- | --- | --- |
-| `POST` | `/v2/projects/{id}/data/d1/{database}/snapshots` | Take a point-in-time SQL dump through the mutation lane (body: optional `note`, ≤ 280 chars). Dumps cap at `NOITE_SNAPSHOT_MAX_BYTES` (default 32 MiB) — bigger refuses instead of storing an unrestorable dump |
-| `GET` | `/v2/projects/{id}/data/d1/{database}/snapshots` | Newest-first dump page (`cursor`, `limit`); rows carry `sizeBytes` |
-| `GET` | `/v2/projects/{id}/data/d1/{database}/snapshots/{snapshotId}` | Dump plus a one-hour presigned `downloadUrl` (minted only after the `data:read` gate) |
-| `POST` | `/v2/projects/{id}/data/d1/{database}/snapshots/{snapshotId}/restore` | Take an automatic `pre-restore …` safety net, then replay the dump whole on the same slug lock deploys use — a restore never interleaves with a migration. A replay that fails after the wipe answers `400` naming the intact safety snapshot, so re-restore that id to recover. Not atomic for live traffic: requests during the wipe→replay window can read an empty or partial database, and an app write recreating a dropped table fails the replay (the `400` names the safety net). Stop the app first (`PATCH …/settings` `desiredState: stopped` parks the route), restore, then start it again |
-| `DELETE` | `/v2/projects/{id}/data/d1/{database}/snapshots/{snapshotId}` | Delete one dump (object first, then the row) |
-| `GET` | `/v2/usage?cursor=&project=&kind=&since=` | The metering feed — see kinds below. Keyset-paged (`nextCursor`), at-least-once: dedupe on `(project, kind, window)` |
-| `GET` | `/v2/projects/{id}/events?cursor=&limit=&channel=` | The tenant event feed as JSON, oldest first, same ordering as the stream. `cursor` is the last rowid kept; absent starts from the first row. `200` past the stream's replay cap pages without bound |
-| `GET` | `/v2/events/stream?projectId=&channel=&cursor=` | The same feed as SSE. `?cursor=` (or the `Last-Event-ID` header when the param is absent) replays every row after that rowid as `replay` frames with `id:` before the live tail; every snapshot frame carries `id:` = the newest rowid it covers. Gaps past 200 rows need the REST endpoint above. A bad cursor is `400`, never a replay from zero |
+| `POST` | `/api/v1/projects/{id}/data/d1/{database}/snapshots` | Take a point-in-time SQL dump through the mutation lane (body: optional `note`, ≤ 280 chars). Dumps cap at `NOITE_SNAPSHOT_MAX_BYTES` (default 32 MiB) — bigger refuses instead of storing an unrestorable dump |
+| `GET` | `/api/v1/projects/{id}/data/d1/{database}/snapshots` | Newest-first dump page (`cursor`, `limit`); rows carry `sizeBytes` |
+| `GET` | `/api/v1/projects/{id}/data/d1/{database}/snapshots/{snapshotId}` | Dump plus a one-hour presigned `downloadUrl` (minted only after the `data:read` gate) |
+| `POST` | `/api/v1/projects/{id}/data/d1/{database}/snapshots/{snapshotId}/restore` | Take an automatic `pre-restore …` safety net, then replay the dump whole on the same slug lock deploys use — a restore never interleaves with a migration. A replay that fails after the wipe answers `400` naming the intact safety snapshot, so re-restore that id to recover. Not atomic for live traffic: requests during the wipe→replay window can read an empty or partial database, and an app write recreating a dropped table fails the replay (the `400` names the safety net). Stop the app first (`PATCH …/settings` `desiredState: stopped` parks the route), restore, then start it again |
+| `DELETE` | `/api/v1/projects/{id}/data/d1/{database}/snapshots/{snapshotId}` | Delete one dump (object first, then the row) |
+| `GET` | `/api/v1/usage?cursor=&project=&kind=&since=` | The metering feed — see kinds below. Keyset-paged (`nextCursor`), at-least-once: dedupe on `(project, kind, window)` |
+| `GET` | `/api/v1/projects/{id}/events?cursor=&limit=&channel=` | The tenant event feed as JSON, oldest first, same ordering as the stream. `cursor` is the last rowid kept; absent starts from the first row. `200` past the stream's replay cap pages without bound |
+| `GET` | `/api/v1/events/stream?projectId=&channel=&cursor=` | The same feed as SSE. `?cursor=` (or the `Last-Event-ID` header when the param is absent) replays every row after that rowid as `replay` frames with `id:` before the live tail; every snapshot frame carries `id:` = the newest rowid it covers. Gaps past 200 rows need the REST endpoint above. A bad cursor is `400`, never a replay from zero |
 
-`GET /v2/usage` kinds (`kind` filter accepts one; unknown kinds are `400`):
+`GET /api/v1/usage` kinds (`kind` filter accepts one; unknown kinds are `400`):
 
 | Kind | Window | Definition |
 | --- | --- | --- |

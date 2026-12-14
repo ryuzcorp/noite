@@ -84,7 +84,7 @@ pub enum Scope {
     ProjectSandbox,
     InstanceAdmin,
     /// Project lifecycle: create, delete, and label projects (`POST`/`DELETE
-    /// `/v2/projects`, label patches). Held by the service principal.
+    /// `/api/v1/projects`, label patches). Held by the service principal.
     InstanceProjects,
     /// Per-project limit overrides (`PUT …/limits`).
     InstanceLimits,
@@ -93,11 +93,11 @@ pub enum Scope {
     InstanceState,
     /// Custom-domain claims (`POST`/`DELETE …/domains`).
     InstanceDomains,
-    /// Usage metering reads (`GET /v2/usage`).
+    /// Usage metering reads (`GET /api/v1/usage`).
     InstanceUsage,
-    /// Minting short-lived project-scoped grants (`POST /v2/grants`).
+    /// Minting short-lived project-scoped grants (`POST /api/v1/grants`).
     InstanceGrants,
-    /// Reading the audit trail (`GET /v2/audit`).
+    /// Reading the audit trail (`GET /api/v1/audit`).
     InstanceAudit,
 }
 
@@ -197,7 +197,7 @@ impl Scope {
     ];
 
     /// Project scopes a minted grant may carry: the readable/runnable set.
-    /// `project:sandbox` is never mintable through `POST /v2/grants`.
+    /// `project:sandbox` is never mintable through `POST /api/v1/grants`.
     pub const MINTABLE_PROJECT_SCOPES: &[Scope] = &[
         Scope::ProjectRead,
         Scope::ProjectPreview,

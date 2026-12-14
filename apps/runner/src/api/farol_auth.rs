@@ -3142,7 +3142,7 @@ mod tests {
         let (status, _, _) = call(
             &h,
             "POST",
-            "/v2/invites",
+            "/api/v1/invites",
             Some(&scoped_bearer),
             None,
             Some("https://app.noite.now"),
@@ -3157,7 +3157,7 @@ mod tests {
         let (status, _, _) = call(
             &h,
             "POST",
-            "/v2/invites",
+            "/api/v1/invites",
             None,
             None,
             Some("https://app.noite.now"),
@@ -3172,7 +3172,7 @@ mod tests {
         let (status, _, body) = call(
             &h,
             "POST",
-            "/v2/invites",
+            "/api/v1/invites",
             Some(&admin_bearer),
             None,
             Some("https://app.noite.now"),
@@ -3187,7 +3187,7 @@ mod tests {
         let (status, _, invite) = call(
             &h,
             "POST",
-            "/v2/invites",
+            "/api/v1/invites",
             Some(&admin_bearer),
             None,
             Some("https://app.noite.now"),
@@ -3207,7 +3207,7 @@ mod tests {
         let (status, _, listed) = call(
             &h,
             "GET",
-            "/v2/invites",
+            "/api/v1/invites",
             Some(&admin_bearer),
             None,
             Some("https://app.noite.now"),
@@ -3276,7 +3276,7 @@ mod tests {
         let (status, _, invite2) = call(
             &h,
             "POST",
-            "/v2/invites",
+            "/api/v1/invites",
             Some(&admin_bearer),
             None,
             Some("https://app.noite.now"),
@@ -3291,7 +3291,7 @@ mod tests {
         let (status, _, _) = call(
             &h,
             "DELETE",
-            &format!("/v2/invites/{invite2_id}"),
+            &format!("/api/v1/invites/{invite2_id}"),
             Some(&admin_bearer),
             None,
             Some("https://app.noite.now"),
@@ -3302,7 +3302,7 @@ mod tests {
         let (status, _, listed) = call(
             &h,
             "GET",
-            "/v2/invites",
+            "/api/v1/invites",
             Some(&admin_bearer),
             None,
             Some("https://app.noite.now"),
@@ -3811,7 +3811,7 @@ mod tests {
         let (status, _, invite) = call(
             &h,
             "POST",
-            "/v2/invites",
+            "/api/v1/invites",
             Some(&admin_bearer),
             None,
             Some("https://app.noite.now"),
@@ -3913,7 +3913,7 @@ mod tests {
         let (status, _, _) = call(
             &h,
             "POST",
-            "/v2/invites",
+            "/api/v1/invites",
             Some(&bearer),
             None,
             Some("https://app.noite.now"),
@@ -3952,7 +3952,7 @@ mod tests {
         let (status, _, _) = call(
             &h,
             "POST",
-            "/v2/invites",
+            "/api/v1/invites",
             Some(&narrow),
             None,
             Some("https://app.noite.now"),

@@ -31,7 +31,7 @@ test("invite redeem enrolls a passkey; logout and login cycle the session", asyn
 }) => {
   // Throwaway invite, instance-scoped: the lane grant's `instance:admin`
   // satisfies the exactness check (it cannot grant more than it holds).
-  const inviteRes = await request.post(`${apiBase}/v2/invites`, {
+  const inviteRes = await request.post(`${apiBase}/api/v1/invites`, {
     data: {
       label: "e2e-auth-passkey",
       resource: { type: "instance" },
@@ -94,8 +94,10 @@ test("invite redeem enrolls a passkey; logout and login cycle the session", asyn
     await expect(page.locator("#who")).toContainText("Signed in as");
 
     // The session authorizes /auth/* only: the versioned API stays
-    // bearer-only, so the cookie must not reach /v2/* on this origin.
-    const projectsWithCookie = await page.request.get(`${origin}/v2/projects`);
+    // bearer-only, so the cookie must not reach /api/v1/* on this origin.
+    const projectsWithCookie = await page.request.get(
+      `${origin}/api/v1/projects`
+    );
 
     expect(projectsWithCookie.status()).toBe(401);
 
@@ -142,7 +144,7 @@ test("invite redeem enrolls a passkey; logout and login cycle the session", asyn
     await context.close();
     // Hygiene: the invite row is spent; remove it so the lane lists stay
     // clean for the next file.
-    await request.delete(`${apiBase}/v2/invites/${invite.id}`, {
+    await request.delete(`${apiBase}/api/v1/invites/${invite.id}`, {
       headers: { authorization: `Bearer ${grant()}` },
     });
   }

@@ -8,7 +8,7 @@
 //!
 //! Route placement is deliberate: these paths live where the CLI expects
 //! them (`/.well-known/void-platform`, `/auth/*`, `/projects/*`,
-//! `/void-upload/*`), never under `/v2`. The two routers mount in
+//! `/void-upload/*`), never under `/api/v1`. The two routers mount in
 //! [`crate::api::router`] outside the v1 bearer middleware:
 //! [`public_router`] carries no credential (discovery, the browser login
 //! page, single-use codes/tokens), [`router`] enforces runner grants (the

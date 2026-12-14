@@ -55,7 +55,7 @@ pub const SUCCESS: &str = "success";
 pub const FAILED: &str = "failed";
 pub const STALE: &str = "stale";
 
-/// Terminal statuses: the receipt set `GET /v2/usage` reads as `build_ms`.
+/// Terminal statuses: the receipt set `GET /api/v1/usage` reads as `build_ms`.
 pub const TERMINAL: &[&str] = &[SUCCESS, FAILED, STALE];
 
 /// Documented read horizon of a terminal build receipt. Past it the row is

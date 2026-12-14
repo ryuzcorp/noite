@@ -26,9 +26,9 @@ never one reconcile tick.
 Creating a project with an initial `held`, `suspended` or `expired` state
 also persists `desired_state=stopped` in the same transaction as the app
 row; `active` and `sleeping` persist `running`. A later state write
-(`PUT /v2/projects/{id}/state`) with `active` changes only the edge state and
+(`PUT /api/v1/projects/{id}/state`) with `active` changes only the edge state and
 does not start an explicitly stopped project. Restore `desiredState: running`
-through `PATCH /v2/projects/{id}/settings` when it should run again.
+through `PATCH /api/v1/projects/{id}/settings` when it should run again.
 
 A project created before this behavior — including an old pending create
 replayed after an upgrade — may truthfully report `active`/`running` even
@@ -42,12 +42,12 @@ there before the fleet, wake/gate hops and limits, and an app can never
 serve that prefix. `sleeping` still parks through the wake-on-request hop;
 the other states never reach the fleet.
 
-Manage it over `/v2`:
+Manage it over `/api/v1`:
 
 | Method | Route | Scope |
 | --- | --- | --- |
-| `GET` | `/v2/projects/{id}/state` | `project:read` |
-| `PUT` | `/v2/projects/{id}/state` (`{"state": "held"}`) | `instance:state` (`instance:admin` implies it) |
+| `GET` | `/api/v1/projects/{id}/state` | `project:read` |
+| `PUT` | `/api/v1/projects/{id}/state` (`{"state": "held"}`) | `instance:state` (`instance:admin` implies it) |
 
 A state flip also purges the project's hosts from the Cloudflare cache by
 hostname when `NOITE_CF_API_TOKEN` + `NOITE_CF_ZONE_ID` are set, so edge
@@ -105,7 +105,7 @@ the runner. The hook must check that claim as well as the method and path
 before applying any beacon-specific exemption. An ordinary request from
 an older edge can have the same URL. The runner receives only allowed events.
 To stop collection, use an `instance:limits` grant to PATCH
-`/v2/projects/{id}/settings` with `{"browserTelemetry":false}`.
+`/api/v1/projects/{id}/settings` with `{"browserTelemetry":false}`.
 The runner drops new events immediately. After the edge refreshes, new
 pages omit the script. Previously tagged pages can still load the script,
 but their events are discarded.
@@ -224,7 +224,7 @@ own rate-limit key.
 ## Look tokens
 
 A held project can still be shown to one visitor: `POST
-/v2/projects/{id}/look-tokens` (`project:read`, optional `{"ttlSecs":
+/api/v1/projects/{id}/look-tokens` (`project:read`, optional `{"ttlSecs":
 30}`, at most 60) mints a single-use bearer that admits one request past
 the state page — preferably as the `X-Noite-Look` header, or as
 `?noite_look=<token>` in the query. The token travels once, in the mint

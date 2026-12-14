@@ -895,7 +895,7 @@ mod tests {
         let h = Harness::new().await;
         let app = h.seed_app("snap-auth").await;
         let other = h.seed_app("snap-other").await;
-        let path = format!("/v2/projects/{}/data/d1/db/snapshots", app.id);
+        let path = format!("/api/v1/projects/{}/data/d1/db/snapshots", app.id);
 
         let (status, _) = http(&h, "GET", &path, None).await;
         assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
@@ -946,7 +946,7 @@ mod tests {
         let (status, _) = http(
             &h,
             "GET",
-            &format!("/v2/projects/{}/data/d1/db/snapshots/nope", app.id),
+            &format!("/api/v1/projects/{}/data/d1/db/snapshots/nope", app.id),
             Some(&bearer),
         )
         .await;
@@ -964,7 +964,7 @@ mod tests {
         let (status, _) = http(
             &h,
             "POST",
-            &format!("/v2/projects/{}/data/d1/%20db/snapshots", app.id),
+            &format!("/api/v1/projects/{}/data/d1/%20db/snapshots", app.id),
             Some(&bearer),
         )
         .await;
@@ -981,7 +981,10 @@ mod tests {
         let (status, _) = http(
             &h,
             "POST",
-            &format!("/v2/projects/{}/data/d1/db/snapshots/nope/restore", app.id),
+            &format!(
+                "/api/v1/projects/{}/data/d1/db/snapshots/nope/restore",
+                app.id
+            ),
             Some(&bearer),
         )
         .await;
@@ -1107,7 +1110,7 @@ mod tests {
         let (status, _) = http(
             &h,
             "DELETE",
-            &format!("/v2/projects/{}/data/d1/db/snapshots/nope", app.id),
+            &format!("/api/v1/projects/{}/data/d1/db/snapshots/nope", app.id),
             Some(&bearer),
         )
         .await;

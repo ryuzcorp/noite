@@ -3,7 +3,7 @@
 //! A bounded background tick asks Cello 0.3.9's signed operator read
 //! (`cello d1 size DATABASE --json --bucket …`) for every distinct D1
 //! database the *serving* deployment configures, and stores one complete
-//! project sample. `GET /v2/usage` serves that sample as the `d1_bytes`
+//! project sample. `GET /api/v1/usage` serves that sample as the `d1_bytes`
 //! gauge; it never measures on the request path.
 //!
 //! Contract:
@@ -137,7 +137,7 @@ pub struct ProjectSample {
     pub window: String,
 }
 
-/// A stored gauge row, as `GET /v2/usage` reads it.
+/// A stored gauge row, as `GET /api/v1/usage` reads it.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct StoredGauge {
     pub app_id: String,

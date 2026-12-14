@@ -55,7 +55,9 @@ use super::env_gate;
 /// (`https://api.<base>` under every tenant base), public (it authenticates
 /// with the visitor's passkey session cookie, never a runner bearer; a
 /// browser following the gate redirect carries no bearer).
-pub const PREVIEW_AUTH_PATH: &str = "/v2/preview-auth";
+pub const PREVIEW_AUTH_PATH: &str = "/api/v1/preview-auth";
+/// Temporary `/v2` alias for the browser flow during the v2 → v1 cutover.
+pub const LEGACY_PREVIEW_AUTH_PATH: &str = "/v2/preview-auth";
 
 /// Server-side code exchange, reached only through Caddy's rewrite of the
 /// preview host's [`PREVIEW_HAND_BACK_PATH`]. Public like the other edge
@@ -445,7 +447,7 @@ struct PreviewAuthQuery {
     ret: String,
 }
 
-/// `GET /v2/preview-auth?host=&return=`: the gate's challenge target.
+/// `GET /api/v1/preview-auth?host=&return=`: the gate's challenge target.
 /// Authorizes the visitor's passkey session — never a bearer — against its
 /// live `project:preview` entitlement on this preview's project (or
 /// target), then mints a one-time code bound to (host, environment,
@@ -953,8 +955,8 @@ pub async fn preview_host_shadowed(
 pub fn router(state: &AppState) -> axum::Router<AppState> {
     let limits = farol_auth::limits_for(state);
     axum::Router::new()
-        .route("/api/v1/preview-auth", axum::routing::get(preview_auth))
         .route(PREVIEW_AUTH_PATH, axum::routing::get(preview_auth))
+        .route(LEGACY_PREVIEW_AUTH_PATH, axum::routing::get(preview_auth))
         .route(PREVIEW_EXCHANGE_PATH, axum::routing::get(preview_exchange))
         .route_layer(middleware::from_fn_with_state(limits, backstop))
 }

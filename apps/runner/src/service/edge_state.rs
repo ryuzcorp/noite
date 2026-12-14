@@ -4,7 +4,7 @@
 //! tick) and purges the Cloudflare cache for the project's hosts when a
 //! token is configured.
 //!
-//! Auth note: the `/v2` route requires `instance:state` (the NoiteIdentity
+//! Auth note: the `/api/v1` route requires `instance:state` (the NoiteIdentity
 //! slice owns that scope); this service enforces the same admin gate as
 //! `service::limits` and never trusts the caller.
 

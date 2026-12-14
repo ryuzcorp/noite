@@ -315,8 +315,9 @@ pub async fn env_gate(State(state): State<AppState>, headers: HeaderMap) -> Resp
             .filter(|u| u.starts_with('/'))
             .unwrap_or("/");
         let target = format!(
-            "{}/v2/preview-auth?host={}&return={}",
+            "{}{}?host={}&return={}",
             state.config.public_api_origin(),
+            super::preview_auth::PREVIEW_AUTH_PATH,
             percent_encode(&super::preview_auth::normalize_preview_host(host)),
             percent_encode(return_path),
         );

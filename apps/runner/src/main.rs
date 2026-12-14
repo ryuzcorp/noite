@@ -1010,7 +1010,7 @@ async fn main() -> anyhow::Result<()> {
     ));
     // Authoritative D1 byte meter (stack spec §4.4/§4.7): a bounded sampler
     // asks Cello's signed `d1 size` for every serving project's configured
-    // databases and stores one complete sample; `GET /v2/usage` serves it as
+    // databases and stores one complete sample; `GET /api/v1/usage` serves it as
     // `d1_bytes`. Off the boot path, skips sleeping apps, never measures on
     // a request.
     tokio::spawn(host::d1_usage::run_scheduler(pool.clone(), config.clone()));
