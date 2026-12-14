@@ -326,15 +326,20 @@ pub async fn delete_handler(
     Extension(access): Extension<Access>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    // Deletion is instance-admin only: it destroys the app, and v1 never
-    // had a project delete at all, so this path must not be the weakest
-    // way to destroy data (B2). Git-sourced apps are never deletable here.
-    if access.resource != Resource::Instance || !access.scopes.contains(&Scope::InstanceAdmin) {
+    // Deletion is limited to the Void contract's own projects and needs the
+    // same instance-scoped, deploy-capable credential that may create one:
+    // the browser-login grant carries project:deploy (and never
+    // instance:admin), while a project-scoped CI token cannot manage project
+    // lifecycle (v2 requires instance:projects on an instance grant). An
+    // instance admin wildcard still passes. An instance grant without deploy
+    // capability is refused before the project is looked up, so it learns
+    // nothing about which ids exist.
+    if access.resource != Resource::Instance || !access.allows(Scope::ProjectDeploy, None, None) {
         audit_refused(&state.pool, &access, "void.project.delete", Some(id.trim())).await;
         return err(
             StatusCode::FORBIDDEN,
             "forbidden",
-            "project deletion needs an instance admin grant".into(),
+            "project deletion needs an instance grant with project:deploy".into(),
         );
     }
     let app = match app_or_404(&state.pool, &id).await {

@@ -23,12 +23,14 @@
 pub(crate) mod auth;
 mod deploy;
 mod discovery;
+mod domains;
 pub(crate) mod drive;
 mod edge_wrap;
 mod events;
 mod logs;
 mod manifest;
 mod ops;
+mod project_admin;
 mod projects;
 pub(crate) mod remotedb;
 mod requests;
@@ -167,11 +169,15 @@ pub fn router(state: &AppState) -> Router<AppState> {
         )
         .route(
             "/projects/{id}/domains",
-            get(stubs::domains_list_handler).post(stubs::domains_add_handler),
+            get(domains::list_handler).post(domains::add_handler),
         )
         .route(
             "/projects/{id}/domains/{domain_id}",
-            get(stubs::domain_status_handler).delete(stubs::domain_remove_handler),
+            get(domains::status_handler).delete(domains::remove_handler),
+        )
+        .route(
+            "/projects/{id}/flags/{key}",
+            put(project_admin::set_flag_handler),
         )
         .route(
             "/projects/{id}/email/usage",
@@ -214,7 +220,6 @@ pub fn router(state: &AppState) -> Router<AppState> {
             "/projects/{id}/email/domains/{domain}/sync",
             post(stubs::email_domain_sync_handler),
         )
-        .route("/projects/{id}/flags/{key}", put(stubs::flags_set_handler))
         .route(
             "/projects/{id}/github",
             get(stubs::github_project_handler)

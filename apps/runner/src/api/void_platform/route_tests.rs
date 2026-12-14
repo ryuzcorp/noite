@@ -293,9 +293,10 @@ async fn project_scope_before_existence_everywhere() {
         ("POST", "/projects/{id}/prerender-token", false),
         ("POST", "/projects/{id}/database", true),
         ("GET", "/projects/{id}/domains", false),
-        ("POST", "/projects/{id}/domains", false),
+        ("POST", "/projects/{id}/domains", true),
         ("GET", "/projects/{id}/domains/d-1", false),
         ("DELETE", "/projects/{id}/domains/d-1", false),
+        ("PUT", "/projects/{id}/flags/k", true),
         ("GET", "/projects/{id}/email/usage", false),
         ("GET", "/projects/{id}/email/logs", false),
         (
@@ -435,7 +436,6 @@ async fn read_grant_on_own_stubs_reads_501() {
     .await;
     // (method, path, expected capability or None for the plain sentence)
     for (method, path, capability) in [
-        ("GET", "/projects/app_2/domains", Some("customDomains")),
         ("GET", "/projects/app_2/email/usage", Some("email")),
         ("GET", "/projects/app_2/email/logs", Some("email")),
         (
@@ -492,12 +492,6 @@ async fn read_grant_on_own_stubs_reads_501() {
     )
     .await;
     for (method, path, capability) in [
-        ("POST", "/projects/app_2/domains", Some("customDomains")),
-        (
-            "DELETE",
-            "/projects/app_2/domains/d-1",
-            Some("customDomains"),
-        ),
         ("POST", "/projects/app_2/email/destinations", Some("email")),
         (
             "DELETE",

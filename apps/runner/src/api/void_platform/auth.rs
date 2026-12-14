@@ -3084,9 +3084,10 @@ mod tests {
         assert_eq!(json["id"], "app_1");
     }
 
-    /// Project deletion needs an instance admin grant on a Void-created
-    /// project: deploy-only grants, project-scoped grants, and non-Void
-    /// apps are all refused (B2).
+    /// Project deletion is limited to Void-created projects: even an
+    /// instance-scoped deploy grant or an instance admin cannot delete a
+    /// git-sourced app here (B2). The human-login deletion path for a
+    /// Void-created project lives in `project_admin::tests`.
     #[tokio::test]
     async fn project_delete_authorization() {
         let state = void_test_state().await;

@@ -2,7 +2,7 @@
 //!
 //! Every handler here answers the route the CLI actually calls with a loud
 //! refusal — the standard capability sentence where upstream names a
-//! capability (`customDomains`, `email`, `githubActions`), a plain sentence
+//! capability (`email`, `githubActions`), a plain sentence
 //! where no capability name exists (team membership, zero-trust,
 //! `database-url`, `auth/link`). A raw axum 404 would surface as an
 //! unparsed CLI error; these stubs print `… (HTTP 501): <message>` instead.
@@ -65,64 +65,6 @@ async fn scoped_write(state: &AppState, access: &Access, id: &str) -> Option<Res
     app_scoped(&state.pool, access, Scope::ProjectDeploy, id)
         .await
         .err()
-}
-
-// --- Custom domains (501 `customDomains` ×4; Cello has no custom domains) ---
-
-pub async fn domains_add_handler(
-    State(state): State<AppState>,
-    Extension(access): Extension<Access>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    if let Some(res) = scoped_write(&state, &access, &id).await {
-        return res;
-    }
-    capability(
-        "customDomains",
-        "This Void platform does not support custom domains.".into(),
-    )
-}
-
-pub async fn domains_list_handler(
-    State(state): State<AppState>,
-    Extension(access): Extension<Access>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    if let Some(res) = scoped_read(&state, &access, &id).await {
-        return res;
-    }
-    capability(
-        "customDomains",
-        "This Void platform does not support custom domains.".into(),
-    )
-}
-
-pub async fn domain_status_handler(
-    State(state): State<AppState>,
-    Extension(access): Extension<Access>,
-    Path((id, _domain_id)): Path<(String, String)>,
-) -> impl IntoResponse {
-    if let Some(res) = scoped_read(&state, &access, &id).await {
-        return res;
-    }
-    capability(
-        "customDomains",
-        "This Void platform does not support custom domains.".into(),
-    )
-}
-
-pub async fn domain_remove_handler(
-    State(state): State<AppState>,
-    Extension(access): Extension<Access>,
-    Path((id, _domain_id)): Path<(String, String)>,
-) -> impl IntoResponse {
-    if let Some(res) = scoped_write(&state, &access, &id).await {
-        return res;
-    }
-    capability(
-        "customDomains",
-        "This Void platform does not support custom domains.".into(),
-    )
 }
 
 // --- Email (501 `email`; Cello has no Email) ---
@@ -281,22 +223,6 @@ pub async fn email_domain_sync_handler(
         return res;
     }
     capability("email", EMAIL_MESSAGE.into())
-}
-
-// --- Feature flags (501 `flagship`; Cello has no Flagship binding) ---
-
-pub async fn flags_set_handler(
-    State(state): State<AppState>,
-    Extension(access): Extension<Access>,
-    Path((id, _key)): Path<(String, String)>,
-) -> impl IntoResponse {
-    if let Some(res) = scoped_write(&state, &access, &id).await {
-        return res;
-    }
-    capability(
-        "flagship",
-        "This Void platform does not enable feature flags.".into(),
-    )
 }
 
 // --- GitHub (501 `githubActions`; Noite's own git integration is separate) ---
@@ -502,7 +428,7 @@ mod tests {
 
     #[tokio::test]
     async fn capability_stub_shape_matches_refusal_contract() {
-        let (status, value) = body_text(capability("customDomains", "nope.".into())).await;
+        let (status, value) = body_text(capability("email", "nope.".into())).await;
         assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
         assert_eq!(
             value.get("error").and_then(|v| v.as_str()),
@@ -510,7 +436,7 @@ mod tests {
         );
         assert_eq!(
             value.get("capability").and_then(|v| v.as_str()),
-            Some("customDomains")
+            Some("email")
         );
         assert_eq!(value.get("message").and_then(|v| v.as_str()), Some("nope."));
     }
