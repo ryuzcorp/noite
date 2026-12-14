@@ -520,7 +520,8 @@ async fn list_invitations(
         let rows: Vec<InviteRow> = sqlx::query_as(
             "SELECT t.id, t.label, t.created_at, t.expires_at, t.consumed_at, \
                (SELECT a.actor_id FROM audit_log a \
-                WHERE a.action = 'operator.invitation.send' AND a.target_id = t.id \
+                WHERE a.action IN ('operator.invitation.send', 'invite.create') \
+                  AND a.target_id = t.id \
                 ORDER BY a.id DESC LIMIT 1), \
                (SELECT a.actor_id FROM audit_log a \
                 WHERE a.action IN ('operator.invitation.revoke', 'invite.revoke') \
@@ -1695,6 +1696,33 @@ mod tests {
             .execute(&state.pool)
             .await
             .unwrap();
+        seed_principal(&state, "v2admin", "operator", "v2root").await;
+        let (erin_id, _) = authority::mint_token(
+            &state.pool,
+            authority::TokenKind::Invite,
+            None,
+            &[Scope::ProjectRead],
+            Some(&Resource::Instance),
+            authority::INVITE_TTL_SECS,
+            "erin@example.com",
+        )
+        .await
+        .unwrap();
+        authority::write_audit(
+            &state.pool,
+            &AuditEntry {
+                actor_id: "v2admin".to_string(),
+                grant_id: "g_v2".to_string(),
+                action: "invite.create".to_string(),
+                project_id: None,
+                target_id: Some(erin_id.clone()),
+                sha: None,
+                scopes: vec![Scope::ProjectRead],
+                outcome: "ok".to_string(),
+            },
+        )
+        .await
+        .unwrap();
         let (dave_id, _) = authority::mint_token(
             &state.pool,
             authority::TokenKind::Invite,
@@ -1751,6 +1779,13 @@ mod tests {
             .expect("dave listed");
         assert_eq!(dave["status"], "revoked");
         assert_eq!(dave["revoked_by"], "v2admin");
+        let erin = listed
+            .iter()
+            .find(|item| item["id"] == erin_id.as_str())
+            .expect("erin listed");
+        assert_eq!(erin["status"], "pending");
+        assert_eq!(erin["invited_by"], "v2admin");
+        assert_eq!(erin["invited_by_login"], "v2root");
 
         // An expired invitation is not pending: revoke returns 409 and does not
         // flip it to revoked.
