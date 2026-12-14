@@ -1788,7 +1788,7 @@ async fn invite_complete(
         }
         Ok(pair) => pair,
     };
-    let (_, resource_project, resource_target) = resource.parts();
+    let (_, resource_project, _) = resource.parts();
     let _ = authority::write_audit(
         &mut *tx,
         &AuditEntry {
@@ -1796,7 +1796,7 @@ async fn invite_complete(
             grant_id: meta.id.clone(),
             action: "invite.redeem".to_string(),
             project_id: resource_project.map(str::to_owned),
-            target_id: resource_target.map(str::to_owned),
+            target_id: Some(invite.id.clone()),
             sha: None,
             scopes: invite.scopes.clone(),
             outcome: "ok".to_string(),
@@ -2194,7 +2194,7 @@ async fn create_invite(
         Ok(Some(view)) => view.expires_at,
         _ => String::new(),
     };
-    let (_, project_id, target_id) = resource.parts();
+    let (_, project_id, _) = resource.parts();
     let _ = write_audit(
         &state.pool,
         &AuditEntry {
@@ -2202,7 +2202,7 @@ async fn create_invite(
             grant_id: access.grant_id.clone(),
             action: "invite.create".to_string(),
             project_id: project_id.map(str::to_owned),
-            target_id: target_id.map(str::to_owned),
+            target_id: Some(id.clone()),
             sha: None,
             scopes: scopes.clone(),
             outcome: "ok".to_string(),
@@ -2364,7 +2364,7 @@ async fn revoke_invite(
             grant_id: access.grant_id.clone(),
             action: "invite.revoke".to_string(),
             project_id: None,
-            target_id: None,
+            target_id: Some(id.clone()),
             sha: None,
             scopes: authority::parse_scopes(&scopes_json),
             outcome: "ok".to_string(),

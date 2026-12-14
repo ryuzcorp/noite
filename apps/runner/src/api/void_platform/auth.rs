@@ -51,7 +51,7 @@ pub(crate) const LOGIN_GRANT_LABEL: &str = "void cli login";
 /// Scopes a human (browser-login) grant carries: everything the CLI needs
 /// on the operator's own install — project work plus project lifecycle and
 /// custom-domain management — nothing instance-admin.
-const HUMAN_SCOPES: [Scope; 8] = [
+pub(crate) const HUMAN_SCOPES: [Scope; 8] = [
     Scope::ProjectRead,
     Scope::ProjectDeploy,
     Scope::ProjectPreview,

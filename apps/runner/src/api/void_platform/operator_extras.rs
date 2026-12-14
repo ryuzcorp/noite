@@ -21,8 +21,9 @@
 //!   `unavailable` and the created invite link is returned once in
 //!   `inviteUrl` for the operator to deliver. Listing maps the token's
 //!   reservation/consumption lifecycle onto Void's invitation shape
-//!   (`consumed_at` + our revoke audit marker distinguishes accepted from
-//!   revoked). Revocation consumes the token exactly like
+//!   (`consumed_at` plus an `operator.invitation.revoke` or
+//!   `invite.revoke` audit row targeting the token distinguishes accepted
+//!   from revoked). Revocation consumes the token exactly like
 //!   `DELETE /v2/invites/:id`.
 //! - **Cloudflare-runtime families with no Noite backing subsystem**:
 //!   Zero Trust/Access, security audits/scans/finding workflows, email
@@ -37,6 +38,16 @@
 //!   `browser-rate`): native Noite deployments have no legacy Cloudflare
 //!   identity layout to normalize, and Noite has no AI Gateway or Browser
 //!   Run plane, so these are structured capability refusals.
+//!
+//! ## Invitation scope model (accepted)
+//!
+//! Invites admit new human operators with the same instance-wide project
+//! scopes as browser login ([`HUMAN_SCOPES`] on [`Resource::Instance`]).
+//! This is an accepted Noite model decision: browser-login grants already
+//! carry the same instance-wide scopes, invite minting is instance-admin
+//! only, and tenants never hold instance grants. Do not enable operator
+//! invitations on a runner that serves untrusted tenants who expect
+//! signup-only (project-scoped) access.
 
 use std::collections::HashMap;
 
@@ -50,26 +61,15 @@ use axum::{
 use serde_json::{json, Map, Value};
 use sqlx::SqlitePool;
 
-use crate::authority::{self, Resource, Scope};
+use crate::authority::{self, AuditEntry, Resource};
 use crate::models;
 use crate::AppState;
 
+use super::auth::HUMAN_SCOPES;
 use super::operator_core::{
-    authority_audit, dry_run, err_json, err_json_details, internal_error, ok_json, page_fields,
-    pagination, preview, OperatorAuth, OperatorBody,
+    dry_run, err_json, err_json_details, internal_error, ok_json, page_fields, pagination, preview,
+    OperatorAuth, OperatorBody,
 };
-
-/// Scope set an invited user receives: the ordinary human login scopes from
-/// `void_platform::auth::HUMAN_SCOPES` (everything a Void CLI user needs on
-/// the instance, nothing instance-admin).
-const INVITED_SCOPES: [Scope; 6] = [
-    Scope::ProjectRead,
-    Scope::ProjectDeploy,
-    Scope::ProjectPreview,
-    Scope::ProjectReplay,
-    Scope::ProjectDataRead,
-    Scope::ProjectDataWrite,
-];
 
 /// Standard upstream capability refusal (`capabilityUnavailable`): 501 with
 /// `error: "platform capability unavailable"`, the capability name and the
@@ -200,13 +200,6 @@ unsupported_refusal!(
     auth_config,
     "Noite manages human authentication with passkeys, OAuth 2.1, OIDC trust, and invitations rather than Void's multi-provider login configuration."
 );
-
-/// `void_platform/mod.rs` now mounts [`super::operator_core::router_with_extras`];
-/// the slice-5 core-only [`super::operator_core::router`] stays as the
-/// builder the operator core unit tests construct directly, so reference it
-/// here to keep the production-target dead-code lint satisfied without
-/// editing the slice-5 file.
-const _: fn(&AppState) -> Router<AppState> = super::operator_core::router;
 
 /// The `/operator/v1` extra-family router. Mounted inside
 /// `operator_core::router_with_extras`, never as a separate merge after the
@@ -449,25 +442,31 @@ fn is_expired(expires_at: &str) -> bool {
         .unwrap_or(false)
 }
 
-async fn pending_invitations<'e, E>(executor: E) -> sqlx::Result<Vec<(String, String)>>
+async fn pending_invitations<'e, E>(
+    executor: E,
+    emails: &[String],
+) -> sqlx::Result<Vec<(String, String)>>
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
-    sqlx::query_as(
+    if emails.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = vec!["?"; emails.len()].join(",");
+    let sql = format!(
         "SELECT label, expires_at FROM auth_token \
-         WHERE kind = 'invite' AND consumed_at IS NULL",
-    )
-    .fetch_all(executor)
-    .await
+         WHERE kind = 'invite' AND consumed_at IS NULL \
+           AND lower(label) IN ({placeholders})"
+    );
+    let mut query = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(sql));
+    for email in emails {
+        query = query.bind(email);
+    }
+    query.fetch_all(executor).await
 }
 
-fn has_pending_invitation(rows: &[(String, String)], emails: &[String]) -> bool {
-    rows.iter().any(|(label, expires_at)| {
-        !is_expired(expires_at)
-            && emails
-                .iter()
-                .any(|email| email == &label.trim().to_lowercase())
-    })
+fn has_pending_invitation(rows: &[(String, String)]) -> bool {
+    rows.iter().any(|(_, expires_at)| !is_expired(expires_at))
 }
 
 fn pending_invitation_response() -> Response {
@@ -524,8 +523,8 @@ async fn list_invitations(
                 WHERE a.action = 'operator.invitation.send' AND a.target_id = t.id \
                 ORDER BY a.id DESC LIMIT 1), \
                (SELECT a.actor_id FROM audit_log a \
-                WHERE a.action = 'operator.invitation.revoke' AND a.outcome = 'ok' \
-                  AND a.target_id = t.id \
+                WHERE a.action IN ('operator.invitation.revoke', 'invite.revoke') \
+                  AND a.outcome = 'ok' AND a.target_id = t.id \
                 ORDER BY a.id DESC LIMIT 1) \
              FROM auth_token t WHERE t.kind = 'invite' \
              ORDER BY t.created_at DESC, t.id DESC LIMIT ? OFFSET ?",
@@ -605,8 +604,8 @@ async fn send_invitations(
     let target = json!({ "emails": emails });
     if dry_run(&body.0) {
         let result: sqlx::Result<Response> = async {
-            let pending = pending_invitations(&state.pool).await?;
-            if has_pending_invitation(&pending, &emails) {
+            let pending = pending_invitations(&state.pool, &emails).await?;
+            if has_pending_invitation(&pending) {
                 return Ok(pending_invitation_response());
             }
             Ok(ok_json(preview(
@@ -624,15 +623,14 @@ async fn send_invitations(
             internal_error()
         });
     }
-    let result: sqlx::Result<(Response, Vec<String>)> = async {
+    let result: sqlx::Result<Response> = async {
         let mut tx = authority::begin_immediate(&state.pool).await?;
-        let pending = pending_invitations(&mut *tx).await?;
-        if has_pending_invitation(&pending, &emails) {
-            return Ok((pending_invitation_response(), Vec::new()));
+        let pending = pending_invitations(&mut *tx, &emails).await?;
+        if has_pending_invitation(&pending) {
+            return Ok(pending_invitation_response());
         }
         let origin = state.config.public_api_origin();
         let mut created = Vec::with_capacity(emails.len());
-        let mut ids = Vec::with_capacity(emails.len());
         let mut email_delivery = Vec::with_capacity(emails.len());
         let mut warnings = Vec::with_capacity(emails.len());
         for email in &emails {
@@ -640,10 +638,24 @@ async fn send_invitations(
                 &mut *tx,
                 authority::TokenKind::Invite,
                 None,
-                &INVITED_SCOPES,
+                &HUMAN_SCOPES,
                 Some(&Resource::Instance),
                 authority::INVITE_TTL_SECS,
                 email,
+            )
+            .await?;
+            authority::write_audit(
+                &mut *tx,
+                &AuditEntry {
+                    actor_id: auth.access.principal_id.clone(),
+                    grant_id: auth.access.grant_id.clone(),
+                    action: "operator.invitation.send".to_string(),
+                    project_id: None,
+                    target_id: Some(id.clone()),
+                    sha: None,
+                    scopes: auth.access.scopes.clone(),
+                    outcome: "ok".to_string(),
+                },
             )
             .await?;
             let expires_at: String =
@@ -672,48 +684,25 @@ async fn send_invitations(
                 "expires_at": expires_at,
                 "invite_url": format!("{origin}/auth/redeem#{token}"),
             }));
-            ids.push(id);
             email_delivery.push(json!({ "email": email, "status": "unavailable" }));
             warnings.push(format!(
                 "Email unavailable: {email}. Signup access was granted."
             ));
         }
         tx.commit().await?;
-        Ok((
-            ok_json(json!({
-                "action": "invitation.send",
-                "target": target,
-                "invitations": created,
-                "emailDelivery": email_delivery,
-                "warnings": warnings,
-            })),
-            ids,
-        ))
+        Ok(ok_json(json!({
+            "action": "invitation.send",
+            "target": target,
+            "invitations": created,
+            "emailDelivery": email_delivery,
+            "warnings": warnings,
+        })))
     }
     .await;
-    match result {
-        Ok((response, ids)) => {
-            if response.status().is_success() {
-                for id in &ids {
-                    authority_audit(
-                        &state.pool,
-                        &auth,
-                        "operator.invitation.send",
-                        None,
-                        Some(id),
-                        None,
-                        "ok",
-                    )
-                    .await;
-                }
-            }
-            response
-        }
-        Err(error) => {
-            tracing::error!(error = %error, "operator invitation send failed");
-            internal_error()
-        }
-    }
+    result.unwrap_or_else(|error| {
+        tracing::error!(error = %error, "operator invitation send failed");
+        internal_error()
+    })
 }
 
 /// `POST /operator/v1/invitations/:id/revoke {dryRun?}`
@@ -731,20 +720,22 @@ async fn revoke_invitation(
                 "Invitation not found.",
             ));
         }
-        let row: Option<(String, Option<String>)> = sqlx::query_as(
-            "SELECT label, consumed_at FROM auth_token WHERE id = ? AND kind = 'invite'",
+        let mut tx = authority::begin_immediate(&state.pool).await?;
+        let row: Option<(String, Option<String>, String)> = sqlx::query_as(
+            "SELECT label, consumed_at, expires_at FROM auth_token \
+             WHERE id = ? AND kind = 'invite'",
         )
         .bind(&id)
-        .fetch_optional(&state.pool)
+        .fetch_optional(&mut *tx)
         .await?;
-        let Some((email, consumed_at)) = row else {
+        let Some((email, consumed_at, expires_at)) = row else {
             return Ok(err_json(
                 StatusCode::NOT_FOUND,
                 "operator_error",
                 "Invitation not found.",
             ));
         };
-        if consumed_at.is_some() {
+        if consumed_at.is_some() || is_expired(&expires_at) {
             return Ok(err_json(
                 StatusCode::CONFLICT,
                 "operator_error",
@@ -766,7 +757,7 @@ async fn revoke_invitation(
         )
         .bind(&now)
         .bind(&id)
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await?;
         if updated.rows_affected() == 0 {
             return Ok(err_json_details(
@@ -780,16 +771,21 @@ async fn revoke_invitation(
                 })),
             ));
         }
-        authority_audit(
-            &state.pool,
-            &auth,
-            "operator.invitation.revoke",
-            None,
-            Some(&id),
-            None,
-            "ok",
+        authority::write_audit(
+            &mut *tx,
+            &AuditEntry {
+                actor_id: auth.access.principal_id.clone(),
+                grant_id: auth.access.grant_id.clone(),
+                action: "operator.invitation.revoke".to_string(),
+                project_id: None,
+                target_id: Some(id.clone()),
+                sha: None,
+                scopes: auth.access.scopes.clone(),
+                outcome: "ok".to_string(),
+            },
         )
-        .await;
+        .await?;
+        tx.commit().await?;
         Ok(ok_json(json!({
             "action": "invitation.revoke",
             "target": target,
@@ -811,8 +807,8 @@ mod tests {
     use serde_json::{json, Value};
     use tower::ServiceExt;
 
-    use crate::api::void_platform::auth::LOGIN_GRANT_LABEL;
-    use crate::authority::{self, NewEntitlement, NewGrant, Resource, Scope};
+    use crate::api::void_platform::auth::{HUMAN_SCOPES, LOGIN_GRANT_LABEL};
+    use crate::authority::{self, AuditEntry, NewEntitlement, NewGrant, Resource, Scope};
     use crate::models;
     use crate::AppState;
 
@@ -1485,19 +1481,20 @@ mod tests {
         assert_eq!(stored.len(), 2);
         assert_eq!(stored[0].0, "alice@example.com");
         assert_eq!(stored[0].2, "instance");
-        assert!(stored[0].3.contains("\"project:read\""), "{}", stored[0].3);
-        assert!(
-            stored[0].3.contains("\"project:deploy\""),
-            "{}",
-            stored[0].3
-        );
-        assert!(
-            stored[0].3.contains("\"project:data:write\""),
-            "{}",
-            stored[0].3
-        );
+        assert_eq!(authority::parse_scopes(&stored[0].3), HUMAN_SCOPES.to_vec());
         assert!(!stored[0].3.contains("instance:admin"), "{}", stored[0].3);
         assert!(stored[0].4.is_none());
+        let send_target: String = sqlx::query_scalar(
+            "SELECT target FROM void_operator_event \
+             WHERE action = 'invitations/send' AND status = 'success' LIMIT 1",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            send_target,
+            json!({ "emails": ["alice@example.com", "bob@example.com"] }).to_string()
+        );
         let alice_id = created[0]["id"].as_str().unwrap().to_string();
 
         // Listing shows the created invitations and their inviter.
@@ -1618,14 +1615,15 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(send_audit, 2);
-        let events: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM void_operator_event \
+        let events: Vec<String> = sqlx::query_scalar(
+            "SELECT target FROM void_operator_event \
              WHERE action LIKE 'invitations/%/revoke' AND status = 'success'",
         )
-        .fetch_one(&state.pool)
+        .fetch_all(&state.pool)
         .await
         .unwrap();
-        assert_eq!(events, 1);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0], json!({ "invitationId": &alice_id }).to_string());
 
         // A second revoke conflicts; an unknown id is 404.
         let (status, body, _) = call(
@@ -1697,6 +1695,38 @@ mod tests {
             .execute(&state.pool)
             .await
             .unwrap();
+        let (dave_id, _) = authority::mint_token(
+            &state.pool,
+            authority::TokenKind::Invite,
+            None,
+            &[Scope::ProjectRead],
+            Some(&Resource::Instance),
+            authority::INVITE_TTL_SECS,
+            "dave@example.com",
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE auth_token SET consumed_at = ? WHERE id = ?")
+            .bind(now_iso())
+            .bind(&dave_id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        authority::write_audit(
+            &state.pool,
+            &AuditEntry {
+                actor_id: "v2admin".to_string(),
+                grant_id: "g_v2".to_string(),
+                action: "invite.revoke".to_string(),
+                project_id: None,
+                target_id: Some(dave_id.clone()),
+                sha: None,
+                scopes: vec![Scope::ProjectRead],
+                outcome: "ok".to_string(),
+            },
+        )
+        .await
+        .unwrap();
         let (status, body, _) = call(
             app(&state),
             get_req("/operator/v1/invitations", Some(&token)),
@@ -1715,6 +1745,33 @@ mod tests {
             .find(|item| item["id"] == carol_id.as_str())
             .expect("carol listed");
         assert_eq!(carol["status"], "expired");
+        let dave = listed
+            .iter()
+            .find(|item| item["id"] == dave_id.as_str())
+            .expect("dave listed");
+        assert_eq!(dave["status"], "revoked");
+        assert_eq!(dave["revoked_by"], "v2admin");
+
+        // An expired invitation is not pending: revoke returns 409 and does not
+        // flip it to revoked.
+        let (status, body, _) = call(
+            app(&state),
+            post_req(
+                &format!("/operator/v1/invitations/{carol_id}/revoke"),
+                Some(&token),
+                json!({}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["message"], "Invitation is not pending.");
+        let consumed: Option<String> =
+            sqlx::query_scalar("SELECT consumed_at FROM auth_token WHERE id = ?")
+                .bind(&carol_id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert!(consumed.is_none());
     }
 
     #[tokio::test]

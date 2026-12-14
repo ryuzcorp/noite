@@ -114,13 +114,6 @@ pub(super) struct OperatorAuth {
 #[derive(Debug, Clone)]
 pub(super) struct OperatorBody(pub Map<String, Value>);
 
-/// The `/operator/v1` router (core families only). Kept for the route table
-/// in `void_platform/mod.rs`; a follow-up slice with extra families calls
-/// [`router_with_extras`] instead.
-pub(super) fn router(state: &AppState) -> Router<AppState> {
-    router_with_extras(state, Router::new())
-}
-
 /// Build `/operator/v1` with additional operator-family routes mounted
 /// inside the same body/auth/audit middleware chain. See the module docs for
 /// the exact contract of `extras`.
@@ -509,6 +502,28 @@ fn bounded_exact_string(value: Option<&Value>, max: usize) -> Option<String> {
     Some(raw.to_string())
 }
 
+/// A bounded string array from the body, optionally lowercased and deduped
+/// in first-seen order, matching upstream `boundedList` for audit targets.
+fn bounded_list(
+    value: Option<&Value>,
+    max_items: usize,
+    max_length: usize,
+    lower: bool,
+) -> Option<Vec<String>> {
+    let items = value?.as_array()?;
+    if items.is_empty() || items.len() > max_items {
+        return None;
+    }
+    let mut values: Vec<String> = Vec::with_capacity(items.len());
+    for item in items {
+        let bounded = bounded_string(Some(item), max_length, lower)?;
+        if !values.contains(&bounded) {
+            values.push(bounded);
+        }
+    }
+    Some(values)
+}
+
 fn json_target(entries: Vec<(&str, Option<Value>)>) -> String {
     let mut obj = Map::new();
     for (key, value) in entries {
@@ -601,6 +616,23 @@ fn audit_target(path: &str, body: &Map<String, Value>) -> String {
             }
             _ => String::new(),
         };
+    }
+    if segments.first() == Some(&"invitations") {
+        if segments.get(1) == Some(&"send") {
+            let emails = bounded_list(body.get("emails"), 100, 320, true)
+                .map(|values| Value::Array(values.into_iter().map(Value::String).collect()));
+            return json_target(vec![("emails", emails)]);
+        }
+        if segments.get(2) == Some(&"revoke") {
+            let raw_id = Value::String(
+                segments
+                    .get(1)
+                    .map(|value| (*value).to_string())
+                    .unwrap_or_default(),
+            );
+            let invitation_id = bounded_string(Some(&raw_id), 512, false);
+            return json_target(vec![("invitationId", invitation_id.map(Value::String))]);
+        }
     }
     if segments.first() == Some(&"deployments") && segments.get(2) == Some(&"cancel") {
         if let Some(deployment_id) = segments.get(1).filter(|value| !value.is_empty()) {

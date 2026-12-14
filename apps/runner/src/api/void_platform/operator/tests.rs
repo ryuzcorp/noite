@@ -78,7 +78,7 @@ async fn operator_test_state() -> AppState {
 }
 
 fn app(state: &AppState) -> Router {
-    super::router(state).with_state(state.clone())
+    super::router_with_extras(state, Router::new()).with_state(state.clone())
 }
 
 fn full_app(state: &AppState) -> Router {
