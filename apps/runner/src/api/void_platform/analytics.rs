@@ -17,6 +17,7 @@
 //! (`environment_id = ''`), matching Void's exclusion of previews.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -369,6 +370,9 @@ pub struct BreakdownQuery {
 const REPORT_CACHE_TTL: Duration = Duration::from_secs(60);
 const REPORT_CACHE_KEEP: Duration = Duration::from_secs(600);
 const REPORT_CACHE_MAX_ENTRIES: usize = 256;
+/// Total serialized bytes pinned by cached report bodies (breakdowns at
+/// `limit=1000` can be ~1 MB each, so the entry count alone is not enough).
+const REPORT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct ReportCacheKey {
@@ -387,11 +391,14 @@ struct ReportCacheKey {
 struct ReportCacheEntry {
     body: Value,
     inserted: Instant,
+    seq: u64,
     cached_at: DateTime<Utc>,
+    bytes: usize,
 }
 
 static REPORT_CACHE: LazyLock<Mutex<HashMap<ReportCacheKey, ReportCacheEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static REPORT_CACHE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[allow(clippy::too_many_arguments)]
 fn report_cache_key(
@@ -434,23 +441,53 @@ fn report_cache_put(key: ReportCacheKey, body: &Value) {
     let Ok(mut guard) = REPORT_CACHE.lock() else {
         return;
     };
+    report_cache_put_into(
+        &mut guard,
+        key,
+        body,
+        REPORT_CACHE_MAX_BYTES,
+        REPORT_CACHE_MAX_ENTRIES,
+    );
+}
+
+/// Insert one cached body into `cache`, refusing bodies larger than
+/// `max_bytes` and evicting oldest entries until both the summed serialized
+/// byte budget and the entry count fit.
+fn report_cache_put_into(
+    cache: &mut HashMap<ReportCacheKey, ReportCacheEntry>,
+    key: ReportCacheKey,
+    body: &Value,
+    max_bytes: usize,
+    max_entries: usize,
+) {
+    let bytes = serde_json::to_vec(body).map_or(usize::MAX, |v| v.len());
+    if bytes > max_bytes {
+        return;
+    }
     let now = Instant::now();
-    guard.retain(|_, entry| now.duration_since(entry.inserted) < REPORT_CACHE_KEEP);
-    if guard.len() >= REPORT_CACHE_MAX_ENTRIES {
-        if let Some(oldest) = guard
+    cache.retain(|_, entry| now.duration_since(entry.inserted) < REPORT_CACHE_KEEP);
+    cache.remove(&key);
+    let mut total: usize = cache.values().map(|entry| entry.bytes).sum();
+    while total.saturating_add(bytes) > max_bytes || cache.len() >= max_entries {
+        let Some(oldest) = cache
             .iter()
-            .min_by_key(|(_, entry)| entry.inserted)
+            .min_by_key(|(_, entry)| (entry.inserted, entry.seq))
             .map(|(key, _)| key.clone())
-        {
-            guard.remove(&oldest);
+        else {
+            break;
+        };
+        if let Some(removed) = cache.remove(&oldest) {
+            total = total.saturating_sub(removed.bytes);
         }
     }
-    guard.insert(
+    cache.insert(
         key,
         ReportCacheEntry {
             body: body.clone(),
             inserted: now,
+            seq: REPORT_CACHE_SEQ.fetch_add(1, Ordering::Relaxed),
             cached_at: Utc::now(),
+            bytes,
         },
     );
 }
@@ -1384,6 +1421,54 @@ mod tests {
         assert_eq!(body["stale"]["retryAfterSeconds"], 60);
         REPORT_CACHE.lock().expect("cache").remove(&key);
         h.finish().await;
+    }
+
+    #[test]
+    fn report_cache_byte_budget_evicts_oldest_and_skips_oversize() {
+        let base = format!("cache-byte-budget-{}", crate::models::new_id());
+        let key = |i: usize| {
+            report_cache_key(
+                &format!("{base}-{i}"),
+                "breakdown",
+                "30d",
+                None,
+                None,
+                "all",
+                &[],
+                &[VisitBreakdownColumn::Path, VisitBreakdownColumn::UserAgent],
+                1000,
+            )
+        };
+        let body = |i: usize, size: usize| json!({"i": i, "rows": ["x".repeat(size)]});
+        let entry_bytes = serde_json::to_vec(&body(0, 16 * 1024))
+            .expect("serialize")
+            .len();
+        let budget = entry_bytes * 3;
+        let mut cache = HashMap::new();
+        for i in 0..8 {
+            report_cache_put_into(&mut cache, key(i), &body(i, 16 * 1024), budget, 256);
+        }
+        let total: usize = cache.values().map(|entry| entry.bytes).sum();
+        assert!(
+            total <= budget,
+            "many large entries stay within the byte budget: {total} > {budget}"
+        );
+        assert_eq!(cache.len(), 3, "oldest entries are evicted for the budget");
+        assert!(!cache.contains_key(&key(0)));
+        assert!(!cache.contains_key(&key(4)));
+        assert!(cache.contains_key(&key(7)), "newest entry retained");
+
+        // Replacing an existing key does not double-count its bytes.
+        report_cache_put_into(&mut cache, key(7), &body(7, 16 * 1024), budget, 256);
+        let total: usize = cache.values().map(|entry| entry.bytes).sum();
+        assert!(total <= budget);
+        assert_eq!(cache.len(), 3);
+
+        // A body larger than the whole budget is not cached at all.
+        report_cache_put_into(&mut cache, key(99), &body(99, budget + 1), budget, 256);
+        assert!(!cache.contains_key(&key(99)));
+        let total: usize = cache.values().map(|entry| entry.bytes).sum();
+        assert!(total <= budget);
     }
 
     #[tokio::test]
