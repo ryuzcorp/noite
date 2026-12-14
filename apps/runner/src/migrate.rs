@@ -51,6 +51,10 @@ pub async fn run(conn: &mut SqliteConnection, from: i64, latest: i64) -> anyhow:
                 step_304_to_305(conn).await?;
                 version = 305;
             }
+            305 => {
+                step_305_to_306(conn).await?;
+                version = 306;
+            }
             other => bail!("no migration step from schema version {other}"),
         }
     }
@@ -376,6 +380,37 @@ pub(crate) async fn step_304_to_305(conn: &mut SqliteConnection) -> anyhow::Resu
     Ok(())
 }
 
+/// 305 → 306: add the `void_upload.store` flag so 1.15 module-store upload
+/// rows write to the project-scoped CAS and legacy rows keep the global key.
+/// `void_upload` exists since 0.3; a narrow fixture without it skips here
+/// (the schema apply creates the fresh shape). Guarded by `pragma_table_info`
+/// so a crash between the ALTER and the stamp re-runs cleanly.
+pub(crate) async fn step_305_to_306(conn: &mut SqliteConnection) -> anyhow::Result<()> {
+    let present: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM main.sqlite_master WHERE type = 'table' AND name = 'void_upload'",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .context("probe void_upload before the additive step")?;
+    if present == 0 {
+        return Ok(());
+    }
+    let exists: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info('void_upload') WHERE name = ?")
+            .bind("store")
+            .fetch_one(&mut *conn)
+            .await
+            .context("probe void_upload.store")?;
+    if exists == 0 {
+        sqlx::query("ALTER TABLE void_upload ADD COLUMN store INTEGER NOT NULL DEFAULT 0")
+            .execute(&mut *conn)
+            .await
+            .context("add void_upload.store")?;
+    }
+    tracing::info!("migrated void_upload to schema 306 (store flag)");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -697,11 +732,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn migrate_305_to_306_adds_upload_store_and_is_rerunnable() {
+        let mut conn = memory_300().await;
+        sqlx::raw_sql(
+            "CREATE TABLE void_upload (
+               token_digest TEXT PRIMARY KEY NOT NULL,
+               project_id TEXT NOT NULL,
+               kind TEXT NOT NULL,
+               staging_id TEXT NOT NULL,
+               name TEXT NOT NULL,
+               blake3 TEXT,
+               md5 TEXT,
+               sha256 TEXT,
+               size INTEGER NOT NULL,
+               received INTEGER NOT NULL DEFAULT 0,
+               received_size INTEGER,
+               received_md5 TEXT,
+               received_sha256 TEXT,
+               created_at TEXT NOT NULL,
+               expires_at TEXT NOT NULL
+             );
+             INSERT INTO void_upload (token_digest, project_id, kind, staging_id, name, sha256, size, created_at, expires_at)
+             VALUES ('tok', 'app_1', 'worker', 'stg', 'index.js', 'aa', 4, '2026-01-01T00:00:00.000Z', '2026-01-01T00:30:00.000Z');
+             PRAGMA main.user_version = 305;",
+        )
+        .execute(&mut conn)
+        .await
+        .expect("305 void_upload fixture");
+        step_305_to_306(&mut conn).await.expect("first step");
+        step_305_to_306(&mut conn)
+            .await
+            .expect("re-run after a crash before the stamp");
+        let columns: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM pragma_table_info('void_upload') WHERE name = 'store'",
+        )
+        .fetch_all(&mut conn)
+        .await
+        .expect("store column");
+        assert_eq!(columns, vec!["store".to_string()]);
+        let store: i64 =
+            sqlx::query_scalar("SELECT store FROM void_upload WHERE token_digest = 'tok'")
+                .fetch_one(&mut conn)
+                .await
+                .expect("legacy row keeps default");
+        assert_eq!(store, 0, "existing upload rows remain legacy (store=0)");
+    }
+
+    #[tokio::test]
     async fn migrate_rejects_a_newer_version_with_no_step() {
         let mut conn = memory_300().await;
-        let err = run(&mut conn, 305, 306)
+        let err = run(&mut conn, 306, 307)
             .await
-            .expect_err("no 305->306 step");
+            .expect_err("no 306->307 step");
         assert!(err.to_string().contains("no migration step"), "{err:#}");
         assert_eq!(counts(&mut conn).await.4, 300);
     }

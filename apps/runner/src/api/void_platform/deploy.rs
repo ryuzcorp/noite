@@ -1681,7 +1681,10 @@ mod tests {
     }
 
     async fn void_test_state_with_s3() -> AppState {
-        let mut state = void_test_state().await;
+        with_s3_stub(void_test_state().await).await
+    }
+
+    async fn with_s3_stub(mut state: AppState) -> AppState {
         let (s3, _objects) = crate::testutil::spawn_stateful_s3_stub().await;
         let mut cfg = crate::config::config_for_tests();
         cfg.work_dir = state.config.work_dir.clone();
@@ -1804,6 +1807,10 @@ mod tests {
         super::super::schema::apply_schema(&pool)
             .await
             .expect("void schema");
+        void_test_state_from_pool(pool)
+    }
+
+    fn void_test_state_from_pool(pool: sqlx::SqlitePool) -> AppState {
         let mut cfg = crate::config::config_for_tests();
         cfg.work_dir = std::env::temp_dir()
             .join(format!("void-deploy-test-{}", crate::models::new_id()))
@@ -2404,6 +2411,161 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT, "{json}");
         assert_eq!(json["error"], "worker_modules_missing", "{json}");
         assert_eq!(json["missing"], serde_json::json!(missing), "{json}");
+    }
+
+    #[tokio::test]
+    async fn upgrade_from_305_void_upload_allows_asset_legacy_and_store_uploads() {
+        use tower::ServiceExt;
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("memory pool");
+        {
+            let mut conn = pool.acquire().await.expect("pool connection");
+            sqlx::raw_sql(
+                "CREATE TABLE void_upload (
+                   token_digest TEXT PRIMARY KEY NOT NULL,
+                   project_id TEXT NOT NULL,
+                   kind TEXT NOT NULL,
+                   staging_id TEXT NOT NULL,
+                   name TEXT NOT NULL,
+                   blake3 TEXT,
+                   md5 TEXT,
+                   sha256 TEXT,
+                   size INTEGER NOT NULL,
+                   received INTEGER NOT NULL DEFAULT 0,
+                   received_size INTEGER,
+                   received_md5 TEXT,
+                   received_sha256 TEXT,
+                   created_at TEXT NOT NULL,
+                   expires_at TEXT NOT NULL
+                 );
+                 PRAGMA main.user_version = 305;",
+            )
+            .execute(&mut *conn)
+            .await
+            .expect("old-shape void_upload");
+            crate::schema_version::apply(
+                &mut conn,
+                include_str!("../../../schema.sql"),
+                crate::schema_version::SCHEMA_VERSION,
+            )
+            .await
+            .expect("upgrade 305 -> 306");
+        }
+        let state = with_s3_stub(void_test_state_from_pool(pool)).await;
+        let columns: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM pragma_table_info('void_upload') WHERE name = 'store'",
+        )
+        .fetch_all(&state.pool)
+        .await
+        .expect("store column");
+        assert_eq!(columns, vec!["store".to_string()]);
+        let version: i64 = sqlx::query_scalar("PRAGMA main.user_version")
+            .fetch_one(&state.pool)
+            .await
+            .expect("user_version");
+        assert_eq!(version, crate::schema_version::SCHEMA_VERSION);
+        assert_eq!(version, 306);
+
+        let bearer = seed_void_app_with_grant(&state).await;
+        let app = router_app(&state);
+
+        let asset_bytes = b"asset bytes";
+        let asset_blake = "ab".repeat(16);
+        let (status, json) = response_json(
+            app.clone()
+                .oneshot(json_post(
+                    "/projects/app_1/deploy/upload-urls",
+                    &bearer,
+                    serde_json::json!({"assets": [{
+                        "blake3": asset_blake,
+                        "md5": md5_hex(asset_bytes),
+                        "size": asset_bytes.len(),
+                        "contentType": "application/octet-stream",
+                    }]}),
+                ))
+                .await
+                .expect("asset upload urls"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let url = json["urls"][asset_blake.as_str()]["url"]
+            .as_str()
+            .expect("asset upload url");
+        let res = app
+            .clone()
+            .oneshot(put_bytes(&upload_path(url), asset_bytes.to_vec()))
+            .await
+            .expect("asset put");
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let legacy_bytes = b"export default 1;";
+        let legacy_sha = sha256_hex(legacy_bytes);
+        let (status, json) = response_json(
+            app.clone()
+                .oneshot(json_post(
+                    "/projects/app_1/deploy/worker-upload-urls",
+                    &bearer,
+                    serde_json::json!({
+                        "modules": [{
+                            "name": "index.js",
+                            "size": legacy_bytes.len(),
+                            "sha256": legacy_sha,
+                        }],
+                    }),
+                ))
+                .await
+                .expect("legacy upload urls"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let url = json["urls"][0]["url"].as_str().expect("legacy upload url");
+        let res = app
+            .clone()
+            .oneshot(put_bytes(&upload_path(url), legacy_bytes.to_vec()))
+            .await
+            .expect("legacy put");
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let store_bytes = b"export default 2;";
+        let store_sha = sha256_hex(store_bytes);
+        let (status, json) = response_json(
+            app.clone()
+                .oneshot(json_post(
+                    "/projects/app_1/deploy/worker-upload-urls",
+                    &bearer,
+                    serde_json::json!({
+                        "modules": [{
+                            "name": "index.js",
+                            "size": store_bytes.len(),
+                            "sha256": store_sha,
+                            "md5": md5_hex(store_bytes),
+                        }],
+                        "store": true,
+                    }),
+                ))
+                .await
+                .expect("store upload urls"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let url = json["uploads"][store_sha.as_str()]["url"]
+            .as_str()
+            .expect("store upload url");
+        let res = app
+            .oneshot(put_bytes(&upload_path(url), store_bytes.to_vec()))
+            .await
+            .expect("store put");
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let store_flags: Vec<i64> =
+            sqlx::query_scalar("SELECT store FROM void_upload ORDER BY rowid")
+                .fetch_all(&state.pool)
+                .await
+                .expect("store flags");
+        assert_eq!(store_flags, vec![0, 0, 1]);
     }
 
     #[tokio::test]

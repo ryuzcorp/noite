@@ -7,3 +7,4 @@
 ### Changed
 
 - `docker/void-conformance.sh` accepts the `void` 1.15 deploy summary (`Cron jobs 1 scheduled`) and concurrent-deploy refusal (`Deploy refused: another deploy is running` / `void project cancel`), asserts the discovery/deploy capability contract, and adds a Worker-source-map-enabled deploy step that exercises original-sources retention.
+- Existing databases migrate to schema 306: the guarded `ALTER TABLE void_upload ADD COLUMN store INTEGER NOT NULL DEFAULT 0` keeps asset, legacy Worker and module-store uploads working after upgrade.
