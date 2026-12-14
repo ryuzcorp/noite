@@ -479,6 +479,8 @@ pub async fn prune_app_hours(pool: &SqlitePool, older_than_hour: &str) -> sqlx::
         "DELETE FROM metrics.traffic_pageview_hour WHERE bucket_hour < ?",
         "DELETE FROM metrics.traffic_visitor WHERE day < unixepoch(?) / 86400",
         "DELETE FROM metrics.traffic_visitor_counter WHERE day < unixepoch(?) / 86400",
+        "DELETE FROM metrics.traffic_visit_hour WHERE bucket_hour < ?",
+        "DELETE FROM metrics.traffic_visit_key WHERE day < unixepoch(?) / 86400",
     ] {
         n += sqlx::query(statement)
             .bind(older_than_hour)
@@ -1046,6 +1048,8 @@ const APP_ID_TELEMETRY_TABLES: &[&str] = &[
     "metrics.traffic_pageview_hour",
     "metrics.traffic_visitor",
     "metrics.traffic_visitor_counter",
+    "metrics.traffic_visit_hour",
+    "metrics.traffic_visit_key",
     "metrics.app_error_issue",
     "metrics.app_error_event",
     "metrics.app_error_hour",

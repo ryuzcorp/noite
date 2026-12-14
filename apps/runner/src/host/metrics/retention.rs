@@ -108,6 +108,8 @@ async fn sweep_one(
     prune!("metrics.traffic_pageview_hour", "bucket_hour", &cutoff_hour);
     prune!("metrics.traffic_visitor", "day", cutoff_day);
     prune!("metrics.traffic_visitor_counter", "day", cutoff_day);
+    prune!("metrics.traffic_visit_hour", "bucket_hour", &cutoff_hour);
+    prune!("metrics.traffic_visit_key", "day", cutoff_day);
     // Survivors' issue counts re-derive from the retained hour buckets, like
     // the global error prune: a pruned lifetime count never outlives the
     // series it was derived from.

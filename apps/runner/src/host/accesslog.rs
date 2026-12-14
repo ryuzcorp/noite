@@ -18,13 +18,16 @@
 //!
 //! The same line carries the trace → request join the error ingest backfills
 //! with: a classified (browser, os) pair, the query-less path, method and
-//! status. Privacy: raw user-agents never leave this module (only the
-//! classified pair is parsed out), and the persisted breakdown keeps only
-//! classified values — a coarse browser/OS name (an empty OS reads as
-//! `Other`), the query-less path, and the referrer's bare host (named
-//! social/search sources by name, empty as `Direct`); referrer paths and
-//! queries are never stored, and each (app, environment, hour, kind) keeps
-//! at most 50 distinct values before overflow counts under `(other)`.
+//! status. Privacy: the persisted breakdown keeps only classified values — a
+//! coarse browser/OS name (an empty OS reads as `Other`), the query-less
+//! path, and the referrer's bare host (named social/search sources by name,
+//! empty as `Direct`); referrer paths and queries are never stored, and each
+//! (app, environment, hour, kind) keeps at most 50 distinct values before
+//! overflow counts under `(other)`. The separate Void visit-analytics table
+//! (`db::traffic_visit`, only while the project's analytics switch is on and
+//! only for production) additionally stores the raw User-Agent truncated to
+//! 512 bytes for the CLI's `--by ua` breakdown, under per-day cardinality
+//! bounds documented in that module.
 //! The one raw identity read here is Caddy's `client_ip` (resolved against
 //! configured trusted proxies — never `remote_ip`, never a spoofable
 //! header): it is HMACed in `db::traffic::visitor_hash` inside the line's
@@ -280,6 +283,11 @@ struct Line {
     /// one (`db::traffic::classify_pageview`); the 2xx gate is already
     /// applied there.
     pageview: Option<db::traffic::PageviewDims>,
+    /// Void visit-analytics classification (`db::traffic_visit`): a
+    /// successful document GET (including 304), excluding prefetches and
+    /// monitors. Written to the separate visit table only while the project's
+    /// analytics switch is on and only for production.
+    visit: Option<db::traffic_visit::VisitView>,
     /// Whether the fleet's own `reverse_proxy` answered. Only these lines
     /// enter the hourly counters and the breakdown — see [`served_by_fleet`].
     served: bool,
@@ -411,6 +419,24 @@ fn parse_line(
         if ua.is_empty() { None } else { Some(ua) },
         country,
     );
+    let visit = db::traffic_visit::classify_visit(&db::traffic_visit::VisitRequest {
+        method,
+        path,
+        host,
+        status,
+        sec_fetch_dest: header_opt("Sec-Fetch-Dest"),
+        sec_fetch_mode: header_opt("Sec-Fetch-Mode"),
+        purpose: header_opt("Purpose"),
+        sec_purpose: header_opt("Sec-Purpose"),
+        x_moz: header_opt("X-Moz"),
+        x_purpose: header_opt("X-Purpose"),
+        accept: header_opt("Accept"),
+        referer: header_opt("Referer"),
+        user_agent: if ua.is_empty() { None } else { Some(ua) },
+        country,
+        sec_ch_ua_mobile: header_opt("Sec-Ch-Ua-Mobile"),
+        sec_ch_ua: header_opt("Sec-Ch-Ua"),
+    });
     let trace = v
         .pointer("/traceID")
         .and_then(|x| x.as_str())
@@ -442,6 +468,7 @@ fn parse_line(
         status,
         client_ip,
         pageview,
+        visit,
         trace,
         served,
     })
@@ -807,6 +834,23 @@ async fn apply_line(tail: &mut Tail<'_>, l: &Line) -> anyhow::Result<()> {
                 visitor.as_deref(),
             )
             .await?;
+        }
+        // Void visit analytics: production only (Void excludes previews) and
+        // only while the project's analytics switch is on.
+        if let Some(visit) = &l.visit {
+            if l.environment_id.is_empty()
+                && db::traffic_visit::analytics_enabled(&mut tx, &l.app_id).await?
+            {
+                db::traffic_visit::record_visit(
+                    &mut tx,
+                    &l.app_id,
+                    &l.environment_id,
+                    &l.bucket,
+                    day,
+                    visit,
+                )
+                .await?;
+            }
         }
     }
     tx.commit().await?;

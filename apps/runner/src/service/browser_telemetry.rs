@@ -382,7 +382,15 @@ pub async fn submit_beacon(
     match event.get("type").and_then(|t| t.as_str()) {
         Some("error") => submit_error(state, &app.id, environment_id, &event, user_agent).await,
         Some("pageview") => {
-            submit_pageview(state, &app.id, environment_id, &event, user_agent).await
+            submit_pageview(
+                state,
+                &app.id,
+                environment_id,
+                &event,
+                user_agent,
+                &identity.host,
+            )
+            .await
         }
         _ => Ok(BeaconOutcome::Dropped),
     }
@@ -424,15 +432,19 @@ async fn submit_error(
 
 /// Record one SPA `pageview` beacon: `spa_path` + browser/os/referrer
 /// dims under the existing privacy caps (50 distinct values/hour/kind).
-/// Deliberately NOT recorded: utm, country, device, distinct visitors —
-/// initial documents are counted by the access log, and visitors would
-/// need stored hashed IPs, against the access log's privacy stance.
+/// Deliberately NOT recorded in those dims: utm, country, device, distinct
+/// visitors — initial documents are counted by the access log, and visitors
+/// would need stored hashed IPs, against the access log's privacy stance.
+/// The separate Void visit-analytics row (production only) also records the
+/// classified device/browser and raw user agent for `--by ua`, still with no
+/// visitor identity.
 async fn submit_pageview(
     state: &AppState,
     app_id: &str,
     environment_id: &str,
     event: &serde_json::Value,
     user_agent: &str,
+    host: &str,
 ) -> Result<BeaconOutcome, BeaconRejection> {
     let raw_path = event.get("path").and_then(|p| p.as_str()).unwrap_or("");
     if !raw_path.starts_with('/') {
@@ -455,7 +467,8 @@ async fn submit_pageview(
     let (browser, os) = device_classify(user_agent);
     let os = if os.is_empty() { "Other" } else { os };
     let spa_path = truncate_bytes(page, PAGE_PATH_MAX_BYTES);
-    let bucket = hour_bucket(now_us());
+    let now = now_us();
+    let bucket = hour_bucket(now);
     let mut conn = state
         .pool
         .acquire()
@@ -475,6 +488,29 @@ async fn submit_pageview(
     )
     .await
     .map_err(|_| BeaconRejection::Internal)?;
+    // Void visit analytics counts client navigations (`nav`) on production
+    // only, and drops upright monitors like the access-log classifier.
+    if environment_id.is_empty() {
+        let visit = crate::db::traffic_visit::nav_visit(
+            host,
+            page,
+            referrer_raw.unwrap_or_default(),
+            user_agent,
+            None,
+        );
+        if visit.bot_group != "monitor" {
+            crate::db::traffic_visit::record_visit(
+                &mut conn,
+                app_id,
+                environment_id,
+                &bucket,
+                crate::db::traffic::day_of_us(now),
+                &visit,
+            )
+            .await
+            .map_err(|_| BeaconRejection::Internal)?;
+        }
+    }
     Ok(BeaconOutcome::Recorded)
 }
 

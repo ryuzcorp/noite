@@ -20,6 +20,7 @@
 //! in-flight cancel all refuse loudly or stay unwired; the deploy log says
 //! which.
 
+mod analytics;
 pub(crate) mod auth;
 mod builds;
 mod deploy;
@@ -136,6 +137,18 @@ pub fn router(state: &AppState) -> Router<AppState> {
             get(builds::logs_handler),
         )
         .route("/projects/{id}/logs", get(logs::logs_handler))
+        .route(
+            "/projects/{id}/analytics",
+            get(analytics::analytics_handler),
+        )
+        .route(
+            "/projects/{id}/analytics/breakdown",
+            get(analytics::breakdown_handler),
+        )
+        .route(
+            "/projects/{id}/analytics/settings",
+            put(analytics::settings_handler),
+        )
         .route("/projects/{id}/migrations", get(remotedb::status_handler))
         .route(
             "/projects/{id}/migrations/apply",

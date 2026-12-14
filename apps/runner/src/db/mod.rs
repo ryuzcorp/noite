@@ -32,6 +32,7 @@ pub mod labels;
 pub mod log_journal;
 mod metrics;
 pub mod traffic;
+pub mod traffic_visit;
 mod void_cohost;
 
 #[cfg(test)]

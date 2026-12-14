@@ -267,3 +267,48 @@ CREATE TABLE IF NOT EXISTS metrics.traffic_visitor_counter (
   n INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (app_id, environment_id, day, scope, dim, key)
 );
+
+-- Void visit analytics (db/traffic_visit.rs): one aggregated cell per
+-- (app, environment, hour, host, path, kind, traffic, bot label/group,
+-- referrer, country, device, browser, user agent) so the stock `void` CLI's
+-- visit report and `--by path|ua` breakdown read exact counts scoped by
+-- host/path/traffic. Only production rows (environment_id = '') are written,
+-- but the table is keyed like the rest of telemetry so deletes/prunes cover
+-- it. Bounded cardinality, per (app, environment, UTC day):
+--   * traffic_visit_key keeps at most 100 distinct values for each of
+--     host, path, referrer and user_agent; later values fold to `(other)`;
+--   * at most 2000 distinct cells; later views fold into one coarse
+--     `(other)` cell per (hour, kind, traffic);
+--   * bot labels come from the curated parser table, countries are 2-letter
+--     codes, device/browser are fixed labels.
+-- The raw user agent is stored truncated to 512 bytes (Void's own cap).
+CREATE TABLE IF NOT EXISTS metrics.traffic_visit_hour (
+  app_id TEXT NOT NULL,
+  environment_id TEXT NOT NULL DEFAULT '',
+  day INTEGER NOT NULL,
+  bucket_hour TEXT NOT NULL,
+  host TEXT NOT NULL DEFAULT '',
+  path TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL DEFAULT 'document',
+  traffic TEXT NOT NULL DEFAULT 'human',
+  bot_label TEXT NOT NULL DEFAULT '',
+  bot_group TEXT NOT NULL DEFAULT '',
+  referrer TEXT NOT NULL DEFAULT '',
+  country TEXT NOT NULL DEFAULT '',
+  device TEXT NOT NULL DEFAULT '',
+  browser TEXT NOT NULL DEFAULT '',
+  user_agent TEXT NOT NULL DEFAULT '',
+  views INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (app_id, environment_id, bucket_hour, host, path, kind, traffic,
+               bot_label, bot_group, referrer, country, device, browser, user_agent)
+);
+CREATE INDEX IF NOT EXISTS metrics.idx_traffic_visit_hour_day
+  ON traffic_visit_hour(app_id, environment_id, day);
+CREATE TABLE IF NOT EXISTS metrics.traffic_visit_key (
+  app_id TEXT NOT NULL,
+  environment_id TEXT NOT NULL DEFAULT '',
+  day INTEGER NOT NULL,
+  dim TEXT NOT NULL,
+  key TEXT NOT NULL,
+  PRIMARY KEY (app_id, environment_id, day, dim, key)
+);
