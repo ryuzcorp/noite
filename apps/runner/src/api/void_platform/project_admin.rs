@@ -291,7 +291,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn project_delete_requires_instance_deploy_grant_and_void_marker() {
+    async fn project_delete_requires_instance_projects_grant_and_void_marker() {
         let state = test_state().await;
         let project_deployer = mint(
             &state,
@@ -309,6 +309,13 @@ mod tests {
             Resource::Instance,
         )
         .await;
+        let deploy_only = mint(
+            &state,
+            "deploy-only",
+            vec![Scope::ProjectRead, Scope::ProjectDeploy],
+            Resource::Instance,
+        )
+        .await;
         let human = mint(
             &state,
             "human",
@@ -319,6 +326,8 @@ mod tests {
                 Scope::ProjectReplay,
                 Scope::ProjectDataRead,
                 Scope::ProjectDataWrite,
+                Scope::InstanceProjects,
+                Scope::InstanceDomains,
             ],
             Resource::Instance,
         )
@@ -336,8 +345,8 @@ mod tests {
             assert_eq!(body["error"], json!("forbidden"));
         }
 
-        // The human login grant (instance-scoped with project:deploy) still
-        // cannot delete a git-sourced app that the Void contract never created.
+        // The human login grant still cannot delete a git-sourced app that
+        // the Void contract never created.
         let (status, body) = roundtrip(
             router_app(&state),
             request("DELETE", "/projects/app_1", &human, None),
@@ -349,8 +358,20 @@ mod tests {
             .expect("read")
             .is_some());
 
-        // Once created through the Void contract it is deletable.
+        // Once created through the Void contract, an instance grant without
+        // `instance:projects` is still refused (v2 parity), and the human
+        // login grant deletes it.
         mark_void(&state, "app_1").await;
+        let (status, body) = roundtrip(
+            router_app(&state),
+            request("DELETE", "/projects/app_1", &deploy_only, None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(crate::db::get_app(&state.pool, "app_1")
+            .await
+            .expect("read")
+            .is_some());
         let (status, deleted) = roundtrip(
             router_app(&state),
             request("DELETE", "/projects/app_1", &human, None),

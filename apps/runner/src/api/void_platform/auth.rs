@@ -49,14 +49,17 @@ use super::{err, projects::app_or_404, schema::apply_schema};
 pub(crate) const LOGIN_GRANT_LABEL: &str = "void cli login";
 
 /// Scopes a human (browser-login) grant carries: everything the CLI needs
-/// on the operator's own install, nothing instance-admin.
-const HUMAN_SCOPES: [Scope; 6] = [
+/// on the operator's own install — project work plus project lifecycle and
+/// custom-domain management — nothing instance-admin.
+const HUMAN_SCOPES: [Scope; 8] = [
     Scope::ProjectRead,
     Scope::ProjectDeploy,
     Scope::ProjectPreview,
     Scope::ProjectReplay,
     Scope::ProjectDataRead,
     Scope::ProjectDataWrite,
+    Scope::InstanceProjects,
+    Scope::InstanceDomains,
 ];
 
 /// Scopes a `void project token create` CI grant carries on its project.
@@ -3501,7 +3504,6 @@ mod tests {
         .await;
         let app = || router_app(&state);
         for (uri, capability) in [
-            ("/projects/app_1/domains", "customDomains"),
             ("/projects/app_1/email/usage", "email"),
             ("/projects/app_1/github", "githubActions"),
         ] {

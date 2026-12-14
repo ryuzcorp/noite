@@ -11,17 +11,23 @@
 //! Noite has no separate domain id: its claim is keyed by `(app_id,
 //! hostname)`, so the normalized hostname is the stable id. Hostnames are
 //! validated and normalized by `service::domains`; this module only maps
-//! auth scopes and the wire shapes. Pending claims carry Noite's DNS TXT
-//! challenge as Void's `ownership_verification`; the traffic target is the
-//! operator's `NOITE_CF_FALLBACK_HOST` when configured, else the install's
-//! base domain (a CNAME to the instance resolves to the runner's edge).
+//! auth scopes and the wire shapes. Reads need `project:read` or
+//! `instance:domains`; mutations (add, remove, verify-on-status) follow
+//! v2's `require_mutation(..., Scope::InstanceDomains, ...)` gate. Pending
+//! challenge tokens (`ownership_verification`) are revealed only to callers
+//! that may manage domains (`instance:domains`), matching v2's
+//! `settings_domain`. The traffic target is the operator's
+//! `NOITE_CF_FALLBACK_HOST` when configured, else the install's base domain
+//! (a CNAME to the instance resolves to the runner's edge).
 //!
 //! `void domain status` is a read route in the CLI, but upstream's status
 //! route polls ownership and activates the claim. Here a pending claim is
 //! re-checked through `service::domains::verify` when the caller also holds
-//! `project:deploy` (a read-only grant inspects state without mutating);
-//! `no TXT record` is reported as pending/awaiting DNS, any other proof
-//! failure rides `verification_errors`.
+//! `instance:domains` (a read-only grant inspects state without mutating or
+//! seeing the token); `no TXT record` is reported as pending/awaiting DNS,
+//! any other proof failure rides `verification_errors`, and a temporarily
+//! unavailable Cloudflare check returns the stored claim state as a
+//! verification error instead of a 503.
 
 use std::collections::HashMap;
 
@@ -42,7 +48,10 @@ use crate::{
     service, AppState,
 };
 
-use super::{err, projects::app_scoped};
+use super::{
+    err,
+    projects::{app_scoped, app_scoped_any},
+};
 
 fn normalize_hostname(raw: &str) -> String {
     raw.trim().trim_end_matches('.').to_ascii_lowercase()
@@ -68,10 +77,12 @@ fn status_word(row: &AppDomain) -> &'static str {
     }
 }
 
-/// Pending claims surface Noite's TXT challenge in Void's shape; verified
-/// claims drop it (upstream drops the challenge once ownership is proven).
-fn ownership_verification(row: &AppDomain) -> Option<Value> {
-    if row.is_verified() {
+/// Pending claims surface Noite's TXT challenge in Void's shape only to
+/// callers that may manage domains (`instance:domains`), matching v2's
+/// `settings_domain`; verified claims drop it (upstream drops the challenge
+/// once ownership is proven).
+fn ownership_verification(row: &AppDomain, can_manage: bool) -> Option<Value> {
+    if row.is_verified() || !can_manage {
         return None;
     }
     Some(json!({
@@ -86,6 +97,7 @@ fn domain_response(
     app: &App,
     row: &AppDomain,
     cf: Option<&db::DomainCf>,
+    can_manage: bool,
 ) -> Value {
     let mut out = json!({
         "id": row.hostname,
@@ -97,7 +109,7 @@ fn domain_response(
         "cname_target": cname_target(state),
         "ssl_validation_records": [],
     });
-    if let Some(verification) = ownership_verification(row) {
+    if let Some(verification) = ownership_verification(row, can_manage) {
         out["ownership_verification"] = verification;
     }
     out
@@ -112,10 +124,11 @@ fn domain_status_response(
     app: &App,
     row: &AppDomain,
     cf: Option<&db::DomainCf>,
+    can_manage: bool,
     awaiting_deployment: bool,
     verification_errors: &[String],
 ) -> Value {
-    let mut out = domain_response(state, app, row, cf);
+    let mut out = domain_response(state, app, row, cf, can_manage);
     if row.is_verified() {
         out["ssl_status"] = json!("active");
         out["cf_status"] = json!("active");
@@ -224,10 +237,11 @@ pub async fn add_handler(
     Path(id): Path<String>,
     Json(body): Json<AddBody>,
 ) -> impl IntoResponse {
-    let app = match app_scoped(&state.pool, &access, Scope::ProjectDeploy, &id).await {
+    let app = match app_scoped(&state.pool, &access, Scope::InstanceDomains, &id).await {
         Ok(app) => app,
         Err(res) => return res,
     };
+    let can_manage = access.allows(Scope::InstanceDomains, Some(&app.id), None);
     let Some(raw) = body
         .hostname
         .as_deref()
@@ -258,7 +272,7 @@ pub async fn add_handler(
                 .flatten();
             (
                 StatusCode::OK,
-                Json(domain_response(&state, &app, row, cf.as_ref())),
+                Json(domain_response(&state, &app, row, cf.as_ref(), can_manage)),
             )
                 .into_response()
         }
@@ -271,16 +285,24 @@ pub async fn list_handler(
     Extension(access): Extension<Access>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let app = match app_scoped(&state.pool, &access, Scope::ProjectRead, &id).await {
+    let app = match app_scoped_any(
+        &state.pool,
+        &access,
+        &[Scope::ProjectRead, Scope::InstanceDomains],
+        &id,
+    )
+    .await
+    {
         Ok(app) => app,
         Err(res) => return res,
     };
+    let can_manage = access.allows(Scope::InstanceDomains, Some(&app.id), None);
     match service::domains::list(&state, &app.id, Some("view")).await {
         Ok(rows) => {
             let cfs = cf_map(&state, &app.id).await;
             let out: Vec<Value> = rows
                 .iter()
-                .map(|row| domain_response(&state, &app, row, cfs.get(&row.hostname)))
+                .map(|row| domain_response(&state, &app, row, cfs.get(&row.hostname), can_manage))
                 .collect();
             (StatusCode::OK, Json(out)).into_response()
         }
@@ -293,10 +315,18 @@ pub async fn status_handler(
     Extension(access): Extension<Access>,
     Path((id, domain_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    let app = match app_scoped(&state.pool, &access, Scope::ProjectRead, &id).await {
+    let app = match app_scoped_any(
+        &state.pool,
+        &access,
+        &[Scope::ProjectRead, Scope::InstanceDomains],
+        &id,
+    )
+    .await
+    {
         Ok(app) => app,
         Err(res) => return res,
     };
+    let can_manage = access.allows(Scope::InstanceDomains, Some(&app.id), None);
     let hostname = normalize_hostname(&domain_id);
     if hostname.is_empty() {
         return err(
@@ -324,10 +354,10 @@ pub async fn status_handler(
         }
     };
     let mut verification_errors: Vec<String> = Vec::new();
-    // Verifying flips a pending claim (a write), so only a caller that also
-    // holds deploy capability triggers the DNS/CF poll; a read-only grant
-    // still sees the current state and challenge record.
-    if !claim.is_verified() && access.allows(Scope::ProjectDeploy, Some(&app.id), None) {
+    // Verifying flips a pending claim (a write), so only a caller that holds
+    // `instance:domains` triggers the DNS/CF poll (matching v2's mutation
+    // scope); other readers see the stored state without the token.
+    if !claim.is_verified() && can_manage {
         match service::domains::verify(&state, &app.id, &hostname, Some("admin")).await {
             Ok(rows) => {
                 if let Some(fresh) = rows.into_iter().find(|row| row.hostname == hostname) {
@@ -372,7 +402,44 @@ pub async fn status_handler(
                     }
                 }
             }
-            Err(error) => return domain_error(error, "verify"),
+            Err(error) => {
+                // A Cloudflare/registry outage during verify-on-status must
+                // not turn the read into a 503: return the stored claim state
+                // with a safe verification error the CLI can render.
+                match error {
+                    ApiError::Internal(detail) => {
+                        tracing::warn!(error = %detail, "domain verify check failed");
+                        verification_errors
+                            .push("custom domain verification unavailable; retry shortly".into());
+                    }
+                    ApiError::InternalFixed(message) => {
+                        tracing::warn!(message, "domain verify check failed");
+                        verification_errors.push(message.to_string());
+                    }
+                    ApiError::Busy { message, .. } | ApiError::RateLimited { message, .. } => {
+                        verification_errors.push(message);
+                    }
+                    other => return domain_error(other, "verify"),
+                }
+                match db::domain_claim(&state.pool, &app.id, &hostname).await {
+                    Ok(Some(fresh)) => claim = fresh,
+                    Ok(None) => {
+                        return err(
+                            StatusCode::NOT_FOUND,
+                            "not_found",
+                            "domain not found".into(),
+                        )
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "domain claim read failed");
+                        return err(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "temporarily_unavailable",
+                            "custom domain service unavailable".into(),
+                        );
+                    }
+                }
+            }
         }
     }
     let cf = db::get_cf(&state.pool, &hostname, &app.id)
@@ -388,6 +455,7 @@ pub async fn status_handler(
             &app,
             &claim,
             cf.as_ref(),
+            can_manage,
             awaiting_deployment,
             &verification_errors,
         )),
@@ -400,7 +468,7 @@ pub async fn remove_handler(
     Extension(access): Extension<Access>,
     Path((id, domain_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    let app = match app_scoped(&state.pool, &access, Scope::ProjectDeploy, &id).await {
+    let app = match app_scoped(&state.pool, &access, Scope::InstanceDomains, &id).await {
         Ok(app) => app,
         Err(res) => return res,
     };
@@ -447,6 +515,7 @@ mod tests {
         authority::{NewGrant, Resource},
         config::Tenancy,
         dns::FakeResolver,
+        models::DomainStatus,
     };
     use axum::body::Body;
     use axum::http::Request;
@@ -605,7 +674,11 @@ mod tests {
         let human = mint(
             &state,
             "human",
-            vec![Scope::ProjectRead, Scope::ProjectDeploy],
+            vec![
+                Scope::ProjectRead,
+                Scope::ProjectDeploy,
+                Scope::InstanceDomains,
+            ],
             Resource::Instance,
         )
         .await;
@@ -614,6 +687,15 @@ mod tests {
             "reader",
             vec![Scope::ProjectRead],
             Resource::Instance,
+        )
+        .await;
+        let project_token = mint(
+            &state,
+            "proj-deploy",
+            vec![Scope::ProjectRead, Scope::ProjectDeploy],
+            Resource::Project {
+                project_id: "app_1".to_string(),
+            },
         )
         .await;
         let foreign = mint(
@@ -682,6 +764,31 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
 
+        // A project-scoped deploy token cannot manage domains even on its
+        // own project: domain mutations need `instance:domains` (v2 parity).
+        let (status, body) = roundtrip(
+            router_app(&state),
+            request(
+                "POST",
+                "/projects/app_1/domains",
+                &project_token,
+                Some(json!({ "hostname": "shop.example.com" })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let (status, body) = roundtrip(
+            router_app(&state),
+            request(
+                "DELETE",
+                "/projects/app_1/domains/shop.example.com",
+                &project_token,
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
         // Missing/empty hostname is a 400, not a crash or 403 on our own project.
         for body in [json!({}), json!({ "hostname": "   " })] {
             let (status, json_body) = roundtrip(
@@ -726,7 +833,32 @@ mod tests {
             .to_string();
         assert!(!token.is_empty());
 
-        // List returns the same DomainResponse shape.
+        // A project-scoped token can read its own project's domains but sees
+        // no pending challenge token and cannot trigger verify.
+        let (status, project_list) = roundtrip(
+            router_app(&state),
+            request("GET", "/projects/app_1/domains", &project_token, None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(project_list[0]["status"], json!("pending"));
+        assert!(project_list[0].get("ownership_verification").is_none());
+        let (status, project_status) = roundtrip(
+            router_app(&state),
+            request(
+                "GET",
+                "/projects/app_1/domains/shop.example.com",
+                &project_token,
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(project_status["status"], json!("pending"));
+        assert!(project_status.get("ownership_verification").is_none());
+
+        // List returns the same DomainResponse shape; readers that cannot
+        // manage domains never receive the pending challenge token.
         let (status, listed) = roundtrip(
             router_app(&state),
             request("GET", "/projects/app_1/domains", &reader, None),
@@ -736,8 +868,12 @@ mod tests {
         assert_eq!(listed.as_array().map(Vec::len), Some(1));
         assert_eq!(listed[0]["id"], json!("shop.example.com"));
         assert_eq!(listed[0]["status"], json!("pending"));
+        assert!(listed[0].get("ownership_verification").is_none());
 
-        // Status before TXT exists: pending, awaiting DNS, no errors.
+        // Status before TXT exists: pending, awaiting DNS, no errors. The
+        // read-only grant gets the state without the token; the
+        // `instance:domains` grant gets the TXT challenge and a pending
+        // verify (no TXT published yet) stays pending, not an error.
         let (status, pending) = roundtrip(
             router_app(&state),
             request(
@@ -753,29 +889,52 @@ mod tests {
         assert_eq!(pending["cf_status"], json!("pending"));
         assert_eq!(pending["ssl_status"], json!("pending"));
         assert_eq!(pending["awaiting_deployment"], json!(false));
-        assert_eq!(
-            pending["ownership_verification"]["name"],
-            json!("_noite-challenge.shop.example.com")
-        );
+        assert!(pending.get("ownership_verification").is_none());
         assert!(pending.get("verification_errors").is_none());
 
-        // A read-only grant does not mutate a claim, even with the TXT live.
-        fake.set(
-            &crate::dns::challenge_name("shop.example.com"),
-            vec![token.clone()],
-        );
-        let (status, still_pending) = roundtrip(
+        let (status, human_pending) = roundtrip(
             router_app(&state),
             request(
                 "GET",
                 "/projects/app_1/domains/shop.example.com",
-                &reader,
+                &human,
                 None,
             ),
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(still_pending["status"], json!("pending"));
+        assert_eq!(status, StatusCode::OK, "{human_pending}");
+        assert_eq!(human_pending["status"], json!("pending"));
+        assert_eq!(
+            human_pending["ownership_verification"],
+            json!({
+                "type": "txt",
+                "name": "_noite-challenge.shop.example.com",
+                "value": token,
+            })
+        );
+        assert!(human_pending.get("verification_errors").is_none());
+
+        // A read-only grant or project token does not mutate a claim, even
+        // with the TXT live.
+        fake.set(
+            &crate::dns::challenge_name("shop.example.com"),
+            vec![token.clone()],
+        );
+        for token_reader in [&reader, &project_token] {
+            let (status, still_pending) = roundtrip(
+                router_app(&state),
+                request(
+                    "GET",
+                    "/projects/app_1/domains/shop.example.com",
+                    token_reader,
+                    None,
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(still_pending["status"], json!("pending"));
+            assert!(still_pending.get("ownership_verification").is_none());
+        }
 
         // Human (deploy) status poll verifies; verified with no deployment
         // reports awaiting_deployment, then false once a deployment serves.
@@ -861,13 +1020,14 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        // A verified hostname cannot be claimed by another project.
+        // A verified hostname cannot be claimed by another project (the
+        // cross-project refusal itself needs an instance domain grant).
         let (status, conflict) = roundtrip(
             router_app(&state),
             request(
                 "POST",
                 "/projects/app_2/domains",
-                &foreign,
+                &human,
                 Some(json!({ "hostname": "shop.example.com" })),
             ),
         )
@@ -946,7 +1106,11 @@ mod tests {
         let human = mint(
             &state,
             "human",
-            vec![Scope::ProjectRead, Scope::ProjectDeploy],
+            vec![
+                Scope::ProjectRead,
+                Scope::ProjectDeploy,
+                Scope::InstanceDomains,
+            ],
             Resource::Instance,
         )
         .await;
@@ -977,5 +1141,125 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(current["status"], json!("active"));
         assert_eq!(current["ssl_status"], json!("active"));
+    }
+
+    #[tokio::test]
+    async fn no_records_status_is_pending_not_verification_error() {
+        let (mut state, _fake) = test_state(Tenancy::Multi).await;
+        // A resolver that answers with hickory's NoRecordsFound path (mapped
+        // to an empty TXT answer like NXDOMAIN/NODATA in production).
+        state.dns = Arc::new(crate::dns::NoRecordsResolver);
+        let deployer = mint(
+            &state,
+            "deployer",
+            vec![
+                Scope::ProjectRead,
+                Scope::ProjectDeploy,
+                Scope::InstanceDomains,
+            ],
+            Resource::Instance,
+        )
+        .await;
+        let (status, added) = roundtrip(
+            router_app(&state),
+            request(
+                "POST",
+                "/projects/app_1/domains",
+                &deployer,
+                Some(json!({ "hostname": "nx.example.com" })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{added}");
+        let token = added["ownership_verification"]["value"]
+            .as_str()
+            .expect("token")
+            .to_string();
+
+        let (status, current) = roundtrip(
+            router_app(&state),
+            request(
+                "GET",
+                "/projects/app_1/domains/nx.example.com",
+                &deployer,
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{current}");
+        assert_eq!(current["status"], json!("pending"));
+        assert!(current.get("verification_errors").is_none());
+        assert_eq!(
+            current["ownership_verification"],
+            json!({
+                "type": "txt",
+                "name": "_noite-challenge.nx.example.com",
+                "value": token,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn unreachable_cloudflare_status_returns_stored_state() {
+        let (mut state, fake) = test_state(Tenancy::Multi).await;
+        {
+            let cfg = Arc::get_mut(&mut state.config).expect("unique test config");
+            cfg.cf_api_token = Some("test-token".to_string());
+            cfg.cf_zone_id = Some("test-zone".to_string());
+            // Connection refused, fast and offline: Cloudflare is unreachable.
+            cfg.cf_api_base = "http://127.0.0.1:1".to_string();
+        }
+        db::add_domain(
+            &state.pool,
+            "app_1",
+            "cf.example.com",
+            DomainStatus::Pending,
+            "challenge-token",
+            None,
+        )
+        .await
+        .expect("pending claim");
+        // The TXT proof matches, so verify reaches the Cloudflare registration
+        // step that fails while Cloudflare is unreachable.
+        fake.set(
+            &crate::dns::challenge_name("cf.example.com"),
+            vec!["challenge-token".to_string()],
+        );
+        let operator = mint(
+            &state,
+            "operator",
+            vec![
+                Scope::ProjectRead,
+                Scope::ProjectDeploy,
+                Scope::InstanceDomains,
+            ],
+            Resource::Instance,
+        )
+        .await;
+        let (status, current) = roundtrip(
+            router_app(&state),
+            request(
+                "GET",
+                "/projects/app_1/domains/cf.example.com",
+                &operator,
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{current}");
+        assert_eq!(current["status"], json!("pending"));
+        let errors = current["verification_errors"]
+            .as_array()
+            .expect("stored-state verification error");
+        assert!(!errors.is_empty());
+        assert_eq!(
+            current["ownership_verification"]["value"],
+            json!("challenge-token")
+        );
+        let claim = db::domain_claim(&state.pool, "app_1", "cf.example.com")
+            .await
+            .expect("claim read")
+            .expect("claim remains");
+        assert!(!claim.is_verified());
     }
 }

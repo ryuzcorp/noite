@@ -293,9 +293,7 @@ async fn project_scope_before_existence_everywhere() {
         ("POST", "/projects/{id}/prerender-token", false),
         ("POST", "/projects/{id}/database", true),
         ("GET", "/projects/{id}/domains", false),
-        ("POST", "/projects/{id}/domains", true),
         ("GET", "/projects/{id}/domains/d-1", false),
-        ("DELETE", "/projects/{id}/domains/d-1", false),
         ("PUT", "/projects/{id}/flags/k", true),
         ("GET", "/projects/{id}/email/usage", false),
         ("GET", "/projects/{id}/email/logs", false),
@@ -379,6 +377,8 @@ async fn project_scope_before_existence_everywhere() {
     // foreign, and missing are indistinguishable.
     for (method, template, json) in [
         ("DELETE", "/projects/{id}", false),
+        ("POST", "/projects/{id}/domains", true),
+        ("DELETE", "/projects/{id}/domains/d-1", false),
         ("GET", "/projects/{id}/tokens", false),
         ("POST", "/projects/{id}/tokens", true),
         ("DELETE", "/projects/{id}/tokens/c-1", false),

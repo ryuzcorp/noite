@@ -92,18 +92,48 @@ impl SystemResolver {
 /// otherwise and the runner's readable timeout never reaches it. The timeout
 /// test advances past exactly this long.
 pub(crate) const TXT_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
-/// One lookup under the Verify bound: elapsed time becomes a readable
-/// `DnsError::Lookup("timed out")`, an inner failure keeps its own message.
-/// Split out so tests can drive it with a future that never answers.
-async fn with_lookup_timeout<F, T, E>(lookup: F) -> Result<T, DnsError>
+
+/// One hickory lookup under the Verify bound: elapsed time becomes a readable
+/// `DnsError::Lookup("timed out")`. The inner result stays intact so
+/// [`txt_records_from_lookup`] can distinguish a normal no-records answer
+/// from a lookup failure.
+async fn timed_lookup<F, T>(
+    lookup: F,
+) -> Result<Result<T, hickory_resolver::net::NetError>, DnsError>
 where
-    F: Future<Output = Result<T, E>>,
-    E: std::fmt::Display,
+    F: Future<Output = Result<T, hickory_resolver::net::NetError>>,
 {
     tokio::time::timeout(TXT_LOOKUP_TIMEOUT, lookup)
         .await
-        .map_err(|_| DnsError::Lookup("timed out".to_owned()))?
-        .map_err(|e| DnsError::Lookup(e.to_string()))
+        .map_err(|_| DnsError::Lookup("timed out".to_owned()))
+}
+
+/// Turn one hickory TXT lookup outcome into TXT strings. NXDOMAIN/NODATA
+/// (`NoRecordsFound`) is "no record published yet" — an empty answer, not a
+/// lookup failure — so a pending custom-domain claim reports the normal
+/// "no TXT record at … yet" state instead of a verification error.
+fn txt_records_from_lookup(
+    lookup: Result<hickory_resolver::lookup::Lookup, hickory_resolver::net::NetError>,
+) -> Result<Vec<String>, DnsError> {
+    let lookup = match lookup {
+        Ok(lookup) => lookup,
+        Err(e) if e.is_no_records_found() => return Ok(Vec::new()),
+        Err(e) => return Err(DnsError::Lookup(e.to_string())),
+    };
+    let mut out = Vec::new();
+    for record in lookup.answers() {
+        let hickory_resolver::proto::rr::RData::TXT(txt) = &record.data else {
+            continue;
+        };
+        let mut joined = Vec::new();
+        for chunk in txt.txt_data.iter() {
+            joined.extend_from_slice(chunk);
+        }
+        if let Ok(text) = String::from_utf8(joined) {
+            out.push(text);
+        }
+    }
+    Ok(out)
 }
 
 impl TxtResolver for SystemResolver {
@@ -112,21 +142,47 @@ impl TxtResolver for SystemResolver {
         name: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, DnsError>> + Send + 'a>> {
         Box::pin(async move {
-            let lookup = with_lookup_timeout(self.inner.txt_lookup(name)).await?;
-            let mut out = Vec::new();
-            for record in lookup.answers() {
-                let hickory_resolver::proto::rr::RData::TXT(txt) = &record.data else {
-                    continue;
-                };
-                let mut joined = Vec::new();
-                for chunk in txt.txt_data.iter() {
-                    joined.extend_from_slice(chunk);
-                }
-                if let Ok(text) = String::from_utf8(joined) {
-                    out.push(text);
-                }
+            let lookup = timed_lookup(self.inner.txt_lookup(name)).await?;
+            txt_records_from_lookup(lookup)
+        })
+    }
+}
+
+/// Test resolver whose TXT lookup fails the way hickory reports a missing
+/// name/record (`NetError::Dns(DnsError::NoRecordsFound)`), driven through
+/// the same mapping as [`SystemResolver`]. Test-only.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct NoRecordsResolver;
+
+#[cfg(test)]
+fn no_records_error(
+    name: &str,
+    response_code: hickory_resolver::proto::op::ResponseCode,
+) -> hickory_resolver::net::NetError {
+    let query = hickory_resolver::proto::op::Query::query(
+        hickory_resolver::proto::rr::Name::from_ascii(name).expect("ascii owner name"),
+        hickory_resolver::proto::rr::RecordType::TXT,
+    );
+    hickory_resolver::net::NetError::Dns(hickory_resolver::net::DnsError::NoRecordsFound(
+        hickory_resolver::net::NoRecords::new(query, response_code),
+    ))
+}
+
+#[cfg(test)]
+impl TxtResolver for NoRecordsResolver {
+    fn txt_records<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, DnsError>> + Send + 'a>> {
+        let name = name.to_owned();
+        Box::pin(async move {
+            if hickory_resolver::proto::rr::Name::from_ascii(&name).is_err() {
+                return Err(DnsError::Lookup("invalid owner name".to_owned()));
             }
-            Ok(out)
+            let error =
+                no_records_error(&name, hickory_resolver::proto::op::ResponseCode::NXDomain);
+            txt_records_from_lookup(Err(error))
         })
     }
 }
@@ -264,9 +320,36 @@ mod tests {
         tokio::time::pause();
         // A lookup that never answers: the Verify bound, not the wall
         // clock, ends it — paused time advances deterministically.
-        let wedged = with_lookup_timeout(std::future::pending::<Result<Vec<String>, DnsError>>());
+        let wedged = timed_lookup(std::future::pending::<
+            Result<hickory_resolver::lookup::Lookup, hickory_resolver::net::NetError>,
+        >());
         tokio::time::advance(TXT_LOOKUP_TIMEOUT + std::time::Duration::from_secs(1)).await;
-        let err = wedged.await.expect_err("a wedged lookup must fail");
+        let err = match wedged.await {
+            Ok(_) => panic!("a wedged lookup must fail"),
+            Err(err) => err,
+        };
         assert_eq!(err, DnsError::Lookup("timed out".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn hickory_no_records_maps_to_empty_not_lookup_error() {
+        for code in [
+            hickory_resolver::proto::op::ResponseCode::NXDomain,
+            hickory_resolver::proto::op::ResponseCode::NoError,
+        ] {
+            let error = no_records_error("_noite-challenge.x.test", code);
+            assert!(error.is_no_records_found());
+            assert_eq!(txt_records_from_lookup(Err(error)), Ok(Vec::new()));
+        }
+        let other = hickory_resolver::net::NetError::Msg("dns timeout".to_owned());
+        assert_eq!(
+            txt_records_from_lookup(Err(other)),
+            Err(DnsError::Lookup("dns timeout".to_owned()))
+        );
+        let resolver = NoRecordsResolver;
+        assert_eq!(
+            resolver.txt_records("_noite-challenge.x.test").await,
+            Ok(Vec::new())
+        );
     }
 }
