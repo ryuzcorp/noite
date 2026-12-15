@@ -2109,7 +2109,7 @@ table bridge cello {
         let sha = super::super::manifest::sha256_of(super::super::manifest::VENDORED.as_bytes());
         assert_eq!(
             sha,
-            "9b3ca6306b3dbbe360c4b945d4991382d8b176b72d7f26db09f50eb83799b1f2"
+            "73e3209bbbf3c53490b9f988ae5f2db2dee9658826654672db34b29ed230b290"
         );
     }
 
@@ -2224,7 +2224,7 @@ table bridge cello {
         use super::super::manifest::boot::verify_output;
         use super::super::manifest::VENDORED;
         let (version, sha) = verify_output(VENDORED).expect("vendored verifies");
-        assert_eq!(version, "0.4.0");
+        assert_eq!(version, "0.4.1");
         assert_eq!(
             version,
             super::super::manifest::cello_version().expect("manifest version"),
@@ -2232,7 +2232,7 @@ table bridge cello {
         );
         assert_eq!(
             sha,
-            "9b3ca6306b3dbbe360c4b945d4991382d8b176b72d7f26db09f50eb83799b1f2"
+            "73e3209bbbf3c53490b9f988ae5f2db2dee9658826654672db34b29ed230b290"
         );
         // Unknown manifest version: refused, never warned past.
         let unknown = VENDORED.replace("cello-engine/v1", "cello-engine/v2");
