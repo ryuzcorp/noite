@@ -221,6 +221,9 @@ jobs:
           void_deploy_event
           void_deployment_meta
           void_login
+          void_operator_event
+          void_operator_session
+          void_operator_user
           void_original_sources
           void_project
           void_upload
