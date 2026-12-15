@@ -369,7 +369,7 @@ pub(super) fn worker_key(project_id: &str, sha256: &str) -> String {
     format!("void-uploads/cas/w/{project_id}/{sha256}")
 }
 
-fn legacy_worker_key(sha256: &str) -> String {
+pub(super) fn legacy_worker_key(sha256: &str) -> String {
     format!("void-uploads/cas/w/{sha256}")
 }
 
@@ -824,6 +824,11 @@ async fn receive_verified(
         };
         (key, received_sha)
     };
+    // Serialize the write and its received-mark with the GC's final
+    // check-and-delete for this key: if the GC wins the lock first, this PUT
+    // lands fresh bytes after the delete; if this PUT wins, its unexpired
+    // upload row makes the GC skip the key.
+    let _cas_guard = super::cas_gc::lock_cas_key(&key).await;
     if let Err(e) = cas_write(&state.config, &key, &body).await {
         tracing::error!(error = %e, key = %key, "void CAS write failed");
         return Err(err(
@@ -969,9 +974,12 @@ pub(super) struct StagedOriginalSources {
 
 /// The staged upload: every module's bytes, verified against its digest.
 struct StagedWorker {
-    staging_id: String,
     modules: Vec<(String, Vec<u8>)>,
     original_sources: Option<StagedOriginalSources>,
+    /// CAS object keys this deployment references (worker modules and
+    /// original sources, or legacy global module keys). Pinned by
+    /// `resolve_worker` until the deployment's blob rows are recorded.
+    cas_keys: Vec<String>,
 }
 
 /// The CLI's 1.15 retry shape: admission found stored modules missing, so it
@@ -1104,9 +1112,9 @@ async fn resolve_worker(
             ));
         }
         return Ok(StagedWorker {
-            staging_id: crate::models::new_id(),
             modules: Vec::new(),
             original_sources: None,
+            cas_keys: Vec::new(),
         });
     }
     match (&payload.worker_files, &payload.worker_input) {
@@ -1144,9 +1152,9 @@ async fn resolve_worker(
             // A fresh random staging directory per deploy: two concurrent
             // deploys never share one temp tree and mix files.
             Ok(StagedWorker {
-                staging_id: crate::models::new_id(),
                 modules,
                 original_sources: None,
+                cas_keys: Vec::new(),
             })
         }
         (None, Some(input)) => {
@@ -1260,6 +1268,23 @@ async fn resolve_worker(
                         declared_hashes.push(sha256);
                     }
                 }
+                let cas_keys: Vec<String> = declared_hashes
+                    .iter()
+                    .map(|sha256| worker_key(app_id, sha256))
+                    .collect();
+                // Pin before the existence check and byte reads so a
+                // concurrent CAS GC neither deletes an already-stored hash
+                // this batch found nor a freshly staged one.
+                super::cas_gc::pin_cas_keys(&state.pool, &cas_keys)
+                    .await
+                    .map_err(|e| {
+                        tracing::error!(error = %e, "void CAS pin failed");
+                        err(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "temporarily_unavailable",
+                            "authority unavailable".into(),
+                        )
+                    })?;
                 // Check the whole project store before reading any bytes: a
                 // module lost between upload and admission returns the CLI's
                 // retry shape naming every missing hash (original sources
@@ -1289,9 +1314,9 @@ async fn resolve_worker(
                     None => None,
                 };
                 return Ok(StagedWorker {
-                    staging_id: id,
                     modules,
                     original_sources,
+                    cas_keys,
                 });
             }
             // The modules must be the rows this upload batch minted: every
@@ -1319,6 +1344,24 @@ async fn resolve_worker(
                 .into_iter()
                 .filter_map(|(name, sha, size)| sha.map(|sha| (name, (sha, size))))
                 .collect();
+            let cas_keys: Vec<String> = declared
+                .iter()
+                .filter_map(|module| module.sha256.as_deref())
+                .filter(|sha| is_sha256(sha))
+                .map(|sha| legacy_worker_key(&sha.to_lowercase()))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            super::cas_gc::pin_cas_keys(&state.pool, &cas_keys)
+                .await
+                .map_err(|e| {
+                    tracing::error!(error = %e, "void CAS pin failed");
+                    err(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "temporarily_unavailable",
+                        "authority unavailable".into(),
+                    )
+                })?;
             let mut seen = std::collections::HashSet::new();
             let mut modules = Vec::new();
             for (index, module) in declared.iter().enumerate() {
@@ -1367,9 +1410,9 @@ async fn resolve_worker(
                 modules.push((name, bytes));
             }
             Ok(StagedWorker {
-                staging_id: id,
                 modules,
                 original_sources: None,
+                cas_keys,
             })
         }
     }
@@ -1478,6 +1521,7 @@ pub async fn deploy_handler(
         Ok(staged) => staged,
         Err(res) => return res,
     };
+    let mut pinned_keys = staged.cas_keys.clone();
     // The entry the pipeline boots: `workerMain` or the Void default. A
     // workerless deploy has no modules, so there is no entry to resolve.
     let workerless = matches!(super::manifest::manifest_type(&manifest), "static" | "spa");
@@ -1491,6 +1535,7 @@ pub async fn deploy_handler(
             .to_string()
     };
     if !workerless && !staged.modules.iter().any(|(name, _)| name == &entry) {
+        super::cas_gc::clear_cas_pins(&state.pool, &pinned_keys).await;
         return err(
             StatusCode::BAD_REQUEST,
             "invalid_manifest",
@@ -1500,6 +1545,29 @@ pub async fn deploy_handler(
     // Asset bytes: uploaded now, or carried from the active deployment
     // (preflight said to skip them — fail loudly if they are gone).
     let asset_manifest = payload.asset_manifest.clone().unwrap_or_default();
+    let asset_keys: Vec<String> = asset_manifest
+        .values()
+        .filter_map(|meta| {
+            meta.get("blake3")
+                .and_then(Value::as_str)
+                .or_else(|| meta.get("hash").and_then(Value::as_str))
+        })
+        .map(str::to_lowercase)
+        .filter(|digest| is_hex32(digest))
+        .map(|digest| asset_key(&app.id, &digest))
+        .collect();
+    if !asset_keys.is_empty() {
+        if let Err(e) = super::cas_gc::pin_cas_keys(&state.pool, &asset_keys).await {
+            tracing::error!(error = %e, "void CAS pin failed");
+            super::cas_gc::clear_cas_pins(&state.pool, &pinned_keys).await;
+            return err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "authority unavailable".into(),
+            );
+        }
+        pinned_keys.extend(asset_keys);
+    }
     let active = active_asset_manifest(&state, &app.id).await;
     for (path, meta) in &asset_manifest {
         let blake3 = meta
@@ -1507,6 +1575,7 @@ pub async fn deploy_handler(
             .and_then(Value::as_str)
             .or_else(|| meta.get("hash").and_then(Value::as_str));
         let Some(blake3) = blake3.map(str::to_lowercase) else {
+            super::cas_gc::clear_cas_pins(&state.pool, &pinned_keys).await;
             return err(
                 StatusCode::BAD_REQUEST,
                 "invalid_manifest",
@@ -1516,6 +1585,7 @@ pub async fn deploy_handler(
         // Validate the label before the existence check: the store lookup
         // must never run on an arbitrary client-controlled key.
         if !is_hex32(&blake3) {
+            super::cas_gc::clear_cas_pins(&state.pool, &pinned_keys).await;
             return err(
                 StatusCode::BAD_REQUEST,
                 "invalid_manifest",
@@ -1536,6 +1606,7 @@ pub async fn deploy_handler(
             })
             == Some(blake3.as_str());
         if !carried {
+            super::cas_gc::clear_cas_pins(&state.pool, &pinned_keys).await;
             return err(
                 StatusCode::BAD_REQUEST,
                 "invalid_manifest",
@@ -1554,20 +1625,21 @@ pub async fn deploy_handler(
         .clone()
         .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
         .map(|s| s.to_lowercase());
-    match super::drive::drive_upload(
+    let drive_result = super::drive::drive_upload(
         state.clone(),
         app.clone(),
         validated,
         asset_manifest,
         staged.modules,
-        staged.staging_id,
+        staged.cas_keys,
         staged.original_sources,
         entry,
         key,
         client_sha,
     )
-    .await
-    {
+    .await;
+    super::cas_gc::clear_cas_pins(&state.pool, &pinned_keys).await;
+    match drive_result {
         Ok(receipt) => stream_existing(state, app, receipt).await,
         Err(res) => res,
     }
@@ -2467,7 +2539,7 @@ mod tests {
             .await
             .expect("user_version");
         assert_eq!(version, crate::schema_version::SCHEMA_VERSION);
-        assert_eq!(version, 307);
+        assert_eq!(version, 308);
 
         let bearer = seed_void_app_with_grant(&state).await;
         let app = router_app(&state);
@@ -2616,5 +2688,139 @@ mod tests {
             staged.modules,
             vec![("index.js".to_string(), bytes.to_vec())]
         );
+    }
+
+    /// Race: the GC listed an old orphan and is about to delete it when a
+    /// fresh PUT of the same hash lands. The PUT's unexpired upload row makes
+    /// the GC's final recheck skip the key; the fresh bytes survive.
+    #[tokio::test]
+    async fn fresh_put_race_against_stale_gc_candidate_survives() {
+        use tower::ServiceExt;
+        let state = void_test_state_with_s3().await;
+        sqlx::raw_sql(crate::deployment_target::store::SCHEMA_TARGETS)
+            .execute(&state.pool)
+            .await
+            .expect("targets schema");
+        let bearer = seed_void_app_with_grant(&state).await;
+        let app = router_app(&state);
+        let bytes = b"fresh module bytes";
+        let sha = sha256_hex(bytes);
+        let key = legacy_worker_key(&sha);
+        cas_write(&state.config, &key, b"stale bytes")
+            .await
+            .expect("seed stale blob");
+        let parsed = super::super::cas_gc::parse_cas_key(&key);
+
+        let (status, json) = response_json(
+            app.clone()
+                .oneshot(json_post(
+                    "/projects/app_1/deploy/worker-upload-urls",
+                    &bearer,
+                    serde_json::json!({
+                        "modules": [{"name": "index.js", "size": bytes.len(), "sha256": sha}],
+                    }),
+                ))
+                .await
+                .expect("upload urls"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let url = json["urls"][0]["url"].as_str().expect("url");
+        let res = app
+            .oneshot(put_bytes(&upload_path(url), bytes.to_vec()))
+            .await
+            .expect("put module");
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // The GC's final step for the stale candidate re-checks references
+        // under the key lock and must leave the freshly uploaded blob alone.
+        let deleted = super::super::cas_gc::delete_unreferenced_key(
+            &state.config,
+            &state.pool,
+            &key,
+            &parsed,
+            bytes.len() as u64,
+            chrono::Utc::now(),
+        )
+        .await
+        .expect("gc candidate delete");
+        assert!(
+            !deleted,
+            "fresh PUT's unexpired upload row protects the blob"
+        );
+        let stored = cas_read(&state.config, &key).await.expect("read blob");
+        assert_eq!(stored, bytes, "fresh bytes survived the GC race");
+    }
+
+    /// Race: a deploy finalizing a staged hash pins the key before reading
+    /// it. The GC must skip the pinned blob, and only collect it after the
+    /// pin is released (a failed finalize records no deployment reference).
+    #[tokio::test]
+    async fn staged_finalize_pin_blocks_gc_until_cleared() {
+        let state = void_test_state_with_s3().await;
+        sqlx::raw_sql(crate::deployment_target::store::SCHEMA_TARGETS)
+            .execute(&state.pool)
+            .await
+            .expect("targets schema");
+        let _bearer = seed_void_app_with_grant(&state).await;
+        let bytes = b"module bytes for pin test";
+        let sha = sha256_hex(bytes);
+        let key = worker_key("app_1", &sha);
+        cas_write(&state.config, &key, bytes)
+            .await
+            .expect("seed blob");
+        let id = uuid::Uuid::new_v4().to_string();
+        let expires = (chrono::Utc::now() + chrono::Duration::minutes(30))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        sqlx::query(
+            "INSERT INTO void_worker_store_staging (staging_id, project_id, created_at, expires_at) \
+             VALUES (?, 'app_1', ?, ?)",
+        )
+        .bind(&id)
+        .bind(now_iso())
+        .bind(&expires)
+        .execute(&state.pool)
+        .await
+        .expect("staging row");
+        let payload: DeployPayload = serde_json::from_value(serde_json::json!({
+            "manifest": {"version": 7, "bindings": {}, "workerMain": "index.js", "workerReadiness": true},
+            "securityPackages": {"packages": []},
+            "workerInput": {
+                "id": id,
+                "store": true,
+                "modules": [{"name": "index.js", "size": bytes.len(), "sha256": sha}],
+            },
+        }))
+        .expect("payload");
+        let staged = resolve_worker(&state, "app_1", &payload)
+            .await
+            .unwrap_or_else(|_| panic!("store finalize should resolve"));
+        assert_eq!(staged.cas_keys, vec![key.clone()]);
+        let pinned: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM void_cas_pin WHERE object_key = ?")
+                .bind(&key)
+                .fetch_one(&state.pool)
+                .await
+                .expect("pin probe");
+        assert_eq!(pinned, 1, "resolve_worker pins the finalized keys");
+
+        // Simulate the batch expiring; the pin alone must protect the blob.
+        sqlx::query("DELETE FROM void_worker_store_staging WHERE staging_id = ?")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .expect("expire staging");
+        let report = super::super::cas_gc::sweep(&state.pool, &state.config)
+            .await
+            .expect("sweep");
+        assert_eq!(report.deleted_blobs, 0, "pinned blob is not collected");
+        assert!(cas_has(&state.config, &key).await);
+
+        super::super::cas_gc::clear_cas_pins(&state.pool, &staged.cas_keys).await;
+        let report = super::super::cas_gc::sweep(&state.pool, &state.config)
+            .await
+            .expect("sweep after pin clear");
+        assert_eq!(report.deleted_blobs, 1);
+        assert!(!cas_has(&state.config, &key).await);
     }
 }

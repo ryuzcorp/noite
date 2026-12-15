@@ -197,6 +197,8 @@ pub async fn spawn_stateful_s3_stub() -> (
     /// Companion-key prefix: stored headers live in the same map under a key
     /// no listing or object read can confuse with a real S3 key.
     const META_PREFIX: &str = "\u{0}meta\u{0}";
+    /// Companion-key prefix overriding one object's LIST `LastModified`.
+    const MTIME_PREFIX: &str = "\u{0}mtime\u{0}";
     /// Binary bodies (git bundles, packs) cannot live in the map's `String`
     /// values verbatim. They are stored as this marker plus lower-case hex;
     /// LIST/GET still see one object, and GET decodes it back to raw bytes.
@@ -392,12 +394,18 @@ pub async fn spawn_stateful_s3_stub() -> (
                     let mut count = 0_usize;
                     let map = store.lock().unwrap_or_else(|p| p.into_inner());
                     for (key, value) in map.iter().filter(|(key, _)| {
-                        !key.starts_with(META_PREFIX) && key.starts_with(&prefix)
+                        !key.starts_with(META_PREFIX)
+                            && !key.starts_with(MTIME_PREFIX)
+                            && key.starts_with(&prefix)
                     }) {
                         count += 1;
+                        let mtime = map
+                            .get(&format!("{MTIME_PREFIX}{key}"))
+                            .cloned()
+                            .unwrap_or_else(|| "2026-01-01T00:00:00.000Z".to_string());
                         contents.push_str(&format!(
                             "<Contents><Key>{key}</Key>\
-                             <LastModified>2026-01-01T00:00:00.000Z</LastModified>\
+                             <LastModified>{mtime}</LastModified>\
                              <ETag>\"etag\"</ETag><Size>{}</Size>\
                              <StorageClass>STANDARD</StorageClass></Contents>",
                             value.len()
@@ -458,6 +466,7 @@ pub async fn spawn_stateful_s3_stub() -> (
                             } else {
                                 map.remove(key);
                                 map.remove(&meta_key);
+                                map.remove(&format!("{MTIME_PREFIX}{key}"));
                                 ("204 No Content", String::new())
                             }
                         }
@@ -561,6 +570,19 @@ pub fn stub_object_bytes(
         out.push(((hi << 4) | lo) as u8);
     }
     Some(out)
+}
+
+/// Override the `LastModified` timestamp the stateful S3 stub reports for one
+/// object (the default is a fixed old date).
+pub fn seed_s3_object_mtime(
+    objects: &std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>,
+    key: &str,
+    mtime: &str,
+) {
+    objects
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(format!("\u{0}mtime\u{0}{key}"), mtime.to_string());
 }
 
 /// Seed one object with the exact headers a transfer copy must preserve. The

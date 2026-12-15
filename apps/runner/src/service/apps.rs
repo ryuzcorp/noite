@@ -1132,6 +1132,28 @@ async fn delete_inner(state: &AppState, id: &str) -> Result<(), ApiError> {
             }
         });
     }
+    // Void upload CAS blobs live outside the slug prefixes (`void-uploads/
+    // cas/…` keyed by never-reused app id): wipe both project prefixes after
+    // the row is gone. A blob an in-flight upload PUT writes back afterwards
+    // is unreferenced and the CAS GC reclaims it.
+    {
+        let (cfg, app_id) = (state.config.clone(), app.id.clone());
+        tokio::spawn(async move {
+            for prefix in [
+                format!("void-uploads/cas/w/{app_id}/"),
+                format!("void-uploads/cas/a/{app_id}/"),
+            ] {
+                if let Err(e) = crate::host::s3::s3_rm_prefix(&cfg, &cfg.s3_bucket, &prefix).await {
+                    tracing::warn!(
+                        app_id = %app_id,
+                        prefix = %prefix,
+                        error = %format!("{e:#}"),
+                        "could not wipe the deleted app's Void CAS prefix; the CAS GC retries"
+                    );
+                }
+            }
+        });
+    }
     // The row is gone and the slug is free: only best-effort work is left,
     // which is the state a caller's 202 keeps the app in.
     DELETIONS.advance(id, DeletePhase::Cleanup);

@@ -2355,6 +2355,20 @@ pub struct Config {
     pub pressure_idle_s: u64,
     /// How often the pressure check runs (`RUNNER_PRESSURE_SWEEP_S`, 30).
     pub pressure_sweep_s: u64,
+    /// How often the Void CAS garbage-collection pass runs
+    /// (`RUNNER_VOID_CAS_GC_S`, 3600; 0 disables). Each pass is bounded
+    /// (listing pages and deletions per tick) so a large backlog makes
+    /// progress without stalling the runner.
+    pub void_cas_gc_s: u64,
+    /// Unreferenced Void CAS blobs must be at least this old before the GC
+    /// may delete them (`RUNNER_VOID_CAS_RETENTION_S`, 7 days). Rollback
+    /// candidates stay referenced by `target_deployment` rows regardless of
+    /// age; this margin covers staged-upload TTLs (30 min), clock skew and
+    /// upload/deploy races.
+    pub void_cas_retention_s: u64,
+    /// Maximum Void CAS blobs deleted (or listed objects scanned) in one GC
+    /// tick (`RUNNER_VOID_CAS_GC_BATCH`, 250).
+    pub void_cas_gc_batch: usize,
     /// Caddy JSON access log the device/path/ref tick tails. The Caddy `log`
     /// block is path-fixed at the volume root; the Caddyfile itself may live
     /// in a subpath (dev `dynamic/`).
@@ -3032,6 +3046,24 @@ impl Config {
                 "a non-negative integer",
                 &mut env_problems,
             ),
+            void_cas_gc_s: env_num(
+                "RUNNER_VOID_CAS_GC_S",
+                3600,
+                "a non-negative integer",
+                &mut env_problems,
+            ),
+            void_cas_retention_s: env_num(
+                "RUNNER_VOID_CAS_RETENTION_S",
+                7 * 24 * 3600,
+                "a non-negative integer",
+                &mut env_problems,
+            ),
+            void_cas_gc_batch: env_num(
+                "RUNNER_VOID_CAS_GC_BATCH",
+                250,
+                "an integer",
+                &mut env_problems,
+            ),
             tenancy,
             credentials: Credentials::configure_with_r2(
                 credential_setting,
@@ -3461,6 +3493,18 @@ impl Config {
         }
         if self.pressure_sweep_s < 10 {
             problems.push("RUNNER_PRESSURE_SWEEP_S must be >= 10".into());
+        }
+        if self.void_cas_gc_s != 0 && self.void_cas_gc_s < 60 {
+            problems.push("RUNNER_VOID_CAS_GC_S must be 0 (disabled) or >= 60".into());
+        }
+        if self.void_cas_retention_s < 1800 {
+            problems.push(
+                "RUNNER_VOID_CAS_RETENTION_S must be >= 1800 (the 30-minute staged-upload TTL)"
+                    .into(),
+            );
+        }
+        if self.void_cas_gc_batch == 0 {
+            problems.push("RUNNER_VOID_CAS_GC_BATCH must be >= 1".into());
         }
         self.void_proxy.validate(self.tenancy, &mut problems);
         if self.build_uid_range == 0 {
@@ -3914,6 +3958,9 @@ pub(crate) fn config_for_tests() -> Config {
         pressure_pct: 85,
         pressure_idle_s: 300,
         pressure_sweep_s: 30,
+        void_cas_gc_s: 3600,
+        void_cas_retention_s: 7 * 24 * 3600,
+        void_cas_gc_batch: 250,
         caddy_api_upstream: API_UPSTREAM.into(),
         caddy_admin_url: "http://127.0.0.1:2019".into(),
         git_public_base: "https://git.localhost".into(),
@@ -4989,6 +5036,9 @@ mod tests {
         "RUNNER_PRESSURE_PCT",
         "RUNNER_PRESSURE_IDLE_S",
         "RUNNER_PRESSURE_SWEEP_S",
+        "RUNNER_VOID_CAS_GC_S",
+        "RUNNER_VOID_CAS_RETENTION_S",
+        "RUNNER_VOID_CAS_GC_BATCH",
         "NOITE_STOP_BUDGET_MS",
         "RUNNER_BUILD_MAX_MB",
         "RUNNER_BUILD_CACHE_MB",

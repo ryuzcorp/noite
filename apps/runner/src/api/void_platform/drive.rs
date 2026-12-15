@@ -106,7 +106,7 @@ pub(super) async fn drive_upload(
     validated: Validated,
     asset_manifest: HashMap<String, Value>,
     mut modules: Vec<(String, Vec<u8>)>,
-    _staging_id: String,
+    cas_keys: Vec<String>,
     original_sources: Option<StagedOriginalSources>,
     entry: String,
     idempotency_key: Option<String>,
@@ -366,6 +366,37 @@ pub(super) async fn drive_upload(
     .bind(&now)
     .execute(&state.pool)
     .await;
+    // Record every CAS blob this deployment references, so the CAS GC
+    // keeps them while the attempt is live (including as a rollback
+    // candidate) and releases them only after it leaves target_deployment.
+    let mut referenced: std::collections::BTreeSet<String> = cas_keys.into_iter().collect();
+    for meta in asset_manifest.values() {
+        let digest = meta
+            .get("blake3")
+            .and_then(Value::as_str)
+            .or_else(|| meta.get("hash").and_then(Value::as_str));
+        if let Some(digest) = digest
+            .map(str::to_lowercase)
+            .filter(|digest| super::deploy::is_hex32(digest))
+        {
+            referenced.insert(super::deploy::asset_key(&app.id, &digest));
+        }
+    }
+    for object_key in referenced {
+        if let Err(e) = sqlx::query(
+            "INSERT OR IGNORE INTO void_deployment_blob \
+             (deployment_id, project_id, object_key, created_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(&deployment_id)
+        .bind(&app.id)
+        .bind(&object_key)
+        .bind(&now)
+        .execute(&state.pool)
+        .await
+        {
+            tracing::error!(error = %e, key = %object_key, "void deployment blob reference record failed");
+        }
+    }
     if let Some(original) = original_sources {
         if let Err(e) = sqlx::query(
             "INSERT OR REPLACE INTO void_original_sources (deployment_id, sha256, size, created_at) \
@@ -433,6 +464,11 @@ async fn prune_void_tables(pool: &sqlx::SqlitePool) {
     .await;
     let _ = sqlx::query(
         "DELETE FROM void_original_sources WHERE deployment_id NOT IN (SELECT id FROM target_deployment)",
+    )
+    .execute(pool)
+    .await;
+    let _ = sqlx::query(
+        "DELETE FROM void_deployment_blob WHERE deployment_id NOT IN (SELECT id FROM target_deployment)",
     )
     .execute(pool)
     .await;

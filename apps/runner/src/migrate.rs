@@ -59,6 +59,10 @@ pub async fn run(conn: &mut SqliteConnection, from: i64, latest: i64) -> anyhow:
                 step_306_to_307(conn).await?;
                 version = 307;
             }
+            307 => {
+                step_307_to_308(conn).await?;
+                version = 308;
+            }
             other => bail!("no migration step from schema version {other}"),
         }
     }
@@ -447,6 +451,53 @@ pub(crate) async fn step_306_to_307(conn: &mut SqliteConnection) -> anyhow::Resu
     Ok(())
 }
 
+/// 307 → 308: add the Void CAS GC tables (deployment blob references,
+/// finalize pins, per-project inventory/GC counters and the sweep cursor).
+/// Idempotent `CREATE ... IF NOT EXISTS` so a crash before the stamp re-runs
+/// cleanly; fresh installs get the same shape from `schema.sql`.
+pub(crate) async fn step_307_to_308(conn: &mut SqliteConnection) -> anyhow::Result<()> {
+    sqlx::raw_sql(
+        "CREATE TABLE IF NOT EXISTS void_deployment_blob (
+           deployment_id TEXT NOT NULL,
+           project_id TEXT NOT NULL,
+           object_key TEXT NOT NULL,
+           created_at TEXT NOT NULL,
+           PRIMARY KEY (deployment_id, object_key)
+         );
+         CREATE INDEX IF NOT EXISTS idx_void_deployment_blob_key
+           ON void_deployment_blob(object_key);
+         CREATE TABLE IF NOT EXISTS void_cas_pin (
+           object_key TEXT PRIMARY KEY NOT NULL,
+           expires_at TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS void_cas_usage (
+           project_id TEXT PRIMARY KEY NOT NULL,
+           blobs INTEGER NOT NULL DEFAULT 0,
+           bytes INTEGER NOT NULL DEFAULT 0,
+           deleted_blobs INTEGER NOT NULL DEFAULT 0,
+           deleted_bytes INTEGER NOT NULL DEFAULT 0,
+           updated_at TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS void_cas_gc_hour (
+           project_id TEXT NOT NULL,
+           bucket_hour TEXT NOT NULL,
+           blobs INTEGER NOT NULL DEFAULT 0,
+           bytes INTEGER NOT NULL DEFAULT 0,
+           PRIMARY KEY (project_id, bucket_hour)
+         );
+         CREATE TABLE IF NOT EXISTS void_cas_gc_state (
+           id INTEGER PRIMARY KEY CHECK (id = 1),
+           continuation TEXT,
+           updated_at TEXT NOT NULL
+         );",
+    )
+    .execute(&mut *conn)
+    .await
+    .context("create Void CAS GC tables")?;
+    tracing::info!("migrated to schema 308 (Void CAS GC tables)");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -817,11 +868,38 @@ mod tests {
     #[tokio::test]
     async fn migrate_rejects_a_newer_version_with_no_step() {
         let mut conn = memory_300().await;
-        let err = run(&mut conn, 307, 308)
+        let err = run(&mut conn, 308, 309)
             .await
-            .expect_err("no 307->308 step");
+            .expect_err("no 308->309 step");
         assert!(err.to_string().contains("no migration step"), "{err:#}");
         assert_eq!(counts(&mut conn).await.4, 300);
+    }
+
+    #[tokio::test]
+    async fn migrate_307_to_308_creates_void_cas_tables_and_is_rerunnable() {
+        let mut conn = memory_300().await;
+        step_307_to_308(&mut conn).await.expect("first step");
+        step_307_to_308(&mut conn)
+            .await
+            .expect("re-run after a crash before the stamp");
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' \
+             AND name IN ('void_deployment_blob','void_cas_pin','void_cas_usage',\
+                          'void_cas_gc_hour','void_cas_gc_state') ORDER BY name",
+        )
+        .fetch_all(&mut conn)
+        .await
+        .expect("CAS GC tables");
+        assert_eq!(
+            tables,
+            vec![
+                "void_cas_gc_hour".to_string(),
+                "void_cas_gc_state".to_string(),
+                "void_cas_pin".to_string(),
+                "void_cas_usage".to_string(),
+                "void_deployment_blob".to_string(),
+            ]
+        );
     }
 
     #[tokio::test]

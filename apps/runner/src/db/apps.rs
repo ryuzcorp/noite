@@ -1310,6 +1310,65 @@ pub async fn delete_app(pool: &SqlitePool, id: &str) -> sqlx::Result<()> {
         .bind(id)
         .execute(&mut *tx)
         .await?;
+    // Void upload metadata keys on the project id (or its deployment ids)
+    // with no FK: a deleted project must not leave upload rows, pins,
+    // original-sources rows or blob references behind. The CAS GC also
+    // sweeps any residue, but clearing them here lets the delete's own
+    // CAS-prefix wipe be the fast path.
+    sqlx::query("DELETE FROM main.void_project WHERE app_id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM main.void_upload WHERE project_id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM main.void_worker_store_staging WHERE project_id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM main.void_cas_usage WHERE project_id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM main.void_cas_pin WHERE object_key LIKE ? OR object_key LIKE ?")
+        .bind(format!("void-uploads/cas/w/{id}/%"))
+        .bind(format!("void-uploads/cas/a/{id}/%"))
+        .execute(&mut *tx)
+        .await?;
+    let targets_present: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM main.sqlite_master WHERE type = 'table' AND name = 'target_deployment'",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if targets_present > 0 {
+        for sql in [
+            "DELETE FROM main.void_deploy_event WHERE deployment_id IN ( \
+               SELECT td.id FROM target_deployment td \
+               JOIN deployment_target t ON t.id = td.target_id WHERE t.app_id = ?)",
+            "DELETE FROM main.void_deployment_meta WHERE deployment_id IN ( \
+               SELECT td.id FROM target_deployment td \
+               JOIN deployment_target t ON t.id = td.target_id WHERE t.app_id = ?)",
+            "DELETE FROM main.void_original_sources WHERE deployment_id IN ( \
+               SELECT td.id FROM target_deployment td \
+               JOIN deployment_target t ON t.id = td.target_id WHERE t.app_id = ?)",
+        ] {
+            sqlx::query(sql).bind(id).execute(&mut *tx).await?;
+        }
+        sqlx::query(
+            "DELETE FROM main.void_deployment_blob WHERE project_id = ? OR deployment_id IN ( \
+               SELECT td.id FROM target_deployment td \
+               JOIN deployment_target t ON t.id = td.target_id WHERE t.app_id = ?)",
+        )
+        .bind(id)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::query("DELETE FROM main.void_deployment_blob WHERE project_id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM main.app WHERE id = ?")
         .bind(id)
         .execute(&mut *tx)

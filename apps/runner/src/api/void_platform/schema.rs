@@ -120,6 +120,62 @@ pub async fn apply_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     )
     .execute(pool)
     .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS void_deployment_blob (
+            deployment_id TEXT NOT NULL,
+            project_id TEXT NOT NULL,
+            object_key TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (deployment_id, object_key)
+        )",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_void_deployment_blob_key ON void_deployment_blob(object_key)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS void_cas_pin (
+            object_key TEXT PRIMARY KEY,
+            expires_at TEXT NOT NULL
+        )",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS void_cas_usage (
+            project_id TEXT PRIMARY KEY,
+            blobs INTEGER NOT NULL DEFAULT 0,
+            bytes INTEGER NOT NULL DEFAULT 0,
+            deleted_blobs INTEGER NOT NULL DEFAULT 0,
+            deleted_bytes INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL
+        )",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS void_cas_gc_hour (
+            project_id TEXT NOT NULL,
+            bucket_hour TEXT NOT NULL,
+            blobs INTEGER NOT NULL DEFAULT 0,
+            bytes INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (project_id, bucket_hour)
+        )",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS void_cas_gc_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            continuation TEXT,
+            updated_at TEXT NOT NULL
+        )",
+    )
+    .execute(pool)
+    .await?;
     // Deploy idempotency receipts (`x-void-deploy-idempotency-key`): one row
     // per `(project_id, key)` naming the attempt the first request queued.
     // The farol trigger path owns the same table; `IF NOT EXISTS` keeps both

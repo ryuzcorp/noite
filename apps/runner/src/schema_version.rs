@@ -29,10 +29,12 @@ use sqlx::{sqlite::SqliteConnectOptions, ConnectOptions, SqliteConnection};
 /// 303 adds the nullable `build_stage_ms` builder-stage measurement to
 /// `deploy` and `project_build`, 304 adds the exact activated-config
 /// fingerprint to `target_deployment`, 305 adds the transfer write-embargo
-/// row, 306 adds the `void_upload.store` flag, and 307 adds
+/// row, 306 adds the `void_upload.store` flag, 307 adds
 /// `project_build.log_seq_base` for stable build-log seqs across tail
-/// truncation (see `migrate.rs`).
-pub const SCHEMA_VERSION: i64 = 307;
+/// truncation, and 308 adds the Void CAS GC tables (`void_deployment_blob`,
+/// `void_cas_pin`, `void_cas_usage`, `void_cas_gc_hour`, `void_cas_gc_state`)
+/// (see `migrate.rs`).
+pub const SCHEMA_VERSION: i64 = 308;
 
 /// The first stamp with a forward step: anything populated at or above it
 /// (but below this build) migrates; anything populated below it is pre-0.3

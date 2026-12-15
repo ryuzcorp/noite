@@ -23,6 +23,7 @@
 mod analytics;
 pub(crate) mod auth;
 mod builds;
+pub(crate) mod cas_gc;
 mod deploy;
 mod discovery;
 mod domains;

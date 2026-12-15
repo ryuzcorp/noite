@@ -217,8 +217,13 @@ jobs:
           transfer_export
           transfer_import
           transfer_scratch_cleanup
+          void_cas_gc_hour
+          void_cas_gc_state
+          void_cas_pin
+          void_cas_usage
           void_cohost_hash
           void_deploy_event
+          void_deployment_blob
           void_deployment_meta
           void_login
           void_operator_event

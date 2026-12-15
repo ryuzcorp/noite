@@ -47,6 +47,12 @@
 //!   engine state (DO snapshots, lease and fence artefacts) that shares the
 //!   prefix. Backups under `backups/` are outside the fleet prefix and never
 //!   counted. There is no separate DO kind and no per-database split.
+//! - `void_cas_bytes` / `void_cas_blobs`: the project's current Void upload
+//!   CAS inventory (worker modules, original-source archives and assets),
+//!   as counted by the CAS GC's paginated listing pass (last completed
+//!   page cycle; absent until the first sweep). `void_cas_gc_bytes` /
+//!   `void_cas_gc_blobs` are per-project-hour counters of orphaned CAS
+//!   blobs the GC deleted in that hour.
 //!
 //! Wire identity and cursor semantics (`feedVersion: 3`): every record carries
 //! a stable `recordId` (never an index; build records name their persisted
@@ -112,7 +118,8 @@ pub struct UsageRecord {
     /// Project id (stable; Outer maps it through its labels).
     pub project: String,
     /// `requests`, `build_ms`, `cpu_ms`, `memory_bytes`, `log_bytes`,
-    /// `d1_bytes`, `durable_bytes` or `r2_bytes`.
+    /// `d1_bytes`, `durable_bytes`, `r2_bytes`, `void_cas_bytes`,
+    /// `void_cas_blobs`, `void_cas_gc_bytes` or `void_cas_gc_blobs`.
     pub kind: String,
     /// Minute (`…T07:42:00Z`) for per-minute kinds, hour
     /// (`…T07:00:00Z`) for hourly kinds and gauges.
@@ -226,6 +233,10 @@ const KINDS: &[&str] = &[
     "d1_bytes",
     "durable_bytes",
     "r2_bytes",
+    "void_cas_bytes",
+    "void_cas_blobs",
+    "void_cas_gc_bytes",
+    "void_cas_gc_blobs",
 ];
 
 /// This build's feed semantics (`UsagePage::feed_version`).
@@ -432,6 +443,20 @@ pub async fn read_usage(
         .any(|k| *k == "durable_bytes" || *k == "r2_bytes")
     {
         merged.extend(storage_gauges(state, project, &since, &cursor.window, &kinds).await);
+    }
+    if kinds
+        .iter()
+        .any(|k| *k == "void_cas_bytes" || *k == "void_cas_blobs")
+    {
+        merged.extend(void_cas_gauges(state, project, &since, &cursor.window, &kinds).await);
+    }
+    if kinds
+        .iter()
+        .any(|k| *k == "void_cas_gc_bytes" || *k == "void_cas_gc_blobs")
+    {
+        merged.extend(
+            void_cas_gc_after(&state.pool, project, &since, &cursor.window, &kinds, want).await?,
+        );
     }
     // The keyset filter: strictly past the cursor, at or after `since`. The
     // fourth element breaks ties inside one `(window, project, kind)` (only
@@ -1047,6 +1072,137 @@ async fn storage_gauges(
         }
     }
     records
+}
+
+/// Per-project Void CAS inventory gauges (last GC listing cycle).
+async fn void_cas_gauges(
+    state: &AppState,
+    project: Option<&str>,
+    since: &str,
+    floor: &str,
+    kinds: &[&str],
+) -> Vec<UsageRecord> {
+    let window = current_hour();
+    if window.as_str() < since || window.as_str() < floor {
+        return Vec::new();
+    }
+    let rows: Vec<(String, i64, i64)> = match project {
+        Some(id) => {
+            sqlx::query_as(
+                "SELECT project_id, blobs, bytes FROM void_cas_usage WHERE project_id = ?",
+            )
+            .bind(id)
+            .fetch_all(&state.pool)
+            .await
+        }
+        None => {
+            sqlx::query_as("SELECT project_id, blobs, bytes FROM void_cas_usage")
+                .fetch_all(&state.pool)
+                .await
+        }
+    }
+    .unwrap_or_default();
+    let mut records = Vec::new();
+    for (project, blobs, bytes) in rows {
+        if kinds.contains(&"void_cas_bytes") {
+            records.push(UsageRecord {
+                record_id: cell_id("void_cas_bytes", &project, &window),
+                project: project.clone(),
+                kind: "void_cas_bytes".to_string(),
+                window: window.clone(),
+                value: bytes.max(0),
+                pos: String::new(),
+                sampled_at: None,
+                source: None,
+                gap_ms: None,
+                builder_ms: None,
+            });
+        }
+        if kinds.contains(&"void_cas_blobs") {
+            records.push(UsageRecord {
+                record_id: cell_id("void_cas_blobs", &project, &window),
+                project,
+                kind: "void_cas_blobs".to_string(),
+                window: window.clone(),
+                value: blobs.max(0),
+                pos: String::new(),
+                sampled_at: None,
+                source: None,
+                gap_ms: None,
+                builder_ms: None,
+            });
+        }
+    }
+    records
+}
+
+/// Void CAS GC deletions per project-hour.
+async fn void_cas_gc_after(
+    pool: &sqlx::SqlitePool,
+    project: Option<&str>,
+    since: &str,
+    floor: &str,
+    kinds: &[&str],
+    want: usize,
+) -> Result<Vec<UsageRecord>, ApiError> {
+    let at = since.max(floor);
+    let rows: Vec<(String, String, i64, i64)> = if let Some(project) = project {
+        sqlx::query_as(
+            "SELECT project_id, bucket_hour, blobs, bytes FROM void_cas_gc_hour \
+             WHERE project_id = ? AND bucket_hour >= ? \
+             ORDER BY bucket_hour ASC, project_id ASC LIMIT ?",
+        )
+        .bind(project)
+        .bind(at)
+        .bind(want as i64)
+        .fetch_all(pool)
+        .await
+    } else {
+        sqlx::query_as(
+            "SELECT project_id, bucket_hour, blobs, bytes FROM void_cas_gc_hour \
+             WHERE bucket_hour >= ? ORDER BY bucket_hour ASC, project_id ASC LIMIT ?",
+        )
+        .bind(at)
+        .bind(want as i64)
+        .fetch_all(pool)
+        .await
+    }
+    .map_err(|e| {
+        tracing::warn!(error = %format!("{e:#}"), "usage void CAS GC read failed");
+        ApiError::internal("internal error")
+    })?;
+    let mut records = Vec::with_capacity(rows.len() * 2);
+    for (project, window, blobs, bytes) in rows {
+        if kinds.contains(&"void_cas_gc_blobs") {
+            records.push(UsageRecord {
+                record_id: cell_id("void_cas_gc_blobs", &project, &window),
+                project: project.clone(),
+                kind: "void_cas_gc_blobs".to_string(),
+                window: window.clone(),
+                value: blobs.max(0),
+                pos: String::new(),
+                sampled_at: None,
+                source: None,
+                gap_ms: None,
+                builder_ms: None,
+            });
+        }
+        if kinds.contains(&"void_cas_gc_bytes") {
+            records.push(UsageRecord {
+                record_id: cell_id("void_cas_gc_bytes", &project, &window),
+                project,
+                kind: "void_cas_gc_bytes".to_string(),
+                window,
+                value: bytes.max(0),
+                pos: String::new(),
+                sampled_at: None,
+                source: None,
+                gap_ms: None,
+                builder_ms: None,
+            });
+        }
+    }
+    Ok(records)
 }
 
 /// `(r2_bytes, durable_bytes)` for one project, or `None` when the prefix cannot

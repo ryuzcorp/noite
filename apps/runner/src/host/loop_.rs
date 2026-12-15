@@ -63,6 +63,10 @@ pub async fn run_forever(
     // near its limit. First check one interval after boot.
     let mut last_pressure_sweep = Instant::now();
     let pressure_sweeping = Arc::new(AtomicBool::new(false));
+    // Void upload CAS garbage collection: off the tick, its own timer and
+    // in-flight gate, bounded per pass (LIST pages and deleted blobs).
+    let mut last_void_cas_gc = Instant::now();
+    let void_cas_gcing = Arc::new(AtomicBool::new(false));
     // Scoped-key revocation retries (SPEC, Scoped credentials): a store
     // delete refused at revoke time stays marked until the store accepts.
     // One cheap SELECT per tick when nothing pends; a failed sweep backs
@@ -122,6 +126,31 @@ pub async fn run_forever(
                 let parked = crate::host::sleep::sweep(&pool2, &cfg2, &procs2).await;
                 if parked > 0 {
                     tracing::info!(parked, "sleep sweep");
+                }
+                flag.store(false, Ordering::SeqCst);
+            });
+        }
+        if cfg.void_cas_gc_s > 0
+            && claim_slow_tick(
+                &mut last_void_cas_gc,
+                &void_cas_gcing,
+                Duration::from_secs(cfg.void_cas_gc_s.max(60)),
+            )
+        {
+            let (pool2, cfg2, flag) = (pool.clone(), cfg.clone(), void_cas_gcing.clone());
+            tokio::spawn(async move {
+                match crate::api::void_platform::cas_gc::sweep(&pool2, &cfg2).await {
+                    Ok(report) if report.deleted_blobs > 0 => tracing::info!(
+                        deleted_blobs = report.deleted_blobs,
+                        deleted_bytes = report.deleted_bytes,
+                        pages = report.pages,
+                        "void CAS GC pass"
+                    ),
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(
+                        error = %format!("{e:#}"),
+                        "void CAS GC pass failed; retrying next interval"
+                    ),
                 }
                 flag.store(false, Ordering::SeqCst);
             });

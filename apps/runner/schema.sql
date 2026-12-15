@@ -909,6 +909,58 @@ CREATE TABLE IF NOT EXISTS void_original_sources (
   created_at TEXT NOT NULL
 );
 
+-- One CAS blob referenced by one uploaded deployment (`void-uploads/cas/…`).
+-- Written when the deploy finalizes (worker modules, original sources and
+-- assets); rows for attempts that leave `target_deployment` are pruned, and
+-- the CAS GC deletes listed objects with no live row past retention.
+CREATE TABLE IF NOT EXISTS void_deployment_blob (
+  deployment_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  object_key TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (deployment_id, object_key)
+);
+CREATE INDEX IF NOT EXISTS idx_void_deployment_blob_key
+  ON void_deployment_blob(object_key);
+
+-- Short-lived CAS pins: a deploy finalizing staged hashes inserts a pin
+-- before reading the blobs and clears it after the deployment's blob rows
+-- are recorded, so the CAS GC can never delete a blob between the read and
+-- the reference write. Expired pins (a crashed deploy) are swept.
+CREATE TABLE IF NOT EXISTS void_cas_pin (
+  object_key TEXT PRIMARY KEY NOT NULL,
+  expires_at TEXT NOT NULL
+);
+
+-- Per-project CAS inventory, refreshed incrementally by the CAS GC listing
+-- pass: current blobs/bytes under the project's CAS prefixes plus cumulative
+-- deleted blobs/bytes.
+CREATE TABLE IF NOT EXISTS void_cas_usage (
+  project_id TEXT PRIMARY KEY NOT NULL,
+  blobs INTEGER NOT NULL DEFAULT 0,
+  bytes INTEGER NOT NULL DEFAULT 0,
+  deleted_blobs INTEGER NOT NULL DEFAULT 0,
+  deleted_bytes INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
+
+-- CAS GC deletions per project-hour, for the metering feed's GC counters.
+CREATE TABLE IF NOT EXISTS void_cas_gc_hour (
+  project_id TEXT NOT NULL,
+  bucket_hour TEXT NOT NULL,
+  blobs INTEGER NOT NULL DEFAULT 0,
+  bytes INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (project_id, bucket_hour)
+);
+
+-- Persisted pagination cursor for the bounded CAS GC listing pass. One row;
+-- a NULL continuation means the next sweep starts a fresh full cycle.
+CREATE TABLE IF NOT EXISTS void_cas_gc_state (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  continuation TEXT,
+  updated_at TEXT NOT NULL
+);
+
 -- Deploy idempotency receipts (`x-void-deploy-idempotency-key`): one row
 -- per `(project_id, key)` naming the attempt the first request queued. The
 -- farol trigger path owns the same table; `IF NOT EXISTS` keeps both
