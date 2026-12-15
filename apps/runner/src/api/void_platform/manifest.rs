@@ -2426,34 +2426,46 @@ mod tests {
         assert!(err.contains("compatibilityDate"), "{err}");
         assert!(err.contains("in the future"), "{err}");
 
-        let utc_today = chrono::Utc::now().date_naive();
-        let tomorrow = (utc_today + chrono::Duration::days(1))
-            .format("%Y-%m-%d")
-            .to_string();
-        let day_after = (utc_today + chrono::Duration::days(2))
-            .format("%Y-%m-%d")
-            .to_string();
         // One day of UTC tolerance: tomorrow is accepted and carried through.
-        let validated = validate_manifest(
-            &json!({ "version": 7, "bindings": {}, "compatibilityDate": tomorrow }),
-            false,
-            true,
-        )
-        .unwrap();
-        let config = cello_config("my-app", &validated, "index.js");
-        assert_eq!(
-            config.get("compatibility_date"),
-            Some(&Value::String(tomorrow.clone()))
-        );
-        // Anything later than tomorrow is refused with a 4xx naming the field.
-        for bad in [day_after.as_str(), "2999-12-31"] {
-            let err = validate_manifest(
-                &json!({ "version": 7, "bindings": {}, "compatibilityDate": bad }),
+        // Retry if UTC midnight passes while validate_manifest reads the clock.
+        loop {
+            let today = chrono::Utc::now().date_naive();
+            let tomorrow = (today + chrono::Duration::days(1))
+                .format("%Y-%m-%d")
+                .to_string();
+            let validated = validate_manifest(
+                &json!({ "version": 7, "bindings": {}, "compatibilityDate": tomorrow }),
                 false,
                 true,
             )
-            .unwrap_err();
-            assert_eq!(err.status().as_u16(), 400, "{bad}");
+            .unwrap();
+            if chrono::Utc::now().date_naive() != today {
+                continue;
+            }
+            let config = cello_config("my-app", &validated, "index.js");
+            assert_eq!(
+                config.get("compatibility_date"),
+                Some(&Value::String(tomorrow))
+            );
+            break;
+        }
+        // Anything later than tomorrow is refused with a 4xx naming the field.
+        // Retry if UTC midnight passes while validate_manifest reads the clock.
+        loop {
+            let today = chrono::Utc::now().date_naive();
+            let day_after = (today + chrono::Duration::days(2))
+                .format("%Y-%m-%d")
+                .to_string();
+            let result = validate_manifest(
+                &json!({ "version": 7, "bindings": {}, "compatibilityDate": day_after }),
+                false,
+                true,
+            );
+            if chrono::Utc::now().date_naive() != today {
+                continue;
+            }
+            let err = result.unwrap_err();
+            assert_eq!(err.status().as_u16(), 400, "{day_after}");
             let body = err.body();
             assert_eq!(body["error"], "invalid_manifest", "{body}");
             assert!(
@@ -2463,7 +2475,21 @@ mod tests {
                     .contains("compatibilityDate"),
                 "{body}"
             );
+            break;
         }
+        let err = validate_manifest(
+            &json!({ "version": 7, "bindings": {}, "compatibilityDate": "2999-12-31" }),
+            false,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.status().as_u16(), 400);
+        assert!(err
+            .body()
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .contains("compatibilityDate"));
     }
 
     #[test]
