@@ -10,6 +10,22 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 <!-- Pending release notes live in ## [Unreleased] directly; new notes go in changelog.d/<topic>.md and the release PR assembles both with `bun docker/changelog-release.ts`. -->
 
+## [0.3.0-beta.7] - 2026-12-15
+
+### Operator action required
+
+- Bundled Cello runtime updated from **0.4.2** to **0.4.3** (see the [Cello v0.4.3 changelog](https://github.com/ryuzcorp/cello/blob/main/docs/changelog.md#v043)). App authors should review its behaviour changes before redeploying: Node compatibility gating follows workerd's flags and dates — workers without `nodejs_compat_v2` (implied by `nodejs_compat` from compatibility date 2024-09-23 and default from 2026-08-04) lose the `process`, `Buffer`, `global`, `setImmediate` and `clearImmediate` globals, while `nodejs_als` alone still provides `node:async_hooks`; WebSocket close semantics follow workerd (`close()` keeps `readyState` CLOSING until the peer's Close frame or a transport drop, `send()` after `close()` throws, and auto-reply to a received Close applies from compatibility date 2026-04-07 unless `web_socket_manual_reply_to_close` or `allowHalfOpen` is set).
+- Schema migration 308 runs on boot and adds the Void CAS GC tables (`void_deployment_blob`, `void_cas_pin`, `void_cas_usage`, `void_cas_gc_hour`, `void_cas_gc_state`); a pre-migration copy `<db>.pre-307.sqlite` is written first. Downgrading to 0.3.0-beta.6 after boot is unsupported.
+- New optional env knobs: `RUNNER_VOID_CAS_GC_S` (sweep interval, default `3600`, `0` disables), `RUNNER_VOID_CAS_RETENTION_S` (minimum age before an unreferenced CAS blob is deleted, default `604800` = 7 days, minimum `1800`), and `RUNNER_VOID_CAS_GC_BATCH` (maximum blobs deleted per tick, default `250`).
+
+### Changed
+
+- The bundled Cello runtime is now **0.4.3** (`ghcr.io/ryuzcorp/cello:0.4.3@sha256:cea9c01fd083d214de8f21c859a197d159b7b6149632f9de755ebc16f243a73b`), the image published by `publish.yml` for tag `v0.4.3`.
+
+### Fixed
+
+- Void upload CAS blobs are now garbage-collected instead of accumulating forever: unreferenced worker modules, assets and original-source archives older than the retention window are deleted once no live deployment, rollback candidate, unexpired upload row or finalize pin references them. Deleting a Void project makes a best-effort wipe of the project's CAS prefixes and metadata; the CAS GC reclaims any residue after retention. Pruned deployments' metadata rows and expired staging/upload rows are cleaned up. Per-project CAS inventory and GC deletions are exposed in the usage feed (`void_cas_bytes`, `void_cas_blobs`, `void_cas_gc_bytes`, `void_cas_gc_blobs`) and logged per project.
+
 ## [0.3.0-beta.6] - 2026-12-15
 
 ### Operator action required
