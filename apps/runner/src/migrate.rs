@@ -500,7 +500,87 @@ pub(crate) async fn step_307_to_308(conn: &mut SqliteConnection) -> anyhow::Resu
     .execute(&mut *conn)
     .await
     .context("create Void CAS GC tables")?;
+    heal_void_cas_gc_schema(&mut *conn)
+        .await
+        .context("heal Void CAS GC tables")?;
     tracing::info!("migrated to schema 308 (Void CAS GC tables)");
+    Ok(())
+}
+
+/// Repair databases first stamped 308 by commit 670a2b9b, whose
+/// `void_cas_pin` lacked the per-deploy `owner` column/composite primary key
+/// and whose `void_cas_usage` lacked the staged inventory columns. Probes the
+/// live shape so fresh databases and already-healed ones are no-ops; runs on
+/// every boot apply and per-request `apply_schema`.
+pub(crate) async fn heal_void_cas_gc_schema(conn: &mut SqliteConnection) -> sqlx::Result<()> {
+    let usage_present: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM main.sqlite_master WHERE type = 'table' AND name = 'void_cas_usage'",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if usage_present > 0 {
+        let has_staged_blobs: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('void_cas_usage') WHERE name = 'staged_blobs'",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        if has_staged_blobs == 0 {
+            sqlx::query(
+                "ALTER TABLE void_cas_usage ADD COLUMN staged_blobs INTEGER NOT NULL DEFAULT 0",
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
+        let has_staged_bytes: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('void_cas_usage') WHERE name = 'staged_bytes'",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        if has_staged_bytes == 0 {
+            sqlx::query(
+                "ALTER TABLE void_cas_usage ADD COLUMN staged_bytes INTEGER NOT NULL DEFAULT 0",
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
+    }
+    let pin_present: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM main.sqlite_master WHERE type = 'table' AND name = 'void_cas_pin'",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if pin_present > 0 {
+        let owner_pk: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('void_cas_pin') \
+             WHERE name = 'owner' AND pk > 0",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        if owner_pk == 0 {
+            // SQLite cannot ALTER a primary key; pins are transient (cleared
+            // by their deploy or expiry), so rebuild the table empty.
+            let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+            sqlx::raw_sql(
+                "DROP TABLE IF EXISTS void_cas_pin_new;
+                 CREATE TABLE void_cas_pin_new (
+                   object_key TEXT NOT NULL,
+                   owner TEXT NOT NULL,
+                   expires_at TEXT NOT NULL,
+                   PRIMARY KEY (object_key, owner)
+                 );
+                 DROP TABLE void_cas_pin;
+                 ALTER TABLE void_cas_pin_new RENAME TO void_cas_pin;",
+            )
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+        }
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_void_cas_pin_expires ON void_cas_pin(expires_at)",
+        )
+        .execute(&mut *conn)
+        .await?;
+    }
     Ok(())
 }
 
@@ -949,5 +1029,83 @@ mod tests {
         .execute(&mut conn)
         .await;
         assert!(bad.is_err(), "FK enforcement is back on");
+    }
+
+    /// A database already stamped 308 with the old 670a2b9b CAS shapes
+    /// (pin without owner/composite PK, usage without staged columns) is
+    /// healed on boot apply: staged columns are ALTERed in preserving rows,
+    /// and the transient pin table is rebuilt so the composite PK accepts
+    /// two owners for one key.
+    #[tokio::test]
+    async fn heal_old_308_void_cas_shapes() {
+        let mut conn = memory_300().await;
+        sqlx::raw_sql(
+            "CREATE TABLE void_cas_pin (
+               object_key TEXT PRIMARY KEY NOT NULL,
+               expires_at TEXT NOT NULL
+             );
+             INSERT INTO void_cas_pin (object_key, expires_at) \
+               VALUES ('stale-key', '2099-01-01T00:00:00.000Z');
+             CREATE TABLE void_cas_usage (
+               project_id TEXT PRIMARY KEY NOT NULL,
+               blobs INTEGER NOT NULL DEFAULT 0,
+               bytes INTEGER NOT NULL DEFAULT 0,
+               deleted_blobs INTEGER NOT NULL DEFAULT 0,
+               deleted_bytes INTEGER NOT NULL DEFAULT 0,
+               updated_at TEXT NOT NULL
+             );
+             INSERT INTO void_cas_usage \
+               (project_id, blobs, bytes, deleted_blobs, deleted_bytes, updated_at) \
+               VALUES ('app', 5, 7, 1, 2, '2026-01-01T00:00:00.000Z');
+             PRAGMA main.user_version = 308;",
+        )
+        .execute(&mut conn)
+        .await
+        .expect("old 308 fixture");
+        crate::schema_version::apply(
+            &mut conn,
+            include_str!("../schema.sql"),
+            crate::schema_version::SCHEMA_VERSION,
+        )
+        .await
+        .expect("boot apply heals old 308");
+
+        let pin_cols: Vec<(String, i64)> =
+            sqlx::query_as("SELECT name, pk FROM pragma_table_info('void_cas_pin')")
+                .fetch_all(&mut conn)
+                .await
+                .expect("pin columns");
+        assert!(
+            pin_cols
+                .iter()
+                .any(|(name, pk)| name == "object_key" && *pk > 0),
+            "{pin_cols:?}"
+        );
+        assert!(
+            pin_cols.iter().any(|(name, pk)| name == "owner" && *pk > 0),
+            "owner is part of the composite PK: {pin_cols:?}"
+        );
+        let old_pins: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM void_cas_pin")
+            .fetch_one(&mut conn)
+            .await
+            .expect("old pins cleared");
+        assert_eq!(old_pins, 0, "transient old pins are rebuilt empty");
+        sqlx::query(
+            "INSERT INTO void_cas_pin (object_key, owner, expires_at) VALUES \
+             ('same-key', 'owner-a', '2099-01-01T00:00:00.000Z'), \
+             ('same-key', 'owner-b', '2099-01-01T00:00:00.000Z')",
+        )
+        .execute(&mut conn)
+        .await
+        .expect("composite PK accepts two owners");
+
+        let usage: (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT blobs, bytes, staged_blobs, staged_bytes FROM void_cas_usage \
+             WHERE project_id = 'app'",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .expect("usage row preserved");
+        assert_eq!(usage, (5, 7, 0, 0));
     }
 }

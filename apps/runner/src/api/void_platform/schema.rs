@@ -254,6 +254,11 @@ pub async fn apply_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     )
     .execute(pool)
     .await?;
+    // A 308-stamped database created before the per-deploy pin owner and
+    // staged inventory columns still carries the old shapes: probe and heal
+    // them here too, not only at boot.
+    let mut conn = pool.acquire().await?;
+    crate::migrate::heal_void_cas_gc_schema(&mut conn).await?;
     Ok(())
 }
 
@@ -313,5 +318,50 @@ mod tests {
         .await
         .expect("receipt replays");
         assert_eq!(row.0, "dep_1");
+    }
+
+    /// Request-path schema application also heals a 308 pool still carrying
+    /// the old 670a2b9b pin/usage shapes.
+    #[tokio::test]
+    async fn apply_schema_heals_old_308_cas_shapes() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("memory pool");
+        sqlx::raw_sql(
+            "CREATE TABLE void_cas_pin (
+               object_key TEXT PRIMARY KEY NOT NULL,
+               expires_at TEXT NOT NULL
+             );
+             CREATE TABLE void_cas_usage (
+               project_id TEXT PRIMARY KEY NOT NULL,
+               blobs INTEGER NOT NULL DEFAULT 0,
+               bytes INTEGER NOT NULL DEFAULT 0,
+               deleted_blobs INTEGER NOT NULL DEFAULT 0,
+               deleted_bytes INTEGER NOT NULL DEFAULT 0,
+               updated_at TEXT NOT NULL
+             );",
+        )
+        .execute(&pool)
+        .await
+        .expect("old shape fixture");
+        apply_schema(&pool).await.expect("heal on request path");
+        let owner_pk: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('void_cas_pin') \
+             WHERE name = 'owner' AND pk > 0",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("pin shape");
+        assert_eq!(owner_pk, 1);
+        let staged: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('void_cas_usage') \
+             WHERE name IN ('staged_blobs', 'staged_bytes')",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("usage shape");
+        assert_eq!(staged, 2);
     }
 }

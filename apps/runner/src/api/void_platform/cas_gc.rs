@@ -575,15 +575,11 @@ pub(crate) async fn delete_unreferenced_key(
 /// Remove rows that can no longer reference anything: expired staged
 /// uploads/staging/pins, metadata for deployments no longer present in
 /// `target_deployment` (deleted apps, deleted preview targets, pruned
-/// attempts), projects that no longer exist, and old GC hourly counters.
-/// Deleting the metadata rows is what lets a subsequent sweep release their
-/// blobs. `NOT EXISTS` keeps every delete on an indexed primary key rather
-/// than a full-table `NOT IN` scan.
-pub(crate) async fn prune_orphan_rows(
-    pool: &SqlitePool,
-    now: &str,
-    telemetry_retention_days: i64,
-) -> sqlx::Result<()> {
+/// attempts), and projects that no longer exist. Deleting the metadata rows
+/// is what lets a subsequent sweep release their blobs. `NOT EXISTS` keeps
+/// every delete on an indexed primary key rather than a full-table `NOT IN`
+/// scan.
+pub(crate) async fn prune_orphan_rows(pool: &SqlitePool, now: &str) -> sqlx::Result<()> {
     for sql in [
         "DELETE FROM void_upload WHERE expires_at <= ?",
         "DELETE FROM void_worker_store_staging WHERE expires_at <= ?",
@@ -607,22 +603,16 @@ pub(crate) async fn prune_orphan_rows(
     ] {
         sqlx::query(sql).execute(pool).await?;
     }
-    let days = telemetry_retention_days.max(1);
-    let hour_cutoff = (Utc::now() - chrono::Duration::days(days))
-        .format("%Y-%m-%dT%H:00:00Z")
-        .to_string();
-    sqlx::query("DELETE FROM void_cas_gc_hour WHERE bucket_hour < ?")
-        .bind(&hour_cutoff)
-        .execute(pool)
-        .await?;
     Ok(())
 }
 
 /// Orphan-only pass used by the reconcile loop when the CAS GC is disabled
-/// (`RUNNER_VOID_CAS_GC_S=0`) and by the deploy-path prune.
-pub(crate) async fn prune_orphans(pool: &SqlitePool, cfg: &Config) -> sqlx::Result<()> {
+/// (`RUNNER_VOID_CAS_GC_S=0`) and by the deploy-path prune. Old
+/// `void_cas_gc_hour` rows are pruned with the other hourly counters by
+/// `db::metrics::prune_app_hours`.
+pub(crate) async fn prune_orphans(pool: &SqlitePool) -> sqlx::Result<()> {
     let now_s = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    prune_orphan_rows(pool, &now_s, cfg.telemetry_retention_days).await
+    prune_orphan_rows(pool, &now_s).await
 }
 
 async fn read_cursor(pool: &SqlitePool) -> sqlx::Result<Option<String>> {
@@ -674,7 +664,7 @@ pub struct GcReport {
 pub async fn sweep(pool: &SqlitePool, cfg: &Config) -> anyhow::Result<GcReport> {
     let now = Utc::now();
     let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    prune_orphan_rows(pool, &now_s, cfg.telemetry_retention_days).await?;
+    prune_orphan_rows(pool, &now_s).await?;
     let refs = load_references(pool, &now_s).await?;
 
     let mut continuation = read_cursor(pool).await?;
@@ -1420,14 +1410,13 @@ mod tests {
         );
     }
 
-    /// Orphan pruning removes usage rows of deleted projects and old GC
-    /// hourly counters, while keeping current ones.
+    /// Orphan pruning removes usage rows of deleted projects while keeping
+    /// live ones; old GC hourly counters prune with the hourly metrics.
     #[tokio::test]
-    async fn orphan_prune_drops_deleted_project_usage_and_old_gc_hours() {
+    async fn orphan_prune_drops_deleted_project_usage() {
         let (pool, _cfg, _objects) = test_env().await;
         seed_app(&pool, "app_1", "void-one").await;
-        let now = Utc::now();
-        let now_s = rfc(now);
+        let now_s = rfc(Utc::now());
         sqlx::query(
             "INSERT INTO void_cas_usage (project_id, blobs, bytes, updated_at) VALUES \
              ('app_1', 1, 2, ?), ('app_gone', 3, 4, ?)",
@@ -1437,35 +1426,12 @@ mod tests {
         .execute(&pool)
         .await
         .expect("usage rows");
-        let current_hour = now.format("%Y-%m-%dT%H:00:00Z").to_string();
-        sqlx::query(
-            "INSERT INTO void_cas_gc_hour (project_id, bucket_hour, blobs, bytes) VALUES \
-             ('app_1', '2000-01-01T00:00:00Z', 1, 1), ('app_1', ?, 1, 1)",
-        )
-        .bind(&current_hour)
-        .execute(&pool)
-        .await
-        .expect("gc hours");
-        prune_orphan_rows(&pool, &now_s, 30).await.expect("prune");
+        prune_orphan_rows(&pool, &now_s).await.expect("prune");
         let usage_projects: Vec<String> =
             sqlx::query_scalar("SELECT project_id FROM void_cas_usage ORDER BY project_id")
                 .fetch_all(&pool)
                 .await
                 .expect("usage projects");
         assert_eq!(usage_projects, vec!["app_1".to_string()]);
-        let old_hours: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM void_cas_gc_hour WHERE bucket_hour = '2000-01-01T00:00:00Z'",
-        )
-        .fetch_one(&pool)
-        .await
-        .expect("old hours");
-        assert_eq!(old_hours, 0);
-        let current: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM void_cas_gc_hour WHERE bucket_hour = ?")
-                .bind(&current_hour)
-                .fetch_one(&pool)
-                .await
-                .expect("current hours");
-        assert_eq!(current, 1);
     }
 }

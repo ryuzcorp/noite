@@ -146,7 +146,7 @@ pub async fn run_forever(
                         .await
                         .map(|_| ())
                 } else {
-                    crate::api::void_platform::cas_gc::prune_orphans(&pool2, &cfg2)
+                    crate::api::void_platform::cas_gc::prune_orphans(&pool2)
                         .await
                         .map_err(anyhow::Error::from)
                 };

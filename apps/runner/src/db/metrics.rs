@@ -1538,13 +1538,29 @@ pub(super) mod tests {
         let pool = &db.pool;
         record_dims(pool, "2026-10-01T00:00:00Z", DimKind::Path, "/old", 2).await;
         record_dims(pool, "2026-11-13T07:00:00Z", DimKind::Path, "/new", 3).await;
+        sqlx::query(
+            "INSERT INTO void_cas_gc_hour (project_id, bucket_hour, blobs, bytes) VALUES \
+             ('app', '2026-10-01T00:00:00Z', 1, 1), ('app', '2026-11-13T07:00:00Z', 1, 1)",
+        )
+        .execute(pool)
+        .await
+        .expect("gc hours");
         let pruned = prune_app_hours(pool, "2026-11-01T00:00:00Z")
             .await
             .expect("prune");
-        assert!(pruned >= 1, "the old dim row prunes with its hour");
+        assert!(
+            pruned >= 2,
+            "old dim and GC hour rows prune with their hour"
+        );
         let rows = dim_rows(pool).await;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].2, "/new");
+        let gc_hours: Vec<String> =
+            sqlx::query_scalar("SELECT bucket_hour FROM void_cas_gc_hour ORDER BY bucket_hour")
+                .fetch_all(pool)
+                .await
+                .expect("gc hours");
+        assert_eq!(gc_hours, vec!["2026-11-13T07:00:00Z".to_string()]);
         delete_environment_telemetry(pool, "app", "")
             .await
             .expect("delete");

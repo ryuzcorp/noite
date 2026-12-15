@@ -420,9 +420,8 @@ pub(super) async fn drive_upload(
         .await
         .map_err(cas_refs_failure)?;
     }
-    tx.commit().await.map_err(cas_refs_failure)?;
     if let Some(original) = original_sources {
-        if let Err(e) = sqlx::query(
+        sqlx::query(
             "INSERT OR REPLACE INTO void_original_sources (deployment_id, sha256, size, created_at) \
              VALUES (?, ?, ?, ?)",
         )
@@ -430,12 +429,11 @@ pub(super) async fn drive_upload(
         .bind(&original.sha256)
         .bind(original.size)
         .bind(&now)
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await
-        {
-            tracing::error!(error = %e, "void original sources record failed");
-        }
+        .map_err(cas_refs_failure)?;
     }
+    tx.commit().await.map_err(cas_refs_failure)?;
     if let Some(key) = idempotency_key {
         record_idempotency(&state.pool, &app.id, &key, &deployment_id).await;
     }
@@ -443,7 +441,7 @@ pub(super) async fn drive_upload(
     // and prune the upload tables so anonymous deploy traffic cannot grow
     // them without bound.
     state.state_sync.mark_dirty();
-    prune_void_tables(&state.pool, &state.config).await;
+    prune_void_tables(&state.pool).await;
     append(
         &state.pool,
         &deployment_id,
@@ -467,8 +465,8 @@ pub(super) async fn drive_upload(
 /// tables without bound even when the CAS GC sweep is disabled; CAS blobs
 /// stay referenced for live deployments/rollbacks and are reclaimed by
 /// `cas_gc::sweep` past retention.
-async fn prune_void_tables(pool: &sqlx::SqlitePool, cfg: &crate::config::Config) {
-    if let Err(e) = crate::api::void_platform::cas_gc::prune_orphans(pool, cfg).await {
+async fn prune_void_tables(pool: &sqlx::SqlitePool) {
+    if let Err(e) = crate::api::void_platform::cas_gc::prune_orphans(pool).await {
         tracing::warn!(error = %format!("{e:#}"), "void orphan row prune failed");
     }
 }

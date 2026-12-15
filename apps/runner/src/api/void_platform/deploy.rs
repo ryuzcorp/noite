@@ -174,13 +174,27 @@ pub async fn preflight_handler(
             .as_ref()
             .and_then(|m| m.get(path))
             .and_then(|v| v.as_object());
-        let same = hit.is_some_and(|obj| {
+        let mut same = hit.is_some_and(|obj| {
             obj.get("blake3")
                 .and_then(Value::as_str)
                 .or_else(|| obj.get("hash").and_then(Value::as_str))
                 == entry.hash.as_deref()
                 && obj.get("size").and_then(Value::as_i64) == entry.size
         });
+        // A carried asset whose CAS blob was collected or lost must be
+        // re-uploaded: the stock CLI skips anything preflight calls cached
+        // and never retries the deploy's missing-asset refusal on its own.
+        if same {
+            let present = match entry.hash.as_deref().map(str::to_lowercase) {
+                Some(digest) if is_hex32(&digest) => {
+                    cas_has(&state.config, &asset_key(&app.id, &digest)).await
+                }
+                _ => false,
+            };
+            if !present {
+                same = false;
+            }
+        }
         if !same {
             needed.push(path.clone());
         }
@@ -2906,5 +2920,115 @@ mod tests {
                 .contains("no longer stored"),
             "{json}"
         );
+    }
+
+    /// A carried asset whose blob is missing is marked needed by preflight
+    /// (so stock void re-uploads instead of looping), and after that upload
+    /// the deploy proceeds successfully.
+    #[tokio::test]
+    async fn preflight_reuploads_missing_carried_asset_and_deploy_succeeds() {
+        use tower::ServiceExt;
+        let state = void_test_state_with_s3().await;
+        sqlx::raw_sql(crate::deployment_target::store::SCHEMA_TARGETS)
+            .execute(&state.pool)
+            .await
+            .expect("targets schema");
+        let bearer = seed_void_app_with_grant(&state).await;
+        let now = now_iso();
+        let bytes = b"<html><body>carried asset</body></html>";
+        let digest = wrangler_asset_hash(bytes, "html");
+        sqlx::query(
+            "INSERT INTO deployment_target \
+             (id, app_id, kind, source_ref, serving_deployment_id, created_at, updated_at) \
+             VALUES ('tgt_1', 'app_1', 'production', 'production', 'dep_active', ?, ?)",
+        )
+        .bind(&now)
+        .bind(&now)
+        .execute(&state.pool)
+        .await
+        .expect("target");
+        sqlx::query(
+            "INSERT INTO void_deployment_meta \
+             (deployment_id, client_sha, synthetic_sha, manifest_json, artifact_digest, asset_manifest_json, created_at) \
+             VALUES ('dep_active', NULL, 's', '{}', 'd', ?, ?)",
+        )
+        .bind(
+            serde_json::json!({
+                "/index.html": {"blake3": digest, "size": bytes.len()}
+            })
+            .to_string(),
+        )
+        .bind(&now)
+        .execute(&state.pool)
+        .await
+        .expect("active meta");
+        let app = router_app(&state);
+        let preflight = |body: serde_json::Value| {
+            app.clone()
+                .oneshot(json_post("/projects/app_1/deploy/preflight", &bearer, body))
+        };
+        let (status, json) = response_json(
+            preflight(serde_json::json!({
+                "assetManifest": {"/index.html": {"hash": digest, "size": bytes.len()}},
+            }))
+            .await
+            .expect("preflight"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["needed"], serde_json::json!(["/index.html"]), "{json}");
+        assert_eq!(json["skipped"], 0, "{json}");
+
+        let (status, json) = response_json(
+            app.clone()
+                .oneshot(json_post(
+                    "/projects/app_1/deploy/upload-urls",
+                    &bearer,
+                    serde_json::json!({
+                        "assets": [{
+                            "blake3": digest,
+                            "md5": md5_hex(bytes),
+                            "size": bytes.len(),
+                            "contentType": "text/html",
+                        }],
+                    }),
+                ))
+                .await
+                .expect("upload urls"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let url = json["urls"][&digest]["url"].as_str().expect("upload url");
+        let res = app
+            .clone()
+            .oneshot(put_bytes(&upload_path(url), bytes.to_vec()))
+            .await
+            .expect("put asset");
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let (status, json) = response_json(
+            preflight(serde_json::json!({
+                "assetManifest": {"/index.html": {"hash": digest, "size": bytes.len()}},
+            }))
+            .await
+            .expect("preflight after upload"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["needed"], serde_json::json!([]), "{json}");
+        assert_eq!(json["skipped"], 1, "{json}");
+
+        let res = app
+            .oneshot(json_post(
+                "/projects/app_1/deploy",
+                &bearer,
+                serde_json::json!({
+                    "manifest": {"version": 7, "type": "static", "bindings": {}},
+                    "assetManifest": {"/index.html": {"blake3": digest}},
+                }),
+            ))
+            .await
+            .expect("deploy request");
+        assert_eq!(res.status(), StatusCode::OK);
     }
 }

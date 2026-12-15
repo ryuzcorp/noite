@@ -198,6 +198,9 @@ pub async fn apply(
         .execute(&mut *conn)
         .await
         .context("apply schema")?;
+    crate::migrate::heal_void_cas_gc_schema(conn)
+        .await
+        .context("heal Void CAS GC schema")?;
     // PRAGMA takes no bind parameters; `latest` is a constant integer.
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "PRAGMA main.user_version = {latest}"
