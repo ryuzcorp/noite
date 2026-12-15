@@ -3266,9 +3266,11 @@ mod tests {
     }
 
     /// S3 stub that parks the purge mid-flight: once armed, the first
-    /// request is read, `entered` fires, and the response waits for
-    /// `release`. Everything before arming — and every request after the
-    /// release — answers an empty listing at once.
+    /// slug-purge request is read, `entered` fires, and the response waits
+    /// for `release`. The delete's concurrent Void CAS wipe (`void-uploads/`,
+    /// keyed by app id) is never parked, so it cannot take the gate first.
+    /// Everything before arming — and every request after the release —
+    /// answers an empty listing at once.
     struct GatedS3 {
         endpoint: String,
         entered: std::sync::Arc<tokio::sync::Notify>,
@@ -3325,7 +3327,13 @@ mod tests {
                     use tokio::io::{AsyncReadExt, AsyncWriteExt};
                     let mut buf = vec![0u8; 8192];
                     let _ = sock.read(&mut buf).await;
-                    if armed.load(std::sync::atomic::Ordering::SeqCst)
+                    let cas_wipe = buf
+                        .split(|byte| *byte == b'\n')
+                        .next()
+                        .and_then(|line| std::str::from_utf8(line).ok())
+                        .is_some_and(|line| line.contains("void-uploads"));
+                    if !cas_wipe
+                        && armed.load(std::sync::atomic::Ordering::SeqCst)
                         && !parked.swap(true, std::sync::atomic::Ordering::SeqCst)
                     {
                         entered.notify_one();

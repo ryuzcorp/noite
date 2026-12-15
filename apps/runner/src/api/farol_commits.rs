@@ -3563,10 +3563,20 @@ mod tests {
                 .any(|k| k.starts_with(&prefix)),
             "archive zip stored"
         );
+        // A loaded runner may answer before the detached delete work is done
+        // (202): the work's own end, not the answer, is the signal that the
+        // app's rows are gone.
+        let freed = crate::service::detached::finished(&format!("app:{}", app.id));
         let (status, _) = h
             .rest("DELETE", &format!("/v1/apps/{}", app.id), None)
             .await;
-        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(
+            matches!(status, StatusCode::NO_CONTENT | StatusCode::ACCEPTED),
+            "delete answered {status}"
+        );
+        tokio::time::timeout(Duration::from_secs(120), freed.notified())
+            .await
+            .expect("the delete never finished");
         let rows: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM commit_idempotency WHERE project_id = ?")
                 .bind(&app.id)

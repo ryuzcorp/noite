@@ -5513,7 +5513,7 @@
             ]
           },
           "kind": {
-            "description": "`requests`, `build_ms`, `cpu_ms`, `memory_bytes`, `log_bytes`,\n`d1_bytes`, `durable_bytes` or `r2_bytes`.",
+            "description": "`requests`, `build_ms`, `cpu_ms`, `memory_bytes`, `log_bytes`,\n`d1_bytes`, `durable_bytes`, `r2_bytes`, `void_cas_bytes`,\n`void_cas_blobs`, `void_cas_gc_bytes` or `void_cas_gc_blobs`.",
             "type": "string"
           },
           "project": {

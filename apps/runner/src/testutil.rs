@@ -199,8 +199,6 @@ pub async fn spawn_stateful_s3_stub() -> (
     const META_PREFIX: &str = "\u{0}meta\u{0}";
     /// Companion-key prefix overriding one object's LIST `LastModified`.
     const MTIME_PREFIX: &str = "\u{0}mtime\u{0}";
-    /// Companion-key prefix counting stub requests (`HEAD`, `LIST`).
-    const COUNT_PREFIX: &str = "\u{0}count\u{0}";
     /// Binary bodies (git bundles, packs) cannot live in the map's `String`
     /// values verbatim. They are stored as this marker plus lower-case hex;
     /// LIST/GET still see one object, and GET decodes it back to raw bytes.
@@ -305,6 +303,11 @@ pub async fn spawn_stateful_s3_stub() -> (
     let objects: std::sync::Arc<std::sync::Mutex<BTreeMap<String, String>>> =
         std::sync::Arc::default();
     let store = objects.clone();
+    // A fresh map may reuse a dropped stub's address; start its counts at 0.
+    stub_op_counts()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .retain(|(map, _), _| *map != stub_map_id(&objects));
     tokio::spawn(async move {
         loop {
             let Ok((mut sock, _)) = listener.accept().await else {
@@ -361,14 +364,12 @@ pub async fn spawn_stateful_s3_stub() -> (
                     pair.split_once('=').map(|(k, _)| k).unwrap_or(pair) == "versioning"
                 });
                 if method == "HEAD" || is_list {
-                    let counter = if is_list { "LIST" } else { "HEAD" };
-                    let mut map = store.lock().unwrap_or_else(|p| p.into_inner());
-                    let count_key = format!("{COUNT_PREFIX}{counter}");
-                    let n = map
-                        .get(&count_key)
-                        .and_then(|v| v.parse::<u64>().ok())
-                        .unwrap_or(0);
-                    map.insert(count_key, (n + 1).to_string());
+                    let op = if is_list { "LIST" } else { "HEAD" };
+                    *stub_op_counts()
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .entry((stub_map_id(&store), op))
+                        .or_default() += 1;
                 }
                 let (status, body) = if is_versioning {
                     // The transfer D1 gate proves a scratch bucket has no
@@ -417,7 +418,6 @@ pub async fn spawn_stateful_s3_stub() -> (
                         .filter(|(key, _)| {
                             !key.starts_with(META_PREFIX)
                                 && !key.starts_with(MTIME_PREFIX)
-                                && !key.starts_with(COUNT_PREFIX)
                                 && key.starts_with(&prefix)
                         })
                         .collect();
@@ -603,17 +603,32 @@ pub fn stub_object_bytes(
     Some(out)
 }
 
+type StubObjectMap = std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>;
+
+/// Request counts of the stateful S3 stubs, keyed by the stub's object map.
+/// They live outside the map so tests that assert "nothing was written" see
+/// only objects.
+static STUB_OP_COUNTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(usize, &'static str), u64>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn stub_op_counts(
+) -> &'static std::sync::Mutex<std::collections::HashMap<(usize, &'static str), u64>> {
+    &STUB_OP_COUNTS
+}
+
+fn stub_map_id(objects: &StubObjectMap) -> usize {
+    std::sync::Arc::as_ptr(objects) as usize
+}
+
 /// Number of requests the stateful S3 stub saw for one operation label
 /// (`HEAD` or `LIST`).
-pub fn stub_s3_op_count(
-    objects: &std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>,
-    op: &str,
-) -> u64 {
-    objects
+pub fn stub_s3_op_count(objects: &StubObjectMap, op: &str) -> u64 {
+    stub_op_counts()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .get(&format!("\u{0}count\u{0}{op}"))
-        .and_then(|value| value.parse::<u64>().ok())
+        .get(&(stub_map_id(objects), op))
+        .copied()
         .unwrap_or(0)
 }
 
