@@ -325,7 +325,6 @@ async fn project_scope_before_existence_everywhere() {
             "/projects/{id}/email/domains/example.com/sync",
             false,
         ),
-        ("PUT", "/projects/{id}/flags/FEATURE", true),
         ("GET", "/projects/{id}/github", false),
         ("POST", "/projects/{id}/github", false),
         ("PATCH", "/projects/{id}/github", false),

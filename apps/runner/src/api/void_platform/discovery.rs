@@ -23,14 +23,15 @@ use crate::AppState;
 /// original sources.
 pub const PLATFORM_VERSION: &str = "1.15.0";
 
-/// Every capability Cello-backed Noite cannot serve stays off; each route
-/// behind one answers the standard 501 instead of silently ignoring it.
-/// `sandbox` follows the install's sandbox plane (`NOITE_SANDBOX`, SPEC-V2
-/// §14 slice 2): the runner accepts and stages `manifest.sandbox` exactly
-/// when it advertises `true` here.
+/// `customDomains` is on: the domain routes are backed by Noite's
+/// `app_domain`/`domain_cf` service. Every capability Cello-backed Noite
+/// cannot serve stays off; each route behind one answers the standard 501
+/// instead of silently ignoring it. `sandbox` follows the install's sandbox
+/// plane (`NOITE_SANDBOX`, SPEC-V2 §14 slice 2): the runner accepts and
+/// stages `manifest.sandbox` exactly when it advertises `true` here.
 pub const CAPABILITIES: &[(&str, bool)] = &[
     ("ai", false),
-    ("customDomains", false),
+    ("customDomains", true),
     ("email", false),
     ("githubActions", false),
     ("githubOAuth", false),

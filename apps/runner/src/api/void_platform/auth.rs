@@ -357,22 +357,55 @@ async fn browser_session(state: &AppState, headers: &HeaderMap) -> Option<(Strin
     Some((info.principal_id, info.principal_display))
 }
 
+/// The principal's held access for a login decision, minus operator-session
+/// grants: a short-lived operator session carries the InstanceAdmin wildcard
+/// but is not a standing human approval credential (mirrors
+/// `operator::shared::admin_standing_conn`).
+async fn login_held_access(
+    pool: &sqlx::SqlitePool,
+    principal_id: &str,
+) -> Result<Vec<Access>, sqlx::Error> {
+    let held = crate::authority::held_access(pool, principal_id).await?;
+    let sessions: std::collections::HashSet<String> = sqlx::query_scalar::<_, String>(
+        "SELECT id FROM grant WHERE principal_id = ? AND label = ?",
+    )
+    .bind(principal_id)
+    .bind(super::operator_core::OPERATOR_SESSION_LABEL)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
+    Ok(held
+        .into_iter()
+        .filter(|a| !sessions.contains(&a.grant_id))
+        .collect())
+}
+
 /// The scopes a session approval would mint: the CLI's needs capped to the
 /// instance-wide holdings in the principal's held union (standing
 /// entitlements plus live bearers). The decision endpoint re-derives this;
 /// the page only displays it.
 async fn consent_preview(pool: &sqlx::SqlitePool, principal_id: &str) -> Vec<Scope> {
-    let held = crate::authority::held_access(pool, principal_id)
+    let held = login_held_access(pool, principal_id)
         .await
         .unwrap_or_default();
     HUMAN_SCOPES
         .iter()
         .filter(|s| {
-            held.iter()
-                .any(|a| a.resource == Resource::Instance && a.scopes.contains(s))
+            held.iter().any(|a| {
+                a.resource == Resource::Instance && login_scope_held(&a.scopes, &a.resource, **s)
+            })
         })
         .copied()
         .collect()
+}
+
+/// Whether an approver's holding carries `scope` for a login grant. An
+/// instance-scoped `instance:admin` wildcard holds every scope (matching
+/// [`Access::allows`]); every other approver is capped to its exact scopes.
+fn login_scope_held(scopes: &[Scope], resource: &Resource, scope: Scope) -> bool {
+    (resource == &Resource::Instance && scopes.contains(&Scope::InstanceAdmin))
+        || scopes.contains(&scope)
 }
 
 /// The approval page: shows the request, polls for approval, then hands the
@@ -792,7 +825,8 @@ pub async fn login_approve_handler(
                     );
                 }
             };
-            if row.is_some_and(|meta| meta.label == LOGIN_GRANT_LABEL) {
+            let label = row.map(|meta| meta.label).unwrap_or_default();
+            if label == LOGIN_GRANT_LABEL || label == super::operator_core::OPERATOR_SESSION_LABEL {
                 audit(
                     &state.pool,
                     &access,
@@ -805,7 +839,11 @@ pub async fn login_approve_handler(
                 return err(
                     StatusCode::FORBIDDEN,
                     "forbidden",
-                    "a login grant cannot approve further logins".into(),
+                    if label == LOGIN_GRANT_LABEL {
+                        "a login grant cannot approve further logins".into()
+                    } else {
+                        "an operator session cannot approve logins".into()
+                    },
                 );
             }
             Some(access)
@@ -908,7 +946,7 @@ async fn complete_approval(
     // than the approver holds.
     let scopes: Vec<Scope> = HUMAN_SCOPES
         .iter()
-        .filter(|s| approver_scopes.contains(s))
+        .filter(|s| login_scope_held(approver_scopes, approver_resource, **s))
         .copied()
         .collect();
     if scopes.is_empty() {
@@ -1108,7 +1146,7 @@ pub async fn login_decision_handler(
     // The approver is the session principal; the held union (standing
     // entitlements plus live bearers) is the holding, filtered to the
     // instance-wide grants a login may rest on.
-    let held = match crate::authority::held_access(&state.pool, &principal_id).await {
+    let held = match login_held_access(&state.pool, &principal_id).await {
         Ok(held) => held,
         Err(e) => {
             tracing::error!(error = %e, "void decision held access failed");
@@ -2445,6 +2483,53 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
+    /// The consent preview lists only scopes an instance-wide holding
+    /// carries: project-scoped holdings and operator-session grants preview
+    /// nothing.
+    #[tokio::test]
+    async fn consent_preview_only_lists_instance_scopes() {
+        let state = void_test_state().await;
+        for (principal, scopes, resource, label) in [
+            (
+                "proj-only",
+                vec![Scope::ProjectRead],
+                Resource::Project {
+                    project_id: "app_1".to_string(),
+                },
+                "test",
+            ),
+            (
+                "op-session-only",
+                vec![Scope::InstanceAdmin],
+                Resource::Instance,
+                super::super::operator_core::OPERATOR_SESSION_LABEL,
+            ),
+        ] {
+            sqlx::query("INSERT INTO principal (id, created_at) VALUES (?, ?)")
+                .bind(principal)
+                .bind(now_iso())
+                .execute(&state.pool)
+                .await
+                .expect("principal");
+            let _ = authority::create_grant(
+                &state.pool,
+                &authority::NewGrant {
+                    principal_id: principal.to_string(),
+                    label: label.to_string(),
+                    scopes,
+                    resource,
+                    expires_at: None,
+                },
+            )
+            .await
+            .expect("grant");
+            assert!(
+                consent_preview(&state.pool, principal).await.is_empty(),
+                "{principal}"
+            );
+        }
+    }
+
     /// The approval page binds the request to its origin: a phishing warning,
     /// the request's age, and the loopback callback it returns the code to.
     #[tokio::test]
@@ -2582,6 +2667,76 @@ mod tests {
             post(
                 "/auth/cli/approve",
                 Some(&login_bearer),
+                serde_json::json!({ "request_id": request_id }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    /// A headless approval by an instance-scoped `instance:admin` grant
+    /// mints the full CLI scope set, without the admin wildcard itself.
+    #[tokio::test]
+    async fn instance_admin_approver_mints_human_scope_set() {
+        let state = void_test_state().await;
+        let (request_id, _, _, _) = open_login(&state, "10.240.1.5").await;
+        let (_, admin_bearer) = mint_access(
+            &state,
+            "admin",
+            vec![Scope::InstanceAdmin],
+            Resource::Instance,
+        )
+        .await;
+        let (status, _, _) = roundtrip(
+            router_app(&state),
+            post(
+                "/auth/cli/approve",
+                Some(&admin_bearer),
+                serde_json::json!({ "request_id": request_id }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let stored: String =
+            sqlx::query_scalar("SELECT scopes_json FROM void_login WHERE request_id = ?")
+                .bind(&request_id)
+                .fetch_one(&state.pool)
+                .await
+                .expect("stored scopes");
+        let scopes = authority::parse_scopes(&stored);
+        assert_eq!(scopes, HUMAN_SCOPES.to_vec());
+        assert!(!scopes.contains(&Scope::InstanceAdmin));
+    }
+
+    /// An operator session is short-lived elevation, not an approval
+    /// credential: even with the instance:admin wildcard it is refused at
+    /// `/auth/cli/approve`.
+    #[tokio::test]
+    async fn operator_session_cannot_approve_login() {
+        let state = void_test_state().await;
+        let (request_id, _, _, _) = open_login(&state, "10.240.1.4").await;
+        sqlx::query("INSERT INTO principal (id, created_at) VALUES ('admin', ?)")
+            .bind(now_iso())
+            .execute(&state.pool)
+            .await
+            .expect("principal");
+        let (_, operator_bearer) = authority::create_grant(
+            &state.pool,
+            &authority::NewGrant {
+                principal_id: "admin".to_string(),
+                label: super::super::operator_core::OPERATOR_SESSION_LABEL.to_string(),
+                scopes: vec![Scope::InstanceAdmin],
+                resource: Resource::Instance,
+                expires_at: None,
+            },
+        )
+        .await
+        .expect("operator session grant");
+        let (status, _, _) = roundtrip(
+            router_app(&state),
+            post(
+                "/auth/cli/approve",
+                Some(&operator_bearer),
                 serde_json::json!({ "request_id": request_id }),
             ),
         )
@@ -3122,6 +3277,44 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    /// An instance-scoped `instance:admin` approver holds every CLI scope;
+    /// project- and target-scoped copies of the wildcard do not widen.
+    #[test]
+    fn instance_admin_approver_holds_every_login_scope() {
+        for scope in HUMAN_SCOPES {
+            assert!(login_scope_held(
+                &[Scope::InstanceAdmin],
+                &Resource::Instance,
+                scope
+            ));
+            assert!(!login_scope_held(
+                &[Scope::InstanceAdmin],
+                &Resource::Project {
+                    project_id: "p".to_string()
+                },
+                scope
+            ));
+            assert!(!login_scope_held(
+                &[Scope::InstanceAdmin],
+                &Resource::Target {
+                    project_id: "p".to_string(),
+                    target_id: "t".to_string(),
+                },
+                scope
+            ));
+        }
+        assert!(login_scope_held(
+            &[Scope::ProjectRead],
+            &Resource::Instance,
+            Scope::ProjectRead
+        ));
+        assert!(!login_scope_held(
+            &[Scope::ProjectRead],
+            &Resource::Instance,
+            Scope::InstanceDomains
+        ));
     }
 
     /// Renew through the router rotates the bearer: the new token works,

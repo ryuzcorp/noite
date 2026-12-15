@@ -419,9 +419,7 @@ pub(crate) async fn step_305_to_306(conn: &mut SqliteConnection) -> anyhow::Resu
 /// tail; offsets Void build-log seq cursors). Additive `ALTER TABLE ADD
 /// COLUMN` guarded by `pragma_table_info` so a crash before the stamp re-runs
 /// cleanly; a database without the table skips it (fresh schema carries it).
-pub(crate) async fn step_306_to_307(
-    conn: &mut SqliteConnection,
-) -> anyhow::Result<()> {
+pub(crate) async fn step_306_to_307(conn: &mut SqliteConnection) -> anyhow::Result<()> {
     let table: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM main.sqlite_master WHERE type = 'table' AND name = 'project_build'",
     )
@@ -840,12 +838,8 @@ mod tests {
         .execute(&mut conn)
         .await
         .expect("305 build fixture");
-        step_306_to_307(&mut conn)
-            .await
-            .expect("first step");
-        step_306_to_307(&mut conn)
-            .await
-            .expect("re-run is a no-op");
+        step_306_to_307(&mut conn).await.expect("first step");
+        step_306_to_307(&mut conn).await.expect("re-run is a no-op");
         let base: i64 =
             sqlx::query_scalar("SELECT log_seq_base FROM project_build WHERE id = 'build-1'")
                 .fetch_one(&mut conn)

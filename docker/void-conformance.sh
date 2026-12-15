@@ -196,10 +196,12 @@ d = json.load(sys.stdin)
 assert d['authenticationProviders'] == ['noite'], d
 assert d['directWorkerUpload'] is True, d
 assert d['workerModuleStore'] is True, d
-# Every capability stays off except the sandbox plane (SPEC-V2 §14 slice 2),
-# which follows the install's sandbox flag.
+# customDomains is backed by the domain service and sandbox follows the
+# install's sandbox flag (SPEC-V2 §14 slice 2); every other capability stays
+# off.
 caps = d['capabilities']
-assert all(v is False for k, v in caps.items() if k != 'sandbox'), caps
+assert caps.get('customDomains') is True, caps
+assert all(v is False for k, v in caps.items() if k not in ('sandbox', 'customDomains')), caps
 assert isinstance(caps.get('sandbox'), bool), caps
 print('displayName:', d['displayName'], '| version:', d['platformVersion'], '| domain:', d['applicationDomain'], '| sandbox plane:', caps['sandbox'])
 "
@@ -764,7 +766,7 @@ log "9a. refusal surface (stock CLI, clean sentences)"
 # assertion fails the script loudly: a bare `&&` chain would skip silently
 # under `set -eu`.
 flat() { (cd "$WORK/$APP" && "$VOID_BIN" "$@" 2>&1 | tr '\n' ' ' | tr -s ' '); }
-flat domain list | grep -q "does not support custom domains" \
+flat domain list | grep -q "No custom domains configured" \
   && echo "domain list: ok" || { echo "FAIL: domain list"; exit 1; }
 flat project team list | grep -q "project token" \
   && echo "team list: ok" || { echo "FAIL: team list"; exit 1; }
