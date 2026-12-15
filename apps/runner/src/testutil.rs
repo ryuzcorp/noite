@@ -5,6 +5,33 @@
 //! dial to RustFS. Object bodies and deletes are never reached by the tests
 //! that use it (an empty listing short-circuits both).
 
+/// An endpoint that is bound but never answers, like a daemon that is
+/// booting or restarting: the socket stays held for the rest of the test and
+/// each connection is closed before a response. Returns its URL.
+///
+/// A released ephemeral port is *not* a dead endpoint: the kernel hands it
+/// to this process's next `bind("127.0.0.1:0")`, so a stand-in server
+/// another test spawns in parallel can be born on the very address that was
+/// meant to refuse. That is exactly how the edge-table push tests flaked:
+/// a "nothing listens here" push landed in a parallel test's fake Caddy
+/// admin, which accepted the table and counted it. Hold the port instead.
+pub async fn spawn_unresponsive_endpoint() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind unresponsive endpoint");
+    let addr = listener.local_addr().expect("unresponsive addr");
+    tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                return;
+            };
+            // Close unanswered: the client sees an unreachable daemon.
+            drop(socket);
+        }
+    });
+    format!("http://{addr}")
+}
+
 /// A scratch directory that removes itself on drop — including on a
 /// failing assert (test threads unwind), so a failing run never piles
 /// leaked fixtures into `/tmp` for the next run to trip over. Every test

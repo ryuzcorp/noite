@@ -2572,12 +2572,21 @@ mod tests {
     #[tokio::test]
     async fn an_unanswered_push_is_retried_on_the_next_tick() {
         let (pool, mut cfg, dir) = push_env().await;
-        // Bind and drop a port: nothing listens there, so the push fails fast.
-        let dead = {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            listener.local_addr().unwrap()
-        };
-        cfg.caddy_admin_url = format!("http://{dead}");
+        // A booting Caddy holds its port but answers nothing. The endpoint
+        // must keep holding it: a released ephemeral port is handed to the
+        // next `bind("127.0.0.1:0")`, so a parallel test's admin server could
+        // be born on it, accept this push, and count a table nobody received
+        // (the interleaving that flaked this test and its neighbour).
+        cfg.caddy_admin_url = crate::testutil::spawn_unresponsive_endpoint().await;
+        let dead: std::net::SocketAddr = cfg
+            .caddy_admin_url
+            .trim_start_matches("http://")
+            .parse()
+            .expect("loopback admin addr");
+        assert!(
+            tokio::net::TcpListener::bind(dead).await.is_err(),
+            "no other server may be handed the unanswered admin's port"
+        );
 
         assert_eq!(push_routes(&pool, &cfg).await.unwrap(), Pushed::Unreachable);
 

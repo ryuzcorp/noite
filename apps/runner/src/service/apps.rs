@@ -2325,13 +2325,11 @@ mod tests {
     #[tokio::test]
     async fn a_manual_retry_resets_the_failed_pass_count() {
         // A store that refuses the move, so the manual retry fails after the
-        // reset instead of committing the rename.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind dead s3");
-        let dead = listener.local_addr().expect("addr");
-        drop(listener);
-        let (state, dir) = test_state_with_s3(10, format!("http://{dead}")).await;
+        // reset instead of committing the rename. The endpoint keeps its port
+        // bound while answering nothing: a released one could be handed to a
+        // parallel test's stub, which would then serve the move.
+        let dead = crate::testutil::spawn_unresponsive_endpoint().await;
+        let (state, dir) = test_state_with_s3(10, dead).await;
         let app = db::create_app(
             &state.pool,
             &state.config,
