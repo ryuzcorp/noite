@@ -10,6 +10,30 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 <!-- Pending release notes live in ## [Unreleased] directly; new notes go in changelog.d/<topic>.md and the release PR assembles both with `bun docker/changelog-release.ts`. -->
 
+## [0.3.0-beta.6] - 2026-12-15
+
+### Operator action required
+
+- Bundled Cello runtime updated from **0.4.1** to **0.4.2** (see the [Cello v0.4.2 changelog](https://github.com/ryuzcorp/cello/blob/main/docs/changelog.md#v042)). App authors should review its behaviour changes before redeploying: Durable Object stub, brokered, service-binding and global `fetch()` now follow redirects like workerd (301/302/303 method rewrites, 307/308 replay, up to 20 hops, relative and malformed `Location` handling, cross-origin `Authorization` stripping, and per-hop egress checks), `globalThis.fetch` has workerd's function shape, WebSocket `close()` on an unaccepted pair socket throws the accept-refusal `TypeError` (with workerd's close-code/reason conversion and validation), a socket handed off in a 101 response is released, and `DurableObjectState.getTags()` uses workerd's error types and messages. No storage format change and no required migration.
+- The temporary Farol `/v2/*` compatibility aliases are removed and answer 404, including `/v2/mcp`, `/v2/openapi.json` and `/v2/preview-auth`. API clients, scripts and bookmarks must use the canonical `/api/v1/*`, `/api/v1/mcp` and `/api/v1/openapi.json` endpoints instead; tunnel or ingress rules that match `/v2` paths can be dropped.
+- Upgrade from 0.3.0-beta.5 (or 0.3.0-beta.3/0.3.0-beta.4) in place by re-running the installer: `.env` and data volumes stay — no wipe/reinstall and no credential reissue. The runner and every tenant fleet cold-boot behind the edge on restart, so expect a brief boot window. Tunnel installs keep their hand-placed `compose.tunnel.yaml` overlay automatically.
+- Schema: upgrading from 0.3.0-beta.5 runs no migration (schema stays 307). Upgrading from 0.3.0-beta.3 or 0.3.0-beta.4 runs the existing 305 → 307 boot migrations (forward-only; the pre-migration copy `<db>.pre-305.sqlite` is written first).
+- Void app authors: deploys now honour the manifest's `compatibilityDate` as the deployed Worker's `compatibility_date` instead of stamping the deploy day. Stock `void` resolves `worker.compatibility_date` from `void.config.ts` / `void.json`, then the project Wrangler config, then the build output's `wrangler.json`, defaulting to `2026-03-24`, so an existing app redeployed after this upgrade runs at its declared date and date-gated behaviour enabled later switches off unless it sets a newer date. **Durable Object SQL boolean storage hazard:** Cello stores DO SQL booleans as TEXT for compatibility dates on or after `2026-11-24` (`sql_boolean_text`), so Void apps deployed on Noite since then wrote TEXT; after the first redeploy at an earlier declared date they write INTEGER into the same columns, leaving mixed types. To keep the current behaviour, set `worker.compatibility_date` to `2026-11-24` or later, or add `sql_boolean_text` to `worker.compatibility_flags`. Malformed dates and dates more than one day ahead of UTC today are refused at deploy with a 400 naming `compatibilityDate`.
+
+### Changed
+
+- The bundled Cello runtime is now **0.4.2** (`ghcr.io/ryuzcorp/cello:0.4.2@sha256:0364960f402d26e1450f48a0bb52690c5cc0d12be865ace4805ceaaab1c3a7fe`), the image published by `publish.yml` for tag `v0.4.2`.
+
+### Removed
+
+- Retired the `/v2` Farol compatibility mount, the `/v2/openapi.json` route, the `/v2/` OpenAPI path rewrite and the `/v2/preview-auth` alias. The committed OpenAPI snapshot lives at `apps/runner/openapi/v1.json`.
+
+### Fixed
+
+- Void deploys now use the manifest's `compatibilityDate` as the deployed Worker's `compatibility_date` instead of always stamping the deploy day. Stock `void` sends a date for every Noite deploy: it resolves `worker.compatibility_date` from `void.config.ts` / `void.json`, then the project Wrangler config, then the build output's `wrangler.json`, and finally defaults to `2026-03-24` (written into the project config on first deploy). An existing app redeployed after this release therefore runs at its declared date; date-gated behaviour enabled later (such as `Temporal`, Node 24 `process.version`, `pipeTo` backward propagation, and the module registry switch `new_module_registry` from `2026-11-17`) switches off unless the app sets a newer `worker.compatibility_date`.
+- **Durable Object SQL boolean storage hazard:** Cello stores DO SQL booleans as TEXT for compatibility dates on or after `2026-11-24` (`sql_boolean_text`), so every Void app deployed on Noite since then wrote TEXT. After its first redeploy under this release it drops to its declared date (usually `2026-03-24`) and writes INTEGER into the same columns, leaving mixed types. To keep the current behaviour, set `worker.compatibility_date` to `2026-11-24` or later, or add `sql_boolean_text` to `worker.compatibility_flags`.
+- Malformed `compatibilityDate` values and dates more than one day ahead of UTC today are refused at deploy with a 400 error naming `compatibilityDate`.
+
 ## [0.3.0-beta.5] - 2026-12-15
 
 ### Operator action required
