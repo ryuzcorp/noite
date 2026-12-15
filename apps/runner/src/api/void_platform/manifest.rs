@@ -17,12 +17,61 @@ use sha2::{Digest, Sha256};
 /// v9 Cloudflare Images (refused).
 const SUPPORTED: &[u64] = &[3, 4, 5, 6, 7, 8, 9];
 
-/// Cello `compatibility_date` default: the deploy day (UTC). The worker was
-/// built against its own config date; a runtime date is never older than
-/// the build in normal operation. (MVP: read the linked source tree's
-/// `void.config.ts` when present.)
+/// Cello `compatibility_date` default: the deploy day (UTC), used only when
+/// the manifest omits `compatibilityDate`. The manifest carries the app's
+/// pinned date (`void.config.ts` / wrangler `compatibility_date`) so a
+/// redeploy keeps the author's runtime semantics.
 fn default_compat_date() -> String {
     chrono::Utc::now().format("%Y-%m-%d").to_string()
+}
+
+/// Newest `compatibility_date` the pinned Cello runtime supports. Cello 0.4.1
+/// closes the workerd compatibility window through workerd 1.20261211.1,
+/// whose maximum compatibility date is 2026-12-25 (workerd refuses newer
+/// dates with `This Worker requires compatibility date ..., but the newest
+/// date supported by this server binary is ...`).
+const MAX_COMPAT_DATE: &str = "2026-12-25";
+
+/// Parse a strict `YYYY-MM-DD` calendar date (no time, no non-ASCII digits,
+/// no impossible month/day). Returns `None` for malformed strings.
+fn parse_compat_date(value: &str) -> Option<chrono::NaiveDate> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+    {
+        return None;
+    }
+    let date = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()?;
+    (date.format("%Y-%m-%d").to_string() == value).then_some(date)
+}
+
+/// Validate a manifest `compatibilityDate` against workerd/Cello's rules:
+/// a strict date, no newer than the pinned runtime's compatibility window
+/// (`MAX_COMPAT_DATE`), and not in the future relative to `today` (UTC).
+fn validate_compat_date(value: &str, today: chrono::NaiveDate) -> Result<(), String> {
+    let Some(date) = parse_compat_date(value) else {
+        return Err(format!(
+            "compatibilityDate must be a valid YYYY-MM-DD date (got {value:?})"
+        ));
+    };
+    let max = parse_compat_date(MAX_COMPAT_DATE).expect("MAX_COMPAT_DATE is a valid date");
+    if date > max {
+        return Err(format!(
+            "compatibilityDate {value} is beyond the newest date supported by this platform ({MAX_COMPAT_DATE})"
+        ));
+    }
+    if date > today {
+        return Err(format!(
+            "compatibilityDate {value} is in the future (today is {} UTC)",
+            today.format("%Y-%m-%d")
+        ));
+    }
+    Ok(())
 }
 
 /// How a manifest was refused. Renders to the CLI-facing error shape.
@@ -1139,6 +1188,10 @@ fn validate_edge(
             return Err(malformed(&format!("{key} must be a string")));
         }
     }
+    if let Some(value) = obj.get("compatibilityDate").and_then(Value::as_str) {
+        let today = chrono::Utc::now().date_naive();
+        validate_compat_date(value, today).map_err(|detail| malformed(&detail))?;
+    }
     for (key, kind) in [
         ("redirectRules", "redirectRules"),
         ("fallbackRules", "fallbackRules"),
@@ -1526,9 +1579,14 @@ pub fn cello_config(slug: &str, validated: &Validated, entry: &str) -> Value {
     if !workerless {
         config.insert("main".into(), Value::from(entry));
     }
+    let compatibility_date = manifest
+        .get("compatibilityDate")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(default_compat_date);
     config.insert(
         "compatibility_date".into(),
-        Value::String(default_compat_date()),
+        Value::String(compatibility_date),
     );
     config.insert(
         "compatibility_flags".into(),
@@ -2292,6 +2350,107 @@ mod tests {
         assert_eq!(assets.get("not_found_handling"), Some(&json!("404-page")));
         assert_eq!(assets.get("html_handling"), Some(&json!("none")));
         assert_eq!(assets.get("run_worker_first"), None);
+    }
+
+    #[test]
+    fn cello_config_honours_manifest_compatibility_date() {
+        let validated = validate_manifest(
+            &json!({
+                "version": 7,
+                "bindings": {},
+                "compatibilityDate": "2026-11-01",
+                "compatibilityFlags": ["export_commonjs_default"],
+            }),
+            false,
+            true,
+        )
+        .unwrap();
+        let config = cello_config("my-app", &validated, "index.js");
+        assert_eq!(config.get("compatibility_date"), Some(&json!("2026-11-01")));
+        let flags = config
+            .get("compatibility_flags")
+            .and_then(Value::as_array)
+            .unwrap();
+        for flag in [
+            "enable_request_signal",
+            "nodejs_als",
+            "export_commonjs_default",
+        ] {
+            assert!(flags.contains(&json!(flag)), "missing {flag}: {flags:?}");
+        }
+    }
+
+    #[test]
+    fn cello_config_defaults_compatibility_date_to_deploy_day() {
+        let before = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let validated = validate_manifest(&minimal(7), false, true).unwrap();
+        let after = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let config = cello_config("my-app", &validated, "index.js");
+        let date = config
+            .get("compatibility_date")
+            .and_then(Value::as_str)
+            .unwrap();
+        assert!(
+            date == before || date == after,
+            "expected deploy day {before}..={after}, got {date}"
+        );
+    }
+
+    #[test]
+    fn malformed_compatibility_date_is_refused_naming_the_field() {
+        for bad in [
+            "2026-1-1",
+            "2026-13-01",
+            "2026-02-30",
+            "2026-11-01T00:00:00Z",
+            " 2026-11-01",
+            "not-a-date",
+            "",
+        ] {
+            let err = validate_manifest(
+                &json!({ "version": 7, "bindings": {}, "compatibilityDate": bad }),
+                false,
+                true,
+            )
+            .unwrap_err();
+            assert_eq!(err.status().as_u16(), 400, "{bad:?}");
+            let body = err.body();
+            assert_eq!(body["error"], "invalid_manifest", "{body}");
+            assert!(
+                body["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("compatibilityDate"),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn future_and_unsupported_compatibility_dates_are_refused() {
+        // 2026-12-26 is beyond workerd 1.20261211.1's maximum date
+        // (2026-12-25); 2027+ and tomorrow are future dates.
+        let tomorrow = (chrono::Utc::now().date_naive() + chrono::Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string();
+        for bad in ["2026-12-26", "2027-01-01", "2999-12-31", tomorrow.as_str()] {
+            let err = validate_manifest(
+                &json!({ "version": 7, "bindings": {}, "compatibilityDate": bad }),
+                false,
+                true,
+            )
+            .unwrap_err();
+            assert_eq!(err.status().as_u16(), 400, "{bad}");
+            let body = err.body();
+            assert_eq!(body["error"], "invalid_manifest", "{body}");
+            assert!(
+                body["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("compatibilityDate"),
+                "{body}"
+            );
+        }
     }
 
     #[test]
