@@ -199,6 +199,8 @@ pub async fn spawn_stateful_s3_stub() -> (
     const META_PREFIX: &str = "\u{0}meta\u{0}";
     /// Companion-key prefix overriding one object's LIST `LastModified`.
     const MTIME_PREFIX: &str = "\u{0}mtime\u{0}";
+    /// Companion-key prefix counting stub requests (`HEAD`, `LIST`).
+    const COUNT_PREFIX: &str = "\u{0}count\u{0}";
     /// Binary bodies (git bundles, packs) cannot live in the map's `String`
     /// values verbatim. They are stored as this marker plus lower-case hex;
     /// LIST/GET still see one object, and GET decodes it back to raw bytes.
@@ -358,6 +360,16 @@ pub async fn spawn_stateful_s3_stub() -> (
                 let is_versioning = query.split('&').any(|pair| {
                     pair.split_once('=').map(|(k, _)| k).unwrap_or(pair) == "versioning"
                 });
+                if method == "HEAD" || is_list {
+                    let counter = if is_list { "LIST" } else { "HEAD" };
+                    let mut map = store.lock().unwrap_or_else(|p| p.into_inner());
+                    let count_key = format!("{COUNT_PREFIX}{counter}");
+                    let n = map
+                        .get(&count_key)
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    map.insert(count_key, (n + 1).to_string());
+                }
                 let (status, body) = if is_versioning {
                     // The transfer D1 gate proves a scratch bucket has no
                     // version history; the `versioned-scratch` bucket models
@@ -390,14 +402,28 @@ pub async fn spawn_stateful_s3_stub() -> (
                     )
                 } else if is_list {
                     let prefix = query_param(query, "prefix").unwrap_or_default();
+                    let max_keys = query_param(query, "max-keys")
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .unwrap_or(1000)
+                        .clamp(1, 1000);
+                    let start = query_param(query, "continuation-token")
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .unwrap_or(0);
                     let mut contents = String::new();
                     let mut count = 0_usize;
                     let map = store.lock().unwrap_or_else(|p| p.into_inner());
-                    for (key, value) in map.iter().filter(|(key, _)| {
-                        !key.starts_with(META_PREFIX)
-                            && !key.starts_with(MTIME_PREFIX)
-                            && key.starts_with(&prefix)
-                    }) {
+                    let entries: Vec<(&String, &String)> = map
+                        .iter()
+                        .filter(|(key, _)| {
+                            !key.starts_with(META_PREFIX)
+                                && !key.starts_with(MTIME_PREFIX)
+                                && !key.starts_with(COUNT_PREFIX)
+                                && key.starts_with(&prefix)
+                        })
+                        .collect();
+                    let total = entries.len();
+                    let end = start.saturating_add(max_keys).min(total);
+                    for (key, value) in entries.get(start.min(total)..end).unwrap_or(&[]) {
                         count += 1;
                         let mtime = map
                             .get(&format!("{MTIME_PREFIX}{key}"))
@@ -411,14 +437,19 @@ pub async fn spawn_stateful_s3_stub() -> (
                             value.len()
                         ));
                     }
+                    let truncated = if end < total {
+                        format!("<IsTruncated>true</IsTruncated><NextContinuationToken>{end}</NextContinuationToken>")
+                    } else {
+                        "<IsTruncated>false</IsTruncated>".to_string()
+                    };
                     (
                         "200 OK",
                         format!(
                             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
                              <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
                              <Name>noite</Name><Prefix>{prefix}</Prefix>\
-                             <KeyCount>{count}</KeyCount><MaxKeys>1000</MaxKeys>\
-                             <IsTruncated>false</IsTruncated>{contents}</ListBucketResult>"
+                             <KeyCount>{count}</KeyCount><MaxKeys>{max_keys}</MaxKeys>\
+                             {truncated}{contents}</ListBucketResult>"
                         ),
                     )
                 } else {
@@ -570,6 +601,20 @@ pub fn stub_object_bytes(
         out.push(((hi << 4) | lo) as u8);
     }
     Some(out)
+}
+
+/// Number of requests the stateful S3 stub saw for one operation label
+/// (`HEAD` or `LIST`).
+pub fn stub_s3_op_count(
+    objects: &std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>,
+    op: &str,
+) -> u64 {
+    objects
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&format!("\u{0}count\u{0}{op}"))
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0)
 }
 
 /// Override the `LastModified` timestamp the stateful S3 stub reports for one

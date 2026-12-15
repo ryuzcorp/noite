@@ -155,6 +155,89 @@ pub(crate) struct PreflightBody {
     asset_manifest: Option<std::collections::HashMap<String, AssetEntry>>,
 }
 
+/// LIST pages one preflight may walk under the project's asset CAS prefix;
+/// 10 pages cover 10,000 assets. Past this cap, unresolved digests are
+/// checked with bounded-concurrency HEADs instead of an unbounded listing.
+const PREFLIGHT_ASSET_LIST_PAGES: usize = 10;
+const PREFLIGHT_ASSET_LIST_PAGE_KEYS: usize = 1000;
+const PREFLIGHT_ASSET_HEAD_CONCURRENCY: usize = 16;
+
+/// Resolve which distinct requested asset digests are present in the
+/// project's CAS. One paginated LIST covers the common case (stopping as soon
+/// as every requested digest is found); after a page cap or a listing error,
+/// remaining digests fall back to bounded-concurrency HEADs. Missing stays
+/// absent from the result.
+async fn present_carried_asset_digests(
+    cfg: &crate::config::Config,
+    app_id: &str,
+    digests: &[String],
+    max_pages: usize,
+    page_keys: usize,
+    head_concurrency: usize,
+) -> std::collections::HashSet<String> {
+    use futures::stream::{self, StreamExt};
+    let wanted: std::collections::HashSet<String> = digests.iter().cloned().collect();
+    if wanted.is_empty() {
+        return wanted;
+    }
+    let prefix = format!("void-uploads/cas/a/{app_id}/");
+    let mut found = std::collections::HashSet::new();
+    let mut continuation: Option<String> = None;
+    for _ in 0..max_pages.max(1) {
+        if found.len() == wanted.len() {
+            break;
+        }
+        let listed = s3::s3_list_page(
+            cfg,
+            &cfg.s3_bucket,
+            &prefix,
+            None,
+            page_keys.clamp(1, 1000),
+            continuation.as_deref(),
+        )
+        .await;
+        let page = match listed {
+            Ok(page) => page,
+            Err(e) => {
+                tracing::warn!(
+                    error = %format!("{e:#}"),
+                    "void CAS preflight asset list failed; falling back to HEAD"
+                );
+                break;
+            }
+        };
+        for object in &page.objects {
+            if let Some(digest) = object.key.strip_prefix(&prefix) {
+                if wanted.contains(digest) {
+                    found.insert(digest.to_string());
+                }
+            }
+        }
+        continuation = page.next;
+        if continuation.is_none() {
+            break;
+        }
+    }
+    let unresolved: Vec<String> = wanted.difference(&found).cloned().collect();
+    if !unresolved.is_empty() {
+        let results: Vec<(String, bool)> =
+            stream::iter(unresolved.into_iter().map(|digest| async move {
+                let present =
+                    s3::s3_object_exists(cfg, &cfg.s3_bucket, &asset_key(app_id, &digest)).await;
+                (digest, present)
+            }))
+            .buffer_unordered(head_concurrency.max(1))
+            .collect()
+            .await;
+        for (digest, present) in results {
+            if present {
+                found.insert(digest);
+            }
+        }
+    }
+    found
+}
+
 pub async fn preflight_handler(
     State(state): State<AppState>,
     Extension(access): Extension<Access>,
@@ -168,35 +251,56 @@ pub async fn preflight_handler(
     let manifest = body.asset_manifest.unwrap_or_default();
     let total = manifest.len();
     let active = active_asset_manifest(&state, &app.id).await;
-    let mut needed = Vec::new();
+    let mut checked: Vec<(String, bool, Option<String>)> = Vec::with_capacity(total);
     for (path, entry) in &manifest {
         let hit = active
             .as_ref()
             .and_then(|m| m.get(path))
             .and_then(|v| v.as_object());
-        let mut same = hit.is_some_and(|obj| {
+        let same = hit.is_some_and(|obj| {
             obj.get("blake3")
                 .and_then(Value::as_str)
                 .or_else(|| obj.get("hash").and_then(Value::as_str))
                 == entry.hash.as_deref()
                 && obj.get("size").and_then(Value::as_i64) == entry.size
         });
+        let digest = entry
+            .hash
+            .as_deref()
+            .map(str::to_lowercase)
+            .filter(|digest| is_hex32(digest));
+        checked.push((path.clone(), same, digest));
+    }
+    // Deduplicate digests before probing the store: a site with many files
+    // sharing content checks each digest once.
+    let mut distinct: Vec<String> = checked
+        .iter()
+        .filter(|(_, same, _)| *same)
+        .filter_map(|(_, _, digest)| digest.clone())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    distinct.retain(|digest| !digest.is_empty());
+    let present = present_carried_asset_digests(
+        &state.config,
+        &app.id,
+        &distinct,
+        PREFLIGHT_ASSET_LIST_PAGES,
+        PREFLIGHT_ASSET_LIST_PAGE_KEYS,
+        PREFLIGHT_ASSET_HEAD_CONCURRENCY,
+    )
+    .await;
+    let mut needed = Vec::new();
+    for (path, same, digest) in checked {
         // A carried asset whose CAS blob was collected or lost must be
         // re-uploaded: the stock CLI skips anything preflight calls cached
         // and never retries the deploy's missing-asset refusal on its own.
-        if same {
-            let present = match entry.hash.as_deref().map(str::to_lowercase) {
-                Some(digest) if is_hex32(&digest) => {
-                    cas_has(&state.config, &asset_key(&app.id, &digest)).await
-                }
-                _ => false,
-            };
-            if !present {
-                same = false;
-            }
-        }
-        if !same {
-            needed.push(path.clone());
+        let ready = same
+            && digest
+                .as_deref()
+                .is_some_and(|digest| present.contains(digest));
+        if !ready {
+            needed.push(path);
         }
     }
     let skipped = total.saturating_sub(needed.len());
@@ -1806,6 +1910,21 @@ mod tests {
         state
     }
 
+    use tower::ServiceExt;
+
+    type StubObjects = std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>;
+
+    async fn void_test_state_with_s3_objects() -> (AppState, StubObjects) {
+        let mut state = void_test_state().await;
+        let (s3, objects) = crate::testutil::spawn_stateful_s3_stub().await;
+        let mut cfg = crate::config::config_for_tests();
+        cfg.work_dir = state.config.work_dir.clone();
+        cfg.s3_endpoint = s3.clone();
+        cfg.s3_public_endpoint = s3;
+        state.config = std::sync::Arc::new(cfg);
+        (state, objects)
+    }
+
     async fn seed_void_app_with_grant(state: &AppState) -> String {
         seed_void_app_with_id_and_grant(state, "app_1", "void-one").await
     }
@@ -3030,5 +3149,182 @@ mod tests {
             .await
             .expect("deploy request");
         assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    async fn seed_active_asset_manifest(state: &AppState, assets: serde_json::Value) -> String {
+        sqlx::raw_sql(crate::deployment_target::store::SCHEMA_TARGETS)
+            .execute(&state.pool)
+            .await
+            .expect("targets schema");
+        let bearer = seed_void_app_with_grant(state).await;
+        let now = now_iso();
+        sqlx::query(
+            "INSERT INTO deployment_target \
+             (id, app_id, kind, source_ref, serving_deployment_id, created_at, updated_at) \
+             VALUES ('tgt_1', 'app_1', 'production', 'production', 'dep_active', ?, ?)",
+        )
+        .bind(&now)
+        .bind(&now)
+        .execute(&state.pool)
+        .await
+        .expect("target");
+        sqlx::query(
+            "INSERT INTO void_deployment_meta \
+             (deployment_id, client_sha, synthetic_sha, manifest_json, artifact_digest, asset_manifest_json, created_at) \
+             VALUES ('dep_active', NULL, 's', '{}', 'd', ?, ?)",
+        )
+        .bind(assets.to_string())
+        .bind(&now)
+        .execute(&state.pool)
+        .await
+        .expect("active meta");
+        bearer
+    }
+
+    /// Duplicate digests are probed once; a carried asset whose blob is
+    /// missing is reported needed.
+    #[tokio::test]
+    async fn preflight_dedupes_duplicate_digests_and_reports_missing() {
+        let (state, objects) = void_test_state_with_s3_objects().await;
+        let digest = "ab".repeat(16);
+        let bearer = seed_active_asset_manifest(
+            &state,
+            serde_json::json!({
+                "/a.html": {"blake3": digest, "size": 10},
+                "/b.html": {"blake3": digest, "size": 10},
+            }),
+        )
+        .await;
+        let app = router_app(&state);
+        let (status, json) = response_json(
+            app.oneshot(json_post(
+                "/projects/app_1/deploy/preflight",
+                &bearer,
+                serde_json::json!({
+                    "assetManifest": {
+                        "/a.html": {"hash": digest, "size": 10},
+                        "/b.html": {"hash": digest, "size": 10},
+                    },
+                }),
+            ))
+            .await
+            .expect("preflight"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let mut needed: Vec<String> = json["needed"]
+            .as_array()
+            .expect("needed")
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        needed.sort();
+        assert_eq!(needed, vec!["/a.html".to_string(), "/b.html".to_string()]);
+        assert_eq!(
+            crate::testutil::stub_s3_op_count(&objects, "HEAD"),
+            1,
+            "duplicate digest probed with one HEAD"
+        );
+        assert_eq!(crate::testutil::stub_s3_op_count(&objects, "LIST"), 1);
+    }
+
+    /// A missing carried asset (one path) is needed.
+    #[tokio::test]
+    async fn preflight_missing_asset_is_needed() {
+        let (state, _objects) = void_test_state_with_s3_objects().await;
+        let digest = "cd".repeat(16);
+        let bearer = seed_active_asset_manifest(
+            &state,
+            serde_json::json!({"/missing.html": {"blake3": digest, "size": 4}}),
+        )
+        .await;
+        let app = router_app(&state);
+        let (status, json) = response_json(
+            app.oneshot(json_post(
+                "/projects/app_1/deploy/preflight",
+                &bearer,
+                serde_json::json!({
+                    "assetManifest": {"/missing.html": {"hash": digest, "size": 4}},
+                }),
+            ))
+            .await
+            .expect("preflight"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(
+            json["needed"],
+            serde_json::json!(["/missing.html"]),
+            "{json}"
+        );
+    }
+
+    /// The asset listing follows continuation tokens across pages and finds
+    /// an object on page 2 without any HEAD.
+    #[tokio::test]
+    async fn preflight_asset_listing_paginates() {
+        let (state, objects) = void_test_state_with_s3_objects().await;
+        for prefix in ["aa", "bb", "cc"] {
+            let digest = prefix.repeat(16);
+            crate::testutil::seed_s3_object(&objects, &asset_key("app_1", &digest), "x", None, &[]);
+        }
+        let target = "cc".repeat(16);
+        let present = present_carried_asset_digests(
+            &state.config,
+            "app_1",
+            std::slice::from_ref(&target),
+            10,
+            2,
+            1,
+        )
+        .await;
+        assert!(present.contains(&target));
+        assert_eq!(crate::testutil::stub_s3_op_count(&objects, "LIST"), 2);
+        assert_eq!(crate::testutil::stub_s3_op_count(&objects, "HEAD"), 0);
+    }
+
+    /// When the listing page cap is reached before the digest is seen, the
+    /// remaining digest falls back to a HEAD (bounded concurrency) and a
+    /// present object still resolves.
+    #[tokio::test]
+    async fn preflight_list_cap_falls_back_to_head() {
+        let (state, objects) = void_test_state_with_s3_objects().await;
+        for prefix in ["aa", "bb", "cc"] {
+            let digest = prefix.repeat(16);
+            crate::testutil::seed_s3_object(&objects, &asset_key("app_1", &digest), "x", None, &[]);
+        }
+        let target = "ff".repeat(16);
+        crate::testutil::seed_s3_object(
+            &objects,
+            &asset_key("app_1", &target),
+            "target",
+            None,
+            &[],
+        );
+        let missing = "ee".repeat(16);
+        let present = present_carried_asset_digests(
+            &state.config,
+            "app_1",
+            &[target.clone(), missing.clone()],
+            1,
+            2,
+            2,
+        )
+        .await;
+        assert!(
+            present.contains(&target),
+            "HEAD fallback resolves beyond cap"
+        );
+        assert!(!present.contains(&missing), "missing stays unresolved");
+        assert_eq!(
+            crate::testutil::stub_s3_op_count(&objects, "LIST"),
+            1,
+            "listing stopped at the page cap"
+        );
+        assert_eq!(
+            crate::testutil::stub_s3_op_count(&objects, "HEAD"),
+            2,
+            "both unresolved digests checked with HEAD"
+        );
     }
 }
