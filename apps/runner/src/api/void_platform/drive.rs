@@ -47,6 +47,25 @@ fn conflict_in_progress(deployment_id: &str) -> axum::response::Response {
         .into_response()
 }
 
+/// Extension marker on a deploy error response when the deployment's CAS
+/// blob-reference rows could not be recorded: the handler keeps its finalize
+/// pins rather than clearing them over missing references.
+#[derive(Clone)]
+pub(super) struct CasRefsUnrecorded;
+
+fn cas_refs_failure(error: sqlx::Error) -> axum::response::Response {
+    use super::err;
+    use axum::http::StatusCode;
+    tracing::error!(error = %error, "void deployment blob reference record failed");
+    let mut response = err(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "temporarily_unavailable",
+        "authority unavailable".into(),
+    );
+    response.extensions_mut().insert(CasRefsUnrecorded);
+    response
+}
+
 /// S3 key of one upload artifact's tip bundle. Content-addressed, under the
 /// app's slug prefix (so app purge and slug rename move it with everything
 /// else) with the app id as one more segment: after a delete or rename, a
@@ -139,7 +158,9 @@ pub(super) async fn drive_upload(
             return Err(fail(format!("asset {path:?} needs a blake3")));
         }
         if !cas_has(&state.config, &asset_key(&app.id, &blake3)).await {
-            continue;
+            return Err(fail(format!(
+                "asset {path:?} was never uploaded or is no longer stored; re-run the upload step"
+            )));
         }
         match cas_read(&state.config, &asset_key(&app.id, &blake3)).await {
             Ok(bytes) => {
@@ -369,7 +390,10 @@ pub(super) async fn drive_upload(
     // Record every CAS blob this deployment references, so the CAS GC
     // keeps them while the attempt is live (including as a rollback
     // candidate) and releases them only after it leaves target_deployment.
+    // The empty-key sentinel marks any post-308 deployment (including a
+    // workerless one) as having recorded references.
     let mut referenced: std::collections::BTreeSet<String> = cas_keys.into_iter().collect();
+    referenced.insert(String::new());
     for meta in asset_manifest.values() {
         let digest = meta
             .get("blake3")
@@ -382,8 +406,9 @@ pub(super) async fn drive_upload(
             referenced.insert(super::deploy::asset_key(&app.id, &digest));
         }
     }
+    let mut tx = state.pool.begin().await.map_err(cas_refs_failure)?;
     for object_key in referenced {
-        if let Err(e) = sqlx::query(
+        sqlx::query(
             "INSERT OR IGNORE INTO void_deployment_blob \
              (deployment_id, project_id, object_key, created_at) VALUES (?, ?, ?, ?)",
         )
@@ -391,12 +416,11 @@ pub(super) async fn drive_upload(
         .bind(&app.id)
         .bind(&object_key)
         .bind(&now)
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await
-        {
-            tracing::error!(error = %e, key = %object_key, "void deployment blob reference record failed");
-        }
+        .map_err(cas_refs_failure)?;
     }
+    tx.commit().await.map_err(cas_refs_failure)?;
     if let Some(original) = original_sources {
         if let Err(e) = sqlx::query(
             "INSERT OR REPLACE INTO void_original_sources (deployment_id, sha256, size, created_at) \
@@ -419,7 +443,7 @@ pub(super) async fn drive_upload(
     // and prune the upload tables so anonymous deploy traffic cannot grow
     // them without bound.
     state.state_sync.mark_dirty();
-    prune_void_tables(&state.pool).await;
+    prune_void_tables(&state.pool, &state.config).await;
     append(
         &state.pool,
         &deployment_id,
@@ -438,40 +462,15 @@ pub(super) async fn drive_upload(
 
 /// Upload-table garbage collection: expired single-use upload rows, event
 /// rows for deployments the target table no longer knows (deleted apps),
-/// and metadata for the same. Runs after every successful drive so
-/// anonymous deploy traffic cannot grow these tables without bound. CAS
-/// blobs and tip bundles are content-addressed and shared across
-/// deployments, so they are retained (a rollback re-reads its bundle).
-async fn prune_void_tables(pool: &sqlx::SqlitePool) {
-    let now = now_iso();
-    let _ = sqlx::query("DELETE FROM void_upload WHERE expires_at <= ?")
-        .bind(&now)
-        .execute(pool)
-        .await;
-    let _ = sqlx::query("DELETE FROM void_worker_store_staging WHERE expires_at <= ?")
-        .bind(&now)
-        .execute(pool)
-        .await;
-    let _ = sqlx::query(
-        "DELETE FROM void_deploy_event WHERE deployment_id NOT IN (SELECT id FROM target_deployment)",
-    )
-    .execute(pool)
-    .await;
-    let _ = sqlx::query(
-        "DELETE FROM void_deployment_meta WHERE deployment_id NOT IN (SELECT id FROM target_deployment)",
-    )
-    .execute(pool)
-    .await;
-    let _ = sqlx::query(
-        "DELETE FROM void_original_sources WHERE deployment_id NOT IN (SELECT id FROM target_deployment)",
-    )
-    .execute(pool)
-    .await;
-    let _ = sqlx::query(
-        "DELETE FROM void_deployment_blob WHERE deployment_id NOT IN (SELECT id FROM target_deployment)",
-    )
-    .execute(pool)
-    .await;
+/// metadata for the same, and stale per-project usage rows. Runs after
+/// every successful drive so anonymous deploy traffic cannot grow these
+/// tables without bound even when the CAS GC sweep is disabled; CAS blobs
+/// stay referenced for live deployments/rollbacks and are reclaimed by
+/// `cas_gc::sweep` past retention.
+async fn prune_void_tables(pool: &sqlx::SqlitePool, cfg: &crate::config::Config) {
+    if let Err(e) = crate::api::void_platform::cas_gc::prune_orphans(pool, cfg).await {
+        tracing::warn!(error = %format!("{e:#}"), "void orphan row prune failed");
+    }
 }
 
 /// The deploy POST's idempotency receipt: one row per `(project_id, key)`

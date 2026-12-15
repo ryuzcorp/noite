@@ -468,6 +468,11 @@ pub async fn prune_app_hours(pool: &SqlitePool, older_than_hour: &str) -> sqlx::
         .execute(pool)
         .await?
         .rows_affected();
+    n += sqlx::query("DELETE FROM void_cas_gc_hour WHERE bucket_hour < ?")
+        .bind(older_than_hour)
+        .execute(pool)
+        .await?
+        .rows_affected();
     n += sqlx::query("DELETE FROM metrics.app_5xx_minute WHERE minute_us < unixepoch(?) * 1000000")
         .bind(older_than_hour)
         .execute(pool)

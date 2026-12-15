@@ -923,22 +923,33 @@ CREATE TABLE IF NOT EXISTS void_deployment_blob (
 CREATE INDEX IF NOT EXISTS idx_void_deployment_blob_key
   ON void_deployment_blob(object_key);
 
+CREATE INDEX IF NOT EXISTS idx_void_upload_expires ON void_upload(expires_at);
+CREATE INDEX IF NOT EXISTS idx_void_worker_store_staging_expires
+  ON void_worker_store_staging(expires_at);
+
 -- Short-lived CAS pins: a deploy finalizing staged hashes inserts a pin
 -- before reading the blobs and clears it after the deployment's blob rows
 -- are recorded, so the CAS GC can never delete a blob between the read and
--- the reference write. Expired pins (a crashed deploy) are swept.
+-- the reference write. `owner` is one per deploy invocation, so clearing a
+-- deploy's pins never removes another deploy's pin on the same key. Expired
+-- pins (a crashed deploy) are swept.
 CREATE TABLE IF NOT EXISTS void_cas_pin (
-  object_key TEXT PRIMARY KEY NOT NULL,
-  expires_at TEXT NOT NULL
+  object_key TEXT NOT NULL,
+  owner TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  PRIMARY KEY (object_key, owner)
 );
+CREATE INDEX IF NOT EXISTS idx_void_cas_pin_expires ON void_cas_pin(expires_at);
 
--- Per-project CAS inventory, refreshed incrementally by the CAS GC listing
--- pass: current blobs/bytes under the project's CAS prefixes plus cumulative
--- deleted blobs/bytes.
+-- Per-project CAS inventory. `staged_blobs`/`staged_bytes` accumulate the
+-- listing cycle in progress and are swapped into `blobs`/`bytes` only when
+-- a full cycle completes, so gauges keep the last completed cycle meanwhile.
 CREATE TABLE IF NOT EXISTS void_cas_usage (
   project_id TEXT PRIMARY KEY NOT NULL,
   blobs INTEGER NOT NULL DEFAULT 0,
   bytes INTEGER NOT NULL DEFAULT 0,
+  staged_blobs INTEGER NOT NULL DEFAULT 0,
+  staged_bytes INTEGER NOT NULL DEFAULT 0,
   deleted_blobs INTEGER NOT NULL DEFAULT 0,
   deleted_bytes INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL

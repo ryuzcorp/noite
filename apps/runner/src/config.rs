@@ -2366,8 +2366,9 @@ pub struct Config {
     /// age; this margin covers staged-upload TTLs (30 min), clock skew and
     /// upload/deploy races.
     pub void_cas_retention_s: u64,
-    /// Maximum Void CAS blobs deleted (or listed objects scanned) in one GC
-    /// tick (`RUNNER_VOID_CAS_GC_BATCH`, 250).
+    /// Maximum Void CAS blobs deleted in one GC tick
+    /// (`RUNNER_VOID_CAS_GC_BATCH`, 250). Listing is bounded separately by
+    /// the GC's per-tick LIST page cap.
     pub void_cas_gc_batch: usize,
     /// Caddy JSON access log the device/path/ref tick tails. The Caddy `log`
     /// block is path-fixed at the volume root; the Caddyfile itself may live

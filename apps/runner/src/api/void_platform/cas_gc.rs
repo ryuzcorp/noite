@@ -137,10 +137,29 @@ pub(crate) fn parse_cas_key(key: &str) -> CasKey {
     CasKey::Unknown
 }
 
+/// SQL predicate for a live deployment attempt left by a pre-308 build:
+/// it has no `void_deployment_blob` rows and no newer attempt on the same
+/// target has recorded blob rows (a post-308 redeploy supersedes it). Such
+/// attempts may still reference their project's worker modules through
+/// dedup/finalize even though their module hashes were never stored.
+const PRE308_ATTEMPT_PREDICATE: &str = "\
+    NOT EXISTS (SELECT 1 FROM void_deployment_blob b WHERE b.deployment_id = d.id) \
+    AND NOT EXISTS ( \
+        SELECT 1 FROM target_deployment d2 \
+        WHERE d2.target_id = d.target_id AND d2.generation > d.generation \
+          AND EXISTS (SELECT 1 FROM void_deployment_blob b2 WHERE b2.deployment_id = d2.id) \
+    )";
+
 /// Pin the given CAS keys before a deploy reads them. The insert and the
 /// GC's recheck/delete share [`lock_cas_key`], closing the race where the GC
-/// deletes a blob between the reference lookup and the pin write.
-pub(crate) async fn pin_cas_keys(pool: &SqlitePool, keys: &[String]) -> sqlx::Result<()> {
+/// deletes a blob between the reference lookup and the pin write. `owner` is
+/// one token per deploy invocation; clearing one deploy's pins never removes
+/// another deploy's pin on the same key.
+pub(crate) async fn pin_cas_keys(
+    pool: &SqlitePool,
+    owner: &str,
+    keys: &[String],
+) -> sqlx::Result<()> {
     let expires = (Utc::now() + chrono::Duration::seconds(CAS_PIN_TTL_SECS))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut seen = HashSet::new();
@@ -150,10 +169,11 @@ pub(crate) async fn pin_cas_keys(pool: &SqlitePool, keys: &[String]) -> sqlx::Re
         }
         let _guard = lock_cas_key(key).await;
         sqlx::query(
-            "INSERT INTO void_cas_pin (object_key, expires_at) VALUES (?, ?) \
-             ON CONFLICT(object_key) DO UPDATE SET expires_at = excluded.expires_at",
+            "INSERT INTO void_cas_pin (object_key, owner, expires_at) VALUES (?, ?, ?) \
+             ON CONFLICT(object_key, owner) DO UPDATE SET expires_at = excluded.expires_at",
         )
         .bind(key)
+        .bind(owner)
         .bind(&expires)
         .execute(pool)
         .await?;
@@ -161,16 +181,17 @@ pub(crate) async fn pin_cas_keys(pool: &SqlitePool, keys: &[String]) -> sqlx::Re
     Ok(())
 }
 
-/// Clear pins after a deploy recorded its references (or failed). Best-effort:
-/// an expired pin is swept by the next GC pass anyway.
-pub(crate) async fn clear_cas_pins(pool: &SqlitePool, keys: &[String]) {
+/// Clear this deploy's pins after it recorded its references (or failed).
+/// Best-effort: an expired pin is swept by the next GC pass anyway.
+pub(crate) async fn clear_cas_pins(pool: &SqlitePool, owner: &str, keys: &[String]) {
     let mut seen = HashSet::new();
     for key in keys {
         if !seen.insert(key.as_str()) {
             continue;
         }
-        let _ = sqlx::query("DELETE FROM void_cas_pin WHERE object_key = ?")
+        let _ = sqlx::query("DELETE FROM void_cas_pin WHERE object_key = ? AND owner = ?")
             .bind(key)
+            .bind(owner)
             .execute(pool)
             .await;
     }
@@ -197,17 +218,69 @@ fn upload_row_key(
     }
 }
 
+/// Parse one asset manifest JSON and return its referenced asset keys.
+fn manifest_asset_keys(app_id: &str, manifest_json: &str) -> Vec<String> {
+    let Ok(manifest) = serde_json::from_str::<serde_json::Value>(manifest_json) else {
+        return Vec::new();
+    };
+    manifest
+        .as_object()
+        .into_iter()
+        .flat_map(|m| m.values())
+        .filter_map(|meta| {
+            meta.get("blake3")
+                .and_then(|v| v.as_str())
+                .or_else(|| meta.get("hash").and_then(|v| v.as_str()))
+                .map(str::to_lowercase)
+                .filter(|d| is_lower_hex(d, 32))
+                .map(|digest| asset_key(app_id, &digest))
+        })
+        .collect()
+}
+
+/// Whether a live pre-308 attempt's asset manifest names one asset key.
+async fn manifest_references_asset(
+    pool: &SqlitePool,
+    project: &str,
+    digest: &str,
+) -> sqlx::Result<bool> {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT m.asset_manifest_json FROM void_deployment_meta m \
+         JOIN target_deployment d ON d.id = m.deployment_id \
+         JOIN deployment_target t ON t.id = d.target_id \
+         WHERE t.app_id = ? \
+           AND NOT EXISTS (SELECT 1 FROM void_deployment_blob b WHERE b.deployment_id = d.id)",
+    )
+    .bind(project)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.iter().any(|(manifest_json,)| {
+        manifest_asset_keys(project, manifest_json)
+            .iter()
+            .any(|key| key == &asset_key(project, digest))
+    }))
+}
+
 /// The live reference snapshot for one sweep pass (plus the dynamic per-key
 /// recheck in [`key_referenced_now`]).
 struct Refs {
     keys: HashSet<String>,
     staging_projects: HashSet<String>,
+    pre308_projects: HashSet<String>,
+    pre308_legacy: bool,
 }
 
 impl Refs {
     fn referenced(&self, key: &str, parsed: &CasKey) -> bool {
         if self.keys.contains(key) {
             return true;
+        }
+        match parsed {
+            CasKey::Worker { project, .. } if self.pre308_projects.contains(project) => {
+                return true
+            }
+            CasKey::LegacyWorker { .. } if self.pre308_legacy => return true,
+            _ => {}
         }
         parsed
             .project()
@@ -241,28 +314,18 @@ async fn load_references(pool: &SqlitePool, now: &str) -> sqlx::Result<Refs> {
         keys.insert(worker_key(&app_id, &sha256));
     }
 
-    // Existing deployments' asset manifests name every referenced asset.
+    // Only pre-308 attempts need their asset manifest parsed: post-308
+    // finalizes recorded every asset key in void_deployment_blob.
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT t.app_id, m.asset_manifest_json FROM void_deployment_meta m \
          JOIN target_deployment d ON d.id = m.deployment_id \
-         JOIN deployment_target t ON t.id = d.target_id",
+         JOIN deployment_target t ON t.id = d.target_id \
+         WHERE NOT EXISTS (SELECT 1 FROM void_deployment_blob b WHERE b.deployment_id = d.id)",
     )
     .fetch_all(pool)
     .await?;
     for (app_id, manifest_json) in rows {
-        let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&manifest_json) else {
-            continue;
-        };
-        for meta in manifest.as_object().into_iter().flat_map(|m| m.values()) {
-            let digest = meta
-                .get("blake3")
-                .and_then(|v| v.as_str())
-                .or_else(|| meta.get("hash").and_then(|v| v.as_str()))
-                .map(str::to_lowercase);
-            if let Some(digest) = digest.filter(|d| is_lower_hex(d, 32)) {
-                keys.insert(asset_key(&app_id, &digest));
-            }
-        }
+        keys.extend(manifest_asset_keys(&app_id, &manifest_json));
     }
 
     // Unexpired staged uploads (any row, received or still awaiting its PUT).
@@ -281,9 +344,9 @@ async fn load_references(pool: &SqlitePool, now: &str) -> sqlx::Result<Refs> {
         }
     }
 
-    // Finalize pins.
+    // Finalize pins: any owner's unexpired row protects the key.
     let pins: Vec<(String,)> =
-        sqlx::query_as("SELECT object_key FROM void_cas_pin WHERE expires_at > ?")
+        sqlx::query_as("SELECT DISTINCT object_key FROM void_cas_pin WHERE expires_at > ?")
             .bind(now)
             .fetch_all(pool)
             .await?;
@@ -300,9 +363,29 @@ async fn load_references(pool: &SqlitePool, now: &str) -> sqlx::Result<Refs> {
             .into_iter()
             .collect();
 
+    // Pre-308 live attempts have no recorded module hashes: protect their
+    // project's worker keys (and legacy global worker keys anywhere) until a
+    // post-308 deployment on the same target supersedes them.
+    let pre308_projects: HashSet<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT DISTINCT t.app_id FROM target_deployment d \
+         JOIN deployment_target t ON t.id = d.target_id \
+         WHERE {PRE308_ATTEMPT_PREDICATE}"
+    )))
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
+    let pre308_legacy: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT EXISTS(SELECT 1 FROM target_deployment d WHERE {PRE308_ATTEMPT_PREDICATE})"
+    )))
+    .fetch_one(pool)
+    .await?;
+
     Ok(Refs {
         keys,
         staging_projects,
+        pre308_projects,
+        pre308_legacy: pre308_legacy != 0,
     })
 }
 
@@ -371,7 +454,18 @@ async fn key_referenced_now(
             .bind(project)
             .fetch_optional(pool)
             .await?;
-            Ok(original.is_some())
+            if original.is_some() {
+                return Ok(true);
+            }
+            let pre308: Option<(i64,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT 1 FROM target_deployment d \
+                 JOIN deployment_target t ON t.id = d.target_id \
+                 WHERE t.app_id = ? AND {PRE308_ATTEMPT_PREDICATE} LIMIT 1"
+            )))
+            .bind(project)
+            .fetch_optional(pool)
+            .await?;
+            Ok(pre308.is_some())
         }
         CasKey::LegacyWorker { digest } => {
             let upload: Option<(i64,)> = sqlx::query_as(
@@ -382,7 +476,15 @@ async fn key_referenced_now(
             .bind(now)
             .fetch_optional(pool)
             .await?;
-            Ok(upload.is_some())
+            if upload.is_some() {
+                return Ok(true);
+            }
+            let pre308: Option<(i64,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT 1 FROM target_deployment d WHERE {PRE308_ATTEMPT_PREDICATE} LIMIT 1"
+            )))
+            .fetch_optional(pool)
+            .await?;
+            Ok(pre308.is_some())
         }
         CasKey::Asset { project, digest } => {
             let upload: Option<(i64,)> = sqlx::query_as(
@@ -406,15 +508,18 @@ async fn key_referenced_now(
             .bind(now)
             .fetch_optional(pool)
             .await?;
-            Ok(staging.is_some())
+            if staging.is_some() {
+                return Ok(true);
+            }
+            manifest_references_asset(pool, project, digest).await
         }
         CasKey::Unknown => Ok(true),
     }
 }
 
 /// Delete one CAS object unless it is referenced right now. Takes the key
-/// lock, re-checks, deletes, and decrements the project inventory / bumps the
-/// hourly GC counters. Returns whether the object was deleted.
+/// lock, re-checks, deletes, and bumps the hourly GC counters. Returns
+/// whether the object was deleted.
 pub(crate) async fn delete_unreferenced_key(
     cfg: &Config,
     pool: &SqlitePool,
@@ -433,13 +538,20 @@ pub(crate) async fn delete_unreferenced_key(
         let bytes = size.min(i64::MAX as u64) as i64;
         let hour = now.format("%Y-%m-%dT%H:00:00Z").to_string();
         sqlx::query(
+            "INSERT OR IGNORE INTO void_cas_usage (project_id, updated_at) \
+             SELECT ?, ? WHERE EXISTS (SELECT 1 FROM app WHERE id = ?)",
+        )
+        .bind(project)
+        .bind(&now_s)
+        .bind(project)
+        .execute(pool)
+        .await?;
+        sqlx::query(
             "UPDATE void_cas_usage \
-             SET blobs = MAX(0, blobs - 1), bytes = MAX(0, bytes - ?), \
-                 deleted_blobs = deleted_blobs + 1, deleted_bytes = deleted_bytes + ?, \
+             SET deleted_blobs = deleted_blobs + 1, deleted_bytes = deleted_bytes + ?, \
                  updated_at = ? \
              WHERE project_id = ?",
         )
-        .bind(bytes)
         .bind(bytes)
         .bind(&now_s)
         .bind(project)
@@ -461,11 +573,17 @@ pub(crate) async fn delete_unreferenced_key(
 }
 
 /// Remove rows that can no longer reference anything: expired staged
-/// uploads/staging/pins and metadata for deployments no longer present in
+/// uploads/staging/pins, metadata for deployments no longer present in
 /// `target_deployment` (deleted apps, deleted preview targets, pruned
-/// attempts). Deleting the metadata rows is what lets a subsequent sweep
-/// release their blobs.
-async fn prune_orphan_rows(pool: &SqlitePool, now: &str) -> sqlx::Result<()> {
+/// attempts), projects that no longer exist, and old GC hourly counters.
+/// Deleting the metadata rows is what lets a subsequent sweep release their
+/// blobs. `NOT EXISTS` keeps every delete on an indexed primary key rather
+/// than a full-table `NOT IN` scan.
+pub(crate) async fn prune_orphan_rows(
+    pool: &SqlitePool,
+    now: &str,
+    telemetry_retention_days: i64,
+) -> sqlx::Result<()> {
     for sql in [
         "DELETE FROM void_upload WHERE expires_at <= ?",
         "DELETE FROM void_worker_store_staging WHERE expires_at <= ?",
@@ -474,15 +592,37 @@ async fn prune_orphan_rows(pool: &SqlitePool, now: &str) -> sqlx::Result<()> {
         sqlx::query(sql).bind(now).execute(pool).await?;
     }
     for sql in [
-        "DELETE FROM void_deploy_event WHERE deployment_id NOT IN (SELECT id FROM target_deployment)",
-        "DELETE FROM void_deployment_meta WHERE deployment_id NOT IN (SELECT id FROM target_deployment)",
-        "DELETE FROM void_original_sources WHERE deployment_id NOT IN (SELECT id FROM target_deployment)",
-        "DELETE FROM void_deployment_blob WHERE deployment_id NOT IN (SELECT id FROM target_deployment)",
-        "DELETE FROM void_project WHERE app_id NOT IN (SELECT id FROM app)",
+        "DELETE FROM void_deploy_event WHERE NOT EXISTS (\
+           SELECT 1 FROM target_deployment d WHERE d.id = void_deploy_event.deployment_id)",
+        "DELETE FROM void_deployment_meta WHERE NOT EXISTS (\
+           SELECT 1 FROM target_deployment d WHERE d.id = void_deployment_meta.deployment_id)",
+        "DELETE FROM void_original_sources WHERE NOT EXISTS (\
+           SELECT 1 FROM target_deployment d WHERE d.id = void_original_sources.deployment_id)",
+        "DELETE FROM void_deployment_blob WHERE NOT EXISTS (\
+           SELECT 1 FROM target_deployment d WHERE d.id = void_deployment_blob.deployment_id)",
+        "DELETE FROM void_project WHERE NOT EXISTS (\
+           SELECT 1 FROM app a WHERE a.id = void_project.app_id)",
+        "DELETE FROM void_cas_usage WHERE NOT EXISTS (\
+           SELECT 1 FROM app a WHERE a.id = void_cas_usage.project_id)",
     ] {
         sqlx::query(sql).execute(pool).await?;
     }
+    let days = telemetry_retention_days.max(1);
+    let hour_cutoff = (Utc::now() - chrono::Duration::days(days))
+        .format("%Y-%m-%dT%H:00:00Z")
+        .to_string();
+    sqlx::query("DELETE FROM void_cas_gc_hour WHERE bucket_hour < ?")
+        .bind(&hour_cutoff)
+        .execute(pool)
+        .await?;
     Ok(())
+}
+
+/// Orphan-only pass used by the reconcile loop when the CAS GC is disabled
+/// (`RUNNER_VOID_CAS_GC_S=0`) and by the deploy-path prune.
+pub(crate) async fn prune_orphans(pool: &SqlitePool, cfg: &Config) -> sqlx::Result<()> {
+    let now_s = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    prune_orphan_rows(pool, &now_s, cfg.telemetry_retention_days).await
 }
 
 async fn read_cursor(pool: &SqlitePool) -> sqlx::Result<Option<String>> {
@@ -525,20 +665,21 @@ pub struct GcReport {
     pub per_project: HashMap<String, ProjectGc>,
 }
 
-/// One bounded GC pass. Walks at most [`GC_LIST_PAGES_PER_TICK`] LIST pages,
-/// deletes at most `cfg.void_cas_gc_batch` objects, and persists the LIST
-/// continuation so the next tick resumes a large backlog instead of
-/// rescanning from the start. A pass that starts with no cursor resets the
-/// per-project inventory before recounting.
+/// One bounded GC pass. Walks at most [`GC_LIST_PAGES_PER_TICK`] LIST pages
+/// and deletes at most `cfg.void_cas_gc_batch` objects; a pass that hits the
+/// deletion batch mid-page keeps that page's start continuation so the next
+/// tick retries it instead of skipping the remaining candidates. Inventory
+/// accumulates in the staged columns and swaps into the published gauges only
+/// when a full listing cycle completes.
 pub async fn sweep(pool: &SqlitePool, cfg: &Config) -> anyhow::Result<GcReport> {
     let now = Utc::now();
     let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    prune_orphan_rows(pool, &now_s).await?;
+    prune_orphan_rows(pool, &now_s, cfg.telemetry_retention_days).await?;
     let refs = load_references(pool, &now_s).await?;
 
     let mut continuation = read_cursor(pool).await?;
     if continuation.is_none() {
-        sqlx::query("UPDATE void_cas_usage SET blobs = 0, bytes = 0, updated_at = ?")
+        sqlx::query("UPDATE void_cas_usage SET staged_blobs = 0, staged_bytes = 0, updated_at = ?")
             .bind(&now_s)
             .execute(pool)
             .await?;
@@ -552,6 +693,7 @@ pub async fn sweep(pool: &SqlitePool, cfg: &Config) -> anyhow::Result<GcReport> 
     let mut deleted_this_tick = 0usize;
 
     for _ in 0..GC_LIST_PAGES_PER_TICK {
+        let page_start = continuation.clone();
         let page = tokio::time::timeout(
             Duration::from_secs(25),
             s3::s3_list_page(
@@ -591,24 +733,11 @@ pub async fn sweep(pool: &SqlitePool, cfg: &Config) -> anyhow::Result<GcReport> 
             candidates.push((object.key.clone(), parsed, object.size));
         }
 
-        for (project, (blobs, bytes)) in inventory {
-            sqlx::query(
-                "INSERT INTO void_cas_usage (project_id, blobs, bytes, updated_at) \
-                 VALUES (?, ?, ?, ?) \
-                 ON CONFLICT(project_id) DO UPDATE SET \
-                   blobs = blobs + excluded.blobs, bytes = bytes + excluded.bytes, \
-                   updated_at = excluded.updated_at",
-            )
-            .bind(&project)
-            .bind(blobs)
-            .bind(bytes)
-            .bind(&now_s)
-            .execute(pool)
-            .await?;
-        }
-
+        let mut page_deleted: HashMap<String, (i64, i64)> = HashMap::new();
+        let mut processed_all = true;
         for (key, parsed, size) in candidates {
             if deleted_this_tick >= batch {
+                processed_all = false;
                 break;
             }
             if delete_unreferenced_key(cfg, pool, &key, &parsed, size, now).await? {
@@ -619,13 +748,56 @@ pub async fn sweep(pool: &SqlitePool, cfg: &Config) -> anyhow::Result<GcReport> 
                     let entry = report.per_project.entry(project.to_string()).or_default();
                     entry.deleted_blobs += 1;
                     entry.deleted_bytes = entry.deleted_bytes.saturating_add(size);
+                    let page_entry = page_deleted.entry(project.to_string()).or_insert((0, 0));
+                    page_entry.0 += 1;
+                    page_entry.1 = page_entry
+                        .1
+                        .saturating_add(size.min(i64::MAX as u64) as i64);
                 }
             }
+        }
+
+        if !processed_all {
+            // Batch stopped mid-page: retry this page next tick so the
+            // candidates after the batch limit are not skipped. Do not count
+            // this page's inventory yet; the retry will list what remains.
+            write_cursor(pool, page_start.as_deref(), &now_s).await?;
+            break;
+        }
+
+        for (project, (blobs, bytes)) in inventory {
+            let (deleted_blobs, deleted_bytes) =
+                page_deleted.get(&project).copied().unwrap_or((0, 0));
+            let net_blobs = (blobs - deleted_blobs).max(0);
+            let net_bytes = (bytes - deleted_bytes).max(0);
+            sqlx::query(
+                "INSERT INTO void_cas_usage \
+                 (project_id, staged_blobs, staged_bytes, updated_at) \
+                 SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM app WHERE id = ?) \
+                 ON CONFLICT(project_id) DO UPDATE SET \
+                   staged_blobs = staged_blobs + excluded.staged_blobs, \
+                   staged_bytes = staged_bytes + excluded.staged_bytes, \
+                   updated_at = excluded.updated_at",
+            )
+            .bind(&project)
+            .bind(net_blobs)
+            .bind(net_bytes)
+            .bind(&now_s)
+            .bind(&project)
+            .execute(pool)
+            .await?;
         }
 
         continuation = page.next;
         write_cursor(pool, continuation.as_deref(), &now_s).await?;
         if continuation.is_none() {
+            sqlx::query(
+                "UPDATE void_cas_usage \
+                 SET blobs = staged_blobs, bytes = staged_bytes, updated_at = ?",
+            )
+            .bind(&now_s)
+            .execute(pool)
+            .await?;
             report.cycle_complete = true;
             break;
         }
@@ -883,6 +1055,8 @@ mod tests {
         seed_app(&pool, "app_1", "void-one").await;
         seed_app(&pool, "app_stage", "void-stage").await;
         seed_target_and_deployment(&pool, "app_1", "tgt_1", "dep_live", 1).await;
+        // Post-308 marker: this attempt recorded its references.
+        record_blob(&pool, "dep_live", "app_1", "").await;
         let expires = rfc(Utc::now() + chrono::Duration::minutes(30));
 
         let fresh_digest = "11".repeat(32);
@@ -892,7 +1066,7 @@ mod tests {
         let pinned_digest = "22".repeat(32);
         let pinned_key = worker_key("app_1", &pinned_digest);
         seed_object(&objects, &pinned_key, "pinned", &old_time());
-        pin_cas_keys(&pool, std::slice::from_ref(&pinned_key))
+        pin_cas_keys(&pool, "owner-a", std::slice::from_ref(&pinned_key))
             .await
             .expect("pin");
 
@@ -983,7 +1157,7 @@ mod tests {
         );
 
         // Once the pin clears, the old pinned blob is collectable.
-        clear_cas_pins(&pool, std::slice::from_ref(&pinned_key)).await;
+        clear_cas_pins(&pool, "owner-a", std::slice::from_ref(&pinned_key)).await;
         let report = sweep(&pool, &cfg).await.expect("sweep after pin clear");
         assert_eq!(report.deleted_blobs, 1, "{report:?}");
         assert!(!has(&objects, &pinned_key));
@@ -1059,5 +1233,239 @@ mod tests {
         let report = sweep(&pool, &cfg).await.expect("sweep 3");
         assert_eq!(report.deleted_blobs, 1);
         assert!(keys.iter().all(|key| !has(&objects, key)));
+    }
+
+    /// A pre-308 live deployment has no blob-reference rows; its project's
+    /// worker modules (and legacy global keys anywhere) stay protected until
+    /// a post-308 redeploy supersedes it on the same target.
+    #[tokio::test]
+    async fn gc_protects_pre308_modules_until_post308_redeploy_supersedes() {
+        let (pool, cfg, objects) = test_env().await;
+        seed_app(&pool, "app_legacy", "void-legacy").await;
+        seed_target_and_deployment(&pool, "app_legacy", "tgt_1", "dep_pre", 1).await;
+        let module_digest = "ab".repeat(32);
+        let module_key = worker_key("app_legacy", &module_digest);
+        let legacy_digest = "cd".repeat(32);
+        let legacy_key = legacy_worker_key(&legacy_digest);
+        seed_object(&objects, &module_key, "legacy-module", &old_time());
+        seed_object(&objects, &legacy_key, "legacy-global", &old_time());
+
+        let report = sweep(&pool, &cfg).await.expect("sweep pre-308");
+        assert_eq!(report.deleted_blobs, 0, "{report:?}");
+        assert!(
+            has(&objects, &module_key),
+            "pre-308 project worker survives"
+        );
+        assert!(has(&objects, &legacy_key), "pre-308 global worker survives");
+
+        // A post-308 redeploy (with the reference marker) supersedes it.
+        seed_target_and_deployment(&pool, "app_legacy", "tgt_1", "dep_post", 2).await;
+        record_blob(&pool, "dep_post", "app_legacy", "").await;
+        let report = sweep(&pool, &cfg).await.expect("sweep post-308");
+        assert_eq!(report.deleted_blobs, 2, "{report:?}");
+        assert!(
+            !has(&objects, &module_key),
+            "superseded module is collectible"
+        );
+        assert!(
+            !has(&objects, &legacy_key),
+            "superseded global key is collectible"
+        );
+    }
+
+    /// Pin owners are per deploy: clearing one deploy's pin row never removes
+    /// another deploy's pin on the same key.
+    #[tokio::test]
+    async fn pin_owner_clears_only_its_own_rows() {
+        let (pool, cfg, objects) = test_env().await;
+        seed_app(&pool, "app_1", "void-one").await;
+        let digest = "de".repeat(32);
+        let key = worker_key("app_1", &digest);
+        seed_object(&objects, &key, "pinned-shared", &old_time());
+        pin_cas_keys(&pool, "owner-a", std::slice::from_ref(&key))
+            .await
+            .expect("pin a");
+        pin_cas_keys(&pool, "owner-b", std::slice::from_ref(&key))
+            .await
+            .expect("pin b");
+        clear_cas_pins(&pool, "owner-b", std::slice::from_ref(&key)).await;
+        let owners: Vec<String> = sqlx::query_scalar(
+            "SELECT owner FROM void_cas_pin WHERE object_key = ? ORDER BY owner",
+        )
+        .bind(&key)
+        .fetch_all(&pool)
+        .await
+        .expect("pin rows");
+        assert_eq!(owners, vec!["owner-a".to_string()]);
+        let report = sweep(&pool, &cfg).await.expect("sweep");
+        assert_eq!(report.deleted_blobs, 0, "owner-a pin still protects");
+        assert!(has(&objects, &key));
+        clear_cas_pins(&pool, "owner-a", std::slice::from_ref(&key)).await;
+        let report = sweep(&pool, &cfg).await.expect("sweep after clear");
+        assert_eq!(report.deleted_blobs, 1);
+        assert!(!has(&objects, &key));
+    }
+
+    /// The per-key Asset recheck reads a pre-308 live deployment's manifest,
+    /// not only the snapshot, so an asset the manifest names is not deleted.
+    #[tokio::test]
+    async fn asset_recheck_reads_pre308_manifest() {
+        let (pool, cfg, objects) = test_env().await;
+        seed_app(&pool, "app_asset", "void-asset").await;
+        seed_target_and_deployment(&pool, "app_asset", "tgt_a", "dep_pre", 1).await;
+        let digest = "ef".repeat(16);
+        let key = asset_key("app_asset", &digest);
+        seed_object(&objects, &key, "asset-body", &old_time());
+        sqlx::query(
+            "INSERT INTO void_deployment_meta \
+             (deployment_id, client_sha, synthetic_sha, manifest_json, artifact_digest, asset_manifest_json, created_at) \
+             VALUES ('dep_pre', NULL, 's', '{}', 'd', ?, ?)",
+        )
+        .bind(serde_json::json!({"/index.html": {"blake3": digest}}).to_string())
+        .bind(now_iso())
+        .execute(&pool)
+        .await
+        .expect("meta row");
+
+        let parsed = parse_cas_key(&key);
+        let deleted = delete_unreferenced_key(
+            &cfg,
+            &pool,
+            &key,
+            &parsed,
+            "asset-body".len() as u64,
+            Utc::now(),
+        )
+        .await
+        .expect("delete candidate");
+        assert!(!deleted, "pre-308 manifest names the asset");
+        assert!(has(&objects, &key));
+        let report = sweep(&pool, &cfg).await.expect("sweep");
+        assert_eq!(report.deleted_blobs, 0);
+        assert!(has(&objects, &key));
+    }
+
+    /// A batch stop mid-page retries that page (no skipped candidates) and
+    /// the published gauges stay at the last completed cycle while a recount
+    /// is in progress.
+    #[tokio::test]
+    async fn page_retry_does_not_skip_and_gauges_keep_last_cycle() {
+        let (pool, mut cfg, objects) = test_env().await;
+        seed_app(&pool, "app_1", "void-one").await;
+        let mut fresh_keys = Vec::new();
+        for i in 0..2u8 {
+            let digest = format!("{i:02x}").repeat(32);
+            let key = worker_key("app_1", &digest);
+            seed_object(&objects, &key, "fresh", &fresh_time());
+            fresh_keys.push(key);
+        }
+        let fresh_bytes = 2 * "fresh".len() as i64;
+        let mut old_keys = Vec::new();
+        for i in 10..16u8 {
+            let digest = format!("{i:02x}").repeat(32);
+            let key = worker_key("app_1", &digest);
+            seed_object(&objects, &key, "blob", &old_time());
+            old_keys.push(key);
+        }
+        // Complete a cycle that deletes the old six and publishes the two
+        // fresh survivors as the baseline gauge.
+        let report = sweep(&pool, &cfg).await.expect("baseline cycle");
+        assert_eq!(report.deleted_blobs, 6);
+        assert!(report.cycle_complete);
+        let baseline: (i64, i64) =
+            sqlx::query_as("SELECT blobs, bytes FROM void_cas_usage WHERE project_id = 'app_1'")
+                .fetch_one(&pool)
+                .await
+                .expect("usage row");
+        assert_eq!(baseline, (2, fresh_bytes));
+
+        // Seed a new orphan backlog and drain one deletion per tick; the
+        // first tick stops mid-page and the gauges must stay at baseline.
+        old_keys.clear();
+        for i in 20..24u8 {
+            let digest = format!("{i:02x}").repeat(32);
+            let key = worker_key("app_1", &digest);
+            seed_object(&objects, &key, "blob", &old_time());
+            old_keys.push(key);
+        }
+        cfg.void_cas_gc_batch = 1;
+        let report = sweep(&pool, &cfg).await.expect("partial cycle");
+        assert_eq!(report.deleted_blobs, 1);
+        let during: (i64, i64) =
+            sqlx::query_as("SELECT blobs, bytes FROM void_cas_usage WHERE project_id = 'app_1'")
+                .fetch_one(&pool)
+                .await
+                .expect("usage row");
+        assert_eq!(during, baseline, "gauges keep the last completed cycle");
+        for _ in 0..8 {
+            if old_keys.iter().all(|key| !has(&objects, key)) {
+                break;
+            }
+            let report = sweep(&pool, &cfg).await.expect("drain tick");
+            assert!(report.deleted_blobs <= 1);
+        }
+        assert!(
+            old_keys.iter().all(|key| !has(&objects, key)),
+            "page retry did not skip candidates"
+        );
+        assert!(fresh_keys.iter().all(|key| has(&objects, key)));
+        let final_gauge: (i64, i64) =
+            sqlx::query_as("SELECT blobs, bytes FROM void_cas_usage WHERE project_id = 'app_1'")
+                .fetch_one(&pool)
+                .await
+                .expect("usage row");
+        assert_eq!(
+            final_gauge, baseline,
+            "completed cycle republishes fresh survivors"
+        );
+    }
+
+    /// Orphan pruning removes usage rows of deleted projects and old GC
+    /// hourly counters, while keeping current ones.
+    #[tokio::test]
+    async fn orphan_prune_drops_deleted_project_usage_and_old_gc_hours() {
+        let (pool, _cfg, _objects) = test_env().await;
+        seed_app(&pool, "app_1", "void-one").await;
+        let now = Utc::now();
+        let now_s = rfc(now);
+        sqlx::query(
+            "INSERT INTO void_cas_usage (project_id, blobs, bytes, updated_at) VALUES \
+             ('app_1', 1, 2, ?), ('app_gone', 3, 4, ?)",
+        )
+        .bind(&now_s)
+        .bind(&now_s)
+        .execute(&pool)
+        .await
+        .expect("usage rows");
+        let current_hour = now.format("%Y-%m-%dT%H:00:00Z").to_string();
+        sqlx::query(
+            "INSERT INTO void_cas_gc_hour (project_id, bucket_hour, blobs, bytes) VALUES \
+             ('app_1', '2000-01-01T00:00:00Z', 1, 1), ('app_1', ?, 1, 1)",
+        )
+        .bind(&current_hour)
+        .execute(&pool)
+        .await
+        .expect("gc hours");
+        prune_orphan_rows(&pool, &now_s, 30).await.expect("prune");
+        let usage_projects: Vec<String> =
+            sqlx::query_scalar("SELECT project_id FROM void_cas_usage ORDER BY project_id")
+                .fetch_all(&pool)
+                .await
+                .expect("usage projects");
+        assert_eq!(usage_projects, vec!["app_1".to_string()]);
+        let old_hours: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM void_cas_gc_hour WHERE bucket_hour = '2000-01-01T00:00:00Z'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("old hours");
+        assert_eq!(old_hours, 0);
+        let current: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM void_cas_gc_hour WHERE bucket_hour = ?")
+                .bind(&current_hour)
+                .fetch_one(&pool)
+                .await
+                .expect("current hours");
+        assert_eq!(current, 1);
     }
 }

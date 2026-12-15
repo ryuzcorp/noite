@@ -455,7 +455,17 @@ pub async fn read_usage(
         .any(|k| *k == "void_cas_gc_bytes" || *k == "void_cas_gc_blobs")
     {
         merged.extend(
-            void_cas_gc_after(&state.pool, project, &since, &cursor.window, &kinds, want).await?,
+            void_cas_gc_after(
+                &state.pool,
+                project,
+                &since,
+                &cursor.window,
+                &cursor.project,
+                &cursor.kind,
+                &kinds,
+                want,
+            )
+            .await?,
         );
     }
     // The keyset filter: strictly past the cursor, at or after `since`. The
@@ -1136,38 +1146,46 @@ async fn void_cas_gauges(
     records
 }
 
-/// Void CAS GC deletions per project-hour.
+/// Void CAS GC deletions per project-hour. Keyset-bounded by
+/// `(bucket_hour, project_id)` past the cursor row so many project-hours with
+/// two records each cannot livelock past the first `want` rows. The row bound
+/// is inclusive only when the cursor sits on a row that still has a selected
+/// record after `cursor_kind`; otherwise strictly past it.
+#[allow(clippy::too_many_arguments)]
 async fn void_cas_gc_after(
     pool: &sqlx::SqlitePool,
     project: Option<&str>,
     since: &str,
-    floor: &str,
+    cursor_window: &str,
+    cursor_project: &str,
+    cursor_kind: &str,
     kinds: &[&str],
     want: usize,
 ) -> Result<Vec<UsageRecord>, ApiError> {
-    let at = since.max(floor);
-    let rows: Vec<(String, String, i64, i64)> = if let Some(project) = project {
-        sqlx::query_as(
-            "SELECT project_id, bucket_hour, blobs, bytes FROM void_cas_gc_hour \
-             WHERE project_id = ? AND bucket_hour >= ? \
-             ORDER BY bucket_hour ASC, project_id ASC LIMIT ?",
-        )
-        .bind(project)
+    let at = since.max(cursor_window);
+    let include_cursor_row = cursor_kind.is_empty() || kinds.iter().any(|k| *k > cursor_kind);
+    let project_cmp = if include_cursor_row { ">=" } else { ">" };
+    let sql = format!(
+        "SELECT project_id, bucket_hour, blobs, bytes FROM void_cas_gc_hour \
+         WHERE bucket_hour >= ? \
+           AND (bucket_hour > ? OR (bucket_hour = ? AND project_id {project_cmp} ?)) \
+           {project_filter} \
+         ORDER BY bucket_hour ASC, project_id ASC LIMIT ?",
+        project_filter = if project.is_some() {
+            "AND project_id = ?"
+        } else {
+            ""
+        }
+    );
+    let mut query = sqlx::query_as::<_, (String, String, i64, i64)>(sqlx::AssertSqlSafe(sql))
         .bind(at)
-        .bind(want as i64)
-        .fetch_all(pool)
-        .await
-    } else {
-        sqlx::query_as(
-            "SELECT project_id, bucket_hour, blobs, bytes FROM void_cas_gc_hour \
-             WHERE bucket_hour >= ? ORDER BY bucket_hour ASC, project_id ASC LIMIT ?",
-        )
-        .bind(at)
-        .bind(want as i64)
-        .fetch_all(pool)
-        .await
+        .bind(cursor_window)
+        .bind(cursor_window)
+        .bind(cursor_project);
+    if let Some(project) = project {
+        query = query.bind(project);
     }
-    .map_err(|e| {
+    let rows = query.bind(want as i64).fetch_all(pool).await.map_err(|e| {
         tracing::warn!(error = %format!("{e:#}"), "usage void CAS GC read failed");
         ApiError::internal("internal error")
     })?;
@@ -2780,6 +2798,50 @@ mod tests {
         )
         .await;
         assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
+        h.finish().await;
+    }
+
+    /// Void CAS GC counters page exactly past many project-hours that share an
+    /// hour and expand to two records each (the old floor-only cursor bound
+    /// livelocked once `want` rows stayed before the cursor).
+    #[tokio::test]
+    async fn void_cas_gc_usage_pages_past_cursor_across_many_project_hours() {
+        let h = Harness::new().await;
+        let (_, service) = instance_grant(&h.state.pool, &[Scope::InstanceUsage]).await;
+        let hour = current_hour();
+        for i in 0..5 {
+            sqlx::query(
+                "INSERT INTO void_cas_gc_hour (project_id, bucket_hour, blobs, bytes) \
+                 VALUES (?, ?, ?, ?)",
+            )
+            .bind(format!("project-{i}"))
+            .bind(&hour)
+            .bind(i + 1)
+            .bind((i + 1) * 10)
+            .execute(&h.state.pool)
+            .await
+            .expect("seed gc hour");
+        }
+        let mut cursor: Option<String> = None;
+        let mut seen: Vec<String> = Vec::new();
+        for _ in 0..20 {
+            let uri = match cursor.as_deref() {
+                Some(cursor) => format!("/api/v1/usage?limit=1&cursor={cursor}"),
+                None => "/api/v1/usage?limit=1".to_string(),
+            };
+            let (status, page) = http(&h, &uri, Some(&service)).await;
+            assert_eq!(status, axum::http::StatusCode::OK, "{page}");
+            for record in page["records"].as_array().expect("records") {
+                seen.push(record["recordId"].as_str().expect("recordId").to_string());
+            }
+            match page["nextCursor"].as_str() {
+                Some(next) => cursor = Some(next.to_string()),
+                None => break,
+            }
+        }
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), 10, "five project-hours, two GC kinds each");
         h.finish().await;
     }
 }

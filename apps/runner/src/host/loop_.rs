@@ -130,27 +130,31 @@ pub async fn run_forever(
                 flag.store(false, Ordering::SeqCst);
             });
         }
-        if cfg.void_cas_gc_s > 0
-            && claim_slow_tick(
-                &mut last_void_cas_gc,
-                &void_cas_gcing,
-                Duration::from_secs(cfg.void_cas_gc_s.max(60)),
-            )
-        {
+        if claim_slow_tick(
+            &mut last_void_cas_gc,
+            &void_cas_gcing,
+            Duration::from_secs(if cfg.void_cas_gc_s > 0 {
+                cfg.void_cas_gc_s.max(60)
+            } else {
+                3600
+            }),
+        ) {
             let (pool2, cfg2, flag) = (pool.clone(), cfg.clone(), void_cas_gcing.clone());
             tokio::spawn(async move {
-                match crate::api::void_platform::cas_gc::sweep(&pool2, &cfg2).await {
-                    Ok(report) if report.deleted_blobs > 0 => tracing::info!(
-                        deleted_blobs = report.deleted_blobs,
-                        deleted_bytes = report.deleted_bytes,
-                        pages = report.pages,
-                        "void CAS GC pass"
-                    ),
-                    Ok(_) => {}
-                    Err(e) => tracing::warn!(
+                let result = if cfg2.void_cas_gc_s > 0 {
+                    crate::api::void_platform::cas_gc::sweep(&pool2, &cfg2)
+                        .await
+                        .map(|_| ())
+                } else {
+                    crate::api::void_platform::cas_gc::prune_orphans(&pool2, &cfg2)
+                        .await
+                        .map_err(anyhow::Error::from)
+                };
+                if let Err(e) = result {
+                    tracing::warn!(
                         error = %format!("{e:#}"),
                         "void CAS GC pass failed; retrying next interval"
-                    ),
+                    );
                 }
                 flag.store(false, Ordering::SeqCst);
             });

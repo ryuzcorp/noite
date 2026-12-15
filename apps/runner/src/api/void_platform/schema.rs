@@ -136,19 +136,34 @@ pub async fn apply_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     )
     .execute(pool)
     .await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_void_upload_expires ON void_upload(expires_at)")
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_void_worker_store_staging_expires ON void_worker_store_staging(expires_at)",
+    )
+    .execute(pool)
+    .await?;
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS void_cas_pin (
-            object_key TEXT PRIMARY KEY,
-            expires_at TEXT NOT NULL
+            object_key TEXT NOT NULL,
+            owner TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            PRIMARY KEY (object_key, owner)
         )",
     )
     .execute(pool)
     .await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_void_cas_pin_expires ON void_cas_pin(expires_at)")
+        .execute(pool)
+        .await?;
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS void_cas_usage (
             project_id TEXT PRIMARY KEY,
             blobs INTEGER NOT NULL DEFAULT 0,
             bytes INTEGER NOT NULL DEFAULT 0,
+            staged_blobs INTEGER NOT NULL DEFAULT 0,
+            staged_bytes INTEGER NOT NULL DEFAULT 0,
             deleted_blobs INTEGER NOT NULL DEFAULT 0,
             deleted_bytes INTEGER NOT NULL DEFAULT 0,
             updated_at TEXT NOT NULL

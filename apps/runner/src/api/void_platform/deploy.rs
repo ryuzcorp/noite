@@ -1094,6 +1094,7 @@ async fn resolve_worker(
     state: &AppState,
     app_id: &str,
     payload: &DeployPayload,
+    pin_owner: &str,
 ) -> Result<StagedWorker, axum::response::Response> {
     let bad = |detail: String| err(StatusCode::BAD_REQUEST, "invalid_manifest", detail);
     // Workerless deploys (`type: static/spa`) carry no Worker modules: the
@@ -1275,7 +1276,7 @@ async fn resolve_worker(
                 // Pin before the existence check and byte reads so a
                 // concurrent CAS GC neither deletes an already-stored hash
                 // this batch found nor a freshly staged one.
-                super::cas_gc::pin_cas_keys(&state.pool, &cas_keys)
+                super::cas_gc::pin_cas_keys(&state.pool, pin_owner, &cas_keys)
                     .await
                     .map_err(|e| {
                         tracing::error!(error = %e, "void CAS pin failed");
@@ -1352,7 +1353,7 @@ async fn resolve_worker(
                 .collect::<std::collections::BTreeSet<_>>()
                 .into_iter()
                 .collect();
-            super::cas_gc::pin_cas_keys(&state.pool, &cas_keys)
+            super::cas_gc::pin_cas_keys(&state.pool, pin_owner, &cas_keys)
                 .await
                 .map_err(|e| {
                     tracing::error!(error = %e, "void CAS pin failed");
@@ -1517,7 +1518,8 @@ pub async fn deploy_handler(
             );
         }
     }
-    let staged = match resolve_worker(&state, &app.id, &payload).await {
+    let pin_owner = crate::models::new_id();
+    let staged = match resolve_worker(&state, &app.id, &payload, &pin_owner).await {
         Ok(staged) => staged,
         Err(res) => return res,
     };
@@ -1535,7 +1537,7 @@ pub async fn deploy_handler(
             .to_string()
     };
     if !workerless && !staged.modules.iter().any(|(name, _)| name == &entry) {
-        super::cas_gc::clear_cas_pins(&state.pool, &pinned_keys).await;
+        super::cas_gc::clear_cas_pins(&state.pool, &pin_owner, &pinned_keys).await;
         return err(
             StatusCode::BAD_REQUEST,
             "invalid_manifest",
@@ -1557,9 +1559,9 @@ pub async fn deploy_handler(
         .map(|digest| asset_key(&app.id, &digest))
         .collect();
     if !asset_keys.is_empty() {
-        if let Err(e) = super::cas_gc::pin_cas_keys(&state.pool, &asset_keys).await {
+        if let Err(e) = super::cas_gc::pin_cas_keys(&state.pool, &pin_owner, &asset_keys).await {
             tracing::error!(error = %e, "void CAS pin failed");
-            super::cas_gc::clear_cas_pins(&state.pool, &pinned_keys).await;
+            super::cas_gc::clear_cas_pins(&state.pool, &pin_owner, &pinned_keys).await;
             return err(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "temporarily_unavailable",
@@ -1575,7 +1577,7 @@ pub async fn deploy_handler(
             .and_then(Value::as_str)
             .or_else(|| meta.get("hash").and_then(Value::as_str));
         let Some(blake3) = blake3.map(str::to_lowercase) else {
-            super::cas_gc::clear_cas_pins(&state.pool, &pinned_keys).await;
+            super::cas_gc::clear_cas_pins(&state.pool, &pin_owner, &pinned_keys).await;
             return err(
                 StatusCode::BAD_REQUEST,
                 "invalid_manifest",
@@ -1585,7 +1587,7 @@ pub async fn deploy_handler(
         // Validate the label before the existence check: the store lookup
         // must never run on an arbitrary client-controlled key.
         if !is_hex32(&blake3) {
-            super::cas_gc::clear_cas_pins(&state.pool, &pinned_keys).await;
+            super::cas_gc::clear_cas_pins(&state.pool, &pin_owner, &pinned_keys).await;
             return err(
                 StatusCode::BAD_REQUEST,
                 "invalid_manifest",
@@ -1606,13 +1608,24 @@ pub async fn deploy_handler(
             })
             == Some(blake3.as_str());
         if !carried {
-            super::cas_gc::clear_cas_pins(&state.pool, &pinned_keys).await;
+            super::cas_gc::clear_cas_pins(&state.pool, &pin_owner, &pinned_keys).await;
             return err(
                 StatusCode::BAD_REQUEST,
                 "invalid_manifest",
                 format!("asset {path:?} was never uploaded; re-run the upload step"),
             );
         }
+        // The active deployment still names this asset, so the manifest
+        // carries it forward, but the CAS blob is gone (expired GC or a
+        // store loss). Refuse rather than silently dropping the file.
+        super::cas_gc::clear_cas_pins(&state.pool, &pin_owner, &pinned_keys).await;
+        return err(
+            StatusCode::BAD_REQUEST,
+            "invalid_manifest",
+            format!(
+                "asset {path:?} was carried from the active deployment but is no longer stored; re-run the upload step"
+            ),
+        );
     }
     let key = headers
         .get("x-void-deploy-idempotency-key")
@@ -1638,10 +1651,23 @@ pub async fn deploy_handler(
         client_sha,
     )
     .await;
-    super::cas_gc::clear_cas_pins(&state.pool, &pinned_keys).await;
     match drive_result {
-        Ok(receipt) => stream_existing(state, app, receipt).await,
-        Err(res) => res,
+        Ok(receipt) => {
+            super::cas_gc::clear_cas_pins(&state.pool, &pin_owner, &pinned_keys).await;
+            stream_existing(state, app, receipt).await
+        }
+        Err(res) => {
+            // A deploy whose blob-reference write failed must keep its pins
+            // until they expire instead of clearing them over missing rows.
+            if res
+                .extensions()
+                .get::<super::drive::CasRefsUnrecorded>()
+                .is_none()
+            {
+                super::cas_gc::clear_cas_pins(&state.pool, &pin_owner, &pinned_keys).await;
+            }
+            res
+        }
     }
 }
 
@@ -2163,7 +2189,7 @@ mod tests {
             },
         }))
         .expect("payload");
-        let staged = resolve_worker(&state, "app_1", &payload)
+        let staged = resolve_worker(&state, "app_1", &payload, "test-owner")
             .await
             .unwrap_or_else(|_| panic!("store finalize should resolve"));
         assert_eq!(staged.modules.len(), 2);
@@ -2393,7 +2419,7 @@ mod tests {
             },
         }))
         .expect("reuse payload");
-        let staged = resolve_worker(&state, "app_1", &payload)
+        let staged = resolve_worker(&state, "app_1", &payload, "test-owner")
             .await
             .unwrap_or_else(|_| panic!("same-project reuse should resolve"));
         assert_eq!(
@@ -2681,7 +2707,7 @@ mod tests {
             },
         }))
         .expect("payload");
-        let staged = resolve_worker(&state, "app_1", &payload)
+        let staged = resolve_worker(&state, "app_1", &payload, "test-owner")
             .await
             .unwrap_or_else(|_| panic!("legacy finalize should resolve"));
         assert_eq!(
@@ -2792,7 +2818,7 @@ mod tests {
             },
         }))
         .expect("payload");
-        let staged = resolve_worker(&state, "app_1", &payload)
+        let staged = resolve_worker(&state, "app_1", &payload, "test-owner")
             .await
             .unwrap_or_else(|_| panic!("store finalize should resolve"));
         assert_eq!(staged.cas_keys, vec![key.clone()]);
@@ -2816,11 +2842,69 @@ mod tests {
         assert_eq!(report.deleted_blobs, 0, "pinned blob is not collected");
         assert!(cas_has(&state.config, &key).await);
 
-        super::super::cas_gc::clear_cas_pins(&state.pool, &staged.cas_keys).await;
+        super::super::cas_gc::clear_cas_pins(&state.pool, "test-owner", &staged.cas_keys).await;
         let report = super::super::cas_gc::sweep(&state.pool, &state.config)
             .await
             .expect("sweep after pin clear");
         assert_eq!(report.deleted_blobs, 1);
         assert!(!cas_has(&state.config, &key).await);
+    }
+
+    /// A manifest that carries an asset from the active deployment forward
+    /// must not silently drop it when its CAS blob is gone; the deploy fails
+    /// with a clear retryable message.
+    #[tokio::test]
+    async fn carried_asset_with_missing_blob_fails_deploy() {
+        use tower::ServiceExt;
+        let state = void_test_state_with_s3().await;
+        sqlx::raw_sql(crate::deployment_target::store::SCHEMA_TARGETS)
+            .execute(&state.pool)
+            .await
+            .expect("targets schema");
+        let bearer = seed_void_app_with_grant(&state).await;
+        let now = now_iso();
+        let digest = "ab".repeat(16);
+        sqlx::query(
+            "INSERT INTO deployment_target \
+             (id, app_id, kind, source_ref, serving_deployment_id, created_at, updated_at) \
+             VALUES ('tgt_1', 'app_1', 'production', 'production', 'dep_active', ?, ?)",
+        )
+        .bind(&now)
+        .bind(&now)
+        .execute(&state.pool)
+        .await
+        .expect("target");
+        sqlx::query(
+            "INSERT INTO void_deployment_meta \
+             (deployment_id, client_sha, synthetic_sha, manifest_json, artifact_digest, asset_manifest_json, created_at) \
+             VALUES ('dep_active', NULL, 's', '{}', 'd', ?, ?)",
+        )
+        .bind(serde_json::json!({"/index.html": {"blake3": digest}}).to_string())
+        .bind(&now)
+        .execute(&state.pool)
+        .await
+        .expect("active meta");
+        let app = router_app(&state);
+        let res = app
+            .oneshot(json_post(
+                "/projects/app_1/deploy",
+                &bearer,
+                serde_json::json!({
+                    "manifest": {"version": 7, "type": "static", "bindings": {}},
+                    "assetManifest": {"/index.html": {"blake3": digest}},
+                }),
+            ))
+            .await
+            .expect("deploy request");
+        let (status, json) = response_json(res).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(json["error"], "invalid_manifest", "{json}");
+        assert!(
+            json["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("no longer stored"),
+            "{json}"
+        );
     }
 }
