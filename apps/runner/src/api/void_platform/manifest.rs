@@ -25,13 +25,6 @@ fn default_compat_date() -> String {
     chrono::Utc::now().format("%Y-%m-%d").to_string()
 }
 
-/// Newest `compatibility_date` the pinned Cello runtime supports. Cello 0.4.1
-/// closes the workerd compatibility window through workerd 1.20261211.1,
-/// whose maximum compatibility date is 2026-12-25 (workerd refuses newer
-/// dates with `This Worker requires compatibility date ..., but the newest
-/// date supported by this server binary is ...`).
-const MAX_COMPAT_DATE: &str = "2026-12-25";
-
 /// Parse a strict `YYYY-MM-DD` calendar date (no time, no non-ASCII digits,
 /// no impossible month/day). Returns `None` for malformed strings.
 fn parse_compat_date(value: &str) -> Option<chrono::NaiveDate> {
@@ -50,25 +43,23 @@ fn parse_compat_date(value: &str) -> Option<chrono::NaiveDate> {
     (date.format("%Y-%m-%d").to_string() == value).then_some(date)
 }
 
-/// Validate a manifest `compatibilityDate` against workerd/Cello's rules:
-/// a strict date, no newer than the pinned runtime's compatibility window
-/// (`MAX_COMPAT_DATE`), and not in the future relative to `today` (UTC).
+/// Validate a manifest `compatibilityDate`: a strict `YYYY-MM-DD` calendar
+/// date no later than UTC tomorrow. Workerd refuses dates in the future;
+/// allowing one day of slack avoids refusing users east of UTC whose local
+/// today is already UTC tomorrow. No upper ceiling is imposed: Cello enables
+/// every known date-gated flag for dates past its latest threshold.
 fn validate_compat_date(value: &str, today: chrono::NaiveDate) -> Result<(), String> {
     let Some(date) = parse_compat_date(value) else {
         return Err(format!(
             "compatibilityDate must be a valid YYYY-MM-DD date (got {value:?})"
         ));
     };
-    let max = parse_compat_date(MAX_COMPAT_DATE).expect("MAX_COMPAT_DATE is a valid date");
-    if date > max {
+    let last_allowed = today + chrono::Duration::days(1);
+    if date > last_allowed {
         return Err(format!(
-            "compatibilityDate {value} is beyond the newest date supported by this platform ({MAX_COMPAT_DATE})"
-        ));
-    }
-    if date > today {
-        return Err(format!(
-            "compatibilityDate {value} is in the future (today is {} UTC)",
-            today.format("%Y-%m-%d")
+            "compatibilityDate {value} is in the future (today is {} UTC; dates up to {} are accepted)",
+            today.format("%Y-%m-%d"),
+            last_allowed.format("%Y-%m-%d")
         ));
     }
     Ok(())
@@ -2427,13 +2418,35 @@ mod tests {
     }
 
     #[test]
-    fn future_and_unsupported_compatibility_dates_are_refused() {
-        // 2026-12-26 is beyond workerd 1.20261211.1's maximum date
-        // (2026-12-25); 2027+ and tomorrow are future dates.
-        let tomorrow = (chrono::Utc::now().date_naive() + chrono::Duration::days(1))
+    fn compatibility_date_allows_utc_tomorrow_and_refuses_later_dates() {
+        let today = parse_compat_date("2026-12-15").unwrap();
+        assert!(validate_compat_date("2026-12-15", today).is_ok());
+        assert!(validate_compat_date("2026-12-16", today).is_ok());
+        let err = validate_compat_date("2026-12-17", today).unwrap_err();
+        assert!(err.contains("compatibilityDate"), "{err}");
+        assert!(err.contains("in the future"), "{err}");
+
+        let utc_today = chrono::Utc::now().date_naive();
+        let tomorrow = (utc_today + chrono::Duration::days(1))
             .format("%Y-%m-%d")
             .to_string();
-        for bad in ["2026-12-26", "2027-01-01", "2999-12-31", tomorrow.as_str()] {
+        let day_after = (utc_today + chrono::Duration::days(2))
+            .format("%Y-%m-%d")
+            .to_string();
+        // One day of UTC tolerance: tomorrow is accepted and carried through.
+        let validated = validate_manifest(
+            &json!({ "version": 7, "bindings": {}, "compatibilityDate": tomorrow }),
+            false,
+            true,
+        )
+        .unwrap();
+        let config = cello_config("my-app", &validated, "index.js");
+        assert_eq!(
+            config.get("compatibility_date"),
+            Some(&Value::String(tomorrow.clone()))
+        );
+        // Anything later than tomorrow is refused with a 4xx naming the field.
+        for bad in [day_after.as_str(), "2999-12-31"] {
             let err = validate_manifest(
                 &json!({ "version": 7, "bindings": {}, "compatibilityDate": bad }),
                 false,
