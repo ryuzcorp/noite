@@ -1,18 +1,22 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { expect, test } from "vite-plus/test";
+import { expect, test, vi } from "vite-plus/test";
+
+// Outside a Void page there is no shared data; the shell renders signed-out.
+vi.mock("@ilha/void", async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return { ...actual, useShared: () => ({ console: null }) };
+});
 
 import { renderHtml } from "ilha/test";
 
-import { NAV } from "./_nav.ts";
 import { appBrand } from "./_brand.ts";
 import Layout from "./layout.tsx";
 
-// The header, sidebar, and phone tab bar render the same NAV as siblings,
-// so bare `href` keys warn ILHA005 on every page. The keys are prefixed per
-// list (`header:`, `sidebar:`, `tab:`); this render must stay warning-free.
-test("the layout renders every nav list with unique keys", async () => {
+// Signed out of any instance, the shell still renders its frame (switcher,
+// breadcrumb, search) without duplicate-key warnings.
+test("the layout renders the shell frame with unique keys", async () => {
   const warns: string[] = [];
   const origWarn = console.warn;
   console.warn = (...args: unknown[]) => {
@@ -27,9 +31,9 @@ test("the layout renders every nav list with unique keys", async () => {
       ),
       { markers: false, snapshot: false },
     );
-    for (const { href } of NAV) {
-      expect(html).toContain(`href="${href}"`);
-    }
+    expect(html).toContain("Connect or manage instances");
+    expect(html).toContain("Search or jump to");
+    expect(html).toContain('href="/account"');
     // The brand accent scopes onto the layout root as coatx primary/ring
     // overrides, so rebranding stays a `brand.json` edit.
     expect(html).toContain(appBrand.accent);

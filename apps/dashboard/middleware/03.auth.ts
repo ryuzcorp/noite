@@ -6,9 +6,26 @@
 import { defineMiddleware } from "void";
 import { getSession } from "void/auth";
 
-import { PROTECTED_PAGE_PATHS, PUBLIC_PAGE_PATHS } from "../pages/_lib/auth-paths.ts";
+import { isProtectedPagePath, PUBLIC_PAGE_PATHS } from "../pages/_lib/auth-paths.ts";
+import type { ConsoleUser, InstanceSummary } from "../pages/_lib/console.ts";
 import { errorResponse } from "../pages/_lib/server/errors.ts";
-import { requireFreshAuth, SESSION_ABSOLUTE_MAX_MS } from "../pages/_lib/server/session.ts";
+import {
+  currentConsoleSession,
+  requireFreshAuth,
+  SESSION_ABSOLUTE_MAX_MS,
+} from "../pages/_lib/server/session.ts";
+import { listInstances, toPublicInstance } from "../pages/_lib/server/store.ts";
+
+type SharedConsole = { user: ConsoleUser; instances: InstanceSummary[] } | null;
+
+declare module "void" {
+  interface CloudContextVariables {
+    shared: {
+      /** Signed-in console user and their instances, for the shell's first paint. */
+      console: SharedConsole;
+    };
+  }
+}
 
 /** Passkey management is gated by a passkey assertion within five minutes.
  * Bootstrap sign-up has no session, so it skips this and uses the setup token. */
@@ -49,7 +66,7 @@ export default defineMiddleware(async (c, next) => {
   }
 
   const isProtectedPage =
-    c.req.method === "GET" || c.req.method === "HEAD" ? PROTECTED_PAGE_PATHS[path] === true : false;
+    c.req.method === "GET" || c.req.method === "HEAD" ? isProtectedPagePath(path) : false;
   const isAuthApi = path === "/api/auth" || path.startsWith("/api/auth/");
   const isApi = path === "/api" || path.startsWith("/api/");
 
@@ -110,6 +127,30 @@ export default defineMiddleware(async (c, next) => {
       return errorResponse(error);
     }
   }
+
+  // Protected pages render the shell with the user and instance list on the
+  // first paint; the client store seeds from it instead of fetching /api/me.
+  let consoleShared: SharedConsole = null;
+  if (isProtectedPage) {
+    const session = currentConsoleSession();
+    const db = (c.env as Record<string, unknown>)["DB"] as D1Database | undefined;
+    if (session !== null && db !== undefined) {
+      const rows = await listInstances(db, session.user.id);
+      consoleShared = { user: session.user, instances: rows.map(toPublicInstance) };
+      if (path === "/") {
+        // The console home is the most recently used instance.
+        const latest = [...rows].sort((a, b) => (b.last_used_at ?? 0) - (a.last_used_at ?? 0))[0];
+        return new Response(null, {
+          status: 302,
+          headers: {
+            location: latest === undefined ? "/instances" : `/i/${encodeURIComponent(latest.id)}`,
+            "cache-control": "no-store",
+          },
+        });
+      }
+    }
+  }
+  c.set("shared", { console: consoleShared });
 
   await next();
 });

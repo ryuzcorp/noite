@@ -14,5 +14,6 @@ vi.mock("@stylexjs/stylex", async (importOriginal) => {
   return {
     ...actual,
     create: (styles: Record<string, unknown>) => styles,
+    keyframes: () => "stylex-keyframes",
   };
 });

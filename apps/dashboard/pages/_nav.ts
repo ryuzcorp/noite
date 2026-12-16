@@ -1,53 +1,70 @@
-// Navigation definitions: top-level control-plane destinations stay concise
-// (Projects, Invites, Settings, Runner), while per-project surfaces live in
-// `PROJECT_TABS` so the sidebar and mobile bar stay uncluttered like the
-// original Noite control plane.
+// Console navigation. Instance destinations live in the sidebar; project
+// destinations are the tabs under the project header. `segment` is the path
+// below `/i/:instance` or `/i/:instance/p/:project` ("" for the index).
 import {
+  Activity,
   ChartColumn,
+  Clock,
   Database,
   FlaskConical,
-  GitBranch,
+  Gauge,
+  Globe,
   History,
   KeyRound,
+  LayoutDashboard,
   LayoutGrid,
-  Plug,
   Rocket,
+  ScrollText,
+  Server,
   Settings,
+  ShieldCheck,
   SlidersHorizontal,
   TerminalSquare,
   TriangleAlert,
-  UserPlus,
-} from "lucide"; // vice:nav-icons
+  Users,
+} from "lucide";
 import type { IconNode } from "lucide";
 
 export interface NavItem {
-  href: string;
+  segment: string;
   label: string;
   icon: IconNode;
-  adminOnly?: boolean;
+  /** Shown only when the instance grant carries this scope. */
+  scope?: string;
 }
 
-/** Primary top-level routes rendered in the sidebar and mobile bar. */
-export const NAV: readonly NavItem[] = [
-  { href: "/projects", label: "Projects", icon: LayoutGrid },
-  { href: "/invites", label: "Invites", icon: UserPlus, adminOnly: true },
-  // vice:nav-items — add_example inserts pages above this line
-  { href: "/instances", label: "Instances", icon: Plug },
-  { href: "/settings", label: "Settings", icon: Settings },
-  { href: "/account", label: "Account", icon: KeyRound },
+export const INSTANCE_NAV: readonly NavItem[] = [
+  { segment: "", label: "Overview", icon: LayoutDashboard },
+  { segment: "projects", label: "Projects", icon: LayoutGrid },
+  { segment: "activity", label: "Activity", icon: Activity },
+  { segment: "usage", label: "Usage", icon: Gauge },
 ];
 
-/** Project-scoped workspace tabs rendered under the active project header
- * and as quick links under the active project in the sidebar. */
+export const INSTANCE_ADMIN_NAV: readonly NavItem[] = [
+  { segment: "members", label: "Members", icon: Users, scope: "instance:admin" },
+  { segment: "tokens", label: "Tokens", icon: ShieldCheck, scope: "instance:admin" },
+  { segment: "audit", label: "Audit log", icon: ScrollText },
+  { segment: "settings", label: "Instance", icon: Server },
+];
+
 export const PROJECT_TABS: readonly NavItem[] = [
-  { href: "/projects", label: "Overview", icon: GitBranch },
-  { href: "/deployments", label: "Deployments", icon: Rocket },
-  { href: "/deploy", label: "Deploy", icon: TerminalSquare },
-  { href: "/metrics", label: "Metrics & Logs", icon: ChartColumn },
-  { href: "/errors", label: "Errors", icon: TriangleAlert },
-  { href: "/data", label: "Data", icon: Database },
-  { href: "/env", label: "Env", icon: KeyRound },
-  { href: "/ci", label: "CI", icon: History },
-  { href: "/replay", label: "Replay", icon: FlaskConical },
-  { href: "/project-settings", label: "Settings", icon: SlidersHorizontal },
+  { segment: "", label: "Overview", icon: LayoutDashboard },
+  { segment: "deployments", label: "Deployments", icon: Rocket },
+  { segment: "logs", label: "Logs", icon: TerminalSquare },
+  { segment: "analytics", label: "Analytics", icon: ChartColumn },
+  { segment: "errors", label: "Errors", icon: TriangleAlert },
+  { segment: "data", label: "Data", icon: Database },
+  { segment: "env", label: "Environment", icon: KeyRound },
+  { segment: "domains", label: "Domains", icon: Globe },
+  { segment: "triggers", label: "Triggers", icon: Clock },
+  { segment: "ci", label: "CI", icon: History },
+  { segment: "settings", label: "Settings", icon: SlidersHorizontal },
+];
+
+export const PROJECT_LABS: readonly NavItem[] = [
+  { segment: "labs/replay", label: "Replay", icon: FlaskConical },
+];
+
+export const ACCOUNT_NAV: readonly NavItem[] = [
+  { segment: "account", label: "Account", icon: Settings },
 ];

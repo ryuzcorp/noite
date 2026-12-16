@@ -8,6 +8,8 @@
 
 import { atom, watch } from "ilha";
 
+import { parseConsolePath } from "./route.ts";
+
 export type InstanceKind = "connected" | "managed";
 export type InstanceStatus = "ok" | "needs_reconnect" | "unreachable";
 
@@ -104,13 +106,43 @@ function subscribe(): void {
   tick();
 }
 
+/** The instance the URL addresses (`/i/<id>/…`), if any. */
+function pathInstanceId(): string | null {
+  if (typeof location === "undefined") {
+    return null;
+  }
+  return parseConsolePath(location.pathname).instanceId;
+}
+
+/** Seed the browser store from the server's shared shell data (first paint,
+ * no /api/me round trip). Browser only: module state on the server is shared
+ * across requests and must never hold a user's data. No-op once loaded. */
+export function seedConsole(
+  shared: { user: ConsoleUser; instances: InstanceSummary[] } | null | undefined,
+): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+  if (shared === null || shared === undefined || state.status === "ready") {
+    return;
+  }
+  const fallback =
+    [...shared.instances].sort((a, b) => (b.lastUsedAt ?? 0) - (a.lastUsedAt ?? 0))[0]?.id ?? null;
+  state = {
+    status: "ready",
+    user: shared.user,
+    instances: shared.instances,
+    currentInstanceId: fallback,
+    error: null,
+  };
+}
+
 async function fetchConsoleState(force: boolean): Promise<void> {
   if (inflight !== null) {
     await inflight;
     return;
   }
-  const explicit =
-    typeof location === "undefined" ? null : new URLSearchParams(location.search).get("i");
+  const explicit = pathInstanceId();
   const explicitKey = explicit !== null && explicit !== "" ? explicit : null;
   if (!force && state.status === "ready" && explicitKey === loadedExplicit) {
     return;
@@ -193,7 +225,9 @@ function sessionFor(current: ConsoleState): ConsoleSession | null {
   if (current.status !== "ready" || current.user === null) {
     return null;
   }
-  const instance = current.instances.find((item) => item.id === current.currentInstanceId) ?? null;
+  const fromPath = pathInstanceId();
+  const wanted = fromPath ?? current.currentInstanceId;
+  const instance = current.instances.find((item) => item.id === wanted) ?? null;
   if (instance === null) {
     return null;
   }
