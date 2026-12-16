@@ -58,6 +58,9 @@ pub const STATE_MAX_AGE_SECS: i64 = 10 * 60;
 const CALLBACK_PATH: &str = "/__noite/auth/callback";
 const LOGOUT_PATH: &str = "/__noite/auth/logout";
 const CLOUDFLARE_LOGOUT_PATH: &str = "/cdn-cgi/access/logout";
+/// Project id supplied by the edge from its route table (caddy forward_auth
+/// `header_up`); the runner resolves the project from this header only.
+const PROJECT_HEADER: &str = "x-noite-project";
 
 fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers
@@ -308,24 +311,9 @@ fn clear_cookie(name: &str) -> String {
     format!("{name}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0")
 }
 
-async fn resolve_app_for_host(
-    state: &AppState,
-    host: &str,
-) -> sqlx::Result<Option<crate::models::App>> {
-    let binding = identity_edge::normalize_host(host);
-    if binding.is_empty() {
-        return Ok(None);
-    }
-    let bases = state.config.tenant_bases();
-    if let Some(slug) = crate::host::edge::parse_edge_slug(&binding, &bases) {
-        return crate::db::get_app_by_slug(&state.pool, &slug).await;
-    }
-    crate::db::get_app_by_domain(&state.pool, &binding).await
-}
-
 /// Whether `identity` may enter a project with `settings.allowed_groups`.
-/// Empty means every active Noite ID user. Entries match a group id (the
-/// stored contract) or a group name (the `EdgeIdentity.groups` claim).
+/// Empty means every active Noite ID user. Entries match Noite ID group ids
+/// only; group names are display labels and never authorize entry.
 async fn identity_allowed(
     pool: &SqlitePool,
     identity: &EdgeIdentity,
@@ -335,24 +323,15 @@ async fn identity_allowed(
         return Ok(true);
     }
     let allowed: HashSet<&str> = settings.allowed_groups.iter().map(String::as_str).collect();
-    if identity
-        .groups
-        .iter()
-        .any(|group| allowed.contains(group.as_str()))
-    {
-        return Ok(true);
-    }
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT g.id, g.name FROM identity_group g \
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT g.id FROM identity_group g \
          JOIN identity_group_member m ON m.group_id = g.id \
          WHERE m.user_id = ?",
     )
     .bind(&identity.user_id)
     .fetch_all(pool)
     .await?;
-    Ok(rows
-        .iter()
-        .any(|(id, name)| allowed.contains(id.as_str()) || allowed.contains(name.as_str())))
+    Ok(rows.iter().any(|(id,)| allowed.contains(id.as_str())))
 }
 
 fn identity_ok(project_id: &str, identity: &EdgeIdentity) -> Response {
@@ -523,21 +502,27 @@ pub async fn void_access(State(state): State<AppState>, headers: HeaderMap) -> R
     let Some(host) = original_host(&headers).map(str::to_string) else {
         return text_error(StatusCode::BAD_REQUEST, "missing host");
     };
-    let app = match resolve_app_for_host(&state, &host).await {
+    let Some(project_id) = header_text(&headers, PROJECT_HEADER).map(str::to_string) else {
+        return text_error(StatusCode::BAD_REQUEST, "missing project");
+    };
+    if project_id.len() > 128
+        || project_id
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return text_error(StatusCode::BAD_REQUEST, "invalid project");
+    }
+    let app = match crate::db::get_app(&state.pool, &project_id).await {
         Ok(Some(app)) => app,
-        Ok(None) => return text_error(StatusCode::NOT_FOUND, "project host not found"),
+        Ok(None) => return text_error(StatusCode::NOT_FOUND, "project not found"),
         Err(error) => {
-            tracing::error!(%error, "void access host lookup failed");
+            tracing::error!(%error, "void access project lookup failed");
             return text_error(StatusCode::SERVICE_UNAVAILABLE, "authority unavailable");
         }
     };
     let binding_host = identity_edge::normalize_host(&host);
     if binding_host.is_empty() {
         return text_error(StatusCode::BAD_REQUEST, "invalid host");
-    }
-    if let Err(error) = protection::apply_schema(&state.pool).await {
-        tracing::error!(%error, "void access schema ensure failed");
-        return text_error(StatusCode::SERVICE_UNAVAILABLE, "authority unavailable");
     }
     let settings = match protection::get(&state.pool, &app.id).await {
         Ok(settings) => settings,

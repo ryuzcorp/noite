@@ -11,6 +11,7 @@ import (
 const (
 	voidAccessHeaderPrefix     = "void-access-"
 	voidAccessProjectHeader    = "Void-Access-Project"
+	accessProjectInputHeader   = "X-Noite-Project"
 	accessAssertionHeader      = "Cf-Access-Jwt-Assertion"
 	accessAssertionPlaceholder = "void-stripped"
 	accessTokenHeader          = "Cf-Access-Token"
@@ -28,6 +29,9 @@ func stripVoidAccessHeaders(r *http.Request) {
 			r.Header.Del(name)
 		}
 	}
+	// The runner trusts this header only because the edge sets it from the
+	// route table; a client copy must never survive.
+	r.Header.Del(accessProjectInputHeader)
 	if len(r.Header.Values(accessAssertionHeader)) > 0 {
 		r.Header.Set(accessAssertionHeader, accessAssertionPlaceholder)
 	}
@@ -55,6 +59,12 @@ type identityCacheWriter struct {
 
 func (w *identityCacheWriter) WriteHeader(status int) {
 	if w.written {
+		return
+	}
+	// Informational responses pass through like net/http: only the final
+	// status counts as the header write and gets the shared-cache overrides.
+	if status >= 100 && status <= 199 {
+		w.ResponseWriter.WriteHeader(status)
 		return
 	}
 	w.written = true

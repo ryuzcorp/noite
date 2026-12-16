@@ -88,4 +88,11 @@ Framework apps that do not use Void auth can read the same dispatch identity dir
 - `Void-Access-Audience` is the project id, not a Cloudflare Access application AUD tag.
 - Noite has no scan-before-public gate or public-approval queue: the platform `public-request*` routes are empty, and `void project zero-trust public` applies immediately.
 - Noite answers unauthenticated non-browser calls with `401` JSON rather than Cloudflare's `403` plain-text page, and sends browser navigations to Noite ID's sign-in page instead of Cloudflare Access.
-- Protection covers the project's hostnames; Noite's own state and platform pages keep their existing behavior.
+- Protection covers the project's hostnames, including preview hosts (public previews and hosted installs); Noite's own state and platform pages keep their existing behavior.
+
+## Known limitations
+
+- Single-tenant installs have no outbound policy, so an SSRF in one app can reach another fleet directly.
+- Logout is a GET request, as with Cloudflare Access.
+- Do not cache identity-bearing pages with ISR; the in-Worker ISR cache does not treat identity headers as per-user.
+- `project:deploy` (including CI tokens) can unprotect a project.

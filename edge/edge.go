@@ -43,6 +43,9 @@ const (
 	VarRoute = "edge_route"
 	// VarUpstream is the "127.0.0.1:port" upstream for reverse_proxy.
 	VarUpstream = "edge_upstream"
+	// VarProject is the route's validated project id, passed to the Void
+	// access check so the edge and runner resolve the project once.
+	VarProject = "edge_project"
 	// VarWake is "1" when the static config must forward_auth /v1/edge/wake.
 	VarWake = "edge_wake"
 	// VarGate is "1" when the static config must forward_auth /v1/edge/env-gate.
@@ -810,6 +813,7 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 	// one visitor's gated content to another.
 	caddyhttp.SetVar(r.Context(), VarRoute, mode.Kind())
 	caddyhttp.SetVar(r.Context(), VarUpstream, route.Upstream)
+	caddyhttp.SetVar(r.Context(), VarProject, route.ProjectID)
 	if mode.Wake() {
 		caddyhttp.SetVar(r.Context(), VarWake, "1")
 	}

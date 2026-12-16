@@ -180,6 +180,13 @@ jobs:
           deployment_idempotency
           domain_cf
           edge_minute
+          email_destination
+          email_domain
+          email_idempotency
+          email_limit
+          email_log
+          email_operation
+          email_project_settings
           entitlement
           env_secret
           environment

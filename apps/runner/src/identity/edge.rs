@@ -180,7 +180,7 @@ pub async fn resolve_session(
         user_id,
         stored_project,
         stored_host,
-        _last_seen,
+        last_seen_at,
         idle_expires_at,
         revoked_at,
         email,
@@ -217,16 +217,24 @@ pub async fn resolve_session(
     } else {
         return Ok(None);
     }
-    let new_idle = (now + chrono::Duration::seconds(EDGE_SESSION_IDLE_SECS))
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    sqlx::query(
-        "UPDATE identity_edge_session SET last_seen_at = ?, idle_expires_at = ? WHERE id = ?",
-    )
-    .bind(&now_str)
-    .bind(&new_idle)
-    .bind(&session_id)
-    .execute(pool)
-    .await?;
+    // Slide the idle window at most once a minute per session; a page with
+    // many subrequests resolves the cookie repeatedly and must not write
+    // SQLite on every one.
+    let stale = chrono::DateTime::parse_from_rfc3339(&last_seen_at)
+        .map(|seen| seen.with_timezone(&chrono::Utc) <= now - chrono::Duration::minutes(1))
+        .unwrap_or(true);
+    if stale {
+        let new_idle = (now + chrono::Duration::seconds(EDGE_SESSION_IDLE_SECS))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        sqlx::query(
+            "UPDATE identity_edge_session SET last_seen_at = ?, idle_expires_at = ? WHERE id = ?",
+        )
+        .bind(&now_str)
+        .bind(&new_idle)
+        .bind(&session_id)
+        .execute(pool)
+        .await?;
+    }
     let groups = user_group_names(pool, &user_id).await?;
     let verified = email_verified != 0;
     Ok(Some(EdgeIdentity {

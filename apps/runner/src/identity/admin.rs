@@ -1188,11 +1188,8 @@ async fn create_invitation_handler(
         .await
         .map_err(|e| db_err("identity invitation create", e))?;
     let invite_url = format!("{}/signup#{}", state.config.public_identity_origin(), token);
-    if !inv.email.is_empty() && super::email::email_login_enabled() {
-        let text = format!(
-            "You have been invited to Noite ID.\n\nAccept your invitation (create your passkey):\n{invite_url}\n\nThis link expires in 7 days.\n"
-        );
-        if let Err(e) = super::email::send_text(&inv.email, "Your Noite ID invitation", &text).await
+    if !inv.email.is_empty() && super::email::email_login_enabled(&state.config) {
+        if let Err(e) = super::email::send_invitation(&state.config, &inv.email, &invite_url).await
         {
             tracing::warn!(error = %e, "identity invitation email failed");
         }

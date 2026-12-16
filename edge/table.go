@@ -202,9 +202,10 @@ type Route struct {
 	// scope. Env shape only; absent on older tables.
 	EnvironmentID string `json:"environment_id,omitempty"`
 	// VoidAccess runs the Void access gate (forward_auth
-	// /v1/edge/void-access) before the Worker on this host. Tenant and
-	// custom routes of Void projects carry it; the runner decides per
-	// request whether protection is on, so toggling needs no redeploy.
+	// /v1/edge/void-access) before the Worker on this host. Tenant, custom
+	// and preview (env) routes of Void or protected projects carry it; the
+	// runner decides per request whether protection is on, so toggling
+	// needs no redeploy.
 	VoidAccess bool `json:"void_access,omitempty"`
 }
 
@@ -400,7 +401,7 @@ func (r Route) validate() error {
 	if r.EnvironmentID != "" && shape != ShapeEnv {
 		return fmt.Errorf("kind %q must not set environment_id", r.Kind)
 	}
-	if r.VoidAccess && shape != ShapeFleet {
+	if r.VoidAccess && !(shape == ShapeFleet || shape == ShapeEnv || shape == ShapeParked) {
 		return fmt.Errorf("kind %q must not set void_access", r.Kind)
 	}
 	if r.VoidAccess && r.ProjectID == "" {

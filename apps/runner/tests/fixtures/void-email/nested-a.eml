@@ -1,0 +1,31 @@
+Date: Wed, 16 Dec 2026 15:01:47 +0000
+From: app-one+news@mail.example.test
+To: user@example.org
+Subject: Nested fixture
+Message-ID: <wWnvyAwBWkEKmKKC@mail.example.test>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="=_void_mixed_WpvdKLZx4Xw9sNsUx7hq7g"
+
+--=_void_mixed_WpvdKLZx4Xw9sNsUx7hq7g
+Content-Type: multipart/alternative;
+ boundary="=_void_alternative_UWIIzxlcvN8B1IXxNd3WQ"
+
+--=_void_alternative_UWIIzxlcvN8B1IXxNd3WQ
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 7bit
+
+Plain text body
+--=_void_alternative_UWIIzxlcvN8B1IXxNd3WQ
+Content-Type: text/html; charset=UTF-8
+Content-Transfer-Encoding: 7bit
+
+<p>HTML body</p>
+--=_void_alternative_UWIIzxlcvN8B1IXxNd3WQ--
+
+--=_void_mixed_WpvdKLZx4Xw9sNsUx7hq7g
+Content-Type: text/plain; name="note.txt"
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="note.txt"
+
+aGVsbG8gYXR0YWNobWVudA==
+--=_void_mixed_WpvdKLZx4Xw9sNsUx7hq7g--

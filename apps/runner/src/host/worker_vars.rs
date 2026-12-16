@@ -621,7 +621,6 @@ mod tests {
         for name in [
             "VOID_PROXY_SMTP_USERNAME",
             "VOID_PROXY_SMTP_PASSWORD",
-            "VOID_PROXY_AI_API_KEY",
             "VOID_PROXY_SMTP_HOST",
             "VOID_PROXY_ANYTHING",
         ] {

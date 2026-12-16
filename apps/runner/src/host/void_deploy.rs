@@ -825,11 +825,7 @@ mod tests {
         // too: on a Void app they can only mean the proxy render (the
         // deploy splits them out first, so reaching the merge with one is
         // a caller bug that still fails loudly).
-        for name in [
-            "VOID_PROXY_SMTP_USERNAME",
-            "VOID_PROXY_SMTP_PASSWORD",
-            "VOID_PROXY_AI_API_KEY",
-        ] {
+        for name in ["VOID_PROXY_SMTP_USERNAME", "VOID_PROXY_SMTP_PASSWORD"] {
             let err = merge_runner_owned(
                 &mut json!({"name": "a"}),
                 &settings(&[(name, "x")]),

@@ -772,8 +772,21 @@ flat project team list | grep -q "project token" \
   && echo "team list: ok" || { echo "FAIL: team list"; exit 1; }
 flat project zero-trust status | grep -q "Zero Trust (HTTP 501)" \
   && echo "zero-trust status: ok" || { echo "FAIL: zero-trust status"; exit 1; }
-flat email usage | grep -q "does not enable email" \
-  && echo "email usage: ok" || { echo "FAIL: email usage"; exit 1; }
+# Email is optional: without NOITE_SMTP_HOST (this stack's default) it
+# refuses as the `email` capability; when configured, usage works and
+# `emailProtocolVersion` is accepted for sending.
+EMAIL_USAGE_CODE=$(curl -s -o "$WORK/email-usage.json" -w "%{http_code}" "$RUNNER/projects/$APP_ID/email/usage" \
+  -H "Authorization: Bearer $APPROVE_TOKEN")
+if [ "$EMAIL_USAGE_CODE" = 501 ]; then
+  flat email usage | grep -q "does not enable email" \
+    && echo "email usage (disabled): ok" || { echo "FAIL: email usage disabled"; exit 1; }
+elif [ "$EMAIL_USAGE_CODE" = 200 ]; then
+  grep -q '"month"' "$WORK/email-usage.json" \
+    && flat email usage | grep -q "Recipient attempts" \
+    && echo "email usage: ok" || { echo "FAIL: email usage enabled"; exit 1; }
+else
+  echo "FAIL: email usage unexpected HTTP $EMAIL_USAGE_CODE"; exit 1
+fi
 flat github status | grep -q "GitHub connection (HTTP 501)" \
   && echo "github status: ok" || { echo "FAIL: github status"; exit 1; }
 (cd "$WORK/$APP" && "$VOID_BIN" env check --remote 2>&1 | tr '\n' ' ' | tr -s ' ' | grep -q "nothing to validate") \
@@ -811,7 +824,14 @@ AI_CODE=$(curl -s -o "$WORK/ai-refusal.json" -w "%{http_code}" -X POST "$RUNNER/
 EM_CODE=$(curl -s -o "$WORK/email-refusal.json" -w "%{http_code}" -X POST "$RUNNER/projects/$APP_ID/deploy" \
   -H "Authorization: Bearer ${APPROVE_TOKEN}" -H 'Content-Type: application/json' \
   -d '{"manifest":{"version":7,"emailProtocolVersion":1},"assetManifest":{}}')
-[ "$EM_CODE" = 501 ] && grep -q '"capability":"email"' "$WORK/email-refusal.json" && echo "email refused 501: ok" || { echo "FAIL: email refusal"; exit 1; }
+if [ "$EMAIL_USAGE_CODE" = 501 ]; then
+  [ "$EM_CODE" = 501 ] && grep -q '"capability":"email"' "$WORK/email-refusal.json" && echo "email refused 501: ok" || { echo "FAIL: email refusal"; exit 1; }
+else
+  if grep -q '"capability":"email"' "$WORK/email-refusal.json"; then
+    echo "FAIL: emailProtocolVersion refused despite configured SMTP"; exit 1
+  fi
+  echo "email manifest accepted for sending: ok"
+fi
 
 log "11. git-sourced project refused (plain app, no Void marker, then cleaned up)"
 # The probe app is born outside the Void contract (plain v1 create, which

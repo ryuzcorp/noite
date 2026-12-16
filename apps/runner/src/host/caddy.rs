@@ -139,6 +139,7 @@ fn forward_auth_void_access(cfg: &Config) -> Vec<String> {
     let mut lines = vec![
         format!("forward_auth @void_access {} {{", cfg.caddy_api_upstream),
         "\turi /v1/edge/void-access".into(),
+        "\theader_up X-Noite-Project {http.vars.edge_project}".into(),
         "\tcopy_headers Void-Access-Project Void-Access-Email Void-Access-Name Void-Access-Sub Void-Access-Audience".into(),
     ];
     lines.extend(forward_auth_tail(cfg));
@@ -170,9 +171,23 @@ pub(crate) const COOKIE_STRIP_MAP: &[&str] = &[
     "\t~^(.*);\\s*__noite_preview=[^;]*$ ${1}",
     "\tdefault {http.request.header.Cookie}",
     "}",
+    "map {noite_preview_cookie} {noite_access_cookie} {",
+    "\t~^__Host-noite_access=[^;]*;?\\s*(.*)$ ${1}",
+    "\t~^(.*)__Host-noite_access=[^;]*;\\s*(.*)$ ${1}${2}",
+    "\t~^(.*);\\s*__Host-noite_access=[^;]*$ ${1}",
+    "\tdefault {noite_preview_cookie}",
+    "}",
+    "map {noite_access_cookie} {noite_clean_cookie} {",
+    "\t~^__Host-noite_access_state=[^;]*;?\\s*(.*)$ ${1}",
+    "\t~^(.*)__Host-noite_access_state=[^;]*;\\s*(.*)$ ${1}${2}",
+    "\t~^(.*);\\s*__Host-noite_access_state=[^;]*$ ${1}",
+    "\tdefault {noite_access_cookie}",
+    "}",
 ];
 pub(crate) const COOKIE_STRIP_HEADER: &str =
     "request_header @is_gated Cookie {noite_preview_cookie}";
+pub(crate) const VOID_COOKIE_STRIP_HEADER: &str =
+    "request_header @void_access Cookie {noite_clean_cookie}";
 
 /// Per-response headers for environment sites: the Code mode page is
 /// cross-origin-isolated, so it can only frame a document that opted in.
@@ -359,6 +374,7 @@ fn route_block(cfg: &Config, tunnel_api_guard: bool) -> Vec<String> {
         out.push(format!("\t{line}"));
     }
     out.push(format!("\t{COOKIE_STRIP_HEADER}"));
+    out.push(format!("\t{VOID_COOKIE_STRIP_HEADER}"));
     out.push(format!("\trequest_header @fleetish {TRACE_HEADER}"));
     for line in PRODUCTION_FRAME {
         out.push(format!("\t{line}"));
@@ -805,6 +821,10 @@ mod tests {
         assert!(out.contains("forward_auth @void_access"), "{out}");
         assert!(out.contains("uri /v1/edge/void-access"), "{out}");
         assert!(
+            out.contains("header_up X-Noite-Project {http.vars.edge_project}"),
+            "{out}"
+        );
+        assert!(
             out.contains(
                 "copy_headers Void-Access-Project Void-Access-Email Void-Access-Name Void-Access-Sub Void-Access-Audience"
             ),
@@ -910,6 +930,12 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("__noite_preview=[^;]*"), "{out}");
+        assert!(out.contains("__Host-noite_access=[^;]*"), "{out}");
+        assert!(out.contains("__Host-noite_access_state=[^;]*"), "{out}");
+        assert!(
+            out.contains("request_header @void_access Cookie {noite_clean_cookie}"),
+            "{out}"
+        );
         assert!(out.contains("rewrite @gitrewrite /v1/git{uri}"), "{out}");
         assert!(
             out.contains("rewrite @fallbackrewrite /v1/edge/fallback"),

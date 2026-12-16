@@ -837,7 +837,9 @@ mod tests {
             "no_proxy",
             // The Void proxy's namespace: proxy-render input only.
             "VOID_PROXY_SMTP_PASSWORD",
-            "VOID_PROXY_AI_API_KEY",
+            "NOITE_AI_API_KEY",
+            "NOITE_AI_BASE_URL",
+            "NOITE_AI_MODELS",
         ] {
             assert!(env_reserved(name), "{name} reserved");
         }

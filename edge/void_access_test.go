@@ -1,6 +1,7 @@
 package edge
 
 import (
+	"bytes"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -12,6 +13,7 @@ func TestStripVoidAccessHeaders(t *testing.T) {
 	r := httptest.NewRequest(http.MethodGet, "http://app.example/", nil)
 	r.Header.Set("Void-Access-Email", "forged@example.com")
 	r.Header.Set("Void-Access-Project", "other-project")
+	r.Header.Set("X-Noite-Project", "forged-project")
 	r.Header.Set("void-access-sub", "forged-sub")
 	r.Header.Set("Void-Access-Anything-Ese", "x")
 	r.Header.Set("Cf-Access-Jwt-Assertion", "forged.jwt.token")
@@ -22,7 +24,7 @@ func TestStripVoidAccessHeaders(t *testing.T) {
 
 	for name := range r.Header {
 		switch name {
-		case "Void-Access-Email", "Void-Access-Project", "Void-Access-Sub", "Void-Access-Anything-Ese", "Cf-Access-Token":
+		case "Void-Access-Email", "Void-Access-Project", "Void-Access-Sub", "Void-Access-Anything-Ese", "X-Noite-Project", "Cf-Access-Token":
 			t.Fatalf("header %s survived the strip", name)
 		}
 	}
@@ -39,6 +41,60 @@ func TestStripVoidAccessHeaders(t *testing.T) {
 	stripVoidAccessHeaders(bare)
 	if bare.Header.Get("Cf-Access-Jwt-Assertion") != "" {
 		t.Fatal("placeholder invented without a client header")
+	}
+}
+
+type statusRecorder struct {
+	header   http.Header
+	statuses []int
+	body     bytes.Buffer
+}
+
+func (s *statusRecorder) Header() http.Header {
+	if s.header == nil {
+		s.header = make(http.Header)
+	}
+	return s.header
+}
+
+func (s *statusRecorder) WriteHeader(status int) {
+	s.statuses = append(s.statuses, status)
+}
+
+func (s *statusRecorder) Write(p []byte) (int, error) {
+	return s.body.Write(p)
+}
+
+func TestIdentityCacheWriterPasses1xxAndOverridesFinalStatus(t *testing.T) {
+	r := httptest.NewRequest(http.MethodGet, "http://app.example/", nil)
+	r.Header.Set("Void-Access-Project", "proj-1")
+	rec := &statusRecorder{}
+	w := &identityCacheWriter{ResponseWriter: rec, req: r}
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	w.Header().Set("CDN-Cache-Control", "max-age=3600")
+	w.WriteHeader(http.StatusEarlyHints)
+	if w.written {
+		t.Fatal("1xx marked the response final")
+	}
+	// A Worker header set after the interim response must also be stripped
+	// when the final status is written.
+	rec.Header().Set("CDN-Cache-Control", "max-age=999")
+	rec.Header().Set("Surrogate-Control", "max-age=999")
+	w.WriteHeader(http.StatusFound)
+	w.WriteHeader(http.StatusTeapot)
+	if len(rec.statuses) != 2 || rec.statuses[0] != 103 || rec.statuses[1] != 302 {
+		t.Fatalf("statuses = %v, want [103 302]", rec.statuses)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "private, no-store" {
+		t.Fatalf("Cache-Control = %q", got)
+	}
+	for _, name := range []string{"CDN-Cache-Control", "Surrogate-Control"} {
+		if got := rec.Header().Get(name); got != "" {
+			t.Fatalf("%s survived final write: %q", name, got)
+		}
+	}
+	if got := rec.Header().Get("Vary"); got != "Cookie" {
+		t.Fatalf("Vary = %q, want Cookie", got)
 	}
 }
 
@@ -88,12 +144,20 @@ func TestVoidAccessRouteValidation(t *testing.T) {
 	if err := noProject.validate(); err == nil {
 		t.Fatal("void_access without project_id must be refused")
 	}
-	for _, kind := range []string{KindAPI, KindGit, KindEnv, KindFallback} {
+	for _, kind := range []string{KindAPI, KindGit, KindFallback} {
 		bad := base
 		bad.Kind = kind
 		bad.VoidAccess = true
 		if err := bad.validate(); err == nil {
 			t.Fatalf("kind %s must refuse void_access", kind)
+		}
+	}
+	for _, kind := range []string{KindEnv, KindEnvPark} {
+		env := base
+		env.Kind = kind
+		env.VoidAccess = true
+		if err := env.validate(); err != nil {
+			t.Fatalf("preview kind %s must accept void_access: %v", kind, err)
 		}
 	}
 	deny := Route{Kind: KindDeny, VoidAccess: true}
@@ -149,13 +213,17 @@ func TestEdgeRoutesStripsForgedIdentityOnPublicAndProtectedRoutes(t *testing.T) 
 			r.Header.Set("Void-Access-Email", "forged@example.com")
 			r.Header.Set("Void-Access-Project", "forged-project")
 			r.Header.Set("Void-Access-Name", "Forged")
+			r.Header.Set("X-Noite-Project", "forged-project")
 			r.Header.Set("Cf-Access-Jwt-Assertion", "forged.jwt")
 			rec := httptest.NewRecorder()
 			if err := h.ServeHTTP(rec, r, next); err != nil {
 				t.Fatalf("ServeHTTP: %v", err)
 			}
-			if seen.Get("Void-Access-Email") != "" || seen.Get("Void-Access-Project") != "" || seen.Get("Void-Access-Name") != "" {
-				t.Fatalf("forged identity reached the Worker: %v", seen)
+			if seen.Get("Void-Access-Email") != "" || seen.Get("Void-Access-Project") != "" || seen.Get("Void-Access-Name") != "" || seen.Get("X-Noite-Project") != "" {
+				t.Fatalf("forged identity or project header reached the Worker: %v", seen)
+			}
+			if got, _ := caddyhttp.GetVar(r.Context(), VarProject).(string); got != "proj-1" {
+				t.Errorf("edge_project = %q, want proj-1", got)
 			}
 			if inheritedCF != accessAssertionPlaceholder {
 				t.Fatalf("Cf-Access-Jwt-Assertion reached the Worker as %q", inheritedCF)

@@ -14,10 +14,22 @@ use sha2::{Digest, Sha256};
 /// Manifest versions this platform honours. Every field the spike
 /// translates exists by v5; v6+ browser/run/images fields are capability-
 /// refused, never silently dropped. v7 adds workflows, v8 flags (refused),
-/// v9 Cloudflare Images (refused), v10 worker settings (`workersAi` /
-/// `versionMetadata` bindings, `limits.subRequests`, `placement`) which are
+/// v9 Cloudflare Images (refused), v10 worker settings: `bindings.workersAi`
+/// (`cloudflare.ai.binding`) is served by the AI proxy when the operator
+/// enables AI; `versionMetadata`, `limits.subRequests` and `placement` are
 /// capability-refused until the platform can honour them.
 const SUPPORTED: &[u64] = &[3, 4, 5, 6, 7, 8, 9, 10];
+
+/// The Workers AI binding name from a validated manifest:
+/// `bindings.workersAi` (`cloudflare.ai.binding`, v10 manifest) or a
+/// string-valued `bindings.ai` legacy spelling.
+pub fn workers_ai_binding(manifest: &Value) -> Option<&str> {
+    let bindings = manifest.get("bindings")?.as_object()?;
+    bindings
+        .get("workersAi")
+        .and_then(Value::as_str)
+        .or_else(|| bindings.get("ai").and_then(Value::as_str))
+}
 
 /// Cello `compatibility_date` default: the deploy day (UTC), used only when
 /// the manifest omits `compatibilityDate`. The manifest carries the app's
@@ -330,15 +342,39 @@ fn str_array(value: &Value) -> Option<Vec<String>> {
     })
 }
 
+/// Test helper: validation with only the AI capability flag.
+#[cfg(test)]
+pub fn validate_manifest_with_ai(
+    manifest: &Value,
+    edge_enforces_https: bool,
+    sandbox_enabled: bool,
+    ai_enabled: bool,
+) -> Result<Validated, Refusal> {
+    validate_manifest_with_capabilities(
+        manifest,
+        edge_enforces_https,
+        sandbox_enabled,
+        false,
+        ai_enabled,
+    )
+}
+
+/// Manifest validation with both the email and AI capabilities: email
+/// accepts `emailProtocolVersion: 1` for sending when SMTP is configured;
+/// AI accepts the `ai`/`workersAi` binding markers when `NOITE_AI_BASE_URL`
+/// is configured. Inbound email receiving stays out of scope.
+///
 /// `edge_enforces_https` names a public edge that upgrades HTTP itself
 /// (Caddy automatic HTTPS / tunnel in front of an https origin): with it,
 /// `alwaysUseHttps: true` is accepted and the edge does the upgrade (the
 /// worker's own upgrade never fires on edge-terminated traffic); without it
 /// the manifest is refused instead of shipping a redirect loop.
-pub fn validate_manifest(
+pub fn validate_manifest_with_capabilities(
     manifest: &Value,
     edge_enforces_https: bool,
     sandbox_enabled: bool,
+    email_enabled: bool,
+    ai_enabled: bool,
 ) -> Result<Validated, Refusal> {
     let obj = manifest
         .as_object()
@@ -375,14 +411,21 @@ pub fn validate_manifest(
             "manifest storage (R2 creation preferences / location hints) is not supported on this platform".into(),
         ));
     }
-    // The stock CLI sets `emailProtocolVersion: 1` exactly when the app has
-    // email handlers, so its presence IS the email declaration (there is no
-    // separate email binding). This platform has email off: refuse clearly.
+    // The stock CLI emits `emailProtocolVersion: 1` for apps that declare
+    // email support; sending works when the operator configured SMTP. With
+    // email off the capability refusal is the honest answer. Inbound
+    // receiving itself remains unsupported (the deployment carries no inbound
+    // routing or handler runtime).
     if obj.contains_key("emailProtocolVersion") {
-        return Err(Refusal::Capability {
-            capability: "email",
-            message: "This Void platform does not enable email.".into(),
-        });
+        if !email_enabled {
+            return Err(Refusal::Capability {
+                capability: "email",
+                message: "This Void platform does not enable email.".into(),
+            });
+        }
+        if obj.get("emailProtocolVersion").and_then(Value::as_u64) != Some(1) {
+            return Err(malformed("emailProtocolVersion must be the number 1"));
+        }
     }
     // `auth: true` only means the app imports `void/auth` (or uses a
     // provider); Void's no-config platform sign-in is served by the edge's
@@ -394,37 +437,90 @@ pub fn validate_manifest(
             .and_then(str_array)
             .unwrap_or_default()
     };
-    if bindings.and_then(|b| b.get("ai")) == Some(&Value::Bool(true)) {
+    // AI: `bindings.ai: true` is the stock CLI's "this app uses void/ai"
+    // marker; `bindings.workersAi` (manifest v10, from cloudflare.ai.binding)
+    // names the synthetic env binding the wrapper injects. Both require the
+    // operator's NOITE_AI_BASE_URL.
+    let ai_binding_value = bindings.and_then(|b| b.get("ai"));
+    let workers_ai_value = bindings.and_then(|b| b.get("workersAi"));
+    match ai_binding_value {
+        None | Some(Value::Bool(_)) => {}
+        Some(Value::String(name)) if !name.trim().is_empty() => {}
+        Some(_) => {
+            return Err(malformed(
+                "bindings.ai must be a boolean or a binding name string",
+            ));
+        }
+    }
+    if let Some(value) = workers_ai_value {
+        if version < 10 {
+            return Err(malformed(
+                "invalid manifest shape: bindings.workersAi requires manifest version 10 or later",
+            ));
+        }
+        let valid = value.as_str().is_some_and(is_application_binding_name);
+        if !valid {
+            return Err(malformed(
+                "bindings.workersAi must be a binding name string",
+            ));
+        }
+    }
+    let ai_binding_name = workers_ai_value
+        .and_then(Value::as_str)
+        .or_else(|| ai_binding_value.and_then(Value::as_str))
+        .map(str::trim);
+    if (ai_binding_value == Some(&Value::Bool(true)) || ai_binding_name.is_some()) && !ai_enabled {
+        let capability =
+            if workers_ai_value.is_some() || ai_binding_value.is_some_and(Value::is_string) {
+                "workersAi"
+            } else {
+                "ai"
+            };
         return Err(Refusal::Capability {
-            capability: "ai",
+            capability,
             message: "This Void platform does not enable Workers AI.".into(),
         });
     }
-    for (key, capability) in [("workersAi", "ai"), ("versionMetadata", "workerSettings")] {
-        let Some(binding) = bindings.and_then(|b| b.get(key)) else {
-            continue;
-        };
+    if let Some(binding) = bindings.and_then(|b| b.get("versionMetadata")) {
         if version < 10 {
-            return Err(malformed(&format!(
-                "invalid manifest shape: bindings.{key} requires manifest version 10 or later"
-            )));
+            return Err(malformed(
+                "invalid manifest shape: bindings.versionMetadata requires manifest version 10 or later",
+            ));
         }
         if !binding.as_str().is_some_and(is_application_binding_name) {
+            return Err(malformed(
+                "invalid manifest shape: bindings.versionMetadata must be a valid binding name",
+            ));
+        }
+        return Err(Refusal::Capability {
+            capability: "workerSettings",
+            message: "This Void platform does not support the version metadata binding (`bindings.versionMetadata`, worker settings).".into(),
+        });
+    }
+    if let Some(name) = ai_binding_name {
+        if obj
+            .get("vars")
+            .and_then(Value::as_object)
+            .is_some_and(|vars| vars.contains_key(name))
+        {
             return Err(malformed(&format!(
-                "invalid manifest shape: bindings.{key} must be a valid binding name"
+                "bindings.workersAi name {name:?} conflicts with vars.{name}"
             )));
         }
-        return Err(if capability == "ai" {
-            Refusal::Capability {
-                capability,
-                message: "This Void platform does not enable Workers AI.".into(),
+        if let Some(bindings_map) = bindings {
+            for (key, value) in bindings_map {
+                if matches!(key.as_str(), "ai" | "workersAi" | "flagship") {
+                    continue;
+                }
+                let clashes = value.as_str() == Some(name)
+                    || str_array(value).is_some_and(|names| names.iter().any(|n| n == name));
+                if clashes {
+                    return Err(malformed(&format!(
+                        "bindings.workersAi name {name:?} conflicts with bindings.{key}"
+                    )));
+                }
             }
-        } else {
-            Refusal::Capability {
-                capability,
-                message: "This Void platform does not support the version metadata binding (`bindings.versionMetadata`, worker settings).".into(),
-            }
-        });
+        }
     }
     if !binding_names("hyperdrive").is_empty() {
         return Err(Refusal::Malformed(
@@ -1837,6 +1933,14 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn validate_manifest(
+        manifest: &Value,
+        edge_enforces_https: bool,
+        sandbox_enabled: bool,
+    ) -> Result<Validated, Refusal> {
+        validate_manifest_with_ai(manifest, edge_enforces_https, sandbox_enabled, false)
+    }
+
     fn minimal(version: u64) -> Value {
         json!({ "version": version, "bindings": {} })
     }
@@ -1920,6 +2024,54 @@ mod tests {
         .unwrap_err();
         assert_eq!(ai.status(), axum::http::StatusCode::NOT_IMPLEMENTED);
         assert_eq!(ai.body().get("capability"), Some(&Value::from("ai")));
+        let workers_ai = validate_manifest(
+            &json!({ "version": 10, "bindings": { "workersAi": "AI" } }),
+            false,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(workers_ai.status(), axum::http::StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(
+            workers_ai.body().get("capability"),
+            Some(&Value::from("workersAi"))
+        );
+        let ai_ok = validate_manifest_with_ai(
+            &json!({ "version": 10, "bindings": { "ai": true, "workersAi": "AI" } }),
+            false,
+            true,
+            true,
+        )
+        .expect("enabled AI accepts both manifest markers");
+        assert_eq!(workers_ai_binding(&ai_ok.manifest), Some("AI"));
+        assert!(crate::api::void_platform::edge_wrap::needs_wrapper(
+            &ai_ok.manifest
+        ));
+        let source =
+            crate::api::void_platform::edge_wrap::wrapper_source("index.js", &ai_ok.manifest);
+        assert!(
+            source.contains("const __aiBindingName = \"AI\";"),
+            "binding name embedded"
+        );
+        assert!(
+            source.contains("__resolveEnv(env)"),
+            "fetch env carries the platform binding"
+        );
+        assert!(source.contains("toMarkdown"), "binding exposes toMarkdown");
+        let conflict = validate_manifest_with_ai(
+            &json!({
+                "version": 10,
+                "bindings": { "workersAi": "AI" },
+                "vars": { "AI": "x" },
+            }),
+            false,
+            true,
+            true,
+        )
+        .unwrap_err();
+        assert!(conflict
+            .body()
+            .to_string()
+            .contains("conflicts with vars.AI"));
         let email = validate_manifest(
             &json!({ "version": 7, "emailProtocolVersion": 1, "bindings": {} }),
             false,
@@ -1969,7 +2121,7 @@ mod tests {
         for (manifest, capability) in [
             (
                 json!({ "version": 10, "bindings": { "workersAi": "AI" } }),
-                "ai",
+                "workersAi",
             ),
             (
                 json!({ "version": 10, "bindings": { "versionMetadata": "VERSION_METADATA" } }),

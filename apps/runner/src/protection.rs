@@ -22,6 +22,9 @@ use sqlx::SqlitePool;
 pub const MAX_ALLOWED_GROUPS: usize = 64;
 /// Maximum length of one Noite ID group id.
 pub const MAX_GROUP_ID_LEN: usize = 128;
+/// Maximum pending login states retained per project host before the oldest
+/// entries are dropped on the next navigation.
+pub const MAX_PENDING_STATES_PER_HOST: i64 = 64;
 
 /// The project's protection settings. `allowed_groups` empty admits every
 /// active Noite ID user.
@@ -135,10 +138,25 @@ pub async fn put_access_state(
     expires_at: &str,
 ) -> sqlx::Result<()> {
     let now = crate::models::now_iso();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    // Drop expired rows, then keep the newest `MAX_PENDING_STATES_PER_HOST - 1`
+    // rows for this host so the insert below never exceeds the cap.
     sqlx::query("DELETE FROM project_access_state WHERE expires_at <= ?")
         .bind(&now)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    sqlx::query(
+        "DELETE FROM project_access_state \
+         WHERE host = ? AND state_digest NOT IN ( \
+           SELECT state_digest FROM project_access_state \
+           WHERE host = ? ORDER BY expires_at DESC, rowid DESC LIMIT ? \
+         )",
+    )
+    .bind(host)
+    .bind(host)
+    .bind(MAX_PENDING_STATES_PER_HOST - 1)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query(
         "INSERT OR REPLACE INTO project_access_state \
          (state_digest, project_id, host, return_to, expires_at) \
@@ -149,8 +167,9 @@ pub async fn put_access_state(
     .bind(host)
     .bind(return_to)
     .bind(expires_at)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -209,6 +228,18 @@ pub async fn apply_schema(pool: &SqlitePool) -> sqlx::Result<()> {
     )
     .execute(pool)
     .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_project_access_state_expires \
+         ON project_access_state(expires_at)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_project_access_state_host \
+         ON project_access_state(host, expires_at)",
+    )
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -227,6 +258,71 @@ mod tests {
         assert!(normalize_groups(&["a\nb".into()]).is_err());
         assert!(normalize_groups(&vec!["g".to_string(); MAX_ALLOWED_GROUPS + 1]).is_err());
         assert!(normalize_groups(&["x".repeat(MAX_GROUP_ID_LEN + 1)]).is_err());
+    }
+
+    #[tokio::test]
+    async fn pending_access_states_are_pruned_and_capped_per_host() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("pool");
+        apply_schema(&pool).await.expect("schema");
+        let future = "2999-01-01T00:00:00.000Z";
+        for i in 0..MAX_PENDING_STATES_PER_HOST + 5 {
+            put_access_state(
+                &pool,
+                &format!("digest-{i}"),
+                "app_1",
+                "app.example",
+                "/",
+                future,
+            )
+            .await
+            .unwrap();
+        }
+        put_access_state(&pool, "other-host", "app_2", "other.example", "/", future)
+            .await
+            .unwrap();
+        // Expired rows are pruned (and do not consume the host's cap).
+        sqlx::query(
+            "INSERT INTO project_access_state \
+             (state_digest, project_id, host, return_to, expires_at) \
+             VALUES ('expired', 'app_1', 'app.example', '/', '2000-01-01T00:00:00.000Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        put_access_state(&pool, "newest", "app_1", "app.example", "/", future)
+            .await
+            .unwrap();
+        let count: (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM project_access_state WHERE host = 'app.example'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(count.0, MAX_PENDING_STATES_PER_HOST);
+        let other: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM project_access_state WHERE host = 'other.example'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(other.0, 1);
+        assert!(
+            take_access_state(&pool, "digest-0", "app_1", "app.example")
+                .await
+                .unwrap()
+                .is_none(),
+            "oldest state should have been evicted"
+        );
+        assert!(
+            take_access_state(&pool, "newest", "app_1", "app.example")
+                .await
+                .unwrap()
+                .is_some(),
+            "newest state remains usable"
+        );
     }
 
     #[tokio::test]

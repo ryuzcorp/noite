@@ -14,6 +14,7 @@ export default defineMeta({
     "void-access",
     "ci-oidc",
     "operations",
+    "void-ai",
     "transfer-export",
     "transfer-import",
   ],

@@ -31,6 +31,7 @@ pub const PLATFORM_VERSION: &str = "1.17.0";
 /// stages `manifest.sandbox` exactly when it advertises `true` here.
 pub const CAPABILITIES: &[(&str, bool)] = &[
     ("ai", false),
+    ("workersAi", false),
     ("customDomains", true),
     ("email", false),
     ("githubActions", false),
@@ -43,17 +44,31 @@ pub const CAPABILITIES: &[(&str, bool)] = &[
     ("images", false),
 ];
 
-fn capabilities_json(sandbox_enabled: bool) -> Value {
+pub(crate) fn capabilities_json(
+    sandbox_enabled: bool,
+    ai_enabled: bool,
+    email_enabled: bool,
+) -> Value {
     let mut map = serde_json::Map::new();
     for (name, on) in CAPABILITIES {
-        let on = if *name == "sandbox" {
-            sandbox_enabled
-        } else {
-            *on
+        let on = match *name {
+            "sandbox" => sandbox_enabled,
+            "ai" | "workersAi" => ai_enabled,
+            "email" => email_enabled,
+            _ => *on,
         };
         map.insert((*name).to_string(), Value::Bool(on));
     }
     Value::Object(map)
+}
+
+/// The install's capability map derived from one config snapshot.
+pub(crate) fn capabilities_for(config: &crate::config::Config) -> Value {
+    capabilities_json(
+        !config.sandbox_disabled,
+        config.void_proxy.ai_enabled(),
+        config.void_proxy.email_enabled(),
+    )
 }
 
 fn host_only(host: &str) -> &str {
@@ -135,7 +150,7 @@ pub async fn discovery_handler(
                 ],
                 "protectedByAccess": false,
             },
-            "capabilities": capabilities_json(!state.config.sandbox_disabled),
+            "capabilities": capabilities_for(&state.config),
             "displayName": "Noite",
             "directWorkerUpload": true,
             "installationId": null,
@@ -149,18 +164,19 @@ pub async fn discovery_handler(
 }
 
 /// Deploy-gate probes (`--skip-migrations`, read replication, Browser Run,
-/// feature flags, Cloudflare Images, Workers AI, worker settings). Only
-/// `originalSources` is on: the runner accepts and retains the deployment's
-/// original sources separately from the Worker bundle in the
-/// `void_original_sources` CAS store. The rest stay off so the CLI refuses
-/// those features client-side with its own upgrade message before any byte is
-/// uploaded. The 1.17 probes `workersAi` and `workerSettings` cover
-/// `bindings.workersAi` and manifest v10 worker settings.
-pub async fn capabilities_handler() -> impl IntoResponse {
-    Json(deploy_capabilities_json())
+/// feature flags, Cloudflare Images, worker settings). `originalSources` is
+/// on: the runner accepts and retains the deployment's original sources
+/// separately from the Worker bundle in the `void_original_sources` CAS store.
+/// `workersAi` follows the operator's AI config (`bindings.workersAi` is served
+/// by the AI proxy). The rest stay off so the CLI refuses those features
+/// client-side with its own upgrade message before any byte is uploaded.
+pub async fn capabilities_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(deploy_capabilities_json(
+        state.config.void_proxy.ai_enabled(),
+    ))
 }
 
-fn deploy_capabilities_json() -> Value {
+fn deploy_capabilities_json(ai_enabled: bool) -> Value {
     json!({
         "acceptsExecutionPlans": true,
         "skipMigrations": false,
@@ -169,7 +185,7 @@ fn deploy_capabilities_json() -> Value {
         "originalSources": true,
         "flagship": false,
         "images": false,
-        "workersAi": false,
+        "workersAi": ai_enabled,
         "workerSettings": false,
         "migrationProtocolVersion": 2,
         "supportedClassifierVersions": [1],
@@ -213,13 +229,19 @@ mod tests {
 
     #[test]
     fn discovery_advertises_noite_login_schema_3() {
-        for sandbox_enabled in [false, true] {
-            let caps = capabilities_json(sandbox_enabled);
+        for (sandbox_enabled, ai_enabled, email_enabled) in [
+            (false, false, false),
+            (false, true, false),
+            (false, false, true),
+            (true, true, true),
+        ] {
+            let caps = capabilities_json(sandbox_enabled, ai_enabled, email_enabled);
             for (name, on) in CAPABILITIES {
-                let want = if *name == "sandbox" {
-                    sandbox_enabled
-                } else {
-                    *on
+                let want = match *name {
+                    "sandbox" => sandbox_enabled,
+                    "ai" | "workersAi" => ai_enabled,
+                    "email" => email_enabled,
+                    _ => *on,
                 };
                 assert_eq!(caps.get(*name), Some(&Value::Bool(want)), "{name}");
             }
@@ -238,21 +260,23 @@ mod tests {
 
     #[test]
     fn deploy_capabilities_are_complete_and_honest() {
-        let caps = deploy_capabilities_json();
-        for (name, want) in [
-            ("skipMigrations", false),
-            ("d1ReadReplication", false),
-            ("browserRun", false),
-            ("originalSources", true),
-            ("flagship", false),
-            ("images", false),
-            ("workersAi", false),
-            ("workerSettings", false),
-        ] {
-            assert_eq!(caps.get(name), Some(&Value::Bool(want)), "{name}");
+        for (ai_enabled, want) in [(false, false), (true, true)] {
+            let caps = deploy_capabilities_json(ai_enabled);
+            for (name, expected) in [
+                ("skipMigrations", false),
+                ("d1ReadReplication", false),
+                ("browserRun", false),
+                ("originalSources", true),
+                ("flagship", false),
+                ("images", false),
+                ("workersAi", want),
+                ("workerSettings", false),
+            ] {
+                assert_eq!(caps.get(name), Some(&Value::Bool(expected)), "{name}");
+            }
+            assert_eq!(caps.get("acceptsExecutionPlans"), Some(&Value::Bool(true)));
+            assert_eq!(caps.get("migrationProtocolVersion"), Some(&json!(2)));
+            assert_eq!(caps.get("supportedClassifierVersions"), Some(&json!([1])));
         }
-        assert_eq!(caps.get("acceptsExecutionPlans"), Some(&Value::Bool(true)));
-        assert_eq!(caps.get("migrationProtocolVersion"), Some(&json!(2)));
-        assert_eq!(caps.get("supportedClassifierVersions"), Some(&json!([1])));
     }
 }

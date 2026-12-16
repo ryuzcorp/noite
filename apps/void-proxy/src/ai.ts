@@ -8,10 +8,27 @@
  */
 
 /* oxlint-disable anti-slop/no-runtime-typeof, anti-slop/no-unsafe-dictionary-type, anti-slop/no-unknown-parameters, anti-slop/no-unknown-returns, anti-slop/no-known-value-widening -- untyped-JSON I/O boundary: every handler validates untrusted bodies field-by-field, so typeof-narrowing and open dictionaries are the job, not slop */
+/* oxlint-disable anti-slop/no-shape-in-symbol-names -- Workers AI embeddings wire response field is literally `shape` */
 
+import {
+  fetchAiUpstream,
+  filteredResponseHeaders,
+  isEmbeddingInputs,
+  isImageModel,
+  isWorkersAiModel,
+  readJsonBody,
+  resolveModelName,
+  transformOpenAiSseToWorkersAi,
+  upstreamErrorResponse,
+  upstreamHeaders,
+  upstreamUrl,
+  UpstreamRedirectError,
+  usageLimitResponse,
+  wrapSseWithTerminalError,
+} from "./ai-utils.ts";
 import { asRecord, asString, isRecord, json } from "./auth.ts";
-import type { AiConfig } from "./config.ts";
-import type { Env, ProxyDeps } from "./env.ts";
+import type { AiSettings } from "./config.ts";
+import type { ProxyDeps } from "./env.ts";
 
 /**
  * Native provider base URLs. Void resolves these through the Cloudflare AI
@@ -347,20 +364,32 @@ const applyProviderHeaders = ({
   return headers;
 };
 
-const filteredResponseHeaders = (response: Response): Headers => {
-  const headers = new Headers();
-  const contentType = response.headers.get("content-type");
-  const cacheControl = response.headers.get("cache-control");
+const providerErrorResponse = async (
+  response: Response
+): Promise<{ error: string; status: number }> => {
+  const text = await response.text();
+  let error: string;
 
-  if (contentType) {
-    headers.set("content-type", contentType);
+  try {
+    const parsed: unknown = JSON.parse(text);
+    error =
+      isRecord(parsed) &&
+      isRecord(parsed.error) &&
+      typeof parsed.error.message === "string"
+        ? parsed.error.message
+        : text;
+  } catch {
+    error = text;
   }
 
-  if (cacheControl) {
-    headers.set("cache-control", cacheControl);
-  }
+  const status =
+    Number.isInteger(response.status) &&
+    response.status >= 400 &&
+    response.status <= 599
+      ? response.status
+      : 502;
 
-  return headers;
+  return { error, status };
 };
 
 export const handleAiProvider = async (
@@ -410,34 +439,22 @@ export const handleAiProvider = async (
 
     const upstream = deps.fetchUpstream ?? fetch;
 
-    const response = await upstream(providerEndpointUrl(baseUrl, path), {
-      body: requestBody.body,
-      headers,
-      method,
-    });
+    const response = await fetchAiUpstream(
+      upstream,
+      providerEndpointUrl(baseUrl, path),
+      {
+        body: requestBody.body,
+        headers,
+        method,
+      }
+    );
+
+    if (response.status === 429) {
+      return usageLimitResponse(response.headers.get("retry-after"));
+    }
 
     if (!response.ok) {
-      const text = await response.text();
-      let error: string;
-
-      try {
-        const parsed: unknown = JSON.parse(text);
-        error =
-          isRecord(parsed) &&
-          isRecord(parsed.error) &&
-          typeof parsed.error.message === "string"
-            ? parsed.error.message
-            : text;
-      } catch {
-        error = text;
-      }
-
-      const status =
-        Number.isInteger(response.status) &&
-        response.status >= 400 &&
-        response.status <= 599
-          ? response.status
-          : 502;
+      const { error, status } = await providerErrorResponse(response);
 
       return json({ error }, status);
     }
@@ -452,6 +469,10 @@ export const handleAiProvider = async (
       return json({ error: error.message }, 400);
     }
 
+    if (error instanceof UpstreamRedirectError) {
+      return error.toResponse();
+    }
+
     const message = error instanceof Error ? error.message : String(error);
     console.error("AI provider error:", message);
 
@@ -459,100 +480,549 @@ export const handleAiProvider = async (
   }
 };
 
+const CHAT_PASSTHROUGH_FIELDS = [
+  "max_tokens",
+  "max_completion_tokens",
+  "temperature",
+  "top_p",
+  "n",
+  "stop",
+  "frequency_penalty",
+  "presence_penalty",
+  "logit_bias",
+  "user",
+  "seed",
+  "response_format",
+  "parallel_tool_calls",
+  "stream",
+  "stream_options",
+  "service_tier",
+  "reasoning_effort",
+  "verbosity",
+  "store",
+  "metadata",
+  "modalities",
+  "prediction",
+  "web_search_options",
+] as const;
+
+const IMAGE_REQUEST_FIELDS = [
+  "n",
+  "size",
+  "quality",
+  "style",
+  "user",
+  "seed",
+  "background",
+  "output_format",
+  "output_compression",
+  "moderation",
+  "response_format",
+] as const;
+
+const decodeBase64Bytes = (value: string): Uint8Array => {
+  let binary: string;
+
+  try {
+    binary = atob(value);
+  } catch {
+    throw new Error("invalid base64 image data");
+  }
+
+  const bytes = new Uint8Array(binary.length);
+
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.codePointAt(index) ?? 0;
+  }
+
+  return bytes;
+};
+
+const normalizeChatMessages = (raw: unknown): unknown[] => {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+
+  return raw.map((message) => {
+    if (!isRecord(message) || !Array.isArray(message.content)) {
+      return message;
+    }
+
+    return {
+      ...message,
+      content: message.content.map((part) => {
+        if (
+          isRecord(part) &&
+          part.type === undefined &&
+          typeof part.text === "string"
+        ) {
+          return { ...part, type: "text" };
+        }
+
+        return part;
+      }),
+    };
+  });
+};
+
+/** Workers AI accepts legacy `{name, description, parameters}` tools; OpenAI requires the `function` wrapper. */
+const normalizeChatTools = (raw: unknown[]): unknown[] =>
+  raw.map((tool) => {
+    if (!isRecord(tool) || isRecord(tool.function)) {
+      return tool;
+    }
+
+    if (typeof tool.name !== "string") {
+      return tool;
+    }
+
+    const fn: Record<string, unknown> = { name: tool.name };
+
+    if (typeof tool.description === "string") {
+      fn.description = tool.description;
+    }
+
+    if (tool.parameters !== undefined) {
+      fn.parameters = tool.parameters;
+    }
+
+    return { function: fn, type: "function" };
+  });
+
+const normalizeToolChoice = (choice: unknown): unknown => {
+  if (
+    isRecord(choice) &&
+    typeof choice.name === "string" &&
+    choice.type === undefined
+  ) {
+    return { function: { name: choice.name }, type: "function" };
+  }
+
+  return choice;
+};
+
+const contentText = (value: unknown): string => {
+  if (typeof value === "string") {
+    return value;
+  }
+
+  if (!Array.isArray(value)) {
+    return "";
+  }
+
+  return value
+    .map((part) =>
+      isRecord(part) && typeof part.text === "string" ? part.text : ""
+    )
+    .join("");
+};
+
+const toolCallsFromOpenAi = (raw: unknown): unknown[] | null => {
+  if (!Array.isArray(raw)) {
+    return null;
+  }
+
+  const calls: Record<string, unknown>[] = [];
+
+  for (const item of raw) {
+    if (!isRecord(item)) {
+      continue;
+    }
+
+    const fn = isRecord(item.function) ? item.function : item;
+    const name = typeof fn.name === "string" ? fn.name : null;
+
+    if (!name) {
+      continue;
+    }
+
+    let args: unknown = fn.arguments;
+
+    if (typeof args === "string") {
+      try {
+        args = JSON.parse(args);
+      } catch {
+        // Keep the raw string when the upstream did not send JSON arguments.
+      }
+    }
+
+    calls.push(args === undefined ? { name } : { arguments: args, name });
+  }
+
+  return calls.length > 0 ? calls : null;
+};
+
 /**
- * `/ai/run` response modes. `Sse` requires all three: the upstream succeeded,
- * the caller asked to stream, and a body exists. Anything else is a
- * passthrough, so an upstream error is never rewritten as a 200 event stream.
- *
- * ```mermaid
- * stateDiagram-v2
- *     [*] --> Passthrough: !ok or !stream or no body
- *     [*] --> Sse: ok and stream and body
- * ```
+ * Translate an OpenAI chat-completion response into the Workers AI result
+ * shape `void/ai` exposes for `@cf/...` models:
+ * `{ response, tool_calls?, usage? }`.
  */
-type AiRunMode = { readonly _tag: "Passthrough" } | { readonly _tag: "Sse" };
+const mapWorkersAiChatResult = (data: unknown): Record<string, unknown> => {
+  const record = isRecord(data) ? data : {};
+  const choices = Array.isArray(record.choices) ? record.choices : [];
 
-export const handleAiRun = async (
-  env: Env,
-  aiConfig: AiConfig,
-  body: Record<string, unknown>,
-  deps: ProxyDeps
-): Promise<Response> => {
-  const model = asString(body.model);
-
-  if (!model) {
-    return json({ error: "model required" }, 400);
+  if (choices.length === 0 && typeof record.response === "string") {
+    return record;
   }
 
-  if (aiConfig.models._tag === "Misconfigured") {
-    return json({ error: aiConfig.models.detail }, 502);
+  const first = isRecord(choices[0]) ? choices[0] : {};
+  const message = isRecord(first.message) ? first.message : {};
+  const toolSource = message.tool_calls ?? message.function_call;
+  const toolCalls = toolCallsFromOpenAi(toolSource);
+
+  const result: Record<string, unknown> = {
+    response: contentText(message.content) || contentText(first.text),
+  };
+
+  if (toolCalls) {
+    result.tool_calls = toolCalls;
   }
 
-  const mapping = aiConfig.models.models[model];
-
-  if (!mapping) {
-    // Loud, never a silent substitute.
-    return json({ error: "model not available", model }, 501);
+  if (isRecord(record.usage)) {
+    result.usage = record.usage;
   }
 
-  const inputs = asRecord(body.inputs);
+  return result;
+};
 
-  if (!Array.isArray(inputs.messages)) {
+const buildChatBody = (
+  resolved: string,
+  inputs: Record<string, unknown>
+): Record<string, unknown> | Response => {
+  let messages: unknown[];
+
+  if (inputs.messages !== undefined) {
+    if (!Array.isArray(inputs.messages)) {
+      return json({ error: "messages must be an array" }, 400);
+    }
+
+    messages = normalizeChatMessages(inputs.messages);
+  } else if (typeof inputs.prompt === "string") {
+    messages = [{ content: inputs.prompt, role: "user" }];
+  } else if (inputs.prompt === undefined) {
     return json(
       {
         error: "model input not supported",
         message:
-          "Noite /ai/run supports chat inputs ({ messages: [...] }) only; this model input has another task shape.",
+          'Noite /ai/run expects chat inputs ({ messages: [...] }) or { prompt: "..." }.',
       },
-      501
+      400
     );
+  } else {
+    return json({ error: "prompt must be a string" }, 400);
   }
 
-  const stream = inputs.stream === true;
-
-  const endpoint = mapping.endpoint.endsWith("/")
-    ? mapping.endpoint.slice(0, -1)
-    : mapping.endpoint;
-
-  const headers = new Headers({ "content-type": "application/json" });
-  const apiKey = env.VOID_PROXY_AI_API_KEY;
-
-  if (typeof apiKey === "string" && apiKey.length > 0) {
-    headers.set("authorization", `Bearer ${apiKey}`);
+  if (inputs.tools !== undefined && !Array.isArray(inputs.tools)) {
+    return json({ error: "tools must be an array" }, 400);
   }
 
-  try {
-    const upstream = deps.fetchUpstream ?? fetch;
+  const body: Record<string, unknown> = { messages, model: resolved };
 
-    const response = await upstream(`${endpoint}/chat/completions`, {
-      body: JSON.stringify({ ...inputs, model: mapping.model }),
-      headers,
-      method: "POST",
-    });
-
-    // Upstream errors ride the JSON error path even when the caller asked to
-    // stream — piping a 401/429/500 body as 200 SSE would mask auth/quota
-    // failures from the caller.
-    const mode: AiRunMode =
-      response.ok && stream && response.body !== null
-        ? { _tag: "Sse" }
-        : { _tag: "Passthrough" };
-
-    if (mode._tag === "Passthrough") {
-      // Endpoint-native shape (documented, not translated to Workers AI shapes).
-      return new Response(response.body, {
-        headers: filteredResponseHeaders(response),
-        status: response.status,
-      });
+  for (const field of CHAT_PASSTHROUGH_FIELDS) {
+    if (inputs[field] !== undefined) {
+      body[field] = inputs[field];
     }
+  }
 
-    return new Response(response.body, {
+  if (Array.isArray(inputs.tools)) {
+    body.tools = normalizeChatTools(inputs.tools);
+  }
+
+  if (inputs.tool_choice !== undefined) {
+    body.tool_choice = normalizeToolChoice(inputs.tool_choice);
+  }
+
+  return body;
+};
+
+const handleChatRun = async (
+  ai: AiSettings,
+  resolved: string,
+  inputs: Record<string, unknown>,
+  deps: ProxyDeps
+): Promise<Response> => {
+  const stream = inputs.stream === true;
+  const openAiBody = buildChatBody(resolved, inputs);
+
+  if (openAiBody instanceof Response) {
+    return openAiBody;
+  }
+
+  const upstream = deps.fetchUpstream ?? fetch;
+
+  const response = await fetchAiUpstream(
+    upstream,
+    upstreamUrl(ai.baseUrl, "chat/completions"),
+    {
+      body: JSON.stringify(openAiBody),
+      headers: upstreamHeaders(ai.apiKey),
+      method: "POST",
+    }
+  );
+
+  if (!response.ok) {
+    return upstreamErrorResponse(response);
+  }
+
+  const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+
+  if (stream && contentType.includes("text/event-stream") && response.body) {
+    const transformed = isWorkersAiModel(resolved)
+      ? transformOpenAiSseToWorkersAi(response.body)
+      : wrapSseWithTerminalError(response.body);
+
+    return new Response(transformed, {
       headers: {
         "cache-control": "no-cache",
         "content-type": "text/event-stream",
       },
     });
+  }
+
+  if (isWorkersAiModel(resolved)) {
+    const data = await readJsonBody(response);
+
+    if (data === null) {
+      return json({ error: "invalid upstream response" }, 502);
+    }
+
+    return json(mapWorkersAiChatResult(data));
+  }
+
+  return new Response(response.body, {
+    headers: filteredResponseHeaders(response),
+    status: response.status,
+  });
+};
+
+const embeddingVectors = (entries: unknown[]): number[][] => {
+  const ordered = entries
+    .map((entry, index) => ({ entry, index }))
+    .toSorted((left, right) => {
+      const leftIndex =
+        isRecord(left.entry) && typeof left.entry.index === "number"
+          ? left.entry.index
+          : left.index;
+
+      const rightIndex =
+        isRecord(right.entry) && typeof right.entry.index === "number"
+          ? right.entry.index
+          : right.index;
+
+      return leftIndex - rightIndex;
+    })
+    .map(({ entry }) => entry);
+
+  const vectors: number[][] = [];
+
+  for (const entry of ordered) {
+    if (Array.isArray(entry) && entry.every((v) => typeof v === "number")) {
+      // SAFETY: the guard above checked every element is a number.
+      vectors.push(entry as number[]);
+    } else if (
+      isRecord(entry) &&
+      Array.isArray(entry.embedding) &&
+      entry.embedding.every((v) => typeof v === "number")
+    ) {
+      // SAFETY: the guard above checked every element is a number.
+      vectors.push(entry.embedding as number[]);
+    }
+  }
+
+  return vectors;
+};
+
+const handleEmbeddingRun = async (
+  ai: AiSettings,
+  resolved: string,
+  inputs: Record<string, unknown>,
+  deps: ProxyDeps
+): Promise<Response> => {
+  const openAiBody: Record<string, unknown> = {
+    input: inputs.text,
+    model: resolved,
+  };
+
+  for (const field of ["encoding_format", "dimensions", "user"] as const) {
+    if (inputs[field] !== undefined) {
+      openAiBody[field] = inputs[field];
+    }
+  }
+
+  const upstream = deps.fetchUpstream ?? fetch;
+
+  const response = await fetchAiUpstream(
+    upstream,
+    upstreamUrl(ai.baseUrl, "embeddings"),
+    {
+      body: JSON.stringify(openAiBody),
+      headers: upstreamHeaders(ai.apiKey),
+      method: "POST",
+    }
+  );
+
+  if (!response.ok) {
+    return upstreamErrorResponse(response);
+  }
+
+  const data = await readJsonBody(response);
+  const entries = isRecord(data) && Array.isArray(data.data) ? data.data : null;
+
+  if (!entries) {
+    return json({ error: "invalid upstream response" }, 502);
+  }
+
+  const vectors = embeddingVectors(entries);
+
+  if (vectors.length === 0) {
+    return json({ error: "invalid upstream response" }, 502);
+  }
+
+  return json({
+    data: vectors,
+    shape: [vectors.length, vectors[0]?.length ?? 0],
+  });
+};
+
+const buildImageBody = (
+  resolved: string,
+  inputs: Record<string, unknown>
+): Record<string, unknown> | Response => {
+  if (typeof inputs.prompt !== "string" || inputs.prompt.length === 0) {
+    return json({ error: "prompt required" }, 400);
+  }
+
+  const body: Record<string, unknown> = {
+    model: resolved,
+    prompt: inputs.prompt,
+  };
+
+  for (const field of IMAGE_REQUEST_FIELDS) {
+    if (inputs[field] !== undefined) {
+      body[field] = inputs[field];
+    }
+  }
+
+  if (body.response_format === undefined) {
+    body.response_format = "b64_json";
+  }
+
+  if (
+    body.size === undefined &&
+    typeof inputs.width === "number" &&
+    typeof inputs.height === "number"
+  ) {
+    body.size = `${inputs.width}x${inputs.height}`;
+  }
+
+  return body;
+};
+
+const imageResultResponse = (data: unknown): Response => {
+  const first =
+    isRecord(data) && Array.isArray(data.data) && isRecord(data.data[0])
+      ? data.data[0]
+      : null;
+
+  const encoded =
+    first && typeof first.b64_json === "string" ? first.b64_json : null;
+
+  if (!encoded) {
+    return json({ error: "image response missing base64 data" }, 502);
+  }
+
+  let bytes: Uint8Array;
+
+  try {
+    bytes = decodeBase64Bytes(encoded);
+  } catch {
+    return json({ error: "invalid base64 image data" }, 502);
+  }
+
+  const mimeType =
+    first && typeof first.mime_type === "string"
+      ? first.mime_type
+      : "image/png";
+
+  // SAFETY: decodeBase64Bytes allocates a fresh Uint8Array, whose buffer is a plain ArrayBuffer.
+  return new Response(bytes.buffer as ArrayBuffer, {
+    headers: {
+      "cache-control": "no-store",
+      "content-type": mimeType,
+    },
+    status: 200,
+  });
+};
+
+const handleImageRun = async (
+  ai: AiSettings,
+  resolved: string,
+  inputs: Record<string, unknown>,
+  deps: ProxyDeps
+): Promise<Response> => {
+  const openAiBody = buildImageBody(resolved, inputs);
+
+  if (openAiBody instanceof Response) {
+    return openAiBody;
+  }
+
+  const upstream = deps.fetchUpstream ?? fetch;
+
+  const response = await fetchAiUpstream(
+    upstream,
+    upstreamUrl(ai.baseUrl, "images/generations"),
+    {
+      body: JSON.stringify(openAiBody),
+      headers: upstreamHeaders(ai.apiKey),
+      method: "POST",
+    }
+  );
+
+  if (!response.ok) {
+    return upstreamErrorResponse(response);
+  }
+
+  const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+
+  if (contentType.includes("json")) {
+    return imageResultResponse(await readJsonBody(response));
+  }
+
+  return new Response(response.body, {
+    headers: filteredResponseHeaders(response),
+    status: response.status,
+  });
+};
+
+export const handleAiRun = async (
+  ai: AiSettings,
+  body: Record<string, unknown>,
+  deps: ProxyDeps
+): Promise<Response> => {
+  const requested = asString(body.model);
+
+  if (!requested) {
+    return json({ error: "model required" }, 400);
+  }
+
+  const inputs = asRecord(body.inputs);
+  const resolved = resolveModelName(ai.aliases, requested);
+
+  try {
+    if (isEmbeddingInputs(inputs)) {
+      return await handleEmbeddingRun(ai, resolved, inputs, deps);
+    }
+
+    if (isImageModel(resolved, inputs)) {
+      return await handleImageRun(ai, resolved, inputs, deps);
+    }
+
+    return await handleChatRun(ai, resolved, inputs, deps);
   } catch (error) {
+    if (error instanceof UpstreamRedirectError) {
+      return error.toResponse();
+    }
+
     const message = error instanceof Error ? error.message : String(error);
     console.error("AI run error:", message);
 

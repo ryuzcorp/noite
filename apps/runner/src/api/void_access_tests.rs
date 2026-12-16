@@ -34,7 +34,33 @@ fn headers(slug: &str, uri: &str, accept: &str, extra: &[(&str, &str)]) -> Heade
     map
 }
 
-async fn call(h: &Harness, req: HeaderMap) -> Response {
+async fn call(h: &Harness, mut req: HeaderMap) -> Response {
+    // Mirror Caddy forward_auth: the edge resolves the route's project id
+    // from its table and passes it in X-Noite-Project. Tests keep the short
+    // `headers(slug, ...)` helper by resolving the slug here.
+    if !req.contains_key("x-noite-project") {
+        if let Some(host) = req
+            .get(header::HOST)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string)
+        {
+            let binding = host.split(':').next().unwrap_or(&host).to_ascii_lowercase();
+            let app = match binding.strip_suffix(".localhost") {
+                Some(slug) => crate::db::get_app_by_slug(&h.state.pool, slug)
+                    .await
+                    .unwrap_or(None),
+                None => crate::db::get_app_by_domain(&h.state.pool, &binding)
+                    .await
+                    .unwrap_or(None),
+            };
+            if let Some(app) = app {
+                req.insert(
+                    HeaderName::from_static("x-noite-project"),
+                    HeaderValue::from_str(&app.id).unwrap(),
+                );
+            }
+        }
+    }
     void_access(State(h.state.clone()), req).await
 }
 
@@ -506,6 +532,115 @@ async fn group_denial_returns_403_page_on_callback_and_after_removal() {
 }
 
 #[tokio::test]
+async fn allowed_groups_match_group_ids_not_names() {
+    let h = Harness::new().await;
+    let app = h.seed_app("namedgroups").await;
+    let user = identity_store::create_user(&h.state.pool, "ida@example.com", true, "ida", "Ida")
+        .await
+        .unwrap();
+    let group = identity_store::create_group(&h.state.pool, "staff")
+        .await
+        .unwrap();
+    assert_ne!(group.id, "staff");
+    identity_store::add_group_member(&h.state.pool, &group.id, &user.id)
+        .await
+        .unwrap();
+    let token =
+        identity_edge::create_session(&h.state.pool, &app.id, "namedgroups.localhost", &user.id)
+            .await
+            .unwrap();
+
+    // The group's display name is not an authorization key.
+    protect(&h, &app.id, vec!["staff".to_string()]).await;
+    let denied = call(
+        &h,
+        headers(
+            "namedgroups",
+            "/",
+            "application/json",
+            &[("cookie", &format!("{SESSION_COOKIE}={token}"))],
+        ),
+    )
+    .await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+    protect(&h, &app.id, vec![group.id.clone()]).await;
+    let allowed = call(
+        &h,
+        headers(
+            "namedgroups",
+            "/",
+            "application/json",
+            &[("cookie", &format!("{SESSION_COOKIE}={token}"))],
+        ),
+    )
+    .await;
+    assert_eq!(allowed.status(), StatusCode::OK);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn session_sliding_expiry_update_is_throttled() {
+    let h = Harness::new().await;
+    let user =
+        identity_store::create_user(&h.state.pool, "slide@example.com", true, "slide", "Slide")
+            .await
+            .unwrap();
+    let token = identity_edge::create_session(&h.state.pool, "proj-1", "app.localhost", &user.id)
+        .await
+        .unwrap();
+    // Make the session look older than a minute, then resolve it once: the
+    // slide must update last_seen_at and idle_expires_at.
+    sqlx::query("UPDATE identity_edge_session SET last_seen_at = '2000-01-01T00:00:00.000Z'")
+        .execute(&h.state.pool)
+        .await
+        .unwrap();
+    identity_edge::resolve_session(&h.state.pool, &token, "proj-1", "app.localhost")
+        .await
+        .unwrap()
+        .expect("session resolves");
+    let (seen1, idle1): (String, String) =
+        sqlx::query_as("SELECT last_seen_at, idle_expires_at FROM identity_edge_session LIMIT 1")
+            .fetch_one(&h.state.pool)
+            .await
+            .unwrap();
+    assert_ne!(seen1, "2000-01-01T00:00:00.000Z");
+
+    // A second resolve inside the minute must not write the row again.
+    identity_edge::resolve_session(&h.state.pool, &token, "proj-1", "app.localhost")
+        .await
+        .unwrap()
+        .expect("session resolves");
+    let (seen2, idle2): (String, String) =
+        sqlx::query_as("SELECT last_seen_at, idle_expires_at FROM identity_edge_session LIMIT 1")
+            .fetch_one(&h.state.pool)
+            .await
+            .unwrap();
+    assert_eq!(seen2, seen1, "last_seen_at was written within the throttle");
+    assert_eq!(
+        idle2, idle1,
+        "idle_expires_at was written within the throttle"
+    );
+
+    // After another minute, the slide resumes.
+    sqlx::query("UPDATE identity_edge_session SET last_seen_at = '2000-01-01T00:00:00.000Z'")
+        .execute(&h.state.pool)
+        .await
+        .unwrap();
+    identity_edge::resolve_session(&h.state.pool, &token, "proj-1", "app.localhost")
+        .await
+        .unwrap()
+        .expect("session resolves");
+    let (seen3,): (String,) =
+        sqlx::query_as("SELECT last_seen_at FROM identity_edge_session LIMIT 1")
+            .fetch_one(&h.state.pool)
+            .await
+            .unwrap();
+    assert_ne!(seen3, "2000-01-01T00:00:00.000Z");
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn logout_revokes_the_session_and_clears_cookies() {
     let h = Harness::new().await;
     let app = h.seed_app("byeapp").await;
@@ -585,14 +720,45 @@ async fn logout_revokes_the_session_and_clears_cookies() {
 }
 
 #[tokio::test]
+async fn project_resolution_uses_only_the_edge_project_header() {
+    let h = Harness::new().await;
+    let public_app = h.seed_app("publicapp").await;
+    let protected_app = h.seed_app("protectedapp").await;
+    protect(&h, &protected_app.id, vec![]).await;
+
+    // The edge's route table decides the project: a stale Host pointing at a
+    // public project must not bypass the protection of the route's project.
+    let mut mismatch = headers("publicapp", "/", "application/json", &[]);
+    mismatch.insert(
+        HeaderName::from_static("x-noite-project"),
+        HeaderValue::from_str(&protected_app.id).unwrap(),
+    );
+    assert_eq!(call(&h, mismatch).await.status(), StatusCode::UNAUTHORIZED);
+
+    // A missing header is refused rather than falling back to a Host lookup.
+    let bare = headers("publicapp", "/", "application/json", &[]);
+    let missing = void_access(State(h.state.clone()), bare).await;
+    assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+
+    // Unknown edge project ids are refused.
+    let mut unknown = headers("publicapp", "/", "application/json", &[]);
+    unknown.insert(
+        HeaderName::from_static("x-noite-project"),
+        HeaderValue::from_static("missing-project"),
+    );
+    assert_eq!(call(&h, unknown).await.status(), StatusCode::NOT_FOUND);
+    assert!(!public_app.id.is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn project_host_resolution_covers_tenant_and_custom_domains() {
     let h = Harness::new().await;
     let app = h.seed_app("multihost").await;
     protect(&h, &app.id, vec![]).await;
-    // Unknown host on the gate endpoint is refused instead of resolving an
-    // arbitrary project.
+    // A host with no known project has no edge route to pass.
     let unknown = call(&h, headers("someone-else", "/", "application/json", &[])).await;
-    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    assert_eq!(unknown.status(), StatusCode::BAD_REQUEST);
 
     // A verified custom domain resolves the same project.
     sqlx::query(
@@ -621,7 +787,7 @@ async fn project_host_resolution_covers_tenant_and_custom_domains() {
 #[tokio::test]
 async fn route_is_public_for_caddy_forward_auth() {
     let h = Harness::new().await;
-    h.seed_app("routeapp").await;
+    let app = h.seed_app("routeapp").await;
     let response = h
         .router
         .clone()
@@ -630,6 +796,7 @@ async fn route_is_public_for_caddy_forward_auth() {
                 .method("GET")
                 .uri("/v1/edge/void-access")
                 .header("host", "routeapp.localhost:9080")
+                .header("x-noite-project", &app.id)
                 .header("x-forwarded-uri", "/")
                 .header("accept", "application/json")
                 .body(axum::body::Body::empty())

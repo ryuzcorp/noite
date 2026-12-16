@@ -328,7 +328,9 @@ fn fleet_route(
         look_tokens: ctx.tokens.get(&ctx.app.id).cloned().unwrap_or_default(),
         browser_telemetry,
         environment_id,
-        void_access: ctx.void_access && matches!(kind, EdgeKind::Tenant | EdgeKind::Custom),
+        // Protection covers the project's preview hosts too: Void's
+        // platform Access gate fronts production and preview routes alike.
+        void_access: ctx.void_access,
     }
 }
 
@@ -1486,7 +1488,7 @@ mod tests {
     }
 
     #[test]
-    fn void_access_marks_tenant_and_custom_routes_only() {
+    fn void_access_marks_project_hosts_including_public_previews() {
         let cfg = config_for_tests();
         let app = test_app("myapp");
         let domain = AppDomain {
@@ -1497,7 +1499,8 @@ mod tests {
             verified_at: Some("t".into()),
             created_at: "t".into(),
         };
-        let env = test_env(&app, "feat");
+        let mut env = test_env(&app, "feat");
+        env.public = true;
         let void_access = std::collections::HashSet::from([app.id.clone()]);
         let t = build_table_with(
             &cfg,
@@ -1513,7 +1516,30 @@ mod tests {
         );
         assert!(t.exact["myapp.localhost"].void_access);
         assert!(t.exact["app.example.test"].void_access);
-        assert!(!t.exact["feat.myapp.localhost"].void_access);
+        assert!(
+            t.exact["feat.myapp.localhost"].void_access,
+            "public preview hosts must carry void_access"
+        );
+        assert!(t
+            .exact
+            .values()
+            .filter(|route| route.kind == EdgeKind::Env)
+            .all(|route| route.void_access));
+        let mut parked = env;
+        parked.listen_port = None;
+        let parked_table = build_table_with(
+            &cfg,
+            std::slice::from_ref(&app),
+            std::slice::from_ref(&domain),
+            &[],
+            std::slice::from_ref(&parked),
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &void_access,
+        );
+        assert!(parked_table.exact["feat.myapp.localhost"].void_access);
         let raw = serde_json::to_value(&t).unwrap();
         assert_eq!(
             raw["exact"]["myapp.localhost"]["void_access"],
