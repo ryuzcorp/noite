@@ -15,6 +15,7 @@ mod db;
 mod deployment_target;
 mod dns;
 mod host;
+mod identity;
 mod lifecycle;
 mod migrate;
 mod models;

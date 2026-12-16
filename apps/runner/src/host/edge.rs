@@ -86,7 +86,7 @@ pub fn parse_edge_slug(host: &str, bases: &[String]) -> Option<String> {
         if slug.is_empty() || slug.contains('.') {
             return None;
         }
-        if slug == "api" || slug == "git" {
+        if slug == "api" || slug == "git" || slug == "id" {
             return None;
         }
         if slug.starts_with(RETIRED_POD_PREFIX) && retired_pod_label(slug) {
@@ -503,6 +503,7 @@ pub fn tls_ask_static_ok(host: &str, base_domain: &str, extra_hosts: &[String]) 
     }
     bare == format!("api.{base_domain}")
         || bare == format!("git.{base_domain}")
+        || bare == format!("id.{base_domain}")
         || extra_hosts.iter().any(|h| h.trim().to_lowercase() == bare)
 }
 
