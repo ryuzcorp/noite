@@ -10,6 +10,7 @@ export default defineMeta({
     "telemetry",
     "platforms",
     "protection",
+    "noite-id",
     "ci-oidc",
     "operations",
     "transfer-export",

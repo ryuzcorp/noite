@@ -7,8 +7,13 @@
 //! `__Host-noite_id_session` cookie, the public OIDC endpoints, the hosted
 //! sign-in/sign-up/account pages, and the `/api/v1/identity/*` admin API.
 
+pub mod admin;
 pub mod edge;
+pub mod email;
+pub mod jwt;
+pub mod oidc;
 pub mod pages;
+pub mod redirect;
 pub mod router;
 pub mod store;
 
