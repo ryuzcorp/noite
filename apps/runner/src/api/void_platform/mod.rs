@@ -29,6 +29,7 @@ pub(crate) mod discovery;
 mod domains;
 pub(crate) mod drive;
 mod edge_wrap;
+pub(crate) mod email;
 mod events;
 mod logs;
 mod manifest;
@@ -80,6 +81,12 @@ pub fn public_router() -> Router<AppState> {
         .route("/auth/cli/approve", post(auth::login_approve_handler))
         .route("/auth/cli/token", post(auth::login_token_handler))
         .route("/void-upload/asset/{token}", put(deploy::put_asset_handler))
+        .route("/email/verify/{token}", get(email::verify_email_handler))
+        .route(
+            "/void-proxy/email/send",
+            post(email::proxy_send_handler)
+                .layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
         .route(
             "/void-upload/worker/{token}",
             put(deploy::put_worker_handler),
@@ -203,44 +210,44 @@ pub fn router(state: &AppState) -> Router<AppState> {
         )
         .route(
             "/projects/{id}/email/usage",
-            get(stubs::email_usage_handler),
+            get(email::usage_handler),
         )
-        .route("/projects/{id}/email/logs", get(stubs::email_logs_handler))
+        .route("/projects/{id}/email/logs", get(email::logs_handler))
         .route(
             "/projects/{id}/email/operations/{operation_id}",
-            get(stubs::email_operation_handler),
+            get(email::operation_handler),
         )
         .route(
             "/projects/{id}/email/destinations",
-            get(stubs::email_destinations_list_handler).post(stubs::email_destinations_add_handler),
+            get(email::destinations_list_handler).post(email::destinations_add_handler),
         )
         .route(
             "/projects/{id}/email/destinations/{destination_id}",
-            delete(stubs::email_destination_remove_handler),
+            delete(email::destination_remove_handler),
         )
         .route(
             "/projects/{id}/email/settings",
-            get(stubs::email_settings_handler),
+            get(email::settings_handler),
         )
         .route(
             "/projects/{id}/email/alias",
-            put(stubs::email_alias_handler),
+            put(email::alias_handler),
         )
         .route(
             "/projects/{id}/email/domains",
-            get(stubs::email_domains_list_handler).post(stubs::email_domains_add_handler),
+            get(email::domains_list_handler).post(email::domains_add_handler),
         )
         .route(
             "/projects/{id}/email/domains/{domain}",
-            get(stubs::email_domain_get_handler).delete(stubs::email_domain_remove_handler),
+            get(email::domain_get_handler).delete(email::domain_remove_handler),
         )
         .route(
             "/projects/{id}/email/domains/{domain}/rotate-secret",
-            post(stubs::email_domain_rotate_secret_handler),
+            post(email::domain_rotate_secret_handler),
         )
         .route(
             "/projects/{id}/email/domains/{domain}/sync",
-            post(stubs::email_domain_sync_handler),
+            post(email::domain_sync_handler),
         )
         .route(
             "/projects/{id}/github",

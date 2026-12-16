@@ -309,6 +309,13 @@ pub async fn create_handler(
             {
                 tracing::error!(error = %e, "void project marker failed");
             }
+            super::email::ensure_creator_destination(
+                &state,
+                &app,
+                &access.principal_id,
+                None,
+            )
+            .await;
             (
                 StatusCode::OK,
                 Json(json!({ "id": app.id, "slug": app.slug, "url": state.config.public_app_url(&app.subdomain) })),

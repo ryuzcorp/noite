@@ -325,6 +325,23 @@ pub fn validate_manifest(
     edge_enforces_https: bool,
     sandbox_enabled: bool,
 ) -> Result<Validated, Refusal> {
+    validate_manifest_with_email(
+        manifest,
+        edge_enforces_https,
+        sandbox_enabled,
+        false,
+    )
+}
+
+/// Manifest validation with the installation's email capability: when the
+/// operator configured SMTP, an app may declare `emailProtocolVersion` to
+/// send mail. Inbound receiving stays out of scope.
+pub fn validate_manifest_with_email(
+    manifest: &Value,
+    edge_enforces_https: bool,
+    sandbox_enabled: bool,
+    email_enabled: bool,
+) -> Result<Validated, Refusal> {
     let obj = manifest
         .as_object()
         .ok_or_else(|| Refusal::Malformed("manifest is required and must be an object".into()))?;
@@ -360,14 +377,24 @@ pub fn validate_manifest(
             "manifest storage (R2 creation preferences / location hints) is not supported on this platform".into(),
         ));
     }
-    // The stock CLI sets `emailProtocolVersion: 1` exactly when the app has
-    // email handlers, so its presence IS the email declaration (there is no
-    // separate email binding). This platform has email off: refuse clearly.
-    if obj.contains_key("emailProtocolVersion") {
+    // The stock CLI emits `emailProtocolVersion: 1` for apps that declare
+    // email support; sending works when the operator configured SMTP. With
+    // email off the capability refusal is the honest answer. Inbound
+    // receiving itself remains unsupported (the deployment carries no inbound
+    // routing or handler runtime).
+    if obj.contains_key("emailProtocolVersion") && !email_enabled {
         return Err(Refusal::Capability {
             capability: "email",
             message: "This Void platform does not enable email.".into(),
         });
+    }
+    if obj.contains_key("emailProtocolVersion") {
+        let version = obj.get("emailProtocolVersion").and_then(Value::as_u64);
+        if version != Some(1) {
+            return Err(malformed(
+                "emailProtocolVersion must be the number 1",
+            ));
+        }
     }
     if obj.get("auth") == Some(&Value::Bool(true)) {
         return Err(Refusal::Capability {

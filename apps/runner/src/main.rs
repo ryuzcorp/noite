@@ -14,6 +14,7 @@ mod config_fingerprint;
 mod db;
 mod deployment_target;
 mod dns;
+mod email;
 mod host;
 mod lifecycle;
 mod migrate;

@@ -29,7 +29,7 @@ use crate::{
 use super::{
     err,
     events::last_seq,
-    manifest::{validate_manifest, Refusal},
+    manifest::{validate_manifest_with_email, Refusal},
     projects::app_scoped,
     schema::apply_schema,
 };
@@ -1608,10 +1608,11 @@ pub async fn deploy_handler(
             ),
         );
     }
-    let validated = match validate_manifest(
+    let validated = match validate_manifest_with_email(
         &manifest,
         edge_enforces_https(&state.config),
         !state.config.sandbox_disabled,
+        state.config.void_proxy.email_enabled(),
     ) {
         Ok(validated) => validated,
         Err(refusal) => return refusal_response(&refusal),

@@ -1347,3 +1347,114 @@ CREATE TABLE IF NOT EXISTS project_browser_telemetry (
   updated_at TEXT NOT NULL,
   updated_by TEXT NOT NULL DEFAULT ''
 );
+
+-- Void platform email (`/projects/{id}/email/*` and the platform proxy email
+-- send path). Noite configures one operator SMTP relay; per-project state
+-- (verified destinations, alias, custom domains, quotas, 30-day metadata
+-- logs and idempotency records) lives here. All rows are runner-owned and
+-- only the platform API or the token-authenticated proxy send route write
+-- them.
+
+-- Recipient addresses allowed to receive project mail when the operator
+-- policy is `verified`. A destination starts pending; clicking the emailed
+-- verification link flips it to verified. `verify_token_digest` is the
+-- SHA-256 hex of the link token, never the token itself. `source` marks the
+-- creator's auto-registered account address.
+CREATE TABLE IF NOT EXISTS email_destination (
+  id TEXT PRIMARY KEY NOT NULL,
+  project_id TEXT NOT NULL REFERENCES app(id) ON DELETE CASCADE,
+  address TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'verified', 'failed')),
+  verify_token_digest TEXT,
+  verify_expires_at TEXT,
+  created_at TEXT NOT NULL,
+  verified_at TEXT,
+  source TEXT NOT NULL DEFAULT 'user',
+  UNIQUE (project_id, address)
+);
+CREATE INDEX IF NOT EXISTS idx_email_destination_project ON email_destination(project_id, created_at);
+
+-- Per-project shared-mail alias (`void email alias <name>`): permanent and
+-- globally unique on the shared mail domain. The project slug address keeps
+-- working beside it.
+CREATE TABLE IF NOT EXISTS email_project_settings (
+  project_id TEXT PRIMARY KEY NOT NULL REFERENCES app(id) ON DELETE CASCADE,
+  alias TEXT NOT NULL UNIQUE,
+  created_at TEXT NOT NULL
+);
+
+-- Custom sender domains registered per project. Ownership is proven by a
+-- DNS TXT record at `_noite-email.<domain>` carrying
+-- `noite-email-verify=<verify_token>`; `status` is `pending` until sync
+-- observes it, then `ready` (Void's row status). One domain belongs to one
+-- project. `ingress_secret` rotates through the rotate-secret route.
+CREATE TABLE IF NOT EXISTS email_domain (
+  domain TEXT PRIMARY KEY NOT NULL,
+  project_id TEXT NOT NULL REFERENCES app(id) ON DELETE CASCADE,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'ready', 'disabled')),
+  verify_token TEXT NOT NULL,
+  ingress_secret TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  verified_at TEXT,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_email_domain_project ON email_domain(project_id, domain);
+
+-- Retained email setup/domain operations (`GET .../email/operations/{id}`)
+-- so an interrupted client can reconcile. `readiness_json` is the same
+-- inbound/outbound/management object row responses carry.
+CREATE TABLE IF NOT EXISTS email_operation (
+  project_id TEXT NOT NULL,
+  operation_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'completed', 'failed', 'unknown')),
+  readiness_json TEXT NOT NULL,
+  error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, operation_id)
+);
+
+-- Send idempotency records kept 30 days. Repeating a key with the same
+-- digest replays `body_json` at `status`; a different digest refuses with
+-- IDEMPOTENCY_CONFLICT.
+CREATE TABLE IF NOT EXISTS email_idempotency (
+  project_id TEXT NOT NULL,
+  idem_key TEXT NOT NULL,
+  digest TEXT NOT NULL,
+  status INTEGER NOT NULL,
+  body_json TEXT NOT NULL,
+  operation_id TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, idem_key)
+);
+CREATE INDEX IF NOT EXISTS idx_email_idempotency_expires ON email_idempotency(expires_at);
+
+-- Email attempt/log metadata retained 30 days. One row per recipient
+-- attempt, inserted as `attempt_started` before provider submission and
+-- updated with its final state, provider reference and error code. Never
+-- stores subjects, bodies, attachments or credentials. No FK to app: after
+-- project deletion its id still reads until the 30-day retention lapses.
+CREATE TABLE IF NOT EXISTS email_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id TEXT NOT NULL,
+  operation_id TEXT NOT NULL,
+  timestamp TEXT NOT NULL,
+  direction TEXT NOT NULL CHECK (direction IN ('sent', 'received')),
+  recipient TEXT,
+  status TEXT NOT NULL,
+  error_code TEXT,
+  provider_reference TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_email_log_project_time ON email_log(project_id, timestamp DESC, id DESC);
+
+-- Per-project quota overrides set through the operator email limit route;
+-- absent columns fall back to NOITE_EMAIL_MONTHLY_LIMIT /
+-- NOITE_EMAIL_MINUTE_LIMIT.
+CREATE TABLE IF NOT EXISTS email_limit (
+  project_id TEXT PRIMARY KEY NOT NULL REFERENCES app(id) ON DELETE CASCADE,
+  monthly INTEGER,
+  burst INTEGER,
+  updated_at TEXT NOT NULL
+);

@@ -61,6 +61,8 @@ pub(crate) fn capabilities_json(state: &AppState) -> Value {
     for (name, on) in crate::api::void_platform::discovery::CAPABILITIES {
         let on = if *name == "sandbox" {
             !state.config.sandbox_disabled
+        } else if *name == "email" {
+            state.config.void_proxy.email_enabled()
         } else {
             *on
         };

@@ -43,11 +43,13 @@ pub const CAPABILITIES: &[(&str, bool)] = &[
     ("images", false),
 ];
 
-fn capabilities_json(sandbox_enabled: bool) -> Value {
+fn capabilities_json(sandbox_enabled: bool, email_enabled: bool) -> Value {
     let mut map = serde_json::Map::new();
     for (name, on) in CAPABILITIES {
         let on = if *name == "sandbox" {
             sandbox_enabled
+        } else if *name == "email" {
+            email_enabled
         } else {
             *on
         };
@@ -135,7 +137,10 @@ pub async fn discovery_handler(
                 ],
                 "protectedByAccess": false,
             },
-            "capabilities": capabilities_json(!state.config.sandbox_disabled),
+            "capabilities": capabilities_json(
+                !state.config.sandbox_disabled,
+                state.config.void_proxy.email_enabled(),
+            ),
             "displayName": "Noite",
             "directWorkerUpload": true,
             "installationId": null,
@@ -210,16 +215,20 @@ mod tests {
     #[test]
     fn discovery_advertises_noite_login_schema_3() {
         for sandbox_enabled in [false, true] {
-            let caps = capabilities_json(sandbox_enabled);
-            for (name, on) in CAPABILITIES {
-                let want = if *name == "sandbox" {
-                    sandbox_enabled
-                } else {
-                    *on
-                };
-                assert_eq!(caps.get(*name), Some(&Value::Bool(want)), "{name}");
+            for email_enabled in [false, true] {
+                let caps = capabilities_json(sandbox_enabled, email_enabled);
+                for (name, on) in CAPABILITIES {
+                    let want = if *name == "sandbox" {
+                        sandbox_enabled
+                    } else if *name == "email" {
+                        email_enabled
+                    } else {
+                        *on
+                    };
+                    assert_eq!(caps.get(*name), Some(&Value::Bool(want)), "{name}");
+                }
+                assert!(caps.get("flagship").is_some());
             }
-            assert!(caps.get("flagship").is_some());
         }
     }
 

@@ -90,6 +90,10 @@ ryuz_workflow = "0.1"
 ryuz_git = { version = "0.2", default-features = false }
 md5 = "0.8.1"
 blake3 = "1.8.9"
+# Runner-owned SMTP relay TLS (already transitive via reqwest's rustls).
+rustls = "0.23"
+tokio-rustls = "0.26"
+rustls-native-certs = "0.8"
 
 [dev-dependencies]
 # `time::pause`/`advance` for the DNS-timeout test; tests only.

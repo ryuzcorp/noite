@@ -2950,7 +2950,7 @@ async fn deploy_inner_stages(
         &worker_settings,
         &worker_vars::provisioned_names(
             void_app,
-            !cfg.void_proxy.email_domain.is_empty(),
+            cfg.void_proxy.email_enabled(),
             has_sandbox,
         ),
         settings_label,
@@ -2990,7 +2990,9 @@ async fn deploy_inner_stages(
             &void_deploy::VoidMergeCtx {
                 deploy_root: &deploy_root,
                 settings: &worker_settings,
-                email_domain: (!cfg.void_proxy.email_domain.is_empty())
+                email_domain: cfg
+                    .void_proxy
+                    .email_enabled()
                     .then_some(cfg.void_proxy.email_domain.as_str()),
                 settings_label,
                 sandbox: has_sandbox,
@@ -3167,6 +3169,8 @@ async fn deploy_inner_stages(
             app_id: &app.id,
             app_slug: &app.slug,
             proxy_token,
+            api_origin: &cfg.public_api_origin(),
+            environment_id: target.environment().map(|env| env.id.as_str()),
             operator: &cfg.void_proxy,
             settings: &proxy_settings,
         }));
