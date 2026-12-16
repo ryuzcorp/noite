@@ -1,23 +1,44 @@
-// Instances: list connected Noite instances, connect a new one (origin +
-// display name -> runner consent), reconnect, or disconnect. The console
-// server owns every runner token; this page only sees public summaries.
+// Instances: connected Noite instance cards with status, the Connect
+// instance flow (URL -> runner authorize redirect), reconnect for
+// needs_reconnect rows, and disconnect with a confirm dialog.
+
 import { Link } from "@ilha/void";
+import {
+  Dialog,
+  DialogBackdrop,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+} from "@ilha/ui-sdk/dialog";
 import * as stylex from "@stylexjs/stylex";
-import { badge } from "coatx/badge";
 import { button } from "coatx/button";
-import { card, cardContent, cardDescription, cardHeader, cardTitle } from "coatx/card";
-import { input } from "coatx/input";
-import { label } from "coatx/label";
+import { card } from "coatx/card";
+import {
+  dialogBackdrop,
+  dialogContent,
+  dialogDescription,
+  dialogFooter,
+  dialogHeader,
+  dialogTitle,
+} from "coatx/dialog";
+import { colors } from "coatx/tokens.stylex";
 import { atom, watch } from "ilha";
 
-import { stepUpWithPasskey } from "./_lib/auth-client.ts";
 import {
-  consoleFetch,
-  loadConsole,
-  readConsoleState,
-  type InstanceSummary,
-} from "./_lib/console.ts";
-import { Note, PageHeader, Row, Subtle } from "./_ui.tsx";
+  ConfirmDialog,
+  disconnectConsoleInstance,
+  ensureConsole,
+  FormField,
+  PlainInput,
+  requestAuthorizeUrl,
+  ScopeChips,
+} from "./_instance-kit.tsx";
+import { Blank, Panel, Section, Status, Truncate } from "./_kit.tsx";
+import { loadConsole, readConsoleState, type InstanceSummary } from "./_lib/console.ts";
+import { timeAgo } from "./_lib/format.ts";
+import { instanceHref } from "./_lib/route.ts";
+import { LoadingRows, Note, PageHeader, Row } from "./_ui.tsx";
 
 const styles = stylex.create({
   stack: {
@@ -25,299 +46,132 @@ const styles = stylex.create({
     flexDirection: "column",
     gap: "1rem",
   },
-  field: {
+  grid: {
+    display: "grid",
+    gridTemplateColumns: "repeat(auto-fill, minmax(20rem, 1fr))",
+    gap: "0.75rem",
+  },
+  card: {
     display: "flex",
     flexDirection: "column",
-    gap: "0.375rem",
+    gap: "0.5rem",
+    padding: "0.875rem",
+    color: colors.foreground,
+    minWidth: 0,
   },
-  list: {
+  cardHead: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: "0.5rem",
+    minWidth: 0,
+  },
+  cardName: {
+    fontSize: "0.9375rem",
+    fontWeight: 600,
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
+    minWidth: 0,
+  },
+  origin: {
+    fontFamily: "var(--font-mono)",
+    fontSize: "0.75rem",
+    color: colors.mutedForeground,
+    overflowWrap: "anywhere",
+  },
+  meta: {
+    display: "flex",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: "0.5rem",
+    fontSize: "0.75rem",
+    color: colors.mutedForeground,
+  },
+  dialogForm: {
     display: "flex",
     flexDirection: "column",
     gap: "0.75rem",
   },
-  instanceRow: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.5rem",
-    padding: "0.75rem",
-    borderRadius: "0.5rem",
-    borderWidth: 1,
-    borderStyle: "solid",
-    borderColor: "var(--border)",
-  },
 });
 
-interface ConnectErrorBody {
-  code?: unknown;
-  message?: unknown;
+interface RetryState {
+  kind: "url" | "instance";
+  url: string;
+  name: string;
+  instanceId: string;
 }
 
-async function readFailure(response: Response): Promise<{ code: string; message: string }> {
-  let body: ConnectErrorBody = {};
-  try {
-    body = (await response.json()) as ConnectErrorBody;
-  } catch {
-    // Non-JSON error.
-  }
-  const code = typeof body.code === "string" ? body.code : "request_failed";
-  const message =
-    typeof body.message === "string" && body.message !== ""
-      ? body.message
-      : `Request answered ${response.status}.`;
-  return { code, message };
-}
-
-export default function Instances() {
-  const state = readConsoleState();
-  const urlInput = atom("");
-  const nameInput = atom("");
-  const working = atom(false);
-  const problem = atom<string | null>(null);
-  const notice = atom<string | null>(null);
-  const retry = atom<
-    { kind: "url"; url: string; name: string } | { kind: "instance"; instanceId: string } | null
-  >(null);
-
-  watch.once(() => {
-    if (typeof location === "undefined") {
-      return;
-    }
-    const query = new URLSearchParams(location.search);
-    const message = query.get("connect_message");
-    const error = query.get("connect_error");
-    if (error !== null) {
-      problem.set(message !== null && message !== "" ? message : error);
-      const retryInstance = query.get("retry_instance");
-      const retryUrl = query.get("retry_url");
-      if (retryInstance !== null && retryInstance !== "") {
-        retry.set({ kind: "instance", instanceId: retryInstance });
-      } else if (retryUrl !== null && retryUrl !== "") {
-        urlInput.set(retryUrl);
-        nameInput.set(query.get("retry_name") ?? "");
-        retry.set({ kind: "url", url: retryUrl, name: query.get("retry_name") ?? "" });
-      }
-    } else if (query.get("connected") === "1") {
-      notice.set("Instance connected.");
-    }
-    void loadConsole(true);
-  });
-
-  async function connect(url: string, name: string): Promise<void> {
-    problem.set(null);
-    notice.set(null);
-    working.set(true);
-    try {
-      const response = await consoleFetch("/api/instances", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ url, name: name === "" ? undefined : name }),
-      });
-      if (!response.ok) {
-        const failure = await readFailure(response);
-        problem.set(failure.message);
-        return;
-      }
-      const body = (await response.json()) as { authorizeUrl?: unknown };
-      if (typeof body.authorizeUrl !== "string" || body.authorizeUrl === "") {
-        problem.set("The console returned no authorize URL.");
-        return;
-      }
-      window.location.assign(body.authorizeUrl);
-    } catch (error) {
-      problem.set(error instanceof Error ? error.message : "Connection failed.");
-    } finally {
-      working.set(false);
-    }
-  }
-
-  async function reconnect(instanceId: string): Promise<void> {
-    problem.set(null);
-    notice.set(null);
-    working.set(true);
-    try {
-      const response = await consoleFetch(
-        `/api/instances/${encodeURIComponent(instanceId)}/reconnect`,
-        { method: "POST" },
-      );
-      if (!response.ok) {
-        const failure = await readFailure(response);
-        problem.set(failure.message);
-        return;
-      }
-      const body = (await response.json()) as { authorizeUrl?: unknown };
-      if (typeof body.authorizeUrl !== "string" || body.authorizeUrl === "") {
-        problem.set("The console returned no authorize URL.");
-        return;
-      }
-      window.location.assign(body.authorizeUrl);
-    } catch (error) {
-      problem.set(error instanceof Error ? error.message : "Reconnect failed.");
-    } finally {
-      working.set(false);
-    }
-  }
-
-  async function disconnect(instanceId: string): Promise<void> {
-    problem.set(null);
-    notice.set(null);
-    working.set(true);
-    try {
-      let response = await consoleFetch(`/api/instances/${encodeURIComponent(instanceId)}`, {
-        method: "DELETE",
-      });
-      if (response.status === 403) {
-        const failure = await readFailure(response);
-        if (failure.code === "fresh_auth_required") {
-          const step = await stepUpWithPasskey();
-          if (!step.ok) {
-            problem.set(step.message);
-            return;
-          }
-          response = await consoleFetch(`/api/instances/${encodeURIComponent(instanceId)}`, {
-            method: "DELETE",
-          });
-        }
-      }
-      if (!response.ok) {
-        const failure = await readFailure(response);
-        problem.set(failure.message);
-        return;
-      }
-      notice.set("Instance disconnected.");
-      await loadConsole(true);
-    } catch (error) {
-      problem.set(error instanceof Error ? error.message : "Disconnect failed.");
-    } finally {
-      working.set(false);
-    }
-  }
-
-  const pendingRetry = retry();
-  const instances = state.instances;
-
+function ConnectDialog({
+  open,
+  url,
+  name,
+  working,
+  onOpenChange,
+  onUrl,
+  onName,
+  onConnect,
+}: {
+  open: boolean;
+  url: string;
+  name: string;
+  working: boolean;
+  onOpenChange: (open: boolean) => void;
+  onUrl: (value: string) => void;
+  onName: (value: string) => void;
+  onConnect: () => void;
+}) {
   return (
-    <div class={stylex.attrs(styles.stack).class}>
-      <PageHeader
-        title="Instances"
-        description="Connect a Noite instance once. The console refreshes its access server-side so you stay signed in."
-      />
-      {problem() === null ? null : (
-        <Note tone="destructive" title="Connection problem">
-          {problem()}
-          {pendingRetry === null ? null : (
-            <Row>
-              <button
-                type="button"
-                class={button({ variant: "outline", size: "sm" })}
-                disabled={working()}
-                onclick={() => {
-                  if (pendingRetry.kind === "instance") {
-                    void reconnect(pendingRetry.instanceId);
-                  } else {
-                    void connect(pendingRetry.url, pendingRetry.name);
-                  }
-                }}
-              >
-                Retry
-              </button>
-            </Row>
-          )}
-        </Note>
-      )}
-      {notice() === null ? null : <Note title="Done">{notice()}</Note>}
-
-      <section aria-label="Connect an instance" class={card()}>
-        <div class={cardHeader()}>
-          <h2 class={cardTitle()}>Connect an instance</h2>
-          <p class={cardDescription()}>
-            Enter the instance origin. You will approve the connection with a passkey on the
-            instance; allow offline access so the console stays connected.
-          </p>
-        </div>
-        <div class={cardContent()}>
-          <div class={stylex.attrs(styles.stack).class}>
-            <div class={stylex.attrs(styles.field).class}>
-              <label class={label()} for="instance-url">
-                Instance URL
-              </label>
-              <input
+    <Dialog open={open} onOpenChange={(next) => onOpenChange(next)}>
+      <div>
+        <DialogBackdrop class={dialogBackdrop()} />
+        <DialogContent class={dialogContent()}>
+          <div class={dialogHeader()}>
+            <DialogTitle class={dialogTitle()}>Connect an instance</DialogTitle>
+            <DialogDescription class={dialogDescription()}>
+              Enter the instance origin. You will approve the connection with a passkey on the
+              instance; allow offline access so the console can keep the connection alive.
+            </DialogDescription>
+          </div>
+          <div class={stylex.attrs(styles.dialogForm).class}>
+            <FormField id="instance-url" labelText="Instance URL">
+              <PlainInput
                 id="instance-url"
-                class={input()}
+                value={url}
                 type="url"
                 placeholder="https://api.noite.now"
-                autocomplete="off"
-                spellcheck={false}
-                value={urlInput()}
-                oninput={(event) => urlInput.set((event.target as HTMLInputElement).value)}
+                onInput={onUrl}
               />
-            </div>
-            <div class={stylex.attrs(styles.field).class}>
-              <label class={label()} for="instance-name">
-                Display name (optional)
-              </label>
-              <input
+            </FormField>
+            <FormField id="instance-name" labelText="Display name (optional)">
+              <PlainInput
                 id="instance-name"
-                class={input()}
-                type="text"
-                autocomplete="off"
-                value={nameInput()}
-                oninput={(event) => nameInput.set((event.target as HTMLInputElement).value)}
+                value={name}
+                placeholder="Production"
+                onInput={onName}
               />
-            </div>
-            <Row>
-              <button
-                type="button"
-                class={button()}
-                disabled={working()}
-                onclick={() => void connect(urlInput().trim(), nameInput().trim())}
-              >
-                {working() ? "Connecting…" : "Connect instance"}
-              </button>
-            </Row>
+            </FormField>
           </div>
-        </div>
-      </section>
-
-      <section aria-label="Connected instances" class={card()}>
-        <div class={cardHeader()}>
-          <h2 class={cardTitle()}>Your instances</h2>
-          <p class={cardDescription()}>
-            Run <code>noite-runner admin passkey add</code> on the instance if your account has no
-            passkey yet.
-          </p>
-        </div>
-        <div class={cardContent()}>
-          <div class={stylex.attrs(styles.list).class}>
-            {state.status === "loading" && instances.length === 0 ? (
-              <Subtle>Loading instances…</Subtle>
-            ) : null}
-            {state.status === "ready" && instances.length === 0 ? (
-              <Subtle>No instances yet.</Subtle>
-            ) : null}
-            {instances.map((instance) => (
-              <InstanceItem
-                key={instance.id}
-                instance={instance}
-                working={working()}
-                onReconnect={() => void reconnect(instance.id)}
-                onDisconnect={() => void disconnect(instance.id)}
-              />
-            ))}
+          <div class={dialogFooter()}>
+            <DialogClose type="button" class={button({ variant: "outline" })} disabled={working}>
+              Cancel
+            </DialogClose>
+            <button
+              type="button"
+              class={button()}
+              disabled={working || url.trim() === ""}
+              onclick={onConnect}
+            >
+              {working ? "Connecting…" : "Connect instance"}
+            </button>
           </div>
-        </div>
-      </section>
-    </div>
+        </DialogContent>
+      </div>
+    </Dialog>
   );
 }
 
-function statusLabel(instance: InstanceSummary): string {
-  if (instance.status === "ok") {
-    return "connected";
-  }
-  return instance.status === "needs_reconnect" ? "needs reconnect" : "unreachable";
-}
-
-function InstanceItem({
+function InstanceCard({
   instance,
   working,
   onReconnect,
@@ -328,40 +182,38 @@ function InstanceItem({
   onReconnect: () => void;
   onDisconnect: () => void;
 }) {
+  const canReconnect = instance.status !== "ok";
   return (
-    <div class={stylex.attrs(styles.instanceRow).class}>
-      <Row>
-        <strong>{instance.displayName}</strong>
-        <span class={badge({ variant: instance.status === "ok" ? "success" : "warning" })}>
-          {statusLabel(instance)}
-        </span>
-        <Subtle>{instance.kind}</Subtle>
-      </Row>
-      <Subtle>{instance.apiOrigin}</Subtle>
-      {instance.scope === "" ? null : <Subtle>Scopes: {instance.scope}</Subtle>}
+    <article class={`${card()} ${stylex.attrs(styles.card).class}`}>
+      <div class={stylex.attrs(styles.cardHead).class}>
+        <span class={stylex.attrs(styles.cardName).class}>{instance.displayName}</span>
+        <Status status={instance.status} />
+      </div>
+      <span class={stylex.attrs(styles.origin).class}>{instance.apiOrigin}</span>
+      <div class={stylex.attrs(styles.meta).class}>
+        <span>{instance.kind}</span>
+        <span>last used {timeAgo(instance.lastUsedAt)}</span>
+      </div>
+      <ScopeChips scopes={instance.scopes} />
       {instance.statusMessage === null || instance.statusMessage === "" ? null : (
-        <Subtle>{instance.statusMessage}</Subtle>
+        <Truncate title={instance.statusMessage}>{instance.statusMessage}</Truncate>
       )}
       <Row>
         {instance.status === "ok" ? (
-          // A document navigation makes the ?i selection visible to the
-          // console state loader (GET /api/me?i=...).
-          <Link
-            href={`/projects?i=${encodeURIComponent(instance.id)}`}
-            reloadDocument
-            class={button({ size: "sm" })}
-          >
+          <Link href={instanceHref(instance.id)} reloadDocument class={button({ size: "sm" })}>
             Open
           </Link>
         ) : null}
-        <button
-          type="button"
-          class={button({ variant: "outline", size: "sm" })}
-          disabled={working}
-          onclick={onReconnect}
-        >
-          Reconnect
-        </button>
+        {canReconnect ? (
+          <button
+            type="button"
+            class={button({ variant: "outline", size: "sm" })}
+            disabled={working}
+            onclick={onReconnect}
+          >
+            Reconnect
+          </button>
+        ) : null}
         <button
           type="button"
           class={button({ variant: "outline", size: "sm" })}
@@ -371,6 +223,235 @@ function InstanceItem({
           Disconnect
         </button>
       </Row>
+    </article>
+  );
+}
+
+export default function Instances() {
+  ensureConsole();
+  const state = readConsoleState();
+  const urlInput = atom("");
+  const nameInput = atom("");
+  const working = atom(false);
+  const problem = atom<string | null>(null);
+  const notice = atom<string | null>(null);
+  const retry = atom<RetryState | null>(null);
+  const connectOpen = atom(false);
+  const confirmDisconnect = atom<InstanceSummary | null>(null);
+
+  watch.once(() => {
+    if (typeof location !== "undefined") {
+      const query = new URLSearchParams(location.search);
+      const error = query.get("connect_error");
+      if (error !== null) {
+        const message = query.get("connect_message");
+        problem.set(message !== null && message !== "" ? message : error);
+        const retryInstance = query.get("retry_instance");
+        const retryUrl = query.get("retry_url");
+        if (retryInstance !== null && retryInstance !== "") {
+          retry.set({
+            kind: "instance",
+            instanceId: retryInstance,
+            url: "",
+            name: "",
+          });
+        } else if (retryUrl !== null && retryUrl !== "") {
+          const name = query.get("retry_name") ?? "";
+          urlInput.set(retryUrl);
+          nameInput.set(name);
+          retry.set({ kind: "url", instanceId: "", url: retryUrl, name });
+          connectOpen.set(true);
+        }
+      } else if (query.get("connected") === "1") {
+        notice.set("Instance connected.");
+      }
+    }
+    void loadConsole(true);
+  });
+
+  async function connect(url: string, name: string): Promise<void> {
+    problem.set(null);
+    notice.set(null);
+    working.set(true);
+    try {
+      const result = await requestAuthorizeUrl("/api/instances", {
+        url,
+        ...(name === "" ? {} : { name }),
+      });
+      if (!result.ok) {
+        problem.set(result.failure.message);
+        return;
+      }
+      connectOpen.set(false);
+      window.location.assign(result.authorizeUrl);
+    } finally {
+      working.set(false);
+    }
+  }
+
+  async function reconnect(instanceId: string): Promise<void> {
+    problem.set(null);
+    notice.set(null);
+    working.set(true);
+    try {
+      const result = await requestAuthorizeUrl(
+        `/api/instances/${encodeURIComponent(instanceId)}/reconnect`,
+      );
+      if (!result.ok) {
+        problem.set(result.failure.message);
+        return;
+      }
+      window.location.assign(result.authorizeUrl);
+    } finally {
+      working.set(false);
+    }
+  }
+
+  async function confirmDisconnectNow(): Promise<void> {
+    const target = confirmDisconnect();
+    if (target === null) {
+      return;
+    }
+    problem.set(null);
+    notice.set(null);
+    working.set(true);
+    try {
+      const result = await disconnectConsoleInstance(target.id);
+      confirmDisconnect.set(null);
+      if (!result.ok) {
+        problem.set(result.failure.message);
+        return;
+      }
+      notice.set("Instance disconnected.");
+      await loadConsole(true);
+    } finally {
+      working.set(false);
+    }
+  }
+
+  const instances = state.instances;
+  const pendingRetry = retry();
+  const pendingDisconnect = confirmDisconnect();
+
+  return (
+    <div class={stylex.attrs(styles.stack).class}>
+      <PageHeader
+        title="Instances"
+        description="Connect a Noite instance once. The console refreshes its access server-side so you stay signed in."
+        actions={
+          <button
+            type="button"
+            class={button({ size: "sm" })}
+            onclick={() => {
+              problem.set(null);
+              connectOpen.set(true);
+            }}
+          >
+            Connect instance
+          </button>
+        }
+      />
+
+      {problem() === null ? null : (
+        <Note tone="destructive" title="Connection problem">
+          <div class={stylex.attrs(styles.stack).class}>
+            <span>{problem()}</span>
+            {pendingRetry === null ? null : (
+              <Row>
+                <button
+                  type="button"
+                  class={button({ variant: "outline", size: "sm" })}
+                  disabled={working()}
+                  onclick={() => {
+                    if (pendingRetry.kind === "instance") {
+                      void reconnect(pendingRetry.instanceId);
+                    } else {
+                      void connect(pendingRetry.url, pendingRetry.name);
+                    }
+                  }}
+                >
+                  Retry
+                </button>
+              </Row>
+            )}
+          </div>
+        </Note>
+      )}
+      {notice() === null ? null : (
+        <Note tone="success" title="Done">
+          {notice()}
+        </Note>
+      )}
+
+      <Section
+        title="Connected instances"
+        aside={<span>{instances.length === 0 ? "none" : `${instances.length} total`}</span>}
+      >
+        {state.status === "loading" && instances.length === 0 ? (
+          <LoadingRows count={2} />
+        ) : state.status === "error" && instances.length === 0 ? (
+          <Note tone="destructive" title="Cannot load instances">
+            {state.error ?? "Console state unavailable."}
+          </Note>
+        ) : instances.length === 0 ? (
+          <Panel>
+            <Blank
+              text="No instances connected yet. Add one once; the console keeps the connection alive."
+              action={
+                <button
+                  type="button"
+                  class={button({ size: "sm" })}
+                  onclick={() => connectOpen.set(true)}
+                >
+                  Connect instance
+                </button>
+              }
+            />
+          </Panel>
+        ) : (
+          <div class={stylex.attrs(styles.grid).class}>
+            {instances.map((instance) => (
+              <InstanceCard
+                key={instance.id}
+                instance={instance}
+                working={working()}
+                onReconnect={() => void reconnect(instance.id)}
+                onDisconnect={() => confirmDisconnect.set(instance)}
+              />
+            ))}
+          </div>
+        )}
+      </Section>
+
+      <ConnectDialog
+        open={connectOpen()}
+        url={urlInput()}
+        name={nameInput()}
+        working={working()}
+        onOpenChange={(open) => connectOpen.set(open)}
+        onUrl={(value) => urlInput.set(value)}
+        onName={(value) => nameInput.set(value)}
+        onConnect={() => void connect(urlInput().trim(), nameInput().trim())}
+      />
+
+      <ConfirmDialog
+        open={pendingDisconnect !== null}
+        title="Disconnect instance?"
+        description={
+          pendingDisconnect === null
+            ? ""
+            : `The console revokes its refresh token and deletes the vaulted tokens for ${pendingDisconnect.displayName}. You can reconnect later.`
+        }
+        confirmLabel="Disconnect"
+        destructive
+        working={working()}
+        onOpenChange={(open) => {
+          if (!open) {
+            confirmDisconnect.set(null);
+          }
+        }}
+        onConfirm={() => void confirmDisconnectNow()}
+      />
     </div>
   );
 }
