@@ -604,7 +604,7 @@ async fn callback_state_mismatch_and_foreign_return_to_are_rejected() {
         &authority::bearer_digest(foreign_state),
         &app.id,
         "mismatch.localhost",
-        "203.0.113.5",
+        Some("203.0.113.5"),
         "http://evil.example/dashboard",
         &(chrono::Utc::now() + chrono::Duration::minutes(5))
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
@@ -1151,5 +1151,52 @@ async fn members_only_preview_of_protected_project_requires_both_gates() {
     );
     let gate_both = crate::host::env_gate::env_gate(State(h.state.clone()), both).await;
     assert_eq!(gate_both.status(), StatusCode::OK);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn pending_client_cap_is_skipped_when_edge_cannot_see_clients() {
+    let h = Harness::with_config(|cfg| {
+        cfg.base_domain = "example.test".into();
+        cfg.auto_https = false;
+        cfg.tunnel_ingress = false;
+        cfg.external_ingress = false;
+        cfg.edge.trusted_proxies = crate::config::TrustedProxies {
+            cloudflare: false,
+            ranges: Vec::new(),
+        };
+    })
+    .await;
+    assert!(!h.state.config.edge_sees_clients());
+    let app = h.seed_app("invisibleclients").await;
+    protect(&h, &app.id, vec![]).await;
+    let host = "invisibleclients.example.test";
+    let total = protection::MAX_PENDING_STATES_PER_CLIENT + 3;
+    for i in 0..total {
+        let response = call(
+            &h,
+            headers_for_host(
+                host,
+                &format!("/login-step-{i}"),
+                "text/html",
+                &[
+                    ("x-noite-project", &app.id),
+                    ("x-noite-client-ip", "203.0.113.9"),
+                ],
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FOUND);
+    }
+    let (count,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM project_access_state WHERE host = ?")
+            .bind(host)
+            .fetch_one(&h.state.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        count, total,
+        "without client visibility the per-host cap is the only pending bound"
+    );
     h.finish().await;
 }

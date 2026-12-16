@@ -166,6 +166,45 @@ func TestVoidAccessRouteValidation(t *testing.T) {
 	}
 }
 
+func TestEdgeRoutesStripsNoiteProjectHeaderOnEveryRoute(t *testing.T) {
+	up := "127.0.0.1:20011"
+	table := &Table{
+		Generation: 1,
+		Exact: map[string]Route{
+			"api.example": {Kind: KindAPI, Upstream: up},
+			// The identity host is served by the API route shape as well.
+			"id.example":  {Kind: KindAPI, Upstream: up},
+			"git.example": {Kind: KindGit, Upstream: up, Rewrite: "/v1/git{uri}"},
+		},
+		Wildcards: []Wildcard{
+			{Suffix: ".example", Route: Route{Kind: KindFallback, Upstream: up}},
+		},
+	}
+	h := testHandler(t, table)
+	for _, host := range []string{"api.example", "id.example", "git.example", "fallback.example"} {
+		t.Run(host, func(t *testing.T) {
+			var seen string
+			next := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+				seen = r.Header.Get(accessProjectInputHeader)
+				w.WriteHeader(http.StatusOK)
+				return nil
+			})
+			r := requestWithVars(host)
+			r.Header.Set(accessProjectInputHeader, "forged-project")
+			rec := httptest.NewRecorder()
+			if err := h.ServeHTTP(rec, r, next); err != nil {
+				t.Fatalf("ServeHTTP: %v", err)
+			}
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200", rec.Code)
+			}
+			if seen != "" {
+				t.Fatalf("X-Noite-Project reached the platform route as %q", seen)
+			}
+		})
+	}
+}
+
 func TestEdgeRoutesStripsForgedIdentityOnPublicAndProtectedRoutes(t *testing.T) {
 	for _, protected := range []bool{false, true} {
 		name := "public"
