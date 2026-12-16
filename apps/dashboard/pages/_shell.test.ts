@@ -81,11 +81,15 @@ test("the palette offers projects, project tabs, scoped instance pages and other
   const values = entries.map((entry) => entry.value);
   expect(values).toContain("/i/prod/p/shop");
   expect(values).toContain("/i/prod/p/shop/env");
+  expect(values).toContain("/i/prod/p/shop/access");
+  expect(values).toContain("/i/prod/p/shop/email");
   expect(values).toContain("/i/staging");
-  // Members needs instance:admin, which the current instance grant lacks.
+  // Members and Identity need instance:admin, which the current grant lacks.
   expect(values).not.toContain("/i/prod/members");
+  expect(values).not.toContain("/i/prod/identity");
   const adminEntries = paletteEntries([staging], staging, [], null);
   expect(adminEntries.map((entry) => entry.value)).toContain("/i/staging/members");
+  expect(adminEntries.map((entry) => entry.value)).toContain("/i/staging/identity");
   // No project tabs outside a project.
   expect(adminEntries.some((entry) => entry.group === "This project")).toBe(false);
 });

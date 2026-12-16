@@ -20,8 +20,9 @@ import {
   useInstanceInfo,
   type DetailItem,
 } from "../../_instance-kit.tsx";
-import { Mono, Panel, Section, Status } from "../../_kit.tsx";
+import { Mono, Muted, Panel, Section, Status } from "../../_kit.tsx";
 import { readConsoleState, loadConsole, type InstanceSummary } from "../../_lib/console.ts";
+import { instanceRecipientPolicyText } from "../../_lib/email.ts";
 import { absoluteTime, timeAgo } from "../../_lib/format.ts";
 import { useConsoleRoute } from "../../_lib/route.ts";
 import { LoadingRows, Note, PageHeader, Row, Unpaired } from "../../_ui.tsx";
@@ -116,6 +117,52 @@ function SettingsBody({ instance, runnerUrl }: { instance: InstanceSummary; runn
           },
           { label: "Projects", value: String(info.projects) },
           { label: "Tenancy", value: info.tenancy },
+          {
+            label: "AI",
+            value:
+              info.ai?.enabled === true ? (
+                <span>
+                  OpenAI-compatible · <Mono>{info.ai.upstreamHost}</Mono>
+                </span>
+              ) : (
+                <a
+                  href="https://noite.now/self-hosting/void-ai"
+                  target="_blank"
+                  rel="noopener"
+                  class={button({ variant: "link", size: "sm" })}
+                >
+                  Not configured
+                </a>
+              ),
+          },
+          {
+            label: "Email",
+            value:
+              info.email?.enabled === true ? (
+                <span>
+                  <Mono>{info.email.domain}</Mono> ·{" "}
+                  {instanceRecipientPolicyText(info.email.recipients)}
+                </span>
+              ) : (
+                <a
+                  href="https://noite.now/apps/email"
+                  target="_blank"
+                  rel="noopener"
+                  class={button({ variant: "link", size: "sm" })}
+                >
+                  Not configured
+                </a>
+              ),
+          },
+          {
+            label: "Noite ID",
+            value:
+              info.identity?.issuer === undefined || info.identity.issuer === "" ? (
+                <Muted>Unavailable</Muted>
+              ) : (
+                <Mono>{info.identity.issuer}</Mono>
+              ),
+          },
         ];
 
   const connectionItems: DetailItem[] = [

@@ -30,6 +30,30 @@ fn internal(e: impl std::fmt::Display) -> ApiError {
 
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
+pub struct InstanceAiView {
+    pub enabled: bool,
+    pub upstream_host: String,
+    pub aliases: usize,
+}
+
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct InstanceEmailView {
+    pub enabled: bool,
+    pub domain: String,
+    pub recipients: String,
+    pub monthly_limit: u32,
+    pub minute_limit: u32,
+}
+
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct InstanceIdentityView {
+    pub issuer: String,
+}
+
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct InstanceView {
     pub version: String,
     pub cello_version: String,
@@ -41,6 +65,9 @@ pub struct InstanceView {
     pub started_at: String,
     pub projects: i64,
     pub tenancy: String,
+    pub ai: InstanceAiView,
+    pub email: InstanceEmailView,
+    pub identity: InstanceIdentityView,
 }
 
 pub async fn get_instance(state: &AppState) -> Result<InstanceView, ApiError> {
@@ -55,6 +82,20 @@ pub async fn get_instance(state: &AppState) -> Result<InstanceView, ApiError> {
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
+    let proxy = &state.config.void_proxy;
+    let ai_enabled = proxy.ai_enabled();
+    let upstream_host = if ai_enabled {
+        reqwest::Url::parse(&proxy.ai_base_url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_string))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let aliases =
+        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&proxy.ai_models)
+            .map(|map| map.len())
+            .unwrap_or(0);
     Ok(InstanceView {
         version: crate::host::telemetry_report::build_version(),
         cello_version,
@@ -67,6 +108,21 @@ pub async fn get_instance(state: &AppState) -> Result<InstanceView, ApiError> {
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         projects,
         tenancy: state.config.tenancy.as_str().to_string(),
+        ai: InstanceAiView {
+            enabled: ai_enabled,
+            upstream_host,
+            aliases,
+        },
+        email: InstanceEmailView {
+            enabled: proxy.email_enabled(),
+            domain: proxy.email_domain.clone(),
+            recipients: proxy.email_recipients.as_str().to_string(),
+            monthly_limit: proxy.email_monthly_limit,
+            minute_limit: proxy.email_minute_limit,
+        },
+        identity: InstanceIdentityView {
+            issuer: state.config.public_identity_origin(),
+        },
     })
 }
 
@@ -771,6 +827,9 @@ pub fn router() -> Router<AppState> {
     ),
     components(schemas(
         InstanceView,
+        InstanceAiView,
+        InstanceEmailView,
+        InstanceIdentityView,
         MemberView,
         ProjectTokenView,
         CreatedProjectTokenView,
@@ -1033,8 +1092,70 @@ mod tests {
         assert!(body["version"].is_string());
         assert!(body["celloVersion"].is_string());
         assert!(body["startedAt"].is_string());
+        assert_eq!(
+            body["ai"],
+            json!({ "enabled": false, "upstreamHost": "", "aliases": 0 })
+        );
+        assert_eq!(
+            body["email"],
+            json!({
+                "enabled": false,
+                "domain": "",
+                "recipients": "verified",
+                "monthlyLimit": 200,
+                "minuteLimit": 10
+            })
+        );
+        assert_eq!(
+            body["identity"]["issuer"],
+            json!(h.state.config.public_identity_origin())
+        );
         let (status, _) = http(&h, "GET", "/api/v1/instance", None, None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+        h.finish().await;
+    }
+
+    #[tokio::test]
+    async fn instance_endpoint_reports_configured_ai_email_and_identity() {
+        let h = Harness::with_config(|config| {
+            config.void_proxy.ai_base_url = "https://api.openai.com/v1".into();
+            config.void_proxy.ai_models =
+                r#"{"@cf/meta/llama-3.3-70b": "gpt-4o-mini", "fast": "gpt-4o-mini"}"#.into();
+            config.void_proxy.email_domain = "mail.example.com".into();
+            config.void_proxy.smtp_host = "smtp.example.com".into();
+            config.void_proxy.email_recipients = crate::config::EmailRecipientsPolicy::Any;
+            config.void_proxy.email_monthly_limit = 50;
+            config.void_proxy.email_minute_limit = 5;
+        })
+        .await;
+        let (_p, bearer) = grant(
+            &h,
+            &[Scope::InstanceAdmin],
+            Resource::Instance,
+            "console",
+            "Admin",
+        )
+        .await;
+        let (status, body) = http(&h, "GET", "/api/v1/instance", Some(&bearer), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["ai"],
+            json!({ "enabled": true, "upstreamHost": "api.openai.com", "aliases": 2 })
+        );
+        assert_eq!(
+            body["email"],
+            json!({
+                "enabled": true,
+                "domain": "mail.example.com",
+                "recipients": "any",
+                "monthlyLimit": 50,
+                "minuteLimit": 5
+            })
+        );
+        assert_eq!(
+            body["identity"]["issuer"],
+            json!(h.state.config.public_identity_origin())
+        );
         h.finish().await;
     }
 

@@ -1,8 +1,11 @@
 // Instance proxy: `/api/i/<instanceId>/*` -> `<api origin>/api/v1/*`.
-// Requires a console session and instance ownership; enforces CSRF on
-// state-changing methods; strips cookies and hop-by-hop headers; injects the
-// vaulted bearer; refreshes once on 401 when the body is replayable; streams
-// request and response bodies (SSE must pass through unbuffered).
+// The allowlisted Void platform email routes
+// (`/api/i/<instanceId>/void/projects/<id>/email/*`) map to the instance API
+// root (`<api origin>/projects/<id>/email/*`). Requires a console session and
+// instance ownership; enforces CSRF on state-changing methods; strips cookies
+// and hop-by-hop headers; injects the vaulted bearer; refreshes once on 401
+// when the body is replayable; streams request and response bodies (SSE must
+// pass through unbuffered).
 
 import { isFreshAuthRequired } from "../destructive-routes.ts";
 import { assertConsoleRequestHeader, assertSameOriginCsrf, isStateChangingMethod } from "./csrf.ts";
@@ -62,6 +65,47 @@ const RESPONSE_HEADER_ALLOWLIST: Record<string, true> = {
 };
 
 const PROXY_CSP = "sandbox; default-src 'none'";
+
+/** Methods the allowlisted Void platform email proxy accepts. */
+const VOID_EMAIL_METHODS: Record<string, true> = {
+  GET: true,
+  POST: true,
+  PUT: true,
+  DELETE: true,
+};
+
+interface ProxyTarget {
+  /** Absolute path on the instance origin (no query string). */
+  path: string;
+  /** True when the route maps to the instance API root, not `/api/v1`. */
+  voidRoute: boolean;
+}
+
+export function resolveProxyTarget(clean: string): ProxyTarget {
+  const segments = clean === "" ? [] : clean.split("/");
+  if (segments[0] === "void") {
+    const valid =
+      segments.length >= 5 &&
+      segments[1] === "projects" &&
+      segments[2] !== undefined &&
+      segments[2] !== "" &&
+      segments[3] === "email" &&
+      segments[4] !== undefined &&
+      segments[4] !== "" &&
+      segments.every((segment) => segment !== "");
+    if (!valid) {
+      throw new ConsoleError(404, "not_found", "Unknown instance route.");
+    }
+    return {
+      path: `/projects/${segments[2]}/email/${segments.slice(4).join("/")}`,
+      voidRoute: true,
+    };
+  }
+  return {
+    path: clean === "" ? "/api/v1" : `/api/v1/${clean}`,
+    voidRoute: false,
+  };
+}
 
 interface BodyPlan {
   replayable: boolean;
@@ -158,11 +202,11 @@ function normalizeSuffix(suffix: string): string {
   return raw;
 }
 
-function targetUrl(instance: InstanceRow, clean: string, requestUrl: URL): string {
-  const target = new URL(instance.api_origin);
-  target.pathname = clean === "" ? "/api/v1" : `/api/v1/${clean}`;
-  target.search = requestUrl.search;
-  return target.toString();
+function targetUrl(instance: InstanceRow, target: ProxyTarget, requestUrl: URL): string {
+  const url = new URL(instance.api_origin);
+  url.pathname = target.path;
+  url.search = requestUrl.search;
+  return url.toString();
 }
 
 function upstreamHeaders(request: Request, accessToken: string): Headers {
@@ -251,8 +295,12 @@ export async function handleProxyRequest(
     if (isFreshAuthRequired(request.method, suffix)) {
       requireFreshAuth();
     }
+    const target = resolveProxyTarget(suffix);
+    if (target.voidRoute && VOID_EMAIL_METHODS[request.method.toUpperCase()] !== true) {
+      throw new ConsoleError(405, "method_not_allowed", "Method not allowed on this route.");
+    }
     const requestUrl = new URL(request.url);
-    const url = targetUrl(instance, suffix, requestUrl);
+    const url = targetUrl(instance, target, requestUrl);
     const plan = await planRequestBody(request);
     const fetchImpl = runtime.fetchImpl ?? fetch;
     const now = runtime.now ?? Date.now;

@@ -678,3 +678,129 @@ test("an upstream stream that aborts mid-flight ends the proxied body instead of
   const text = await new Response(endOnAbort(upstream)).text();
   expect(text).toBe("data: one\n\n");
 });
+
+test("allowlisted Void email routes map to the instance API root with the same sanitizing", async () => {
+  await seed();
+  const calls: UpstreamCall[] = [];
+  const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input instanceof Request ? input.url : input);
+    const headers = new Headers(init?.headers);
+    const body = init?.body;
+    calls.push({
+      bodyText:
+        body === null || body === undefined
+          ? null
+          : typeof body === "string"
+            ? body
+            : body instanceof Uint8Array
+              ? new TextDecoder().decode(body)
+              : null,
+      headers,
+      method: init?.method ?? "GET",
+      url,
+    });
+    return new Response('{"sharedDomain":"mail.example.com"}', {
+      status: 200,
+      headers: {
+        "content-type": "application/json",
+        "set-cookie": "runner_cookie=leak",
+        "x-request-id": "req-9",
+      },
+    });
+  }) as typeof fetch;
+  const getRequest = proxyRequest("/void/projects/app_1/email/settings?view=1", {
+    headers: {
+      accept: "application/json",
+      cookie: "better-auth.session_token=session-secret",
+      "x-noite-console": "1",
+    },
+  });
+  const getResponse = await handleProxyRequest(runtimeWith(fetchImpl), {
+    userId: "user-1",
+    instanceId: INSTANCE_ID,
+    request: getRequest,
+    suffix: "void/projects/app_1/email/settings",
+    consoleOrigin: CONSOLE_ORIGIN,
+  });
+  expect(getResponse.status).toBe(200);
+  expect(getResponse.headers.get("set-cookie")).toBeNull();
+  expect(getResponse.headers.get("x-request-id")).toBe("req-9");
+  expect(calls[0]?.url).toBe("https://api.example.com/projects/app_1/email/settings?view=1");
+  expect(calls[0]?.headers.get("authorization")).toBe("Bearer nt_old");
+  expect(calls[0]?.headers.get("cookie")).toBeNull();
+  expect(calls[0]?.headers.get("x-noite-console")).toBeNull();
+
+  const postRequest = withHeaders(
+    proxyRequest("/void/projects/app_1/email/destinations", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-noite-console": "1",
+      },
+      body: JSON.stringify({ address: "user@example.com" }),
+    }),
+    { origin: CONSOLE_ORIGIN },
+  );
+  const postResponse = await handleProxyRequest(runtimeWith(fetchImpl), {
+    userId: "user-1",
+    instanceId: INSTANCE_ID,
+    request: postRequest,
+    suffix: "void/projects/app_1/email/destinations",
+    consoleOrigin: CONSOLE_ORIGIN,
+  });
+  expect(postResponse.status).toBe(200);
+  expect(calls[1]?.method).toBe("POST");
+  expect(calls[1]?.url).toBe("https://api.example.com/projects/app_1/email/destinations");
+  expect(calls[1]?.headers.get("authorization")).toBe("Bearer nt_old");
+  expect(calls[1]?.bodyText).toBe(JSON.stringify({ address: "user@example.com" }));
+});
+
+test("the Void proxy allowlist refuses non-email paths and unsupported methods", async () => {
+  await seed();
+  let upstreamCalls = 0;
+  const fetchImpl = (async () => {
+    upstreamCalls += 1;
+    return Response.json({});
+  }) as unknown as typeof fetch;
+  for (const suffix of [
+    "void",
+    "void/projects",
+    "void/projects/app_1",
+    "void/projects/app_1/email",
+    "void/projects/app_1/env",
+    "void/projects//email/settings",
+    "void/groups",
+  ]) {
+    const response = await handleProxyRequest(runtimeWith(fetchImpl), {
+      userId: "user-1",
+      instanceId: INSTANCE_ID,
+      request: proxyRequest(`/${suffix}`),
+      suffix,
+      consoleOrigin: CONSOLE_ORIGIN,
+    });
+    expect(response.status).toBe(404);
+    expect(await response.json()).toMatchObject({ code: "not_found" });
+  }
+  const patch = new Request(
+    `${CONSOLE_ORIGIN}/api/i/${INSTANCE_ID}/void/projects/app_1/email/settings`,
+    {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        "x-noite-console": "1",
+        origin: CONSOLE_ORIGIN,
+      },
+      body: "{}",
+    },
+  );
+  const patchResponse = await handleProxyRequest(runtimeWith(fetchImpl), {
+    userId: "user-1",
+    instanceId: INSTANCE_ID,
+    request: withHeaders(patch, { origin: CONSOLE_ORIGIN }),
+    suffix: "void/projects/app_1/email/settings",
+    consoleOrigin: CONSOLE_ORIGIN,
+  });
+  expect(patchResponse.status).toBe(405);
+  expect(await patchResponse.json()).toMatchObject({ code: "method_not_allowed" });
+  expect(upstreamCalls).toBe(0);
+});
