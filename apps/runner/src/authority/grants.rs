@@ -275,21 +275,25 @@ pub async fn revoke_grant_match(
     // resolved id. The UPDATE still carries `revoked_at IS NULL`, so a
     // concurrent revoke races to one winner and the loser reads
     // already-revoked, never a double audit.
-    let mut rows: Vec<(String, Option<String>, GrantKind)> =
-        sqlx::query_as("SELECT id, revoked_at FROM grant")
+    let mut rows: Vec<(String, String, Option<String>, GrantKind)> =
+        sqlx::query_as("SELECT id, principal_id, revoked_at FROM grant")
             .fetch_all(&mut *conn)
             .await?
             .into_iter()
-            .map(|(id, revoked): (String, Option<String>)| (id, revoked, GrantKind::Bearer))
+            .map(
+                |(id, principal_id, revoked): (String, String, Option<String>)| {
+                    (id, principal_id, revoked, GrantKind::Bearer)
+                },
+            )
             .collect();
-    let erows: Vec<(String, Option<String>)> =
-        sqlx::query_as("SELECT id, revoked_at FROM entitlement")
+    let erows: Vec<(String, String, Option<String>)> =
+        sqlx::query_as("SELECT id, principal_id, revoked_at FROM entitlement")
             .fetch_all(&mut *conn)
             .await?;
     rows.extend(
         erows
             .into_iter()
-            .map(|(id, revoked)| (id, revoked, GrantKind::Entitlement)),
+            .map(|(id, principal_id, revoked)| (id, principal_id, revoked, GrantKind::Entitlement)),
     );
     let revoke_in = |kind: GrantKind| match kind {
         GrantKind::Bearer => "UPDATE grant SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
@@ -297,7 +301,9 @@ pub async fn revoke_grant_match(
             "UPDATE entitlement SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL"
         }
     };
-    if let Some((full, revoked, kind)) = rows.iter().find(|(row_id, _, _)| row_id == id) {
+    if let Some((full, principal, revoked, kind)) =
+        rows.iter().find(|(row_id, _, _, _)| row_id == id)
+    {
         if revoked.is_some() {
             return Ok(RevokeResolution::AlreadyRevoked(full.clone()));
         }
@@ -308,23 +314,26 @@ pub async fn revoke_grant_match(
             .await?;
         debug_assert!(done.rows_affected() <= 1);
         if done.rows_affected() == 1 {
+            if *kind == GrantKind::Entitlement {
+                super::oauth::revoke_principal_refresh_families(&mut *conn, principal).await?;
+            }
             return Ok(RevokeResolution::Revoked(full.clone()));
         }
         return Ok(RevokeResolution::AlreadyRevoked(full.clone()));
     }
-    let mut hits: Vec<(&String, GrantKind)> = rows
+    let mut hits: Vec<(&String, &String, GrantKind)> = rows
         .iter()
-        .filter(|(row_id, _, _)| row_id.starts_with(id))
-        .map(|(row_id, _, kind)| (row_id, *kind))
+        .filter(|(row_id, _, _, _)| row_id.starts_with(id))
+        .map(|(row_id, principal, _, kind)| (row_id, principal, *kind))
         .collect();
     hits.sort_by(|a, b| a.0.cmp(b.0));
     match hits.as_slice() {
         [] => Ok(RevokeResolution::Unknown),
-        [(only, kind)] => {
+        [(only, principal, kind)] => {
             let revoked = rows
                 .iter()
-                .find(|(row_id, _, _)| row_id == *only)
-                .and_then(|(_, revoked, _)| revoked.clone());
+                .find(|(row_id, _, _, _)| row_id == *only)
+                .and_then(|(_, _, revoked, _)| revoked.clone());
             if revoked.is_some() {
                 return Ok(RevokeResolution::AlreadyRevoked((*only).clone()));
             }
@@ -334,6 +343,9 @@ pub async fn revoke_grant_match(
                 .execute(&mut *conn)
                 .await?;
             if done.rows_affected() == 1 {
+                if *kind == GrantKind::Entitlement {
+                    super::oauth::revoke_principal_refresh_families(&mut *conn, principal).await?;
+                }
                 Ok(RevokeResolution::Revoked((*only).clone()))
             } else {
                 Ok(RevokeResolution::AlreadyRevoked((*only).clone()))
@@ -342,7 +354,7 @@ pub async fn revoke_grant_match(
         _ => Ok(RevokeResolution::Ambiguous(
             hits.into_iter()
                 .take(10)
-                .map(|(id, _)| (*id).clone())
+                .map(|(id, _, _)| (*id).clone())
                 .collect(),
         )),
     }
@@ -438,22 +450,22 @@ pub async fn entitlements_for_principal(
 /// Revoke every live bearer grant of one principal: one atomic UPDATE.
 /// `recover --revoke-others`, last-passkey removal, and principal disable
 /// call this in the same transaction as the session/passkey kill, so a
-/// leaked bearer dies with them. Returns the revoked count for the audit
+/// leaked bearer dies with them. Also revokes the principal's OAuth refresh
+/// families: a disabled or credential-reset principal must not keep a
+/// durable refresh path. Returns the revoked bearer count for the audit
 /// row. Entitlements are standing, not capabilities: they stay.
-pub async fn revoke_principal_grants<'e, E>(
-    executor: E,
+pub async fn revoke_principal_grants(
+    conn: &mut SqliteConnection,
     principal_id: &str,
-) -> Result<u64, sqlx::Error>
-where
-    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
-{
+) -> Result<u64, sqlx::Error> {
     let done = sqlx::query(
         "UPDATE grant SET revoked_at = ? WHERE principal_id = ? AND revoked_at IS NULL",
     )
     .bind(now_iso())
     .bind(principal_id)
-    .execute(executor)
+    .execute(&mut *conn)
     .await?;
+    super::oauth::revoke_principal_refresh_families(&mut *conn, principal_id).await?;
     Ok(done.rows_affected())
 }
 
@@ -464,6 +476,25 @@ where
 pub async fn held_access(
     pool: &SqlitePool,
     principal_id: &str,
+) -> Result<Vec<Access>, sqlx::Error> {
+    held_access_inner(pool, principal_id, true).await
+}
+
+/// Standing holdings for OAuth refresh issuance: live entitlements plus
+/// live, non-expiring bearer grants. Expiring access grants are capabilities
+/// (OAuth's own 15-minute bearers), never standing: they must not justify
+/// minting or rotating a refresh family that outlives them.
+pub async fn held_refresh_access(
+    pool: &SqlitePool,
+    principal_id: &str,
+) -> Result<Vec<Access>, sqlx::Error> {
+    held_access_inner(pool, principal_id, false).await
+}
+
+async fn held_access_inner(
+    pool: &SqlitePool,
+    principal_id: &str,
+    include_expiring: bool,
 ) -> Result<Vec<Access>, sqlx::Error> {
     let now = now_iso();
     let mut held = Vec::new();
@@ -489,6 +520,9 @@ pub async fn held_access(
             .as_deref()
             .is_some_and(|exp| exp <= now.as_str())
         {
+            continue;
+        }
+        if !include_expiring && grant.expires_at.is_some() {
             continue;
         }
         held.push(Access {
@@ -820,7 +854,11 @@ mod tests {
                 .expect("db"),
             RevokeResolution::Revoked(ent.id.clone())
         );
-        assert_eq!(revoke_principal_grants(&pool, "p1").await.expect("db"), 1);
+        let mut conn = pool.acquire().await.expect("conn");
+        assert_eq!(
+            revoke_principal_grants(&mut conn, "p1").await.expect("db"),
+            1
+        );
         // The bearer is dead; the (already revoked) entitlement stays put.
         assert!(!revoke_grant(&pool, &bearer.id).await.expect("db"));
         let listed = list_grants(&pool, Some("p1")).await.expect("db");
@@ -841,11 +879,31 @@ mod tests {
         let live = mint_labeled(&pool, "live").await;
         let dead = mint_labeled(&pool, "dead").await;
         revoke_grant(&pool, &dead.id).await.expect("db");
+        let expiring = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let (temp, _) = create_grant(
+            &pool,
+            &NewGrant {
+                principal_id: "p1".to_string(),
+                label: "temp".to_string(),
+                scopes: vec![Scope::ProjectRead],
+                resource: Resource::Instance,
+                expires_at: Some(expiring),
+            },
+        )
+        .await
+        .expect("mint temporary");
         let held = held_access(&pool, "p1").await.expect("db");
-        // One live entitlement plus one live bearer (the revoked bearer
+        // One live entitlement plus two live bearers (the revoked bearer
         // is out); both carry `project:read` here.
-        assert_eq!(held.len(), 2);
+        assert_eq!(held.len(), 3);
         assert!(held.iter().all(|a| a.scopes == vec![Scope::ProjectRead]));
         assert!(held.iter().any(|a| a.grant_id == live.id));
+        assert!(held.iter().any(|a| a.grant_id == temp.id));
+        let standing = held_refresh_access(&pool, "p1").await.expect("db");
+        // Refresh issuance counts the entitlement and the non-expiring
+        // bearer only: the expiring OAuth-style bearer cannot back it.
+        assert_eq!(standing.len(), 2);
+        assert!(standing.iter().any(|a| a.grant_id == live.id));
+        assert!(!standing.iter().any(|a| a.grant_id == temp.id));
     }
 }

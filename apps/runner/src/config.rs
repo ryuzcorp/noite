@@ -3844,6 +3844,16 @@ impl Config {
         }
     }
 
+    /// Whether the runner's public API origin is loopback: the local dev
+    /// stack on the `localhost` family. Dev-only credentials (the pre-known
+    /// `http://localhost` OAuth client's refresh tokens) gate on this.
+    pub fn public_api_origin_is_loopback(&self) -> bool {
+        reqwest::Url::parse(&self.public_api_origin())
+            .ok()
+            .and_then(|url| url.host_str().map(is_loopback_host))
+            .unwrap_or(false)
+    }
+
     /// Cello fleet bucket URI: `s3://{bucket}/fleets/{slug}`.
     pub fn fleets_uri(&self, slug: &str) -> String {
         format!("s3://{}/fleets/{slug}", self.s3_bucket)

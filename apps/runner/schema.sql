@@ -639,8 +639,8 @@ CREATE INDEX IF NOT EXISTS idx_entitlement_principal ON entitlement(principal_id
 -- public clients (RFC 7591). Pre-known (app.noite.now) and CIMD clients
 -- need no row — the client_id URL itself is the identity. `redirect_uris`
 -- is the exact-match set enforced at authorize time; `allow_refresh`
--- gates the offline_access scope (the first-party dashboard never gets
--- refresh tokens).
+-- gates the offline_access scope (the pre-known first-party console and
+-- loopback dev client opt in, as do registered public clients).
 CREATE TABLE IF NOT EXISTS oauth_client (
   id TEXT PRIMARY KEY NOT NULL,
   redirect_uris TEXT NOT NULL DEFAULT '[]',

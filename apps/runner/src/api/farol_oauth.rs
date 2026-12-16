@@ -39,9 +39,11 @@ use crate::api::farol_auth::{
 };
 use crate::authority::oauth::{self, NewClient, NewRefresh, ResolvedClient};
 use crate::authority::{
-    bearer_digest, begin_immediate, create_grant, held_access, oidc, revoke_grant_by_digest,
-    write_audit, Access, AuditEntry, NewGrant, Resource, Scope,
+    bearer_digest, begin_immediate, create_grant, held_access, held_refresh_access, oidc,
+    revoke_grant_by_digest, write_audit, write_audit_with_extra_scopes, Access, AuditEntry,
+    NewGrant, Resource, Scope,
 };
+use crate::config::Config;
 
 use super::farol_ingest::KeyRateLimiter;
 use crate::AppState;
@@ -207,12 +209,16 @@ fn all_scope_names() -> Vec<&'static str> {
 /// fetch), then a registered `nc_` row, then a CIMD URL (https, SSRF-checked,
 /// cached). Unknown or unresolvable → `None`, and the caller renders a
 /// plain 400 (there is no safe redirect to bounce to).
-async fn resolve_client(pool: &SqlitePool, client_id: &str) -> Option<ResolvedClient> {
+async fn resolve_client(
+    pool: &SqlitePool,
+    config: &Config,
+    client_id: &str,
+) -> Option<ResolvedClient> {
     if client_id == oauth::FIRST_PARTY_CLIENT_ID {
         return Some(oauth::first_party_client());
     }
     if client_id == oauth::DEV_CLIENT_ID {
-        return Some(oauth::dev_client());
+        return Some(oauth::dev_client(config.public_api_origin_is_loopback()));
     }
     if client_id.starts_with("nc_") {
         return oauth::registered_client(pool, client_id).await.ok()?;
@@ -491,10 +497,10 @@ fn parse_resource_param(raw: Option<&str>) -> Option<Resource> {
     }
 }
 
-/// Every requested scope must be held on the exact resource: the union of the
-/// principal's live entitlements and unexpired bearers decides, never the
-/// session or the page's hidden fields.
-fn grantable(held: &[Access], scopes: &[Scope], resource: &Resource) -> bool {
+/// The requested scopes that the principal actually holds on the exact
+/// resource: the union of live entitlements and unexpired bearers decides,
+/// never the session or the page's hidden fields.
+fn grantable_subset(held: &[Access], scopes: &[Scope], resource: &Resource) -> Vec<Scope> {
     let (rtype, pid, tid) = resource.parts();
     let (project_id, target_id) = match rtype {
         "instance" => (None, None),
@@ -502,7 +508,22 @@ fn grantable(held: &[Access], scopes: &[Scope], resource: &Resource) -> bool {
     };
     scopes
         .iter()
-        .all(|s| held.iter().any(|a| a.allows(*s, project_id, target_id)))
+        .copied()
+        .filter(|s| held.iter().any(|a| a.allows(*s, project_id, target_id)))
+        .collect()
+}
+
+/// Every requested scope must be held on the exact resource.
+fn grantable(held: &[Access], scopes: &[Scope], resource: &Resource) -> bool {
+    grantable_subset(held, scopes, resource).len() == scopes.len()
+}
+
+/// Pre-known first-party clients (the console and localhost dev) may ask
+/// broadly and receive the intersection with their held grants, so their
+/// scope set follows grant changes instead of failing the whole request.
+/// Every other client must fit inside its grants exactly.
+fn narrows_to_held(client: &ResolvedClient) -> bool {
+    client.id == oauth::FIRST_PARTY_CLIENT_ID || client.id == oauth::DEV_CLIENT_ID
 }
 
 /// Percent-encode one query value (codes are URL-safe already; `state` is
@@ -667,12 +688,21 @@ fn validate_authorize(
             ));
         }
     }
-    if !grantable(held, &scopes, &resource) {
+    let allowed = grantable_subset(held, &scopes, &resource);
+    if narrows_to_held(&client) {
+        if allowed.is_empty() {
+            return Err(err(
+                "invalid_scope",
+                "requested scope exceeds this principal's grants",
+            ));
+        }
+    } else if allowed.len() != scopes.len() {
         return Err(err(
             "invalid_scope",
             "requested scope exceeds this principal's grants",
         ));
     }
+    let scopes = allowed;
     if offline && !client.allow_refresh {
         return Err(err(
             "invalid_scope",
@@ -702,7 +732,7 @@ async fn authorize_page(
     let issuer = state.config.public_api_origin();
     let Some(access) = oauth_session(&state.pool, &headers).await else {
         let client_id = q.client_id.clone().unwrap_or_default();
-        let Some(client) = resolve_client(&state.pool, &client_id).await else {
+        let Some(client) = resolve_client(&state.pool, &state.config, &client_id).await else {
             return oauth_400("unknown client");
         };
         let redirect_uri = q.redirect_uri.clone().unwrap_or_default();
@@ -728,7 +758,7 @@ async fn authorize_page(
     if client_id.is_empty() {
         return oauth_400("unknown client");
     }
-    let Some(client) = resolve_client(&state.pool, &client_id).await else {
+    let Some(client) = resolve_client(&state.pool, &state.config, &client_id).await else {
         return oauth_400("unknown client");
     };
     let held = match held_access(&state.pool, &access.principal_id).await {
@@ -751,7 +781,7 @@ async fn authorize_page(
                     .iter()
                     .map(|sc| sc.as_str().to_string())
                     .collect();
-                oauth::consent_covers(&view, &names, &valid.resource)
+                oauth::consent_covers(&view, &names, &valid.resource, valid.offline)
             }
             _ => false,
         };
@@ -817,7 +847,7 @@ async fn mint_code_redirect(
         principal_id: principal_id.to_string(),
         redirect_uri: valid.redirect_uri.clone(),
         challenge: valid.challenge.clone(),
-        scopes: stored_scopes,
+        scopes: stored_scopes.clone(),
         resource: valid.resource.clone(),
     };
     let value = match oauth::issue_code(&mut *tx, &code).await {
@@ -850,11 +880,7 @@ async fn mint_code_redirect(
         &mut *tx,
         principal_id,
         &valid.client.id,
-        &valid
-            .scopes
-            .iter()
-            .map(|s| s.as_str().to_string())
-            .collect::<Vec<_>>(),
+        &stored_scopes,
         &valid.resource,
     )
     .await
@@ -890,8 +916,13 @@ fn render_consent(valid: &ValidAuthorize) -> Response {
     }
     if valid.offline {
         let flag = oauth::OFFLINE_SCOPE;
+        let checked = if valid.client.id == oauth::FIRST_PARTY_CLIENT_ID {
+            " checked"
+        } else {
+            ""
+        };
         scopes_html.push_str(&format!(
-            "<label><input type=\"checkbox\" name=\"scope\" value=\"{flag}\"> <code>{flag}</code> (stay signed in: refresh tokens)</label><br>"
+            "<label><input type=\"checkbox\" name=\"scope\" value=\"{flag}\"{checked}> <code>{flag}</code> (stay signed in: refresh tokens)</label><br>"
         ));
     }
     let resource_label = match &valid.resource {
@@ -987,7 +1018,7 @@ async fn consent_decision(
     };
     // Client + redirect first: denial needs a safe place to bounce.
     let client_id = one("client_id");
-    let Some(client) = resolve_client(&state.pool, &client_id).await else {
+    let Some(client) = resolve_client(&state.pool, &state.config, &client_id).await else {
         return oauth_400("unknown client");
     };
     let redirect_uri = one("redirect_uri");
@@ -1199,7 +1230,7 @@ fn field_too_long(value: Option<&str>) -> bool {
 
 async fn code_exchange(state: AppState, form: TokenForm) -> Response {
     let client_id = form.client_id.clone().unwrap_or_default();
-    let Some(client) = resolve_client(&state.pool, &client_id).await else {
+    let Some(client) = resolve_client(&state.pool, &state.config, &client_id).await else {
         return token_err(StatusCode::BAD_REQUEST, "invalid_client", "unknown client");
     };
     let (code, redirect_uri, verifier) = (
@@ -1294,7 +1325,13 @@ async fn code_exchange(state: AppState, form: TokenForm) -> Response {
         );
     }
     // Grants may have shrunk since authorize: re-check against live holdings.
-    let held = match held_access(&state.pool, &claimed.principal_id).await {
+    // Minting a refresh family requires standing holdings (entitlements plus
+    // non-expiring bearers) only: a short-lived bearer cannot create one.
+    let held = match if offline {
+        held_refresh_access(&state.pool, &claimed.principal_id).await
+    } else {
+        held_access(&state.pool, &claimed.principal_id).await
+    } {
         Ok(held) => held,
         Err(_) => {
             let _ = tx.rollback().await;
@@ -1359,7 +1396,12 @@ async fn code_exchange(state: AppState, form: TokenForm) -> Response {
     let (rtype, pid, tid) = claimed.resource.parts();
     let pid = pid.map(str::to_owned);
     let tid = tid.map(str::to_owned);
-    let _ = write_audit(
+    let extra_scopes: &[&str] = if refresh_token.is_some() {
+        &[oauth::OFFLINE_SCOPE]
+    } else {
+        &[]
+    };
+    let _ = write_audit_with_extra_scopes(
         &mut *tx,
         &AuditEntry {
             actor_id: claimed.principal_id.clone(),
@@ -1371,6 +1413,7 @@ async fn code_exchange(state: AppState, form: TokenForm) -> Response {
             scopes: real.clone(),
             outcome: "ok".to_string(),
         },
+        extra_scopes,
     )
     .await;
     if tx.commit().await.is_err() {
@@ -1393,7 +1436,7 @@ async fn code_exchange(state: AppState, form: TokenForm) -> Response {
 
 async fn refresh_exchange(state: AppState, form: TokenForm) -> Response {
     let client_id = form.client_id.clone().unwrap_or_default();
-    let Some(client) = resolve_client(&state.pool, &client_id).await else {
+    let Some(client) = resolve_client(&state.pool, &state.config, &client_id).await else {
         return token_err(StatusCode::BAD_REQUEST, "invalid_client", "unknown client");
     };
     let presented = form.refresh_token.clone().unwrap_or_default();
@@ -1443,7 +1486,7 @@ async fn refresh_exchange(state: AppState, form: TokenForm) -> Response {
             let _ = write_audit(
                 &mut *tx,
                 &AuditEntry {
-                    actor_id: String::new(),
+                    actor_id: client_id.clone(),
                     grant_id: String::new(),
                     action: "oauth.reuse_kill".to_string(),
                     project_id: None,
@@ -1519,7 +1562,9 @@ async fn refresh_exchange(state: AppState, form: TokenForm) -> Response {
         let _ = tx.rollback().await;
         return token_err(StatusCode::BAD_REQUEST, "invalid_scope", "no scope left");
     }
-    let held = match held_access(&state.pool, &used.principal_id).await {
+    // Rotation requires standing holdings (entitlements plus non-expiring
+    // bearers): a prior 15-minute access bearer cannot keep the family alive.
+    let held = match held_refresh_access(&state.pool, &used.principal_id).await {
         Ok(held) => held,
         Err(_) => {
             let _ = tx.rollback().await;
@@ -2172,6 +2217,32 @@ mod tests {
         (id, format!("{}={token}", crate::authority::SESSION_COOKIE))
     }
 
+    async fn seed_reader(h: &Harness) -> (String, String, String) {
+        let id = new_id();
+        crate::authority::create_principal(&h.state.pool, &id, "operator", "read-op")
+            .await
+            .expect("principal");
+        let entitlement = crate::authority::create_entitlement(
+            &h.state.pool,
+            &crate::authority::NewEntitlement {
+                principal_id: id.clone(),
+                label: "read".to_string(),
+                scopes: vec![Scope::ProjectRead],
+                resource: Resource::Instance,
+            },
+        )
+        .await
+        .expect("entitlement");
+        let (_sid, token) = crate::authority::create_session(&h.state.pool, &id)
+            .await
+            .expect("session");
+        (
+            id,
+            format!("{}={token}", crate::authority::SESSION_COOKIE),
+            entitlement.id,
+        )
+    }
+
     const DASH_ORIGIN: &str = "https://app.noite.now";
 
     async fn req(
@@ -2245,6 +2316,65 @@ mod tests {
     }
 
     const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk-dBjftJeZ4CVP12";
+
+    async fn first_party_offline_refresh_token(h: &Harness, cookie: &str, state: &str) -> String {
+        let client_id = oauth::FIRST_PARTY_CLIENT_ID;
+        let redirect = "https://app.noite.now/oauth/callback";
+        let challenge = challenge_for(VERIFIER);
+        let authz = format!(
+            "/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}&code_challenge={}&code_challenge_method=S256&resource={}",
+            enc(client_id),
+            enc(redirect),
+            enc("project:read offline_access"),
+            enc(state),
+            enc(&challenge),
+            enc("noite:instance"),
+        );
+        let (status, _, _) = req(h, "GET", &authz, Some(cookie), None, DASH_ORIGIN).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, headers, _) = req(
+            h,
+            "POST",
+            "/oauth/consent",
+            Some(cookie),
+            Some(&form_body(&[
+                ("client_id", client_id),
+                ("redirect_uri", redirect),
+                ("scope", "project:read"),
+                ("scope", "offline_access"),
+                ("state", state),
+                ("code_challenge", &challenge),
+                ("code_challenge_method", "S256"),
+                ("resource", "noite:instance"),
+                ("decision", "allow"),
+            ])),
+            ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FOUND);
+        let code = query_param(&location(&headers), "code").expect("code");
+        let (status, _, body) = req(
+            h,
+            "POST",
+            "/oauth/token",
+            None,
+            Some(&form_body(&[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", redirect),
+                ("client_id", client_id),
+                ("code_verifier", VERIFIER),
+            ])),
+            DASH_ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let tokens: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        tokens["refresh_token"]
+            .as_str()
+            .expect("refresh token")
+            .to_string()
+    }
 
     #[test]
     fn scope_param_splits_offline_and_refuses_unknown() {
@@ -2476,6 +2606,678 @@ mod tests {
         let (status, headers, _) = req(&h, "GET", &silent, Some(&cookie), None, DASH_ORIGIN).await;
         assert_eq!(status, StatusCode::FOUND);
         assert!(location(&headers).contains("code="));
+    }
+
+    /// The first-party console and loopback dev client may request
+    /// `offline_access`: the token endpoint issues a rotating refresh
+    /// family, rotation hands over, and replaying a rotated-out token
+    /// burns the family.
+    #[tokio::test]
+    async fn first_party_offline_refresh_rotation_and_reuse_kill() {
+        for (client_id, redirect) in [
+            (
+                oauth::FIRST_PARTY_CLIENT_ID,
+                "https://app.noite.now/oauth/callback",
+            ),
+            (oauth::DEV_CLIENT_ID, "http://localhost:5173/oauth/callback"),
+        ] {
+            let h = Harness::new().await;
+            let (_principal, cookie) = seed_admin(&h).await;
+            let challenge = challenge_for(VERIFIER);
+            let authz = format!(
+                "/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}&code_challenge={}&code_challenge_method=S256&resource={}",
+                enc(client_id),
+                enc(redirect),
+                enc("project:read offline_access"),
+                enc("fp1"),
+                enc(&challenge),
+                enc("noite:instance"),
+            );
+            let (status, _, body) = req(&h, "GET", &authz, Some(&cookie), None, DASH_ORIGIN).await;
+            assert_eq!(status, StatusCode::OK, "{client_id}");
+            let page = String::from_utf8_lossy(&body).into_owned();
+            assert!(page.contains("offline_access"), "{client_id}: {page}");
+            assert_eq!(
+                page.contains("value=\"offline_access\" checked"),
+                client_id == oauth::FIRST_PARTY_CLIENT_ID,
+                "{client_id}: {page}"
+            );
+            if client_id == oauth::FIRST_PARTY_CLIENT_ID {
+                assert!(page.contains("Noite Console"), "{page}");
+            }
+            let (status, headers, _) = req(
+                &h,
+                "POST",
+                "/oauth/consent",
+                Some(&cookie),
+                Some(&form_body(&[
+                    ("client_id", client_id),
+                    ("redirect_uri", redirect),
+                    ("scope", "project:read"),
+                    ("scope", "offline_access"),
+                    ("state", "fp1"),
+                    ("code_challenge", &challenge),
+                    ("code_challenge_method", "S256"),
+                    ("resource", "noite:instance"),
+                    ("decision", "allow"),
+                ])),
+                ORIGIN,
+            )
+            .await;
+            assert_eq!(status, StatusCode::FOUND, "{client_id}");
+            let code = query_param(&location(&headers), "code").expect("code");
+            let (status, _, body) = req(
+                &h,
+                "POST",
+                "/oauth/token",
+                None,
+                Some(&form_body(&[
+                    ("grant_type", "authorization_code"),
+                    ("code", &code),
+                    ("redirect_uri", redirect),
+                    ("client_id", client_id),
+                    ("code_verifier", VERIFIER),
+                ])),
+                DASH_ORIGIN,
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{client_id}: {}",
+                String::from_utf8_lossy(&body)
+            );
+            let first: serde_json::Value = serde_json::from_slice(&body).expect("json");
+            assert_eq!(first["scope"].as_str(), Some("project:read"));
+            let issue_scopes: String = sqlx::query_scalar(
+                "SELECT scopes FROM audit_log WHERE action = 'oauth.issue' ORDER BY id DESC LIMIT 1",
+            )
+            .fetch_one(&h.state.pool)
+            .await
+            .expect("oauth.issue audit");
+            assert!(
+                issue_scopes.contains("\"offline_access\""),
+                "{client_id}: {issue_scopes}"
+            );
+            let refresh = first["refresh_token"]
+                .as_str()
+                .expect("refresh")
+                .to_string();
+            assert!(refresh.starts_with("rt_"));
+            // Rotate once: a fresh refresh token and access bearer.
+            let (status, _, body) = req(
+                &h,
+                "POST",
+                "/oauth/token",
+                None,
+                Some(&form_body(&[
+                    ("grant_type", "refresh_token"),
+                    ("refresh_token", &refresh),
+                    ("client_id", client_id),
+                ])),
+                DASH_ORIGIN,
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{client_id}: {}",
+                String::from_utf8_lossy(&body)
+            );
+            let second: serde_json::Value = serde_json::from_slice(&body).expect("json");
+            let next = second["refresh_token"]
+                .as_str()
+                .expect("refresh")
+                .to_string();
+            assert_ne!(next, refresh);
+            assert_eq!(second["scope"].as_str(), Some("project:read"));
+            // Replay the rotated-out token: refused, and the whole family
+            // burns so the latest successor refuses too.
+            for token in [&refresh, &next] {
+                let (status, _, body) = req(
+                    &h,
+                    "POST",
+                    "/oauth/token",
+                    None,
+                    Some(&form_body(&[
+                        ("grant_type", "refresh_token"),
+                        ("refresh_token", token),
+                        ("client_id", client_id),
+                    ])),
+                    DASH_ORIGIN,
+                )
+                .await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{client_id}");
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&body).expect("json")["error"],
+                    serde_json::json!("invalid_grant")
+                );
+            }
+            let kill_actor: String = sqlx::query_scalar(
+                "SELECT actor_id FROM audit_log WHERE action = 'oauth.reuse_kill' ORDER BY id DESC LIMIT 1",
+            )
+            .fetch_one(&h.state.pool)
+            .await
+            .expect("oauth.reuse_kill audit");
+            assert_eq!(kill_actor, client_id);
+        }
+    }
+
+    /// Consent without offline approval does not cover a later silent
+    /// offline request: `prompt=none` returns `consent_required` instead of
+    /// minting a refresh-bearing code.
+    #[tokio::test]
+    async fn silent_offline_requires_stored_consent() {
+        let h = Harness::new().await;
+        let (_principal, cookie) = seed_admin(&h).await;
+        let challenge = challenge_for(VERIFIER);
+        let redirect = "https://app.noite.now/oauth/callback";
+        let authz = format!(
+            "/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}&code_challenge={}&code_challenge_method=S256&resource={}",
+            enc(oauth::FIRST_PARTY_CLIENT_ID),
+            enc(redirect),
+            enc("project:read offline_access"),
+            enc("f1"),
+            enc(&challenge),
+            enc("noite:instance"),
+        );
+        let (status, _, body) = req(&h, "GET", &authz, Some(&cookie), None, DASH_ORIGIN).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&body).contains("value=\"offline_access\" checked"));
+        // The user unchecks offline_access and allows only project:read.
+        let (status, headers, _) = req(
+            &h,
+            "POST",
+            "/oauth/consent",
+            Some(&cookie),
+            Some(&form_body(&[
+                ("client_id", oauth::FIRST_PARTY_CLIENT_ID),
+                ("redirect_uri", redirect),
+                ("scope", "project:read"),
+                ("state", "f1"),
+                ("code_challenge", &challenge),
+                ("code_challenge_method", "S256"),
+                ("resource", "noite:instance"),
+                ("decision", "allow"),
+            ])),
+            ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FOUND);
+        let code = query_param(&location(&headers), "code").expect("code");
+        let (status, _, body) = req(
+            &h,
+            "POST",
+            "/oauth/token",
+            None,
+            Some(&form_body(&[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", redirect),
+                ("client_id", oauth::FIRST_PARTY_CLIENT_ID),
+                ("code_verifier", VERIFIER),
+            ])),
+            DASH_ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let tokens: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert!(tokens.get("refresh_token").is_none());
+        // Silent offline request: not covered, no code, no refresh token.
+        let silent = format!("{authz}&prompt=none");
+        let (status, headers, _) = req(&h, "GET", &silent, Some(&cookie), None, DASH_ORIGIN).await;
+        assert_eq!(status, StatusCode::FOUND);
+        let loc = location(&headers);
+        assert_eq!(
+            query_param(&loc, "error").as_deref(),
+            Some("consent_required"),
+            "{loc}"
+        );
+        assert!(query_param(&loc, "code").is_none(), "{loc}");
+        // Interactive repeat shows the consent page again (user still sees
+        // the offline choice); it never auto-mints.
+        let (status, _, body) = req(&h, "GET", &authz, Some(&cookie), None, DASH_ORIGIN).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&body).contains("value=\"offline_access\" checked"));
+        // A silent non-offline request is still covered by the consent row.
+        let plain = format!(
+            "/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}&code_challenge={}&code_challenge_method=S256&resource={}&prompt=none",
+            enc(oauth::FIRST_PARTY_CLIENT_ID),
+            enc(redirect),
+            enc("project:read"),
+            enc("f1b"),
+            enc(&challenge),
+            enc("noite:instance"),
+        );
+        let (status, headers, _) = req(&h, "GET", &plain, Some(&cookie), None, DASH_ORIGIN).await;
+        assert_eq!(status, StatusCode::FOUND);
+        assert!(query_param(&location(&headers), "code").is_some());
+    }
+
+    /// Revoking the entitlement behind a refresh family kills the family
+    /// and refuses the next rotation.
+    #[tokio::test]
+    async fn revoking_entitlement_kills_refresh_family() {
+        let h = Harness::new().await;
+        let (principal, cookie, entitlement_id) = seed_reader(&h).await;
+        let refresh = first_party_offline_refresh_token(&h, &cookie, "rev1").await;
+        let mut conn = h.state.pool.acquire().await.expect("conn");
+        let resolution = crate::authority::revoke_grant_match(&mut conn, &entitlement_id)
+            .await
+            .expect("revoke entitlement");
+        assert_eq!(
+            resolution,
+            crate::authority::RevokeResolution::Revoked(entitlement_id.clone())
+        );
+        conn.close().await.expect("close");
+        let revoked: Option<String> = sqlx::query_scalar(
+            "SELECT revoked_at FROM oauth_refresh_family WHERE principal_id = ? ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(&principal)
+        .fetch_one(&h.state.pool)
+        .await
+        .expect("family");
+        assert!(
+            revoked.is_some(),
+            "entitlement revoke kills refresh families"
+        );
+        let (status, _, body) = req(
+            &h,
+            "POST",
+            "/oauth/token",
+            None,
+            Some(&form_body(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", &refresh),
+                ("client_id", oauth::FIRST_PARTY_CLIENT_ID),
+            ])),
+            DASH_ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).expect("json")["error"],
+            serde_json::json!("invalid_grant")
+        );
+    }
+
+    /// Disabling the principal kills its refresh families too; the token
+    /// can never rotate after the principal is disabled.
+    #[tokio::test]
+    async fn disabling_principal_kills_refresh_family() {
+        let h = Harness::new().await;
+        let (principal, cookie) = seed_admin(&h).await;
+        let refresh = first_party_offline_refresh_token(&h, &cookie, "dis1").await;
+        let mut conn = h.state.pool.acquire().await.expect("conn");
+        assert!(
+            crate::authority::disable_principal(&mut conn, "test", &principal)
+                .await
+                .expect("disable")
+        );
+        conn.close().await.expect("close");
+        let revoked: Option<String> = sqlx::query_scalar(
+            "SELECT revoked_at FROM oauth_refresh_family WHERE principal_id = ? ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(&principal)
+        .fetch_one(&h.state.pool)
+        .await
+        .expect("family");
+        assert!(
+            revoked.is_some(),
+            "disabling a principal kills refresh families"
+        );
+        let (status, _, body) = req(
+            &h,
+            "POST",
+            "/oauth/token",
+            None,
+            Some(&form_body(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", &refresh),
+                ("client_id", oauth::FIRST_PARTY_CLIENT_ID),
+            ])),
+            DASH_ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).expect("json")["error"],
+            serde_json::json!("invalid_grant")
+        );
+    }
+
+    /// A short-lived bearer cannot justify minting a refresh family: the
+    /// code exchange requires standing holdings when offline is approved.
+    #[tokio::test]
+    async fn temporary_bearer_does_not_justify_refresh_family() {
+        let h = Harness::new().await;
+        let (principal, cookie) = seed_bare(&h).await;
+        let expires_at = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        crate::authority::create_grant(
+            &h.state.pool,
+            &NewGrant {
+                principal_id: principal.clone(),
+                label: "temp".to_string(),
+                scopes: vec![Scope::ProjectRead],
+                resource: Resource::Instance,
+                expires_at: Some(expires_at),
+            },
+        )
+        .await
+        .expect("temporary grant");
+        let challenge = challenge_for(VERIFIER);
+        let redirect = "https://app.noite.now/oauth/callback";
+        let authz = format!(
+            "/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}&code_challenge={}&code_challenge_method=S256&resource={}",
+            enc(oauth::FIRST_PARTY_CLIENT_ID),
+            enc(redirect),
+            enc("project:read offline_access"),
+            enc("temp1"),
+            enc(&challenge),
+            enc("noite:instance"),
+        );
+        let (status, _, _) = req(&h, "GET", &authz, Some(&cookie), None, DASH_ORIGIN).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, headers, _) = req(
+            &h,
+            "POST",
+            "/oauth/consent",
+            Some(&cookie),
+            Some(&form_body(&[
+                ("client_id", oauth::FIRST_PARTY_CLIENT_ID),
+                ("redirect_uri", redirect),
+                ("scope", "project:read"),
+                ("scope", "offline_access"),
+                ("state", "temp1"),
+                ("code_challenge", &challenge),
+                ("code_challenge_method", "S256"),
+                ("resource", "noite:instance"),
+                ("decision", "allow"),
+            ])),
+            ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FOUND);
+        let code = query_param(&location(&headers), "code").expect("code");
+        let (status, _, body) = req(
+            &h,
+            "POST",
+            "/oauth/token",
+            None,
+            Some(&form_body(&[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", redirect),
+                ("client_id", oauth::FIRST_PARTY_CLIENT_ID),
+                ("code_verifier", VERIFIER),
+            ])),
+            DASH_ORIGIN,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).expect("json")["error"],
+            serde_json::json!("invalid_grant")
+        );
+        let families: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM oauth_refresh_family WHERE principal_id = ?")
+                .bind(&principal)
+                .fetch_one(&h.state.pool)
+                .await
+                .expect("count");
+        assert_eq!(families, 0);
+    }
+
+    /// The dev client pins `/oauth/callback` and may refresh only when the
+    /// runner's public origin is loopback; the first-party console keeps
+    /// its refresh capability on a public origin.
+    #[tokio::test]
+    async fn dev_client_refresh_gated_to_loopback_and_callback_path() {
+        let h = Harness::new().await;
+        let (_principal, cookie) = seed_admin(&h).await;
+        let challenge = challenge_for(VERIFIER);
+        let bad = format!(
+            "/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}&code_challenge={}&code_challenge_method=S256&resource={}",
+            enc(oauth::DEV_CLIENT_ID),
+            enc("http://localhost:5173/not-callback"),
+            enc("project:read offline_access"),
+            enc("devb"),
+            enc(&challenge),
+            enc("noite:instance"),
+        );
+        let (status, _, _) = req(&h, "GET", &bad, Some(&cookie), None, DASH_ORIGIN).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let good = format!(
+            "/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}&code_challenge={}&code_challenge_method=S256&resource={}",
+            enc(oauth::DEV_CLIENT_ID),
+            enc("http://127.0.0.1:4000/oauth/callback"),
+            enc("project:read offline_access"),
+            enc("devg"),
+            enc(&challenge),
+            enc("noite:instance"),
+        );
+        let (status, _, body) = req(&h, "GET", &good, Some(&cookie), None, DASH_ORIGIN).await;
+        assert_eq!(status, StatusCode::OK);
+        let page = String::from_utf8_lossy(&body);
+        assert!(page.contains("offline_access"), "{page}");
+        assert!(!page.contains("value=\"offline_access\" checked"), "{page}");
+
+        let prod = Harness::with_config(|c| c.base_domain = "example.com".to_string()).await;
+        let (_prod_principal, prod_cookie) = seed_admin(&prod).await;
+        let dev_authz = format!(
+            "/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}&code_challenge={}&code_challenge_method=S256&resource={}",
+            enc(oauth::DEV_CLIENT_ID),
+            enc("http://localhost:5173/oauth/callback"),
+            enc("project:read offline_access"),
+            enc("devp"),
+            enc(&challenge),
+            enc("noite:instance"),
+        );
+        let (status, headers, _) = req(
+            &prod,
+            "GET",
+            &dev_authz,
+            Some(&prod_cookie),
+            None,
+            DASH_ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FOUND);
+        assert_eq!(
+            query_param(&location(&headers), "error").as_deref(),
+            Some("invalid_scope")
+        );
+        let fp_authz = format!(
+            "/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}&code_challenge={}&code_challenge_method=S256&resource={}",
+            enc(oauth::FIRST_PARTY_CLIENT_ID),
+            enc("https://app.noite.now/oauth/callback"),
+            enc("project:read offline_access"),
+            enc("fpp"),
+            enc(&challenge),
+            enc("noite:instance"),
+        );
+        let (status, _, body) = req(
+            &prod,
+            "GET",
+            &fp_authz,
+            Some(&prod_cookie),
+            None,
+            DASH_ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&body).contains("value=\"offline_access\" checked"));
+    }
+
+    /// First-party and dev requests wider than the principal's grants are
+    /// narrowed to the held intersection, shown on the consent page and
+    /// token response, and still silent-reapprovable; an empty intersection
+    /// refuses, and a CIMD client requesting beyond its grants still gets
+    /// `invalid_scope`.
+    #[tokio::test]
+    async fn first_party_broad_scope_narrows_but_cimd_refuses() {
+        let h = Harness::new().await;
+        let (_principal, cookie, _entitlement) = seed_reader(&h).await;
+        let challenge = challenge_for(VERIFIER);
+        let redirect = "https://app.noite.now/oauth/callback";
+        let authz = format!(
+            "/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}&code_challenge={}&code_challenge_method=S256&resource={}",
+            enc(oauth::FIRST_PARTY_CLIENT_ID),
+            enc(redirect),
+            enc("project:read project:deploy"),
+            enc("narrow1"),
+            enc(&challenge),
+            enc("noite:instance"),
+        );
+        let (status, _, body) = req(&h, "GET", &authz, Some(&cookie), None, DASH_ORIGIN).await;
+        assert_eq!(status, StatusCode::OK);
+        let page = String::from_utf8(body).expect("utf8");
+        assert!(page.contains("project:read"), "{page}");
+        assert!(!page.contains("project:deploy"), "{page}");
+        // Approve the narrowed checkbox set.
+        let (status, headers, _) = req(
+            &h,
+            "POST",
+            "/oauth/consent",
+            Some(&cookie),
+            Some(&form_body(&[
+                ("client_id", oauth::FIRST_PARTY_CLIENT_ID),
+                ("redirect_uri", redirect),
+                ("scope", "project:read"),
+                ("state", "narrow1"),
+                ("code_challenge", &challenge),
+                ("code_challenge_method", "S256"),
+                ("resource", "noite:instance"),
+                ("decision", "allow"),
+            ])),
+            ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FOUND);
+        let code = query_param(&location(&headers), "code").expect("code");
+        let (status, _, body) = req(
+            &h,
+            "POST",
+            "/oauth/token",
+            None,
+            Some(&form_body(&[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", redirect),
+                ("client_id", oauth::FIRST_PARTY_CLIENT_ID),
+                ("code_verifier", VERIFIER),
+            ])),
+            DASH_ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let tokens: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(tokens["scope"].as_str(), Some("project:read"));
+        // Silent re-approval of the same broad request keeps working with
+        // the narrowed set.
+        let silent = format!("{authz}&prompt=none");
+        let (status, headers, _) = req(&h, "GET", &silent, Some(&cookie), None, DASH_ORIGIN).await;
+        assert_eq!(status, StatusCode::FOUND);
+        let silent_code = query_param(&location(&headers), "code").expect("silent code");
+        let (status, _, body) = req(
+            &h,
+            "POST",
+            "/oauth/token",
+            None,
+            Some(&form_body(&[
+                ("grant_type", "authorization_code"),
+                ("code", &silent_code),
+                ("redirect_uri", redirect),
+                ("client_id", oauth::FIRST_PARTY_CLIENT_ID),
+                ("code_verifier", VERIFIER),
+            ])),
+            DASH_ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let silent_tokens: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(silent_tokens["scope"].as_str(), Some("project:read"));
+        // Empty intersection: only an unheld scope was requested.
+        let empty = format!(
+            "/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}&code_challenge={}&code_challenge_method=S256&resource={}",
+            enc(oauth::FIRST_PARTY_CLIENT_ID),
+            enc(redirect),
+            enc("project:deploy"),
+            enc("empty1"),
+            enc(&challenge),
+            enc("noite:instance"),
+        );
+        let (status, headers, _) = req(&h, "GET", &empty, Some(&cookie), None, DASH_ORIGIN).await;
+        assert_eq!(status, StatusCode::FOUND);
+        assert_eq!(
+            query_param(&location(&headers), "error").as_deref(),
+            Some("invalid_scope")
+        );
+        // CIMD client: broader than held is still refused outright.
+        let cimd_url = "https://third.example/oauth/client.json";
+        let cimd_redirect = "https://third.example/callback";
+        let doc = serde_json::json!({
+            "redirect_uris": [cimd_redirect],
+            "client_name": "Third party",
+        });
+        oauth::cimd_store(&h.state.pool, cimd_url, Some(&doc))
+            .await
+            .expect("cimd cache");
+        let cimd_authz = format!(
+            "/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}&code_challenge={}&code_challenge_method=S256&resource={}",
+            enc(cimd_url),
+            enc(cimd_redirect),
+            enc("project:read project:deploy"),
+            enc("cimd1"),
+            enc(&challenge),
+            enc("noite:instance"),
+        );
+        let (status, headers, _) =
+            req(&h, "GET", &cimd_authz, Some(&cookie), None, DASH_ORIGIN).await;
+        assert_eq!(status, StatusCode::FOUND);
+        let loc = location(&headers);
+        assert_eq!(query_param(&loc, "error").as_deref(), Some("invalid_scope"));
+        assert_eq!(query_param(&loc, "state").as_deref(), Some("cimd1"));
+        assert!(query_param(&loc, "code").is_none());
+    }
+
+    /// Hosted tenancy keeps refusing the human OAuth surface (even for the
+    /// first-party console), so enabling console refresh never opens it.
+    #[tokio::test]
+    async fn hosted_tenancy_still_refuses_console_oauth() {
+        let h = Harness::with_config(|c| c.tenancy = crate::config::Tenancy::Hosted).await;
+        let challenge = challenge_for(VERIFIER);
+        let authz = format!(
+            "/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}&code_challenge={}&code_challenge_method=S256&resource={}",
+            enc(oauth::FIRST_PARTY_CLIENT_ID),
+            enc("https://app.noite.now/oauth/callback"),
+            enc("project:read offline_access"),
+            enc("hosted1"),
+            enc(&challenge),
+            enc("noite:instance"),
+        );
+        let (status, headers, _) = req(&h, "GET", &authz, None, None, DASH_ORIGIN).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(headers.get(header::LOCATION).is_none());
+        let (status, _, _) = req(
+            &h,
+            "POST",
+            "/oauth/token",
+            None,
+            Some(&form_body(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", "rt_unknown"),
+                ("client_id", oauth::FIRST_PARTY_CLIENT_ID),
+            ])),
+            DASH_ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
     /// Wrong verifier, wrong client, unknown code: every failure is

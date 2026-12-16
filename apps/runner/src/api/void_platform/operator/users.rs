@@ -607,7 +607,7 @@ pub(super) async fn delete_user(
         .execute(&mut *tx)
         .await?;
         shared::revoke_instance_admin_standing(&mut tx, &live.id).await?;
-        authority::revoke_principal_grants(&mut *tx, &live.id).await?;
+        authority::revoke_principal_grants(&mut tx, &live.id).await?;
         authority::revoke_principal_sessions(&mut *tx, &live.id).await?;
         // Audit the credential revocation in the transaction that commits it,
         // so a later partial teardown still has an audit row.

@@ -1917,7 +1917,7 @@ async fn remove_passkey(
         .map(|creds| creds.len())
         .unwrap_or(usize::MAX);
     let revoked_grants = if remaining == 0 {
-        revoke_principal_grants(&mut *tx, &session.principal_id)
+        revoke_principal_grants(&mut tx, &session.principal_id)
             .await
             .unwrap_or(0)
     } else {
