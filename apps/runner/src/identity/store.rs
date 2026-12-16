@@ -51,10 +51,6 @@ pub(crate) fn expiry_in(secs: i64) -> String {
     (Utc::now() + Duration::seconds(secs)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
-pub(crate) fn cutoff_ago(secs: i64) -> String {
-    (Utc::now() - Duration::seconds(secs)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-}
-
 /// Normalize a binding host: lowercase, trailing dot stripped, port stripped.
 pub fn normalize_binding_host(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -142,6 +138,18 @@ pub async fn get_user(pool: &SqlitePool, id: &str) -> Result<Option<User>, sqlx:
     Ok(row.map(user_from_row))
 }
 
+pub async fn get_user_conn(
+    conn: &mut SqliteConnection,
+    id: &str,
+) -> Result<Option<User>, sqlx::Error> {
+    let sql = format!("SELECT {USER_COLS} FROM identity_user WHERE id = ?");
+    let row: Option<UserRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    Ok(row.map(user_from_row))
+}
+
 pub async fn get_user_by_email(
     pool: &SqlitePool,
     email: &str,
@@ -153,18 +161,6 @@ pub async fn get_user_by_email(
     let sql = format!("SELECT {USER_COLS} FROM identity_user WHERE lower(email) = ?");
     let row: Option<UserRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(email)
-        .fetch_optional(pool)
-        .await?;
-    Ok(row.map(user_from_row))
-}
-
-pub async fn get_user_by_username(
-    pool: &SqlitePool,
-    username: &str,
-) -> Result<Option<User>, sqlx::Error> {
-    let sql = format!("SELECT {USER_COLS} FROM identity_user WHERE lower(username) = lower(?)");
-    let row: Option<UserRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-        .bind(username)
         .fetch_optional(pool)
         .await?;
     Ok(row.map(user_from_row))
@@ -328,9 +324,6 @@ pub struct PasskeySummary {
     pub cred_id: String,
     pub alg: i32,
     pub label: String,
-    pub transports: String,
-    pub sign_count: u32,
-    pub aaguid: String,
     pub created_at: String,
     pub last_used_at: Option<String>,
 }
@@ -339,7 +332,6 @@ pub struct CredentialAuth {
     pub user_id: String,
     pub alg: i32,
     pub cose_key: Vec<u8>,
-    pub sign_count: u32,
     pub disabled: bool,
 }
 
@@ -347,8 +339,8 @@ pub async fn credential_for_auth(
     pool: &SqlitePool,
     cred_id: &str,
 ) -> Result<Option<CredentialAuth>, sqlx::Error> {
-    let row: Option<(String, i32, Vec<u8>, i64, Option<String>)> = sqlx::query_as(
-        "SELECT p.user_id, p.alg, p.cose_key, p.sign_count, u.disabled_at \
+    let row: Option<(String, i32, Vec<u8>, Option<String>)> = sqlx::query_as(
+        "SELECT p.user_id, p.alg, p.cose_key, u.disabled_at \
          FROM identity_passkey p JOIN identity_user u ON u.id = p.user_id \
          WHERE p.cred_id = ?",
     )
@@ -359,8 +351,7 @@ pub async fn credential_for_auth(
         user_id: r.0,
         alg: r.1,
         cose_key: r.2,
-        sign_count: r.3.max(0) as u32,
-        disabled: r.4.is_some(),
+        disabled: r.3.is_some(),
     }))
 }
 
@@ -414,18 +405,9 @@ pub async fn list_passkeys(
     pool: &SqlitePool,
     user_id: &str,
 ) -> Result<Vec<PasskeySummary>, sqlx::Error> {
-    let rows: Vec<(
-        String,
-        i32,
-        String,
-        String,
-        i64,
-        String,
-        String,
-        Option<String>,
-    )> = sqlx::query_as(
-        "SELECT cred_id, alg, label, transports, sign_count, aaguid, created_at, last_used_at \
-             FROM identity_passkey WHERE user_id = ? ORDER BY created_at, cred_id",
+    let rows: Vec<(String, i32, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT cred_id, alg, label, created_at, last_used_at \
+         FROM identity_passkey WHERE user_id = ? ORDER BY created_at, cred_id",
     )
     .bind(user_id)
     .fetch_all(pool)
@@ -436,15 +418,11 @@ pub async fn list_passkeys(
             cred_id: r.0,
             alg: r.1,
             label: r.2,
-            transports: r.3,
-            sign_count: r.4.max(0) as u32,
-            aaguid: r.5,
-            created_at: r.6,
-            last_used_at: r.7,
+            created_at: r.3,
+            last_used_at: r.4,
         })
         .collect())
 }
-
 pub async fn remove_passkey(
     pool: &SqlitePool,
     user_id: &str,
@@ -494,24 +472,6 @@ pub async fn get_group(pool: &SqlitePool, id: &str) -> Result<Option<Group>, sql
          FROM identity_group g WHERE g.id = ?",
     )
     .bind(id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row.map(|r| Group {
-        id: r.0,
-        name: r.1,
-        created_at: r.2,
-        member_count: r.3,
-    }))
-}
-
-pub async fn get_group_by_name(
-    pool: &SqlitePool,
-    name: &str,
-) -> Result<Option<Group>, sqlx::Error> {
-    let row: Option<(String, String, String, i64)> = sqlx::query_as(
-        "SELECT id, name, created_at, 0 FROM identity_group WHERE lower(name) = lower(?)",
-    )
-    .bind(name)
     .fetch_optional(pool)
     .await?;
     Ok(row.map(|r| Group {
@@ -615,6 +575,51 @@ pub async fn user_group_names(
     .fetch_all(pool)
     .await?;
     Ok(rows.into_iter().map(|r| r.0).collect())
+}
+
+pub async fn user_group_ids_conn(
+    conn: &mut SqliteConnection,
+    user_id: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT group_id FROM identity_group_member WHERE user_id = ? ORDER BY group_id",
+    )
+    .bind(user_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows.into_iter().map(|r| r.0).collect())
+}
+
+pub async fn user_group_names_conn(
+    conn: &mut SqliteConnection,
+    user_id: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT g.name FROM identity_group g JOIN identity_group_member m ON m.group_id = g.id \
+         WHERE m.user_id = ? ORDER BY g.name",
+    )
+    .bind(user_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows.into_iter().map(|r| r.0).collect())
+}
+
+pub async fn client_allows_user_conn(
+    conn: &mut SqliteConnection,
+    client: &Client,
+    user_id: &str,
+) -> Result<bool, sqlx::Error> {
+    if client.open_to_all {
+        return Ok(true);
+    }
+    if client.allowed_groups.is_empty() {
+        return Ok(false);
+    }
+    let groups = user_group_ids_conn(&mut *conn, user_id).await?;
+    Ok(client
+        .allowed_groups
+        .iter()
+        .any(|allowed| groups.iter().any(|g| g == allowed)))
 }
 
 // ---------------------------------------------------------------------------
@@ -795,21 +800,6 @@ pub async fn revoke_session(
     Ok(())
 }
 
-pub async fn revoke_all_user_sessions(
-    conn: &mut SqliteConnection,
-    user_id: &str,
-) -> Result<u64, sqlx::Error> {
-    let now = now_iso();
-    let res = sqlx::query(
-        "UPDATE identity_session SET revoked_at = COALESCE(revoked_at, ?) WHERE user_id = ? AND revoked_at IS NULL",
-    )
-    .bind(&now)
-    .bind(user_id)
-    .execute(&mut *conn)
-    .await?;
-    Ok(res.rows_affected())
-}
-
 // ---------------------------------------------------------------------------
 // WebAuthn challenges
 // ---------------------------------------------------------------------------
@@ -840,7 +830,6 @@ impl ChallengeKind {
 }
 
 pub struct ChallengeView {
-    pub id: String,
     pub kind: ChallengeKind,
     pub user_id: Option<String>,
     pub token_digest: Option<String>,
@@ -931,12 +920,14 @@ pub async fn consume_challenge(
     let Some(kind) = ChallengeKind::parse(&kind) else {
         return Err(ChallengeError::Invalid);
     };
+    let challenge_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(challenge.as_bytes())
+        .map_err(|_| ChallengeError::Invalid)?;
     Ok(ChallengeView {
-        id: id.to_string(),
         kind,
         user_id,
         token_digest,
-        challenge: challenge.into_bytes(),
+        challenge: challenge_bytes,
         rp_id,
         origin,
     })
@@ -1533,7 +1524,6 @@ pub async fn mint_refresh_token(
 #[derive(Debug, Clone)]
 pub struct RefreshRecord {
     pub family_id: String,
-    pub client_id: String,
     pub user_id: String,
     pub scopes: Vec<String>,
 }
@@ -1616,7 +1606,6 @@ pub async fn claim_refresh_token(
     }
     Ok(RefreshRecord {
         family_id,
-        client_id: stored_client,
         user_id,
         scopes: serde_json::from_str(&scopes).unwrap_or_default(),
     })

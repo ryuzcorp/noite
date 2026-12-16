@@ -6,7 +6,7 @@ use axum::{
     http::{header, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{delete, get, post},
     Router,
 };
 
@@ -43,6 +43,36 @@ async fn require_identity_host(
 /// origin cannot reach the IdP pages.
 pub fn router(state: &AppState) -> Router<AppState> {
     Router::new()
+        .merge(super::oidc::oidc_router(state))
+        .route("/", get(pages::home))
+        .route("/signin", get(pages::signin))
+        .route("/signup", get(pages::signup))
+        .route("/invite", get(pages::signup))
+        .route("/account", get(pages::account))
+        .route("/logout", get(pages::logout_get))
+        .route("/identity/config", get(pages::config_info))
+        .route("/identity/login/options", post(pages::login_options))
+        .route("/identity/login/complete", post(pages::login_complete))
+        .route("/identity/register/options", post(pages::register_options))
+        .route(
+            "/identity/register/complete",
+            post(pages::register_complete),
+        )
+        .route("/identity/email/request", post(pages::email_request))
+        .route("/identity/email/complete", post(pages::email_complete))
+        .route("/identity/me", get(pages::me))
+        .route("/identity/passkeys", get(pages::list_own_passkeys))
+        .route("/identity/passkeys/options", post(pages::passkeys_options))
+        .route(
+            "/identity/passkeys/complete",
+            post(pages::passkeys_complete),
+        )
+        .route("/identity/passkeys/{id}", delete(pages::delete_own_passkey))
+        .route("/identity/logout", post(pages::logout_post))
+        .route(
+            "/identity/apps/{id}/disconnect",
+            post(pages::disconnect_app),
+        )
         .route("/edge/authorize", get(pages::edge_authorize))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),

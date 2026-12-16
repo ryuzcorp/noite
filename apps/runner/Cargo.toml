@@ -76,6 +76,11 @@ sourcemap = "9"
 utoipa = "5"
 hickory-resolver = "0.26.3"
 argon2 = "0.6.0"
+# Noite ID email login codes: SMTP over STARTTLS/implicit TLS. These
+# versions are already in Cargo.lock via reqwest's rustls stack.
+tokio-rustls = "0.26"
+rustls = "0.23"
+rustls-native-certs = "0.8"
 # Per-fleet engine proxy (`host::sandbox::engine`): a unix-socket HTTP/1.1
 # forwarder with exec-stream upgrades. Already transitive via axum/reqwest;
 # pinned to the locked versions so `cargo build --locked` holds.
