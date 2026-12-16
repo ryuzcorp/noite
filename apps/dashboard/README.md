@@ -23,11 +23,18 @@ Browser --HttpOnly cookie + x-noite-console--> app.noite.now (Void Worker)
 ```
 
 - **Accounts.** Passkey-only Better Auth, configured through Void's `auth.ts`
-  integration and `@better-auth/passkey`. While no user exists, the first
-  account can be registered at `/setup?token=<CONSOLE_SETUP_TOKEN>`; the setup
-  token is checked server-side and a D1 `console_meta` claim closes setup
-  after the first user. After that, sign-up is closed. A user can register
-  multiple passkeys from `/account`.
+  integration and `@better-auth/passkey`. Console accounts carry a Better Auth
+  user `role` field (`admin` | `member`, default `member`). While no user
+  exists, the first account is registered at `/setup` with the fixed
+  `NOITE_ADMIN_EMAIL` identity and becomes the console `admin`; when
+  `CONSOLE_SETUP_TOKEN` is also set, the page must present that token
+  (constant-time server check). An atomic D1 `console_meta` claim closes setup
+  after the first account. Later accounts are created only by accepting an
+  admin-created invitation at `/signup?invite=<token>` (the token is stored as
+  a SHA-256 hash for 7 days) or while open registration is enabled in the
+  Members page (off by default). Console admins list accounts, invite/revoke,
+  and flip open registration through `/api/console/*`; non-admins receive 403.
+  A user can register multiple passkeys from `/account`.
 - **Sessions.** Host-only `HttpOnly`, `SameSite=Lax` cookie (`Secure` on
   `https`), 7-day sliding expiry (refresh writes at most hourly), and a 30-day
   absolute cap enforced in `middleware/03.auth.ts` and session helpers.
@@ -100,7 +107,8 @@ Declared in `void.config.ts` / `env.ts`:
 | Name                  | Type                                                               | Purpose                                                                                                                                                                                                                                                                                                |
 | --------------------- | ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `DB`                  | D1 binding (`cloudflare.d1_databases`, database `noite-dashboard`) | Accounts/sessions, `instance`, `oauth_pending`, `console_meta`, and Better Auth tables. Migrations live in `db/migrations/` and are generated with `void db generate`.                                                                                                                                 |
-| `CONSOLE_SETUP_TOKEN` | **Secret (required)**                                              | One-time token for the first passkey account at `/setup?token=...`. Rotate/remove it after setup; setup is permanently closed by then.                                                                                                                                                                 |
+| `NOITE_ADMIN_EMAIL`   | **Secret (required)**                                              | Bootstrap identity for the first passkey account at `/setup`; it must match exactly and gets the console `admin` role. Trimmed and lowercased, validated as an email.                                                                                                                                  |
+| `CONSOLE_SETUP_TOKEN` | Optional secret                                                    | Extra one-time setup gate for `/setup?token=...`: when set, the setup request must include it; when unset, `NOITE_ADMIN_EMAIL` alone gates setup. Setup is permanently closed after the first account.                                                                                                 |
 | `CONSOLE_VAULT_KEY`   | **Secret (required)**                                              | Base64-encoded 32-byte AES-GCM key for the token vault, e.g. `openssl rand -base64 32`. Rotating it invalidates stored tokens (users reconnect instances).                                                                                                                                             |
 | `BETTER_AUTH_SECRET`  | **Secret (used by Better Auth)**                                   | Signing secret for session/WebAuthn cookies. Local development has a fixed dev fallback. `void deploy` automatically provisions and reuses this secret when missing; set it explicitly if you deploy outside Void's auth provisioning. Declared optional in `env.ts` so local dev does not require it. |
 | `CONSOLE_ORIGIN`      | Optional server value (e.g. `https://app.noite.now`)               | Pins the public console origin used for CSRF Origin checks, OAuth redirect URIs, and nonce cookies instead of trusting `request.url`. Set it in production so forwarded-host headers cannot change the origin.                                                                                         |
@@ -110,7 +118,9 @@ Operator steps for a deployment:
 
 ```sh
 # once, from apps/dashboard, with the project selected/connected
-void secret put CONSOLE_SETUP_TOKEN    # any high-entropy one-time value
+void secret put NOITE_ADMIN_EMAIL     # the console admin email
+# optional extra gate:
+# void secret put CONSOLE_SETUP_TOKEN  # any high-entropy one-time value
 openssl rand -base64 32 | void secret put CONSOLE_VAULT_KEY
 # optional/explicit if not letting Void provision it:
 # openssl rand -base64 32 | void secret put BETTER_AUTH_SECRET
@@ -127,15 +137,16 @@ for the normal deploy pipeline).
 ```sh
 sh .github/scripts/bun-install.sh --cwd apps/dashboard
 cd apps/dashboard
-export CONSOLE_SETUP_TOKEN="$(openssl rand -base64 24)"
+export NOITE_ADMIN_EMAIL="admin@example.com"
+export CONSOLE_SETUP_TOKEN="$(openssl rand -base64 24)" # optional extra gate
 export CONSOLE_VAULT_KEY="$(openssl rand -base64 32)"
 export CONSOLE_DEV=1   # allow the local runner over loopback
 vp dev
 ```
 
 `vp dev` uses the local D1 database managed by Void. Open
-`http://localhost:5173/setup?token=<CONSOLE_SETUP_TOKEN>` to bootstrap the
-first passkey account (WebAuthn requires a real browser/authenticator), then
+`http://localhost:5173/setup` (with `NOITE_ADMIN_EMAIL` and the
+optional setup token when configured) to bootstrap the first passkey account (WebAuthn requires a real browser/authenticator), then
 use `/instances` to connect a local runner (`http://localhost:9080` is accepted
 only with `CONSOLE_DEV=1`). Set `CONSOLE_ORIGIN=https://app.noite.now` in
 production to pin CSRF and redirect URIs to the canonical origin instead of
@@ -154,7 +165,10 @@ exported passkey option callbacks (no production bypass).
 
 ## Pages and API routes
 
-- `/setup` — first-run passkey registration with the setup token.
+- `/setup` — first-run bootstrap passkey registration for the fixed
+  `NOITE_ADMIN_EMAIL` admin account (plus optional setup token).
+- `/signup` — invitation (`?invite=<token>`) or open-registration passkey
+  sign-up; links to `/login`.
 - `/login` — passkey sign-in (safe same-origin `next` redirect).
 - `/instances` — connect, reconnect, disconnect, list instances.
 - `/account` — passkey list/add/remove and sign out.
@@ -162,8 +176,14 @@ exported passkey option callbacks (no production bypass).
   `/deployments`, `/metrics`, `/errors`, `/env`, `/data`, `/ci`, `/replay`,
   `/invites`, `/project-settings`, `/settings`) — protected document pages;
   unauthenticated requests redirect to `/login`.
-- `GET /api/me` — signed-in user, owned instance summaries, current instance
-  (`?i=<id>` when owned, else most recently used).
+- `GET /api/me` — signed-in user (with `role`), owned instance summaries,
+  current instance (`?i=<id>` when owned, else most recently used).
+- `GET /api/console/accounts` — admin-only console accounts, pending
+  invitations, and open-registration flag.
+- `POST /api/console/invitations` — admin-only create invitation, returns the
+  one-time `/signup?invite=<token>` link.
+- `DELETE /api/console/invitations/:id` — admin-only revoke pending invitation.
+- `POST /api/console/open-registration` — admin-only flip open registration.
 - `GET|POST /api/instances` — list or start a connect flow.
 - `POST /api/instances/:id/reconnect` — start reconnect OAuth flow.
 - `DELETE /api/instances/:id` — fresh-passkey-gated disconnect.

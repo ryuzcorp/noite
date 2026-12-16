@@ -12,6 +12,7 @@ import { parseConsolePath } from "./route.ts";
 
 export type InstanceKind = "connected" | "managed";
 export type InstanceStatus = "ok" | "needs_reconnect" | "unreachable";
+export type AccountRole = "admin" | "member";
 
 export interface InstanceSummary {
   id: string;
@@ -32,6 +33,7 @@ export interface ConsoleUser {
   id: string;
   name: string;
   email: string;
+  role: AccountRole;
 }
 
 export interface ConsoleState {
@@ -165,7 +167,8 @@ async function fetchConsoleState(force: boolean): Promise<void> {
         if (
           typeof window !== "undefined" &&
           !location.pathname.startsWith("/login") &&
-          !location.pathname.startsWith("/setup")
+          !location.pathname.startsWith("/setup") &&
+          !location.pathname.startsWith("/signup")
         ) {
           window.location.assign(
             `/login?next=${encodeURIComponent(`${location.pathname}${location.search}`)}`,

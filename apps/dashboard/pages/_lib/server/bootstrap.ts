@@ -1,15 +1,28 @@
-// Console bootstrap helpers: while no console user exists, a passkey sign-up
-// requires the one-time setup token from CONSOLE_SETUP_TOKEN. The claim row
-// in console_meta is the atomic cross-isolate gate; after the first account
-// the setup flow is closed forever (invites come later).
+// Console bootstrap and registration-context helpers. While no console user
+// exists, a passkey sign-up must use NOITE_ADMIN_EMAIL (the first account
+// becomes the console admin) and, when CONSOLE_SETUP_TOKEN is set, its
+// optional setup token. The console_meta `bootstrap_owner` claim is the
+// atomic cross-isolate gate that admits one first registration.
 
-export interface BootstrapContext {
+export interface RegistrationContext {
   email: string;
   name: string;
   setupToken: string;
+  inviteToken: string;
+  /** Explicit page flow; empty for contexts that do not state one. */
+  mode: "bootstrap" | "signup" | "";
 }
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/u;
+
+/** Trim, lowercase, and validate an email address; null when invalid. */
+export function normalizeEmail(raw: unknown): string | null {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const email = raw.trim().toLowerCase();
+  return EMAIL_RE.test(email) ? email : null;
+}
 
 /** Constant-time UTF-8 comparison for short secrets. */
 export function timingSafeEqualText(left: string, right: string): boolean {
@@ -23,7 +36,14 @@ export function timingSafeEqualText(left: string, right: string): boolean {
   return diff === 0;
 }
 
-export function parseSetupContext(raw: string | null | undefined): BootstrapContext | null {
+/**
+ * Parse the passkey registration context carried through the passkey plugin.
+ * Name and a valid email are required; setupToken and inviteToken are
+ * optional and validated server-side at their respective gates.
+ */
+export function parseRegistrationContext(
+  raw: string | null | undefined,
+): RegistrationContext | null {
   if (raw === null || raw === undefined || raw === "") {
     return null;
   }
@@ -33,17 +53,20 @@ export function parseSetupContext(raw: string | null | undefined): BootstrapCont
   } catch {
     return null;
   }
-  if (typeof parsed !== "object" || parsed === null) {
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     return null;
   }
   const record = parsed as Record<string, unknown>;
-  const email = typeof record["email"] === "string" ? record["email"].trim().toLowerCase() : "";
+  const email = normalizeEmail(record["email"]);
   const name = typeof record["name"] === "string" ? record["name"].trim() : "";
   const setupToken = typeof record["setupToken"] === "string" ? record["setupToken"].trim() : "";
-  if (!email || !name || !setupToken || !EMAIL_RE.test(email)) {
+  const inviteToken = typeof record["inviteToken"] === "string" ? record["inviteToken"].trim() : "";
+  const rawMode = record["mode"];
+  const mode = rawMode === "bootstrap" || rawMode === "signup" ? rawMode : "";
+  if (email === null || !name) {
     return null;
   }
-  return { email, name, setupToken };
+  return { email, name, setupToken, inviteToken, mode };
 }
 
 export class BootstrapRefused extends Error {
@@ -55,6 +78,12 @@ export class BootstrapRefused extends Error {
   }
 }
 
+/** The normalized NOITE_ADMIN_EMAIL, or null when unset/invalid. */
+export function adminEmailConfigured(env: unknown): string | null {
+  const record = (env ?? {}) as Record<string, unknown>;
+  return normalizeEmail(record["NOITE_ADMIN_EMAIL"]);
+}
+
 export function setupTokenConfigured(expected: unknown): string | null {
   if (typeof expected !== "string" || expected.trim() === "") {
     return null;
@@ -62,41 +91,66 @@ export function setupTokenConfigured(expected: unknown): string | null {
   return expected.trim();
 }
 
-/** Validate the setup token without claiming: safe for issuing WebAuthn options. */
-export async function checkBootstrapAllowed(
-  db: D1Database,
-  expectedToken: unknown,
-  context: BootstrapContext | null,
-): Promise<void> {
-  const expected = setupTokenConfigured(expectedToken);
-  if (expected === null) {
-    throw new BootstrapRefused("setup_disabled", "Setup is not configured.");
-  }
-  if (context === null) {
-    throw new BootstrapRefused(
-      "invalid_setup_request",
-      "Name, email, and setup token are required.",
+function closedState(claimed: boolean, userCount: number): BootstrapRefused | null {
+  if (claimed || userCount > 0) {
+    return new BootstrapRefused(
+      "setup_closed",
+      "Setup has already been completed. Sign in instead.",
     );
   }
-  if (!timingSafeEqualText(context.setupToken, expected)) {
-    throw new BootstrapRefused("invalid_setup_token", "The setup token is not valid.");
+  return null;
+}
+
+/** True while no bootstrap claim or console user exists yet. */
+export async function isBootstrapOpen(db: D1Database): Promise<boolean> {
+  if (await hasBootstrapClaim(db)) {
+    return false;
   }
+  return (await countUsers(db)) === 0;
+}
+
+async function hasBootstrapClaim(db: D1Database): Promise<boolean> {
   const claimed = await db
     .prepare("SELECT key FROM console_meta WHERE key = ? LIMIT 1")
     .bind("bootstrap_owner")
     .first<{ key: string }>();
-  if (claimed !== null) {
+  return claimed !== null;
+}
+
+/**
+ * Validate bootstrap identity and the optional setup token without claiming:
+ * safe for issuing WebAuthn options. The atomic claim still decides between
+ * concurrent first registrations.
+ */
+export async function checkBootstrapAllowed(
+  db: D1Database,
+  env: unknown,
+  context: RegistrationContext | null,
+): Promise<void> {
+  const adminEmail = adminEmailConfigured(env);
+  if (adminEmail === null) {
     throw new BootstrapRefused(
-      "setup_closed",
-      "Setup has already been completed. Sign in instead.",
+      "setup_disabled",
+      "Setup is not configured. Set NOITE_ADMIN_EMAIL to the console admin email.",
     );
   }
-  const userCount = await countUsers(db);
-  if (userCount > 0) {
+  if (context === null) {
+    throw new BootstrapRefused("invalid_setup_request", "Name and email are required.");
+  }
+  if (context.email !== adminEmail) {
     throw new BootstrapRefused(
-      "setup_closed",
-      "Setup has already been completed. Sign in instead.",
+      "admin_email_mismatch",
+      "Setup must use the configured admin email.",
     );
+  }
+  const record = (env ?? {}) as Record<string, unknown>;
+  const expectedToken = setupTokenConfigured(record["CONSOLE_SETUP_TOKEN"]);
+  if (expectedToken !== null && !timingSafeEqualText(context.setupToken, expectedToken)) {
+    throw new BootstrapRefused("invalid_setup_token", "The setup token is not valid.");
+  }
+  const closed = closedState(await hasBootstrapClaim(db), await countUsers(db));
+  if (closed !== null) {
+    throw closed;
   }
 }
 

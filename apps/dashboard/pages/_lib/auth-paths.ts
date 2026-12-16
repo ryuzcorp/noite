@@ -6,6 +6,7 @@
 export const PUBLIC_PAGE_PATHS: Record<string, true> = {
   "/login": true,
   "/setup": true,
+  "/signup": true,
 };
 
 /** Asset and tooling paths that are never document pages. */
