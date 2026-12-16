@@ -451,9 +451,14 @@ fn is_asset_path(path: &str) -> bool {
     )
 }
 
-fn request_kind(record: &void_requests::AccessRecord) -> &'static str {
+fn request_kind(record: &void_requests::AccessRecord, minimal: bool) -> &'static str {
     if !record.served {
         return "edge";
+    }
+    // Minimal runtime logs hide paths; classifying an asset from the hidden
+    // path would leak it, so every served request reads as a worker.
+    if minimal {
+        return "worker";
     }
     let path = record.path.as_deref().unwrap_or("/");
     if is_asset_path(path) {
@@ -467,7 +472,7 @@ fn request_item(record: void_requests::AccessRecord, minimal: bool) -> RequestIt
     let ts = DateTime::from_timestamp_millis(record.ts_ms)
         .map(|time| time.to_rfc3339_opts(SecondsFormat::Millis, true))
         .unwrap_or_default();
-    let kind = request_kind(&record).to_string();
+    let kind = request_kind(&record, minimal).to_string();
     RequestItem {
         ts,
         method: record.method,
@@ -766,8 +771,18 @@ async fn requests_handler(
     let offset = parse_requests_cursor(params.cursor.as_deref())?;
     let filter =
         void_requests::parse_status_filter(params.status.as_deref()).map_err(ApiError::bad)?;
-    let path_filter = parse_path_filter(params.path.as_deref())?;
     let minimal = void_requests::runtime_logs_minimal(&state.pool).await;
+    if minimal
+        && params
+            .path
+            .as_deref()
+            .is_some_and(|path| !path.trim().is_empty())
+    {
+        return Err(ApiError::bad(
+            "path filter is unavailable while runtime logs are minimal",
+        ));
+    }
+    let path_filter = parse_path_filter(params.path.as_deref())?;
     let ownership = void_requests::owned_hosts(&state, &app).await;
     let bytes = void_requests::read_access_log(&state.config).await;
     let cutoff_ms = Utc::now().timestamp_millis() - range_ms;
@@ -1242,6 +1257,30 @@ mod tests {
             send(&h, "GET", &format!("{base}?range=24h"), Some(&token), None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["requests"].as_array().expect("requests").len(), 5);
+
+        // Minimal runtime logs: the path filter is refused and kinds never
+        // inspect the hidden path.
+        crate::db::set_setting(&h.state.pool, "runtime_logs", "minimal")
+            .await
+            .expect("minimal setting");
+        let (status, _) = send(
+            &h,
+            "GET",
+            &format!("{base}?range=1h&path=/a"),
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, body) = send(&h, "GET", &format!("{base}?range=1h"), Some(&token), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let requests = body["requests"].as_array().expect("requests");
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[0]["kind"], "edge");
+        assert_eq!(requests[1]["kind"], "worker");
+        assert!(requests
+            .iter()
+            .all(|item| item["path"] == "" && item["host"] == "shop.localhost"));
 
         // Scope refusal and empty attribution.
         let other = grant_bearer(
