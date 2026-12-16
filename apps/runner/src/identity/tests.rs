@@ -3140,8 +3140,8 @@ async fn seed_linked_access(
         &principal,
         chrono::Utc::now().timestamp_millis(),
     )
-        .await
-        .unwrap();
+    .await
+    .unwrap();
     let (oauth, _) = crate::authority::create_grant_with_origin(
         &h.state.pool,
         &crate::authority::NewGrant {
@@ -3891,8 +3891,8 @@ async fn operator_handoff_is_single_use_expiring_origin_bound_and_state_checked(
         principal_id,
         chrono::Utc::now().timestamp_millis(),
     )
-            .await
-            .unwrap();
+    .await
+    .unwrap();
     let combined = format!("{handoff_cookie}; {OPERATOR_COOKIE}={old_operator_token}");
     let landed = callback_get(&h, &code, &handoff_state, Some(&combined)).await;
     assert_eq!(landed.status, StatusCode::FOUND, "{}", landed.text());
@@ -4041,8 +4041,8 @@ async fn operator_handoff_is_single_use_expiring_origin_bound_and_state_checked(
     .unwrap()
     .expect("code");
     let _ = good_state;
-    let mismatched_state = callback_get(&h, &bound_code, &different_state, Some(&different_cookie))
-        .await;
+    let mismatched_state =
+        callback_get(&h, &bound_code, &different_state, Some(&different_cookie)).await;
     assert_eq!(mismatched_state.status, StatusCode::BAD_REQUEST);
     let _ = good_cookie;
 
@@ -4367,8 +4367,8 @@ async fn recovery_adds_passkey_and_revokes_old_passkeys_and_sessions() {
         &principal_id,
         chrono::Utc::now().timestamp_millis(),
     )
-        .await
-        .unwrap();
+    .await
+    .unwrap();
     assert!(
         crate::authority::load_session(&h.state.pool, &old_operator_token)
             .await
@@ -5018,10 +5018,7 @@ async fn oidc_max_age_refuses_stale_email_and_zero_sessions() {
         &[
             ("content-type", "application/x-www-form-urlencoded"),
             ("origin", ID_ORIGIN),
-            (
-                "cookie",
-                &format!("{}={fresh}", store::SESSION_COOKIE),
-            ),
+            ("cookie", &format!("{}={fresh}", store::SESSION_COOKIE)),
         ],
         Some(&zero_form),
     )

@@ -2484,14 +2484,13 @@ mod tests {
         )
         .await
         .expect("project entitlement");
-        let (_session_id, session_token) =
-            crate::authority::create_session(
-                &h.state.pool,
-                &principal,
-                chrono::Utc::now().timestamp_millis(),
-            )
-                .await
-                .expect("session");
+        let (_session_id, session_token) = crate::authority::create_session(
+            &h.state.pool,
+            &principal,
+            chrono::Utc::now().timestamp_millis(),
+        )
+        .await
+        .expect("session");
         let cookie = format!("{}={session_token}", crate::authority::SESSION_COOKIE);
         let (status, headers, body) = me_get(&h, None, Some(&cookie)).await;
         assert_eq!(status, StatusCode::OK, "{body}");

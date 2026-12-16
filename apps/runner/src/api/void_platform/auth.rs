@@ -2306,8 +2306,8 @@ mod tests {
             "login-tests",
             chrono::Utc::now().timestamp_millis(),
         )
-            .await
-            .expect("session");
+        .await
+        .expect("session");
         format!("__Host-noite_session={token}")
     }
 
@@ -2374,8 +2374,8 @@ mod tests {
             principal,
             chrono::Utc::now().timestamp_millis(),
         )
-            .await
-            .expect("session");
+        .await
+        .expect("session");
         format!("{}={token}", crate::authority::SESSION_COOKIE)
     }
 
@@ -2394,8 +2394,8 @@ mod tests {
             principal,
             chrono::Utc::now().timestamp_millis(),
         )
-            .await
-            .expect("session");
+        .await
+        .expect("session");
         format!("{}={token}", crate::authority::SESSION_COOKIE)
     }
 

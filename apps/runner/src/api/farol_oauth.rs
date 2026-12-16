@@ -875,10 +875,7 @@ async fn authorize_page(
             .await;
         }
         valid.auth_ref = crate::identity::fresh_ref_token(path_and_query).map(str::to_string);
-        valid.auth_ref_scope = valid
-            .auth_ref
-            .as_ref()
-            .map(|_| path_and_query.to_string());
+        valid.auth_ref_scope = valid.auth_ref.as_ref().map(|_| path_and_query.to_string());
     }
     let prompt = match q.prompt.as_deref() {
         Some("login") if fresh_handoff => None,
@@ -1232,7 +1229,10 @@ async fn consent_decision(
                     ("response_type", Some("code")),
                     ("state", state_echo.as_deref()),
                     ("code_challenge", Some(code_challenge.as_str())),
-                    ("code_challenge_method", Some(code_challenge_method.as_str())),
+                    (
+                        "code_challenge_method",
+                        Some(code_challenge_method.as_str()),
+                    ),
                 ],
             );
         let ref_start = if !scope_matches {
@@ -2410,8 +2410,8 @@ mod tests {
             &id,
             chrono::Utc::now().timestamp_millis(),
         )
-            .await
-            .expect("session");
+        .await
+        .expect("session");
         (id, format!("{}={token}", crate::authority::SESSION_COOKIE))
     }
 
@@ -2426,8 +2426,8 @@ mod tests {
             &id,
             chrono::Utc::now().timestamp_millis(),
         )
-            .await
-            .expect("session");
+        .await
+        .expect("session");
         (id, format!("{}={token}", crate::authority::SESSION_COOKIE))
     }
 
@@ -2453,8 +2453,8 @@ mod tests {
             &id,
             chrono::Utc::now().timestamp_millis(),
         )
-            .await
-            .expect("session");
+        .await
+        .expect("session");
         (
             id,
             format!("{}={token}", crate::authority::SESSION_COOKIE),
@@ -5082,10 +5082,7 @@ mod tests {
         let ref_path = format!(
             "{}{}",
             ref_url.path(),
-            ref_url
-                .query()
-                .map(|q| format!("?{q}"))
-                .unwrap_or_default()
+            ref_url.query().map(|q| format!("?{q}")).unwrap_or_default()
         );
         assert!(ref_path.contains("max_age=0"), "{ref_path}");
         assert!(ref_path.contains("auth_ref="), "{ref_path}");

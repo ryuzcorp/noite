@@ -611,9 +611,7 @@ pub(crate) async fn step_309_to_310(conn: &mut SqliteConnection) -> anyhow::Resu
     ] {
         add_column_if_missing_309_to_310(conn, table, column, definition).await?;
     }
-    tracing::info!(
-        "migrated to schema 310 (auth_time freshness columns, operator state_digest)"
-    );
+    tracing::info!("migrated to schema 310 (auth_time freshness columns, operator state_digest)");
     Ok(())
 }
 
@@ -1272,9 +1270,8 @@ mod tests {
             ("oauth_refresh_family", "auth_time"),
             ("identity_refresh_token", "auth_time"),
         ] {
-            let info_sql = format!(
-                "SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?"
-            );
+            let info_sql =
+                format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?");
             let present: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(info_sql))
                 .bind(column)
                 .fetch_one(&mut conn)

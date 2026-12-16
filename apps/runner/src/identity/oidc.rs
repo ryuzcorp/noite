@@ -549,10 +549,7 @@ async fn authorize(
     let origin = identity_origin(&state);
     if req.max_age.is_some() {
         req.auth_ref = super::fresh_ref_token(path_and_query).map(str::to_string);
-        req.auth_ref_scope = req
-            .auth_ref
-            .as_ref()
-            .map(|_| path_and_query.to_string());
+        req.auth_ref_scope = req.auth_ref.as_ref().map(|_| path_and_query.to_string());
     }
     let max_age_login = match (req.max_age, &session) {
         (Some(max_age), Some(session)) => {
@@ -892,11 +889,13 @@ async fn consent(
             ("state", req.state.as_deref()),
             ("nonce", req.nonce.as_deref()),
             ("code_challenge", req.code_challenge.as_deref()),
-            ("code_challenge_method", req.code_challenge_method.as_deref()),
+            (
+                "code_challenge_method",
+                req.code_challenge_method.as_deref(),
+            ),
         ];
-        let scope_ok = |scope: &str| {
-            super::fresh_ref_scope_matches(scope, "/authorize", &scope_fields)
-        };
+        let scope_ok =
+            |scope: &str| super::fresh_ref_scope_matches(scope, "/authorize", &scope_fields);
         let flow_started = if max_age == 0 {
             let (Some(token), Some(scope)) =
                 (req.auth_ref.as_deref(), req.auth_ref_scope.as_deref())
@@ -938,12 +937,7 @@ async fn consent(
             }
             None
         };
-        if !super::session_satisfies_max_age(
-            &session,
-            max_age,
-            chrono::Utc::now(),
-            flow_started,
-        ) {
+        if !super::session_satisfies_max_age(&session, max_age, chrono::Utc::now(), flow_started) {
             return error_redirect(
                 &req,
                 "login_required",
@@ -1236,17 +1230,17 @@ async fn mint_tokens_for(
     let refresh_token =
         store::mint_refresh_token(conn, family_id, &client.id, &user.id, scopes, auth_time)
             .await
-        .map_err(|e| {
-            tracing::error!(
-                error = format!("{e:#}"),
-                "identity refresh token mint failed"
-            );
-            oauth_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "server_error",
-                "Identity authority unavailable",
-            )
-        })?;
+            .map_err(|e| {
+                tracing::error!(
+                    error = format!("{e:#}"),
+                    "identity refresh token mint failed"
+                );
+                oauth_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "server_error",
+                    "Identity authority unavailable",
+                )
+            })?;
     let mut body = Map::new();
     body.insert("access_token".into(), json!(access_token));
     body.insert("token_type".into(), json!("Bearer"));

@@ -166,8 +166,8 @@ async fn session_cookie_for(harness: &Harness, principal: &str) -> String {
         principal,
         chrono::Utc::now().timestamp_millis(),
     )
-        .await
-        .expect("session");
+    .await
+    .expect("session");
     format!("{}={token}", authority::SESSION_COOKIE)
 }
 
