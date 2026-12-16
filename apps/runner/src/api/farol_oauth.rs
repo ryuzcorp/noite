@@ -2189,6 +2189,7 @@ mod tests {
         crate::authority::create_principal(&h.state.pool, &id, "operator", "test-op")
             .await
             .expect("principal");
+        crate::authority::operator::link_test_identity(&h.state.pool, &id).await;
         crate::authority::create_entitlement(
             &h.state.pool,
             &crate::authority::NewEntitlement {
@@ -2211,6 +2212,7 @@ mod tests {
         crate::authority::create_principal(&h.state.pool, &id, "operator", "bare-op")
             .await
             .expect("principal");
+        crate::authority::operator::link_test_identity(&h.state.pool, &id).await;
         let (_sid, token) = crate::authority::create_session(&h.state.pool, &id)
             .await
             .expect("session");
@@ -2222,6 +2224,7 @@ mod tests {
         crate::authority::create_principal(&h.state.pool, &id, "operator", "read-op")
             .await
             .expect("principal");
+        crate::authority::operator::link_test_identity(&h.state.pool, &id).await;
         let entitlement = crate::authority::create_entitlement(
             &h.state.pool,
             &crate::authority::NewEntitlement {

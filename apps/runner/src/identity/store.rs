@@ -15,6 +15,8 @@ use crate::models::now_iso;
 use base64::Engine as _;
 
 pub const SESSION_COOKIE: &str = "__Host-noite_id_session";
+pub const AUTH_PASSKEY: &str = "passkey";
+pub const AUTH_EMAIL_CODE: &str = "email_code";
 pub const SESSION_IDLE_SECS: i64 = 7 * 86400;
 pub const SESSION_ABSOLUTE_SECS: i64 = 30 * 86400;
 pub const CHALLENGE_TTL_SECS: i64 = 300;
@@ -298,6 +300,14 @@ pub async fn disable_user(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Err
     .bind(id)
     .execute(&mut *tx)
     .await?;
+    let linked: Option<(String,)> =
+        sqlx::query_as("SELECT principal_id FROM principal_identity WHERE identity_user_id = ?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if let Some((principal_id,)) = linked {
+        crate::authority::operator::revoke_linked_human_access(&mut tx, &principal_id).await?;
+    }
     tx.commit().await?;
     Ok(true)
 }
@@ -314,10 +324,20 @@ pub async fn enable_user(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Erro
 }
 
 pub async fn delete_user(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let linked: Option<(String,)> =
+        sqlx::query_as("SELECT principal_id FROM principal_identity WHERE identity_user_id = ?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if let Some((principal_id,)) = linked {
+        crate::authority::operator::revoke_linked_human_access(&mut tx, &principal_id).await?;
+    }
     let res = sqlx::query("DELETE FROM identity_user WHERE id = ?")
         .bind(id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(res.rows_affected() > 0)
 }
 
@@ -803,6 +823,14 @@ pub async fn take_over_unverified_account(
             .execute(&mut *conn)
             .await?;
     }
+    let linked: Option<(String,)> =
+        sqlx::query_as("SELECT principal_id FROM principal_identity WHERE identity_user_id = ?")
+            .bind(user_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if let Some((principal_id,)) = linked {
+        crate::authority::operator::revoke_all_principal_access(&mut *conn, &principal_id).await?;
+    }
     Ok(())
 }
 
@@ -832,6 +860,7 @@ pub async fn mark_email_verified(
 pub struct SessionUser {
     pub session_id: String,
     pub user: User,
+    pub auth_method: String,
 }
 
 type SessionLookupRow = (
@@ -846,21 +875,25 @@ type SessionLookupRow = (
     Option<String>,
     String,
     String,
+    String,
 );
 
 pub async fn create_session(
     conn: &mut SqliteConnection,
     user_id: &str,
+    auth_method: &str,
 ) -> Result<(String, String), sqlx::Error> {
     let session_id = crate::models::new_id();
     let token = random_token("nis_");
     let now = now_iso();
     sqlx::query(
-        "INSERT INTO identity_session (id, user_id, token_digest, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO identity_session (id, user_id, token_digest, auth_method, created_at, last_seen_at) \
+         VALUES (?, ?, ?, ?, ?, ?)",
     )
     .bind(&session_id)
     .bind(user_id)
     .bind(digest(&token))
+    .bind(auth_method)
     .bind(&now)
     .bind(&now)
     .execute(&mut *conn)
@@ -877,7 +910,7 @@ pub async fn load_session(
     }
     let row: Option<SessionLookupRow> = sqlx::query_as(
         "SELECT s.id, s.user_id, s.created_at, s.last_seen_at, s.revoked_at, \
-                u.email_verified, u.email, u.username, u.disabled_at, u.name, u.updated_at \
+                u.email_verified, u.email, u.username, u.disabled_at, u.name, u.updated_at, s.auth_method \
          FROM identity_session s JOIN identity_user u ON u.id = s.user_id \
          WHERE s.token_digest = ?",
     )
@@ -899,6 +932,7 @@ pub async fn load_session(
         disabled_at,
         name,
         updated_at,
+        auth_method,
     ) = row;
     if revoked_at.is_some() || disabled_at.is_some() {
         return Ok(None);
@@ -921,6 +955,7 @@ pub async fn load_session(
         .await?;
     Ok(Some(SessionUser {
         session_id,
+        auth_method,
         user: User {
             id: user_id,
             email,

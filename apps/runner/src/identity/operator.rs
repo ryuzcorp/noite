@@ -52,6 +52,8 @@ fn api_return_to_ok(state: &AppState, raw: &str) -> bool {
         && url.path().starts_with('/')
 }
 
+const OPERATOR_STEPUP_JS: &str = "$('stepup').addEventListener('click',async()=>{err('');try{const o=await postJSON('/identity/login/options',{});const pk=o.publicKey;pk.challenge=b64dec(pk.challenge);pk.allowCredentials=(pk.allowCredentials||[]).map(c=>({...c,id:b64dec(c.id)}));const cred=await navigator.credentials.get({publicKey:pk});const r=cred.response;const body={challenge_id:o.challenge_id,credential:{id:cred.id,type:cred.type,response:{clientDataJSON:b64enc(r.clientDataJSON),authenticatorData:b64enc(r.authenticatorData),signature:b64enc(r.signature)}}};if(r.userHandle)body.credential.response.userHandle=b64enc(r.userHandle);await postJSON('/identity/login/complete',body);location.reload();}catch(e){err(e.message||'Passkey verification failed');}});";
+
 fn redirect_to(location: String) -> Response {
     let mut res = (StatusCode::FOUND, [(header::LOCATION, location)]).into_response();
     res.headers_mut().insert(
@@ -105,6 +107,15 @@ pub(super) async fn authorize(
         }
         Err(res) => return res,
     };
+    if session.auth_method != store::AUTH_PASSKEY {
+        return pages::page(
+            "Operator sign-in",
+            "Verify with your passkey",
+            "<p>Operator sign-in requires a passkey. This Noite ID session was authenticated with an email code; verify with a passkey to continue.</p><button id=\"stepup\">Verify with passkey</button>",
+            OPERATOR_STEPUP_JS,
+            "/account",
+        );
+    }
     let code = match links::mint_code(
         &state.pool,
         &session.user.id,
@@ -218,11 +229,14 @@ pub(super) async fn claim(
             );
         }
     };
-    if !invitation.email.is_empty() && !session.user.email.eq_ignore_ascii_case(&invitation.email) {
+    if !invitation.email.is_empty()
+        && (!session.user.email_verified
+            || !session.user.email.eq_ignore_ascii_case(&invitation.email))
+    {
         return json_error(
             StatusCode::BAD_REQUEST,
             "invalid_token",
-            "This invitation is for a different email address",
+            "This invitation is for a different or unverified email address",
         );
     }
     match links::link_identity(&mut tx, &invitation.principal_id, &session.user.id).await {
@@ -591,18 +605,19 @@ pub(super) async fn recover_complete(
             "Identity authority unavailable",
         );
     }
-    let (_, session_token) = match store::create_session(&mut tx, &recovery.identity_user_id).await
-    {
-        Ok(pair) => pair,
-        Err(e) => {
-            tracing::error!(error = format!("{e:#}"), "recovery session create failed");
-            return json_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "authority_unavailable",
-                "Identity authority unavailable",
-            );
-        }
-    };
+    let (_, session_token) =
+        match store::create_session(&mut tx, &recovery.identity_user_id, store::AUTH_PASSKEY).await
+        {
+            Ok(pair) => pair,
+            Err(e) => {
+                tracing::error!(error = format!("{e:#}"), "recovery session create failed");
+                return json_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "authority_unavailable",
+                    "Identity authority unavailable",
+                );
+            }
+        };
     let _ = write_audit(
         &mut *tx,
         &AuditEntry {

@@ -25,7 +25,9 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use super::farol_ingest::KeyRateLimiter;
-use crate::authority::operator::{NewInvitation, INVITATION_TTL_SECS};
+use crate::authority::operator::{
+    NewInvitation, HANDOFF_COOKIE, INVITATION_TTL_SECS, STATE_TTL_SECS,
+};
 use crate::authority::{
     self, held_access, write_audit, Access, AuditEntry, Resource, Scope, SESSION_ABSOLUTE_SECS,
     SESSION_COOKIE,
@@ -244,6 +246,34 @@ fn clear_cookie_headers() -> HeaderMap {
     headers
 }
 
+fn handoff_nonce_from(headers: &HeaderMap) -> Option<String> {
+    let cookie = headers.get(header::COOKIE)?.to_str().ok()?;
+    cookie.split(';').find_map(|part| {
+        part.trim()
+            .strip_prefix(&format!("{HANDOFF_COOKIE}="))
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    })
+}
+
+fn set_handoff_cookie_headers(nonce: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    let value = format!(
+        "{HANDOFF_COOKIE}={nonce}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={STATE_TTL_SECS}"
+    );
+    headers.insert(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&value).expect("handoff nonce is url-safe"),
+    );
+    headers
+}
+
+fn clear_handoff_cookie_header() -> HeaderValue {
+    HeaderValue::from_static(
+        "__Host-noite_handoff=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+    )
+}
+
 /// Mutating session endpoints require proof the call came from our own page:
 /// an exact `Origin`, or a `Referer` under the API origin. Anything else —
 /// including no header at all — is refused.
@@ -414,16 +444,25 @@ pub(crate) async fn start_operator_handoff(state: &AppState, raw_return_to: &str
         state.config.public_api_origin(),
         sanitize_return_path(Some(raw_return_to))
     );
-    let state_token = match authority::operator::create_auth_state(&state.pool, &return_to).await {
-        Ok(token) => token,
-        Err(e) => {
-            tracing::error!(
-                error = format!("{e:#}"),
-                "operator handoff state unavailable"
-            );
-            return db_unavailable();
-        }
-    };
+    let (state_token, nonce) =
+        match authority::operator::create_auth_state(&state.pool, &return_to).await {
+            Ok(Some(pair)) => pair,
+            Ok(None) => {
+                return deny(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limited",
+                    "Too many pending sign-in requests; slow down and retry",
+                    Some(60),
+                );
+            }
+            Err(e) => {
+                tracing::error!(
+                    error = format!("{e:#}"),
+                    "operator handoff state unavailable"
+                );
+                return db_unavailable();
+            }
+        };
     let Ok(mut url) = reqwest::Url::parse(&state.config.public_identity_origin()) else {
         return db_unavailable();
     };
@@ -434,21 +473,34 @@ pub(crate) async fn start_operator_handoff(state: &AppState, raw_return_to: &str
     let mut res = (StatusCode::FOUND, [(header::LOCATION, url.to_string())]).into_response();
     res.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res.headers_mut().extend(set_handoff_cookie_headers(&nonce));
     res
 }
 
 async fn signin(
     State(state): State<AppState>,
+    Extension(limits): Extension<AuthLimits>,
+    PeerIp(peer): PeerIp,
+    headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
+    if let Some(res) = limited(&limits, &client_ip(&headers, peer)).await {
+        return res;
+    }
     let next = q.get("next").map(String::as_str).unwrap_or("/auth/account");
     start_operator_handoff(&state, next).await
 }
 
 async fn callback(
     State(state): State<AppState>,
+    Extension(limits): Extension<AuthLimits>,
+    PeerIp(peer): PeerIp,
+    headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
+    if let Some(res) = limited(&limits, &client_ip(&headers, peer)).await {
+        return res;
+    }
     let code = q.get("code").map(String::as_str).unwrap_or_default();
     let expected_state = q.get("state").map(String::as_str).unwrap_or_default();
     if code.is_empty() || expected_state.is_empty() {
@@ -459,14 +511,34 @@ async fn callback(
             None,
         );
     }
+    let Some(nonce) = handoff_nonce_from(&headers) else {
+        return deny(
+            StatusCode::BAD_REQUEST,
+            "invalid_handoff",
+            "The sign-in hand-off is not bound to this browser; start again",
+            None,
+        );
+    };
+    let previous = session_token_from(&headers);
     let origin = state.config.public_api_origin();
-    match authority::operator::redeem_handoff(&state.pool, code, expected_state, &origin).await {
+    match authority::operator::redeem_handoff(
+        &state.pool,
+        code,
+        expected_state,
+        &origin,
+        &nonce,
+        previous.as_deref(),
+    )
+    .await
+    {
         Ok(Some(redeemed)) => {
             state.state_sync.mark_dirty();
             let mut res =
                 (StatusCode::FOUND, [(header::LOCATION, redeemed.return_to)]).into_response();
             res.headers_mut()
                 .extend(set_cookie_headers(&redeemed.session_token));
+            res.headers_mut()
+                .append(header::SET_COOKIE, clear_handoff_cookie_header());
             no_store(res)
         }
         Ok(None) => deny(
@@ -576,7 +648,15 @@ $('logout-id').addEventListener('click', async () => {
 });
 "#;
 
-async fn account_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
+async fn account_page(
+    State(state): State<AppState>,
+    Extension(limits): Extension<AuthLimits>,
+    PeerIp(peer): PeerIp,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(res) = limited(&limits, &client_ip(&headers, peer)).await {
+        return res;
+    }
     let session = match session_token_from(&headers) {
         Some(token) => match authority::load_session(&state.pool, &token).await {
             Ok(session) => session,

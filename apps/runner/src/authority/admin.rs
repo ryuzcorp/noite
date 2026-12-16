@@ -48,6 +48,7 @@ const USAGE: &str = "usage:
   admin grant list [--principal <id>]
   admin grant revoke <grant-id>
   admin invite --scope <scope> [--scope …] (--instance | --project <id> [--target <id>]) [--label <text>] [--display <name>] [--email <address>] [--ttl-secs <n>]
+  admin link --principal <id>
   admin recover [--principal <id>] [--display <name>]
   admin oidc-trust add --repository <owner/repo> [--repository-id <n>] (--ref <pattern> | --job-workflow-ref <pattern>) [--environment <pattern>] --scope <scope> [--scope …] (--project <id> [--target <id>]) [--label <text>]
   admin oidc-trust list
@@ -319,6 +320,9 @@ enum Op {
         id: String,
     },
     Invite(Box<NewInviteOp>),
+    Link {
+        principal: String,
+    },
     Recover {
         principal: Option<String>,
         display: String,
@@ -613,6 +617,12 @@ fn parse_op(args: &[String]) -> anyhow::Result<Op> {
                 email: one(&parsed, "email").unwrap_or_default(),
             })))
         }
+        "link" => {
+            let parsed = split_args(rest, &["principal"], &[], &[], true)?;
+            Ok(Op::Link {
+                principal: one(&parsed, "principal").context("link needs --principal")?,
+            })
+        }
         "recover" => {
             let parsed = split_args(rest, &["principal", "display"], &[], &[], false)?;
             Ok(Op::Recover {
@@ -778,6 +788,7 @@ impl Op {
             Self::GrantList { .. } => "grant-list",
             Self::GrantRevoke { .. } => "grant-revoke",
             Self::Invite(_) => "invite",
+            Self::Link { .. } => "link",
             Self::Recover { .. } => "recover",
             Self::OidcTrustAdd(_) => "oidc-trust-add",
             Self::OidcTrustList => "oidc-trust-list",
@@ -822,6 +833,9 @@ impl Op {
                 "display": i.display,
                 "email": i.email,
             }),
+            Self::Link { principal } => {
+                serde_json::json!({ "op": self.name(), "principal": principal })
+            }
             Self::Recover { principal, display } => {
                 serde_json::json!({ "op": self.name(), "principal": principal, "display": display })
             }
@@ -902,6 +916,9 @@ impl Op {
                 display: opt_str("display").unwrap_or_default(),
                 email: opt_str("email").unwrap_or_default(),
             }))),
+            "link" => Ok(Self::Link {
+                principal: str_field("principal")?,
+            }),
             "recover" => Ok(Self::Recover {
                 principal: opt_str("principal"),
                 display: opt_str("display").unwrap_or_else(|| "recovered-operator".to_string()),
@@ -1402,6 +1419,62 @@ async fn mutate_in(
                 "expires_at": invitation.expires_at,
             }))
         }
+        Op::Link { principal } => {
+            let display: Option<(String,)> = sqlx::query_as(
+                "SELECT display FROM principal WHERE id = ? AND kind = 'operator' AND disabled_at IS NULL",
+            )
+            .bind(principal)
+            .fetch_optional(&mut **conn)
+            .await?;
+            let Some((display,)) = display else {
+                bail!("unknown or disabled operator principal `{principal}`");
+            };
+            let linked: Option<(i64,)> =
+                sqlx::query_as("SELECT 1 FROM principal_identity WHERE principal_id = ?")
+                    .bind(principal)
+                    .fetch_optional(&mut **conn)
+                    .await?;
+            if linked.is_some() {
+                bail!("principal `{principal}` is already linked to a Noite ID user");
+            }
+            let invitation = operator::create_invitation(
+                conn,
+                NewInvitation {
+                    principal_id: Some(principal),
+                    display: &display,
+                    scopes: &[],
+                    resource: &Resource::Instance,
+                    label: "link",
+                    email: "",
+                    name: &display,
+                    groups: &[],
+                    ttl_secs: INVITATION_TTL_SECS,
+                },
+            )
+            .await?;
+            write_audit(
+                &mut **conn,
+                &AuditEntry {
+                    actor_id: actor.to_string(),
+                    grant_id: String::new(),
+                    action: "auth.link".to_string(),
+                    project_id: None,
+                    target_id: Some(principal.clone()),
+                    sha: None,
+                    scopes: Vec::new(),
+                    outcome: "ok".to_string(),
+                },
+            )
+            .await?;
+            let invite_origin = identity_origin_from_api(api_origin);
+            Ok(serde_json::json!({
+                "principal_id": invitation.principal_id,
+                "invitation_id": invitation.id,
+                "invite_path": format!("/signup#{}", invitation.token),
+                "invite_url": invite_origin.map(|o| format!("{o}/signup#{}", invitation.token)),
+                "expires_at": invitation.expires_at,
+            }))
+        }
         Op::Recover {
             principal,
             display: _,
@@ -1795,6 +1868,82 @@ mod tests {
             .await
             .expect("count");
         assert_eq!(grants, 1, "exactly the headless bearer");
+    }
+
+    #[tokio::test]
+    async fn link_mints_invitation_for_existing_principal_and_keeps_grants() {
+        let (pool, _guard) = pool().await;
+        let principal = "op-link-existing";
+        create_principal(&pool, principal, "operator", "Existing")
+            .await
+            .expect("principal");
+        create_entitlement(
+            &pool,
+            &NewEntitlement {
+                principal_id: principal.to_string(),
+                label: "standing".to_string(),
+                scopes: vec![Scope::InstanceAdmin],
+                resource: Resource::Instance,
+            },
+        )
+        .await
+        .expect("entitlement");
+        let (_grant, bearer) = create_grant(
+            &pool,
+            &NewGrant {
+                principal_id: principal.to_string(),
+                label: "manual".to_string(),
+                scopes: vec![Scope::ProjectRead],
+                resource: Resource::Instance,
+                expires_at: None,
+            },
+        )
+        .await
+        .expect("grant");
+        let op = parse_op(&args(&["link", "--principal", principal])).expect("parse link");
+        let (created, mutated) = exec_op(&pool, &op, "t", None, Some("https://api.noite.now"))
+            .await
+            .expect("link");
+        assert!(mutated);
+        assert_eq!(created["principal_id"], principal);
+        let invite_url = created["invite_url"].as_str().expect("invite url");
+        assert!(
+            invite_url.starts_with("https://id.noite.now/signup#nio_"),
+            "{invite_url}"
+        );
+        let token = invite_url.rsplit('#').next().expect("token");
+        let invitation = crate::authority::operator::peek_invitation(&pool, token)
+            .await
+            .expect("peek")
+            .expect("invitation");
+        assert_eq!(invitation.principal_id, principal);
+        let standing = crate::authority::grants::entitlements_for_principal(&pool, principal)
+            .await
+            .expect("standing");
+        assert_eq!(standing.len(), 1);
+        assert!(crate::authority::authenticate(&pool, &bearer)
+            .await
+            .expect("auth")
+            .is_some());
+
+        // Once linked, the principal cannot be linked again.
+        let user = crate::identity::store::create_user(&pool, "", true, "", "user")
+            .await
+            .expect("identity user");
+        let mut conn = pool.acquire().await.expect("conn");
+        crate::authority::operator::link_identity(&mut conn, principal, &user.id)
+            .await
+            .expect("link");
+        drop(conn);
+        assert!(
+            exec_op(&pool, &op, "t", None, Some("https://api.noite.now"))
+                .await
+                .is_err()
+        );
+
+        // Unknown/non-operator principals refuse before minting anything.
+        let missing = parse_op(&args(&["link", "--principal", "missing"])).expect("parse");
+        assert!(exec_op(&pool, &missing, "t", None, None).await.is_err());
     }
 
     #[tokio::test]

@@ -85,9 +85,10 @@ where
 }
 
 /// Resolve a session cookie value. `None` covers unknown, revoked,
-/// idle-expired, absolute-expired, and disabled-principal sessions alike —
-/// a session failure is never distinguished from a missing one. A valid hit
-/// touches `last_seen_at` (idle is activity-relative, not creation-relative).
+/// idle-expired, absolute-expired, disabled-principal and disabled or
+/// missing Noite ID link sessions alike — a session failure is never
+/// distinguished from a missing one. A valid hit touches `last_seen_at`
+/// (idle is activity-relative, not creation-relative).
 pub async fn load_session(
     pool: &SqlitePool,
     token: &str,
@@ -96,8 +97,12 @@ pub async fn load_session(
     let row: Option<SessionLookupRow> =
         sqlx::query_as(
             "SELECT s.id, s.principal_id, s.created_at, s.last_seen_at, p.kind, p.display, p.disabled_at \
-             FROM auth_session s JOIN principal p ON p.id = s.principal_id \
-             WHERE s.token_digest = ? AND s.revoked_at IS NULL",
+             FROM auth_session s \
+             JOIN principal p ON p.id = s.principal_id \
+             JOIN principal_identity pi ON pi.principal_id = s.principal_id \
+             JOIN identity_user u ON u.id = pi.identity_user_id \
+             WHERE s.token_digest = ? AND s.revoked_at IS NULL \
+               AND p.kind = 'operator' AND p.disabled_at IS NULL AND u.disabled_at IS NULL",
         )
         .bind(&digest)
         .fetch_optional(pool)
@@ -278,6 +283,7 @@ mod tests {
         create_principal(pool, &id, "operator", "op")
             .await
             .expect("principal");
+        crate::authority::operator::link_test_identity(pool, &id).await;
         id
     }
 

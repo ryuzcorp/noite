@@ -863,17 +863,18 @@ pub(super) async fn login_complete(
             "Identity authority unavailable",
         );
     }
-    let (_, token) = match store::create_session(&mut tx, &stored.user_id).await {
-        Ok(pair) => pair,
-        Err(e) => {
-            tracing::error!(error = format!("{e:#}"), "identity session create failed");
-            return json_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "authority_unavailable",
-                "Identity authority unavailable",
-            );
-        }
-    };
+    let (_, token) =
+        match store::create_session(&mut tx, &stored.user_id, store::AUTH_PASSKEY).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                tracing::error!(error = format!("{e:#}"), "identity session create failed");
+                return json_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "authority_unavailable",
+                    "Identity authority unavailable",
+                );
+            }
+        };
     if tx.commit().await.is_err() {
         return json_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1349,17 +1350,18 @@ pub(super) async fn register_complete(
             );
         }
     }
-    let (_, token) = match store::create_session(&mut tx, &pending_user_id).await {
-        Ok(pair) => pair,
-        Err(e) => {
-            tracing::error!(error = format!("{e:#}"), "identity session create failed");
-            return json_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "authority_unavailable",
-                "Identity authority unavailable",
-            );
-        }
-    };
+    let (_, token) =
+        match store::create_session(&mut tx, &pending_user_id, store::AUTH_PASSKEY).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                tracing::error!(error = format!("{e:#}"), "identity session create failed");
+                return json_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "authority_unavailable",
+                    "Identity authority unavailable",
+                );
+            }
+        };
     if tx.commit().await.is_err() {
         return json_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1622,7 +1624,7 @@ pub(super) async fn email_complete(
         }
         user.email_verified = true;
     }
-    let (_, token) = match store::create_session(&mut tx, &user.id).await {
+    let (_, token) = match store::create_session(&mut tx, &user.id, store::AUTH_EMAIL_CODE).await {
         Ok(pair) => pair,
         Err(_) => {
             return json_error(

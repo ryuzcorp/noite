@@ -1058,6 +1058,7 @@ CREATE TABLE IF NOT EXISTS void_operator_user (
 -- Noite ID users (`identity_passkey`).
 CREATE TABLE IF NOT EXISTS operator_auth_state (
   state_digest TEXT PRIMARY KEY NOT NULL,
+  nonce_digest TEXT NOT NULL,
   return_to TEXT NOT NULL,
   created_at TEXT NOT NULL,
   expires_at TEXT NOT NULL,
@@ -1371,6 +1372,8 @@ CREATE TABLE IF NOT EXISTS identity_session (
   id TEXT PRIMARY KEY NOT NULL,
   user_id TEXT NOT NULL REFERENCES identity_user(id) ON DELETE CASCADE,
   token_digest TEXT NOT NULL UNIQUE,
+  auth_method TEXT NOT NULL DEFAULT 'passkey'
+    CHECK (auth_method IN ('passkey', 'email_code')),
   created_at TEXT NOT NULL,
   last_seen_at TEXT NOT NULL,
   revoked_at TEXT

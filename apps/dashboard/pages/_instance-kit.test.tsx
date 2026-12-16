@@ -290,13 +290,13 @@ test("invite flow moves editing -> creating -> created/failed and drops one-time
 
   const created = inviteCreated(started, {
     id: "invite-1",
-    invite_path: "/auth/redeem?token=t",
-    invite_url: "https://api.noite.now/auth/redeem?token=t",
+    invite_path: "/signup#nio_t",
+    invite_url: "https://id.noite.now/signup#nio_t",
     expires_at: "2026-12-20T00:00:00Z",
   });
   expect(created.step).toBe("created");
   if (created.step === "created") {
-    expect(created.created.invite_url).toBe("https://api.noite.now/auth/redeem?token=t");
+    expect(created.created.invite_url).toBe("https://id.noite.now/signup#nio_t");
   }
 
   const edited = inviteDraftChanged(created, { label: "second" });

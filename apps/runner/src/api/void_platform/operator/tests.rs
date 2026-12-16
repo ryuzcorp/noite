@@ -353,6 +353,7 @@ async fn session_elevation_status_refusals_and_logout() {
     assert_eq!(body["error"], "unauthorized");
 
     // The passkey session path still elevates an admin.
+    authority::operator::link_test_identity(&state.pool, "admin").await;
     let (_sid, passkey_token) = authority::create_session(&state.pool, "admin")
         .await
         .expect("passkey session");

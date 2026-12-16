@@ -22,6 +22,11 @@ use crate::models::{new_id, now_iso};
 pub const CODE_TTL_SECS: i64 = 60;
 /// Pending operator sign-in state lifetime on `api.<base>`.
 pub const STATE_TTL_SECS: i64 = 600;
+/// Browser-bound nonce cookie tying the pending state to the browser that
+/// started the hand-off.
+pub const HANDOFF_COOKIE: &str = "__Host-noite_handoff";
+/// Maximum live pending hand-off states kept at once.
+pub const MAX_PENDING_STATES: i64 = 10_000;
 /// Bootstrap pairing link lifetime.
 pub const BOOTSTRAP_TTL_SECS: i64 = 30 * 60;
 /// Recovery link lifetime.
@@ -350,24 +355,42 @@ pub async fn revoke_invitation(
 // Sign-in hand-off: pending state on api.<base>, code on id.<base>
 // ---------------------------------------------------------------------------
 
-pub async fn create_auth_state(pool: &SqlitePool, return_to: &str) -> Result<String, sqlx::Error> {
+pub async fn create_auth_state(
+    pool: &SqlitePool,
+    return_to: &str,
+) -> Result<Option<(String, String)>, sqlx::Error> {
     let state = random_token("nos_");
+    let nonce = random_token("noh_");
     let now = now_iso();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query("DELETE FROM operator_auth_state WHERE expires_at <= ?")
         .bind(&now)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    let pending: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM operator_auth_state WHERE consumed_at IS NULL AND expires_at > ?",
+    )
+    .bind(&now)
+    .fetch_one(&mut *tx)
+    .await?;
+    if pending.0 >= MAX_PENDING_STATES {
+        tx.rollback().await.ok();
+        return Ok(None);
+    }
     sqlx::query(
-        "INSERT INTO operator_auth_state (state_digest, return_to, created_at, expires_at) \
-         VALUES (?, ?, ?, ?)",
+        "INSERT INTO operator_auth_state \
+         (state_digest, nonce_digest, return_to, created_at, expires_at) \
+         VALUES (?, ?, ?, ?, ?)",
     )
     .bind(digest(&state))
+    .bind(digest(&nonce))
     .bind(return_to)
     .bind(&now)
     .bind(expiry_in(STATE_TTL_SECS))
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    Ok(state)
+    tx.commit().await?;
+    Ok(Some((state, nonce)))
 }
 
 /// Mint a single-use, 60 s operator handoff code after the linked user has
@@ -419,19 +442,29 @@ pub async fn redeem_handoff(
     code: &str,
     state: &str,
     origin: &str,
+    nonce: &str,
+    previous_session_token: Option<&str>,
 ) -> Result<Option<RedeemedHandoff>, sqlx::Error> {
-    if code.is_empty() || code.len() > 256 || state.is_empty() || state.len() > 512 {
+    if code.is_empty()
+        || code.len() > 256
+        || state.is_empty()
+        || state.len() > 512
+        || nonce.is_empty()
+        || nonce.len() > 512
+    {
         return Ok(None);
     }
     let now = now_iso();
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let state_row: Option<(String,)> = sqlx::query_as(
         "UPDATE operator_auth_state SET consumed_at = ? \
-         WHERE state_digest = ? AND consumed_at IS NULL AND expires_at > ? \
+         WHERE state_digest = ? AND nonce_digest = ? \
+           AND consumed_at IS NULL AND expires_at > ? \
          RETURNING return_to",
     )
     .bind(&now)
     .bind(digest(state))
+    .bind(digest(nonce))
     .bind(&now)
     .fetch_optional(&mut *tx)
     .await?;
@@ -480,6 +513,16 @@ pub async fn redeem_handoff(
         return Ok(None);
     }
     let (_, session_token) = super::session::create_session(&mut *tx, &principal_id).await?;
+    if let Some(previous) = previous_session_token.filter(|t| !t.trim().is_empty()) {
+        sqlx::query(
+            "UPDATE auth_session SET revoked_at = ? \
+             WHERE token_digest = ? AND revoked_at IS NULL",
+        )
+        .bind(&now)
+        .bind(digest(previous.trim()))
+        .execute(&mut *tx)
+        .await?;
+    }
     let _ = write_audit(
         &mut *tx,
         &AuditEntry {
@@ -586,8 +629,10 @@ pub async fn consume_recovery(
 }
 
 /// Noite ID takeover rules on recovery: remove every old passkey and
-/// consent, revoke every identity/access/refresh/edge session, and kill
-/// the linked operator's runner sessions. Grants and entitlements stay.
+/// consent, revoke every identity/access/refresh/edge session, kill the
+/// linked operator's runner sessions plus its OAuth/CLI grants, and
+/// invalidate every other pending recovery link. Entitlements and manual
+/// grants stay.
 pub async fn apply_recovery_takeover(
     conn: &mut SqliteConnection,
     identity_user_id: &str,
@@ -616,13 +661,80 @@ pub async fn apply_recovery_takeover(
             .execute(&mut *conn)
             .await?;
     }
+    revoke_linked_human_access(&mut *conn, principal_id).await?;
     sqlx::query(
-        "UPDATE auth_session SET revoked_at = ? \
-         WHERE principal_id = ? AND revoked_at IS NULL",
+        "UPDATE identity_recovery SET consumed_at = COALESCE(consumed_at, ?) \
+         WHERE (identity_user_id = ? OR principal_id = ?) AND consumed_at IS NULL",
+    )
+    .bind(&now)
+    .bind(identity_user_id)
+    .bind(principal_id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Revoke every human-bound access path of a linked principal while
+/// leaving manual grants and entitlements intact: runner sessions, OAuth
+/// access grants and refresh families, Void CLI/login/operator-session
+/// grants, and pending `void_login` approvals.
+pub async fn revoke_linked_human_access(
+    conn: &mut SqliteConnection,
+    principal_id: &str,
+) -> Result<(), sqlx::Error> {
+    let now = now_iso();
+    super::session::revoke_principal_sessions(&mut *conn, principal_id).await?;
+    sqlx::query(
+        "UPDATE grant SET revoked_at = ? WHERE principal_id = ? AND revoked_at IS NULL \
+         AND (label LIKE 'oauth %' OR label LIKE 'void cli%' OR label = 'void operator session')",
     )
     .bind(&now)
     .bind(principal_id)
     .execute(&mut *conn)
     .await?;
+    super::oauth::revoke_principal_refresh_families(&mut *conn, principal_id).await?;
+    sqlx::query("UPDATE void_login SET consumed = 1 WHERE principal_id = ? AND consumed = 0")
+        .bind(principal_id)
+        .execute(&mut *conn)
+        .await?;
     Ok(())
+}
+
+/// Revoke every live grant and session of a principal (account takeover):
+/// unlike [`revoke_linked_human_access`], this also kills manual bearers.
+pub async fn revoke_all_principal_access(
+    conn: &mut SqliteConnection,
+    principal_id: &str,
+) -> Result<(), sqlx::Error> {
+    super::session::revoke_principal_sessions(&mut *conn, principal_id).await?;
+    super::grants::revoke_principal_grants(&mut *conn, principal_id).await?;
+    sqlx::query("UPDATE void_login SET consumed = 1 WHERE principal_id = ? AND consumed = 0")
+        .bind(principal_id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// Test-only: link an operator principal to a fresh Noite ID user so the
+/// session join check passes. Idempotent for repeated setup helpers.
+#[cfg(test)]
+pub async fn link_test_identity(pool: &SqlitePool, principal_id: &str) -> String {
+    let existing: Option<(String,)> =
+        sqlx::query_as("SELECT identity_user_id FROM principal_identity WHERE principal_id = ?")
+            .bind(principal_id)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten();
+    if let Some((id,)) = existing {
+        return id;
+    }
+    let user = crate::identity::store::create_user(pool, "", true, "", "test operator")
+        .await
+        .expect("test identity user");
+    let mut conn = pool.acquire().await.expect("test identity link conn");
+    link_identity(&mut conn, principal_id, &user.id)
+        .await
+        .expect("test identity link");
+    user.id
 }

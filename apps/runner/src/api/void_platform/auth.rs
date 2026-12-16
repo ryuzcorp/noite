@@ -2293,6 +2293,7 @@ mod tests {
         .execute(&state.pool)
         .await
         .expect("principal");
+        crate::authority::operator::link_test_identity(&state.pool, "login-tests").await;
         let (_sid, token) = crate::authority::create_session(&state.pool, "login-tests")
             .await
             .expect("session");
@@ -2356,6 +2357,7 @@ mod tests {
     /// passkey session. Returns the `Cookie` header value.
     async fn mint_session(state: &AppState, principal: &str) -> String {
         let _ = mint_access(state, principal, HUMAN_SCOPES.to_vec(), Resource::Instance).await;
+        crate::authority::operator::link_test_identity(&state.pool, principal).await;
         let (_sid, token) = crate::authority::create_session(&state.pool, principal)
             .await
             .expect("session");
@@ -2371,6 +2373,7 @@ mod tests {
             .execute(&state.pool)
             .await
             .expect("principal");
+        crate::authority::operator::link_test_identity(&state.pool, principal).await;
         let (_sid, token) = crate::authority::create_session(&state.pool, principal)
             .await
             .expect("session");
