@@ -843,6 +843,24 @@
         ],
         "type": "object"
       },
+      "CreateProjectTokenBody": {
+        "properties": {
+          "expiresInDays": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "expiresInDays"
+        ],
+        "type": "object"
+      },
       "CreateSnapshotBody": {
         "description": "`POST …/snapshots` body.",
         "properties": {
@@ -854,6 +872,46 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "CreatedProjectTokenView": {
+        "properties": {
+          "createdAt": {
+            "type": "string"
+          },
+          "expiresAt": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "lastUsedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "scopes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "token": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "scopes",
+          "createdAt",
+          "expiresAt",
+          "token"
+        ],
         "type": "object"
       },
       "D1Binding": {
@@ -2362,6 +2420,53 @@
         ],
         "type": "object"
       },
+      "InstanceView": {
+        "properties": {
+          "baseDomain": {
+            "type": "string"
+          },
+          "celloVersion": {
+            "type": "string"
+          },
+          "channel": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "platformVersion": {
+            "type": "string"
+          },
+          "projects": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "schemaVersion": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "startedAt": {
+            "type": "string"
+          },
+          "tenancy": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "celloVersion",
+          "platformVersion",
+          "schemaVersion",
+          "baseDomain",
+          "startedAt",
+          "projects",
+          "tenancy"
+        ],
+        "type": "object"
+      },
       "InviteRequest": {
         "properties": {
           "label": {
@@ -2618,6 +2723,40 @@
         ],
         "type": "object"
       },
+      "LastDeployment": {
+        "description": "The newest deployment attempt attached to a project.",
+        "properties": {
+          "commitMessage": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "createdAt": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "sha": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "updatedAt": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "status",
+          "sha",
+          "createdAt",
+          "updatedAt"
+        ],
+        "type": "object"
+      },
       "LogEntry": {
         "description": "One journal line as returned by [`page`]: exactly these fields.",
         "properties": {
@@ -2672,6 +2811,60 @@
           "projectId",
           "token",
           "expiresAt"
+        ],
+        "type": "object"
+      },
+      "MemberView": {
+        "properties": {
+          "createdAt": {
+            "type": "string"
+          },
+          "disabled": {
+            "type": "boolean"
+          },
+          "displayName": {
+            "type": "string"
+          },
+          "email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": "string"
+          },
+          "lastSeenAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "principalId": {
+            "type": "string"
+          },
+          "resource": {
+            "type": "string"
+          },
+          "scopes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "self": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "principalId",
+          "kind",
+          "displayName",
+          "scopes",
+          "resource",
+          "createdAt",
+          "disabled",
+          "self"
         ],
         "type": "object"
       },
@@ -3119,6 +3312,13 @@
             "description": "Operator intent (`DesiredState`: `running` or `stopped`).",
             "type": "string"
           },
+          "domains": {
+            "description": "Verified custom-domain hostnames.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "id": {
             "description": "Stable project id (`app.id`).",
             "type": "string"
@@ -3132,6 +3332,17 @@
               "type": "string"
             },
             "type": "object"
+          },
+          "lastDeployment": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LastDeployment",
+                "description": "Newest deployment attempt for the project, if any."
+              }
+            ]
           },
           "lastRequestAt": {
             "description": "Last minute the edge counted a request for this project (adapter\ngap G-activity; minute resolution, ISO-8601 UTC). Sourced from the\nedge's exact per-minute buckets (`edge_minute`), so the value lags\nthe counts pull by at most one tick. `None` (absent on the wire)\nwhen the edge never counted a request for this project.",
@@ -3162,6 +3373,10 @@
           "updatedAt": {
             "description": "Last row update (ISO-8601 UTC).",
             "type": "string"
+          },
+          "url": {
+            "description": "Primary production URL: the first verified custom domain, else\n`https://<slug>.<base>`.",
+            "type": "string"
           }
         },
         "required": [
@@ -3170,6 +3385,8 @@
           "name",
           "status",
           "desiredState",
+          "url",
+          "domains",
           "createdAt",
           "updatedAt"
         ],
@@ -3336,6 +3553,42 @@
           "mirrorLagS",
           "pendingDeliveries",
           "currentGeneration"
+        ],
+        "type": "object"
+      },
+      "ProjectTokenView": {
+        "properties": {
+          "createdAt": {
+            "type": "string"
+          },
+          "expiresAt": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "lastUsedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "scopes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "scopes",
+          "createdAt",
+          "expiresAt"
         ],
         "type": "object"
       },
@@ -5036,12 +5289,40 @@
       "TargetAttempt": {
         "description": "One deployment served through the attempt shape: the immutable\n`target_deployment` row `(target, generation, sha, intent)` the pipeline\ndrives to activation, or the v1 production `deploy` row that same\npipeline wrote beside it (served with its own id and `DeployStatus`\nvocabulary). `desired_sha` (what the target wants) and the serving pointer\nmove only through guarded writers.",
         "properties": {
+          "actor": {
+            "description": "Display name of the principal/CI that triggered the attempt, when\nrecorded.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "commitAuthor": {
+            "description": "Commit author name, when the git store knows the commit.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "commitMessage": {
+            "description": "First line of the deployment's commit message, when the git store\nknows the commit.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "createdAt": {
             "description": "Row creation time (ISO-8601 UTC).",
             "type": "string"
           },
           "error": {
             "description": "One-line close reason of a terminal attempt; `None` while in flight\nand on success.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "finishedAt": {
+            "description": "Close time of a terminal attempt (absent while in flight).",
             "type": [
               "string",
               "null"
@@ -6580,6 +6861,29 @@
         "tags": []
       }
     },
+    "/api/v1/instance": {
+      "get": {
+        "operationId": "instance_handler",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InstanceView"
+                }
+              }
+            },
+            "description": "Instance facts"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
     "/api/v1/invites": {
       "get": {
         "operationId": "list_invites",
@@ -6781,6 +7085,65 @@
           }
         ],
         "summary": "`DELETE /api/v1/invites/{id}`: kill an invite before it is redeemed. The\nconsumed marker doubles as the revocation marker: a redeemed invite is\nalready dead, so revoking one reads as done.",
+        "tags": []
+      }
+    },
+    "/api/v1/members": {
+      "get": {
+        "operationId": "members_handler",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/MemberView"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Instance principals"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
+    "/api/v1/members/{principal_id}": {
+      "delete": {
+        "operationId": "delete_member_handler",
+        "parameters": [
+          {
+            "description": "Principal id",
+            "in": "path",
+            "name": "principal_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Member disabled"
+          },
+          "404": {
+            "description": "Member not found"
+          },
+          "409": {
+            "description": "Self or last admin refusal"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
         "tags": []
       }
     },
@@ -9673,6 +10036,55 @@
               }
             },
             "description": "The deployment (attempt, or v1 row served as one)"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
+    "/api/v1/projects/{project_id}/deployments/{deployment_id}/cancel": {
+      "post": {
+        "operationId": "cancel_deployment_handler",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Target deployment attempt id",
+            "in": "path",
+            "name": "deployment_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TargetAttempt"
+                }
+              }
+            },
+            "description": "The updated deployment attempt"
+          },
+          "404": {
+            "description": "Deployment not found"
+          },
+          "409": {
+            "description": "Deployment is terminal or past the point of no return"
           }
         },
         "security": [
@@ -12604,6 +13016,124 @@
               }
             },
             "description": "Production plus preview targets"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
+    "/api/v1/projects/{project_id}/tokens": {
+      "get": {
+        "operationId": "list_tokens_handler",
+        "parameters": [
+          {
+            "description": "Project id or slug",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ProjectTokenView"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Live project tokens"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      },
+      "post": {
+        "operationId": "create_token_handler",
+        "parameters": [
+          {
+            "description": "Project id or slug",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateProjectTokenBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreatedProjectTokenView"
+                }
+              }
+            },
+            "description": "Token minted; token shown once"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
+    "/api/v1/projects/{project_id}/tokens/{token_id}": {
+      "delete": {
+        "operationId": "delete_token_handler",
+        "parameters": [
+          {
+            "description": "Project id or slug",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Token grant id",
+            "in": "path",
+            "name": "token_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Token revoked"
+          },
+          "404": {
+            "description": "Token not found"
           }
         },
         "security": [

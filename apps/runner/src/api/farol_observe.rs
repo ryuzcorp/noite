@@ -29,7 +29,6 @@ use serde_json::Value;
 
 use crate::api_error::ApiError;
 use crate::authority::{self, Access, Scope};
-use crate::db;
 use crate::models::App;
 use crate::service;
 use crate::AppState;
@@ -231,15 +230,9 @@ async fn resolve_project(
     if project.trim() != project || project.is_empty() {
         return Err(ApiError::bad("invalid project"));
     }
-    let app = match db::get_app(&state.pool, project).await {
-        Ok(Some(app)) => Some(app),
-        Ok(None) => match db::get_app_by_slug(&state.pool, project).await {
-            Ok(app) => app,
-            Err(error) => {
-                tracing::warn!(%error, "observe: project lookup failed");
-                return Err(ApiError::internal("data store unavailable"));
-            }
-        },
+    let app = match super::farol_projects::resolve_project(&state.pool, project).await {
+        Ok(app) => Some(app),
+        Err(ApiError::NotFound(_)) => None,
         Err(error) => {
             tracing::warn!(%error, "observe: project lookup failed");
             return Err(ApiError::internal("data store unavailable"));

@@ -100,7 +100,7 @@ pub(super) use shared::capabilities_json;
 const MAX_OPERATOR_BODY_BYTES: usize = 32 * 1024;
 
 /// Label of the short-lived elevation grants minted by `POST /session`.
-pub(super) const OPERATOR_SESSION_LABEL: &str = "void operator session";
+pub(crate) const OPERATOR_SESSION_LABEL: &str = "void operator session";
 
 /// What the authenticated operator middleware attaches to every request.
 #[derive(Debug, Clone)]

@@ -63,7 +63,7 @@ pub(crate) const HUMAN_SCOPES: [Scope; 8] = [
 ];
 
 /// Scopes a `void project token create` CI grant carries on its project.
-const PROJECT_TOKEN_SCOPES: [Scope; 4] = [
+pub(crate) const PROJECT_TOKEN_SCOPES: [Scope; 4] = [
     Scope::ProjectRead,
     Scope::ProjectDeploy,
     Scope::ProjectDataRead,
@@ -1409,9 +1409,46 @@ fn require_instance(access: &Access) -> Result<(), axum::response::Response> {
 
 /// Whether the caller may administer project tokens: the grant's own
 /// principal, or an instance admin.
-fn may_administer(access: &Access, target: &authority::GrantMeta) -> bool {
+pub(crate) fn may_administer(access: &Access, target: &authority::GrantMeta) -> bool {
     target.principal_id == access.principal_id
         || (access.scopes.contains(&Scope::InstanceAdmin) && access.resource == Resource::Instance)
+}
+
+/// The project-token scopes a caller can delegate: the fixed CI token set
+/// intersected with the caller's own scopes (an instance admin holds the
+/// wildcard and delegates the whole set).
+pub(crate) fn project_token_scopes_for(access: &Access) -> Vec<Scope> {
+    if access.scopes.contains(&Scope::InstanceAdmin) {
+        PROJECT_TOKEN_SCOPES.to_vec()
+    } else {
+        PROJECT_TOKEN_SCOPES
+            .iter()
+            .filter(|scope| access.scopes.contains(scope))
+            .copied()
+            .collect()
+    }
+}
+
+/// The shared mint behind the Void `void project token create` route and the
+/// `/api/v1` project-token route: one project-scoped bearer grant, capped by
+/// the caller's own expiry, handed back exactly once.
+pub(crate) async fn mint_project_token_grant(
+    state: &AppState,
+    access: &Access,
+    project_id: &str,
+    name: Option<String>,
+    expires_in_days: Option<i64>,
+) -> Result<(authority::GrantMeta, String), sqlx::Error> {
+    let grant = authority::NewGrant {
+        principal_id: access.principal_id.clone(),
+        label: name.unwrap_or_else(|| "void cli".to_string()),
+        scopes: project_token_scopes_for(access),
+        resource: Resource::Project {
+            project_id: project_id.to_string(),
+        },
+        expires_at: Some(capped_expiry(expires_in_days, access.expires_at.as_deref())),
+    };
+    authority::create_grant(&state.pool, &grant).await
 }
 
 /// Refusal audit: denied token operations are recorded, like v2's
@@ -1463,29 +1500,16 @@ pub async fn create_token_handler(
             "grant does not allow this operation".into(),
         );
     }
-    // Mint only the scopes the caller holds; an instance admin holds the
-    // wildcard, which is not itself a project scope to intersect.
-    let scopes: Vec<Scope> = if access.scopes.contains(&Scope::InstanceAdmin) {
-        PROJECT_TOKEN_SCOPES.to_vec()
-    } else {
-        PROJECT_TOKEN_SCOPES
-            .iter()
-            .filter(|s| access.scopes.contains(s))
-            .copied()
-            .collect()
-    };
-    let label = body.name.unwrap_or_else(|| "void cli".to_string());
-    let grant = authority::NewGrant {
-        principal_id: access.principal_id.clone(),
-        label: label.clone(),
-        scopes,
-        resource,
-        expires_at: Some(capped_expiry(
-            body.expires_in_days,
-            access.expires_at.as_deref(),
-        )),
-    };
-    match authority::create_grant(&state.pool, &grant).await {
+    let _ = resource;
+    match mint_project_token_grant(
+        &state,
+        &access,
+        &project_id,
+        body.name,
+        body.expires_in_days,
+    )
+    .await
+    {
         Ok((meta, token)) => {
             state.state_sync.mark_dirty();
             audit(

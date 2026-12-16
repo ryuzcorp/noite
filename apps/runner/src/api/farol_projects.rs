@@ -102,6 +102,14 @@ pub struct Project {
     /// successful deploy and while the app is stopped.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub serving_sha: Option<String>,
+    /// Primary production URL: the first verified custom domain, else
+    /// `https://<slug>.<base>`.
+    pub url: String,
+    /// Verified custom-domain hostnames.
+    pub domains: Vec<String>,
+    /// Newest deployment attempt for the project, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_deployment: Option<LastDeployment>,
     /// Row creation time (ISO-8601 UTC).
     pub created_at: String,
     /// Last row update (ISO-8601 UTC).
@@ -118,6 +126,19 @@ pub struct Project {
     /// that carry none.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<String, String>,
+}
+
+/// The newest deployment attempt attached to a project.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LastDeployment {
+    pub id: String,
+    pub status: String,
+    pub sha: String,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit_message: Option<String>,
 }
 
 /// One deployment's outcome line. Finished deployments never change, so
@@ -186,6 +207,20 @@ pub struct TargetAttempt {
     pub created_at: String,
     /// Last row update (ISO-8601 UTC).
     pub updated_at: String,
+    /// First line of the deployment's commit message, when the git store
+    /// knows the commit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit_message: Option<String>,
+    /// Commit author name, when the git store knows the commit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit_author: Option<String>,
+    /// Display name of the principal/CI that triggered the attempt, when
+    /// recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    /// Close time of a terminal attempt (absent while in flight).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
 }
 
 /// `POST /api/v1/projects/{id}/deployments` body: which commit to drive on
@@ -339,6 +374,10 @@ pub fn router() -> Router<AppState> {
             get(deployment_log_handler),
         )
         .farol_route(
+            "/projects/{project_id}/deployments/{deployment_id}/cancel",
+            post(cancel_deployment_handler),
+        )
+        .farol_route(
             "/projects/{project_id}/deployments",
             post(trigger_deployment_handler),
         )
@@ -366,6 +405,7 @@ pub fn router() -> Router<AppState> {
         delete_project_handler,
         deployment_status_handler,
         deployment_log_handler,
+        cancel_deployment_handler,
         trigger_deployment_handler,
         rollback_target_handler,
         project_sync_status_handler
@@ -377,6 +417,7 @@ pub fn router() -> Router<AppState> {
         PatchLabelsBody,
         ProjectLabels,
         DeploymentLog,
+        LastDeployment,
         TargetAttempt,
         TriggerDeploymentBody,
         TriggerRollbackBody,
@@ -400,15 +441,15 @@ pub async fn list_projects(
 ) -> Result<ProjectPage, ApiError> {
     let limit = page.effective_limit();
     let filter = page.label_filter()?;
-    match &access.resource {
+    let mut page = match &access.resource {
         Resource::Instance => {
             require_instance_read(access)?;
             match filter {
                 // `keyset_page` attaches labels itself, so the DTO query
                 // stays column-exact.
-                None => keyset_page(&state.pool, page.effective_cursor(), limit).await,
+                None => keyset_page(&state.pool, page.effective_cursor(), limit).await?,
                 Some((key, value)) => {
-                    filtered_page(&state.pool, &key, &value, page.effective_cursor(), limit).await
+                    filtered_page(&state.pool, &key, &value, page.effective_cursor(), limit).await?
                 }
             }
         }
@@ -426,37 +467,40 @@ pub async fn list_projects(
                         }
                     };
                     if !visible {
-                        return Ok(ProjectPage {
+                        ProjectPage {
                             projects: Vec::new(),
                             next_cursor: None,
-                        });
+                        }
+                    } else {
+                        let mut project = project_from_row(&row, labels);
+                        project.last_request_at =
+                            crate::db::last_edge_minute(&state.pool, &project.id)
+                                .await
+                                .map_err(internal)?;
+                        paginate(vec![project], page.effective_cursor(), limit)
                     }
-                    let mut project = project_from_row(&row, labels);
-                    project.last_request_at = crate::db::last_edge_minute(&state.pool, &project.id)
-                        .await
-                        .map_err(internal)?;
-                    Ok(paginate(vec![project], page.effective_cursor(), limit))
                 }
-                Err(ApiError::NotFound(_)) => Ok(ProjectPage {
+                Err(ApiError::NotFound(_)) => ProjectPage {
                     projects: Vec::new(),
                     next_cursor: None,
-                }),
-                Err(e) => Err(e),
+                },
+                Err(e) => return Err(e),
             }
         }
-        Resource::Target { .. } => Ok(ProjectPage {
+        Resource::Target { .. } => ProjectPage {
             projects: Vec::new(),
             next_cursor: None,
-        }),
-    }
+        },
+    };
+    attach_project_extras(state, &mut page.projects).await?;
+    Ok(page)
 }
 
 /// MCP/HTTP shared read: one project by id. Scope first (403), then
 /// existence (404).
 pub async fn get_project(state: &AppState, access: &Access, id: &str) -> Result<Project, ApiError> {
-    let id = id.trim();
-    require_project_read(access, id)?;
-    let row = project_lookup(&state.pool, id).await?;
+    let app = resolve_scoped_project(&state.pool, access, id, require_project_read).await?;
+    let row = project_lookup(&state.pool, &app.id).await?;
     let labels = project_labels::list_labels(&state.pool, &row.id)
         .await
         .map_err(internal)?;
@@ -464,7 +508,9 @@ pub async fn get_project(state: &AppState, access: &Access, id: &str) -> Result<
     project.last_request_at = crate::db::last_edge_minute(&state.pool, &project.id)
         .await
         .map_err(internal)?;
-    Ok(project)
+    let mut projects = [project];
+    attach_project_extras(state, &mut projects).await?;
+    Ok(projects.into_iter().next().expect("single project"))
 }
 
 /// Service-plane project lifecycle (stack spec §§4.3, 4.9): create, label,
@@ -770,11 +816,12 @@ async fn ensure_pending_embargo_matches(
 /// call: stale receipts are removed (`None` → `Absent`), live ones replay
 /// only for the same principal asking for the same body.
 async fn resolve_receipt(
-    pool: &sqlx::SqlitePool,
+    state: &AppState,
     access: &Access,
     idem_key: &str,
     body_hash: &str,
 ) -> Result<ReceiptOutcome, ApiError> {
+    let pool = &state.pool;
     let row: Option<(String, String, String)> = sqlx::query_as(
         "SELECT project_id, principal_id, body_hash FROM project_create_idempotency \
          WHERE idem_key = ?",
@@ -803,9 +850,11 @@ async fn resolve_receipt(
             let labels = project_labels::list_labels(pool, &row.id)
                 .await
                 .map_err(internal)?;
-            Ok(ReceiptOutcome::Replay(Box::new(project_from_row(
-                &row, labels,
-            ))))
+            let mut projects = [project_from_row(&row, labels)];
+            attach_project_extras(state, &mut projects).await?;
+            Ok(ReceiptOutcome::Replay(Box::new(
+                projects.into_iter().next().expect("single project"),
+            )))
         }
     }
 }
@@ -1209,7 +1258,7 @@ async fn create_project_inner(
     }
     // A retry returns the first call's project before touching anything; a
     // pending identity surviving beside a receipt is stale cleanup.
-    match resolve_receipt(&state.pool, access, idem_key, body_hash).await? {
+    match resolve_receipt(state, access, idem_key, body_hash).await? {
         ReceiptOutcome::Replay(project) => {
             let id = project.id.clone();
             let _ = crate::db::delete_create_pending(&state.pool, idem_key, &id).await;
@@ -1267,7 +1316,7 @@ async fn create_project_inner(
             // nothing: converge to this key's receipt or in-flight
             // identity instead of a bare conflict — unless the key
             // belongs to another request.
-            match resolve_receipt(&state.pool, access, idem_key, body_hash).await? {
+            match resolve_receipt(state, access, idem_key, body_hash).await? {
                 ReceiptOutcome::Replay(project) => {
                     let id = project.id.clone();
                     let _ = crate::db::delete_create_pending(&state.pool, idem_key, &id).await;
@@ -1365,7 +1414,7 @@ async fn finalize_create(
     .await
     .map_err(internal)?;
     if inserted.rows_affected() == 0 {
-        match resolve_receipt(&state.pool, access, idem_key, body_hash).await? {
+        match resolve_receipt(state, access, idem_key, body_hash).await? {
             // A concurrent finalize of this same project already recorded
             // it: this call still answers the project, just not as creator.
             ReceiptOutcome::Replay(project) if project.id == app_id => {
@@ -1405,7 +1454,9 @@ async fn finalize_create(
     let labels = project_labels::list_labels(&state.pool, app_id)
         .await
         .map_err(internal)?;
-    let project = project_from_row(&row, labels);
+    let mut projects = [project_from_row(&row, labels)];
+    attach_project_extras(state, &mut projects).await?;
+    let project = projects.into_iter().next().expect("single project");
     audit_service_step(
         &state.pool,
         access,
@@ -1438,7 +1489,7 @@ async fn compensate_failed_finalize(
         error = %detail,
         "create step failed; reconciling the just-created project"
     );
-    match resolve_receipt(&state.pool, access, idem_key, body_hash).await? {
+    match resolve_receipt(state, access, idem_key, body_hash).await? {
         ReceiptOutcome::Replay(project) if project.id == app_id => {
             // A live receipt names this project: it is finished, not failed.
             let _ = crate::db::delete_create_pending(&state.pool, idem_key, app_id).await;
@@ -1486,7 +1537,8 @@ pub async fn patch_project_labels(
     // Scope first: a grant that cannot manage projects learns nothing
     // about whether the row exists.
     let project = require_service_manage(access, project)?;
-    let row = project_lookup(&state.pool, &project).await?;
+    let app = resolve_project(&state.pool, &project).await?;
+    let row = project_lookup(&state.pool, &app.id).await?;
     for (key, value) in &body.set {
         if let Err(detail) = project_labels::validate_label_key(key)
             .and_then(|()| project_labels::validate_label_value(value))
@@ -1544,6 +1596,7 @@ pub async fn delete_project(
     project: &str,
 ) -> Result<crate::service::apps::Deletion, ApiError> {
     let project = require_service_manage(access, project)?;
+    let project = resolve_project(&state.pool, &project).await?.id;
     match crate::service::apps::delete(state, &project).await {
         Ok(deletion) => {
             audit_service_step(
@@ -1586,12 +1639,46 @@ pub async fn deployment_status(
     project: &str,
     deployment: &str,
 ) -> Result<TargetAttempt, ApiError> {
-    let project = project.trim();
-    require_project_read(access, project)?;
-    let app = project_lookup(&state.pool, project).await?;
-    match resolve_deployment(&state.pool, &app.id, deployment).await? {
-        ResolvedDeployment::Attempt(attempt) => Ok(attempt),
-        ResolvedDeployment::V1(row) => attempt_from_v1(&state.pool, &app.id, &row).await,
+    let app = resolve_scoped_project(&state.pool, access, project, require_project_read).await?;
+    let mut attempt = match resolve_deployment(&state.pool, &app.id, deployment).await? {
+        ResolvedDeployment::Attempt(attempt) => attempt,
+        ResolvedDeployment::V1(row) => attempt_from_v1(&state.pool, &app.id, &row).await?,
+    };
+    let mut attempts = [attempt];
+    enrich_attempts(state, &app, &mut attempts).await?;
+    attempt = attempts.into_iter().next().expect("single attempt");
+    Ok(attempt)
+}
+
+/// MCP/HTTP shared mutation: cancel one in-flight deployment attempt. Needs
+/// `project:deploy` on the project; the shared Void cancel core owns the
+/// token trip and guarded row write. A terminal (or otherwise uncancellable)
+/// attempt answers 409 `not_cancellable`, and an accepted cancel returns the
+/// updated attempt in the same shape as `GET .../deployments/{id}`.
+pub async fn cancel_deployment(
+    state: &AppState,
+    access: &Access,
+    project: &str,
+    deployment: &str,
+) -> Result<TargetAttempt, ApiError> {
+    let app = resolve_scoped_project(&state.pool, access, project, require_project_deploy).await?;
+    let row = crate::deployment_target::get_deployment(&state.pool, deployment.trim())
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| ApiError::not_found("deployment not found"))?;
+    let target = crate::deployment_target::get_target(&state.pool, &row.target_id)
+        .await
+        .map_err(internal)?
+        .filter(|target| target.app_id == app.id)
+        .ok_or_else(|| ApiError::not_found("deployment not found"))?;
+    match super::void_platform::ops::cancel_attempt(state, access, &app, &target.id, &row).await {
+        Ok(super::void_platform::ops::CancelAttemptOutcome::Cancelled) => {
+            deployment_status(state, access, &app.id, &row.id).await
+        }
+        Ok(super::void_platform::ops::CancelAttemptOutcome::Refused { message, .. }) => {
+            Err(ApiError::conflict_code("not_cancellable", message))
+        }
+        Err(e) => Err(internal(e)),
     }
 }
 
@@ -1605,9 +1692,7 @@ pub async fn deployment_log(
     project: &str,
     deployment: &str,
 ) -> Result<DeploymentLog, ApiError> {
-    let project = project.trim();
-    require_project_read(access, project)?;
-    let app = project_lookup(&state.pool, project).await?;
+    let app = resolve_scoped_project(&state.pool, access, project, require_project_read).await?;
     match resolve_deployment(&state.pool, &app.id, deployment).await? {
         ResolvedDeployment::Attempt(attempt) => {
             let stored = correlated_row_for_attempt(&state.pool, &app.id, &attempt).await?;
@@ -1784,6 +1869,10 @@ async fn attempt_from_v1(
         error: row.error.clone(),
         created_at: row.created_at.clone(),
         updated_at: row.updated_at.clone(),
+        commit_message: None,
+        commit_author: None,
+        actor: None,
+        finished_at: None,
     })
 }
 
@@ -1878,6 +1967,10 @@ fn attempt_from_row(
         error: row.error.clone(),
         created_at: row.created_at.clone(),
         updated_at: row.updated_at.clone(),
+        commit_message: None,
+        commit_author: None,
+        actor: None,
+        finished_at: None,
     }
 }
 
@@ -1922,9 +2015,7 @@ pub async fn trigger_deployment(
         advance_desired, ensure_production_target, get_deployment, open_deployment, AdvanceOutcome,
         TargetIntent,
     };
-    let project = project.trim();
-    require_project_deploy(access, project)?;
-    let app = project_lookup(&state.pool, project).await?;
+    let app = resolve_scoped_project(&state.pool, access, project, require_project_deploy).await?;
     crate::service::fence::require_writable(&state.pool, &app.id).await?;
     let sha = body.sha.trim().to_lowercase();
     if !valid_trigger_sha(&sha) {
@@ -1960,7 +2051,11 @@ pub async fn trigger_deployment(
                 .await
                 .map_err(internal)?
             {
-                return Ok(attempt_from_row(&app.id, "production", &row));
+                let mut attempt = attempt_from_row(&app.id, "production", &row);
+                let mut attempts = [attempt];
+                enrich_attempts(state, &app, &mut attempts).await?;
+                attempt = attempts.into_iter().next().expect("single attempt");
+                return Ok(attempt);
             }
         }
     }
@@ -2052,7 +2147,11 @@ pub async fn trigger_deployment(
         outcome_word,
     )
     .await;
-    Ok(attempt_from_row(&app.id, "production", &row))
+    let mut attempt = attempt_from_row(&app.id, "production", &row);
+    let mut attempts = [attempt];
+    enrich_attempts(state, &app, &mut attempts).await?;
+    attempt = attempts.into_iter().next().expect("single attempt");
+    Ok(attempt)
 }
 
 /// MCP/HTTP shared mutation: roll the production target back to `sha`.
@@ -2070,9 +2169,7 @@ pub async fn rollback_target(
         advance_desired, ensure_production_target, get_deployment, open_deployment, record_pin,
         AdvanceOutcome, PinReason, TargetIntent,
     };
-    let project = project.trim();
-    require_project_deploy(access, project)?;
-    let app = project_lookup(&state.pool, project).await?;
+    let app = resolve_scoped_project(&state.pool, access, project, require_project_deploy).await?;
     crate::service::fence::require_writable(&state.pool, &app.id).await?;
     let sha = body.sha.trim().to_lowercase();
     if !valid_trigger_sha(&sha) {
@@ -2157,7 +2254,11 @@ pub async fn rollback_target(
         outcome_word,
     )
     .await;
-    Ok(attempt_from_row(&app.id, "production", &row))
+    let mut attempt = attempt_from_row(&app.id, "production", &row);
+    let mut attempts = [attempt];
+    enrich_attempts(state, &app, &mut attempts).await?;
+    attempt = attempts.into_iter().next().expect("single attempt");
+    Ok(attempt)
 }
 
 /// MCP/HTTP shared read: the observe loop's status for one project plus
@@ -2167,9 +2268,7 @@ pub async fn project_sync_status(
     access: &Access,
     project: &str,
 ) -> Result<ProjectSyncStatus, ApiError> {
-    let project = project.trim();
-    require_project_read(access, project)?;
-    let app = project_lookup(&state.pool, project).await?;
+    let app = resolve_scoped_project(&state.pool, access, project, require_project_read).await?;
     let status = crate::host::reconcile::sync_status(&state.pool, &app.id)
         .await
         .map_err(internal)?;
@@ -2272,18 +2371,276 @@ async fn filtered_page(
     Ok(paginate(projects, cursor, limit))
 }
 
-/// Load one project row (DTO columns only) or answer 404. Trims the id, so
-/// padded path/query input resolves like the v1 reads. Datastore failures
-/// fail closed with a generic message; the detail goes to the runner log,
-/// never the client.
+/// Central project resolver: address a project by id or slug, with ids
+/// winning on collision. Trims the key so padded path/query input resolves
+/// like the v1 reads. Datastore failures fail closed with a generic message;
+/// the detail goes to the runner log, never the client.
+pub(crate) async fn resolve_project(
+    pool: &sqlx::SqlitePool,
+    key: &str,
+) -> Result<crate::models::App, ApiError> {
+    let key = key.trim();
+    if let Some(app) = crate::db::get_app(pool, key).await.map_err(internal)? {
+        return Ok(app);
+    }
+    if let Some(app) = crate::db::get_app_by_slug(pool, key)
+        .await
+        .map_err(internal)?
+    {
+        return Ok(app);
+    }
+    Err(ApiError::not_found("project not found"))
+}
+
+/// Load one project row (DTO columns only) or answer 404, resolving either
+/// the project id or its slug through [`resolve_project`].
 async fn project_lookup(pool: &sqlx::SqlitePool, id: &str) -> Result<ProjectRow, ApiError> {
+    let app = resolve_project(pool, id).await?;
     let sql = format!("SELECT {PROJECT_COLS} FROM app WHERE id = ? LIMIT 1");
     let row: Option<ProjectRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-        .bind(id.trim())
+        .bind(&app.id)
         .fetch_optional(pool)
         .await
         .map_err(internal)?;
     row.ok_or_else(|| ApiError::not_found("project not found"))
+}
+
+/// Middleware rewriting `/api/v1/projects/{id-or-slug}/...` to the canonical
+/// project id before a handler sees it, so every project-addressed v1 route
+/// accepts a slug through one resolver and keeps its existing scope ordering.
+pub(crate) async fn resolve_project_path(
+    axum::extract::State(state): axum::extract::State<crate::AppState>,
+    mut req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let path = req.uri().path();
+    if let Some(rest) = path.strip_prefix("/api/v1/projects/") {
+        let (seg, tail) = match rest.split_once('/') {
+            Some((seg, tail)) => (seg, Some(tail)),
+            None => (rest, None),
+        };
+        if !seg.is_empty() {
+            if let Ok(app) = resolve_project(&state.pool, seg).await {
+                if app.id != seg {
+                    let new_path = match tail {
+                        Some(tail) => format!("/api/v1/projects/{}/{tail}", app.id),
+                        None => format!("/api/v1/projects/{}", app.id),
+                    };
+                    let path_and_query = match req.uri().query() {
+                        Some(query) => format!("{new_path}?{query}"),
+                        None => new_path,
+                    };
+                    if let Ok(pq) = path_and_query.parse() {
+                        let mut parts = req.uri().clone().into_parts();
+                        parts.path_and_query = Some(pq);
+                        if let Ok(uri) = axum::http::Uri::from_parts(parts) {
+                            *req.uri_mut() = uri;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    next.run(req).await
+}
+
+/// Resolve a project for a scoped read/mutation: look up the row first so a
+/// slug is canonicalized to its project id, then enforce the scope against
+/// that canonical id. For project/target grants, an unknown key outside the
+/// grant's own project still answers 403, never a 404 oracle.
+pub(crate) async fn resolve_scoped_project(
+    pool: &sqlx::SqlitePool,
+    access: &Access,
+    project: &str,
+    check: impl FnOnce(&Access, &str) -> Result<(), ApiError>,
+) -> Result<crate::models::App, ApiError> {
+    let key = project.trim();
+    match resolve_project(pool, key).await {
+        Ok(app) => {
+            check(access, &app.id)?;
+            Ok(app)
+        }
+        // Scope before existence: when the key names no row, the scope gate
+        // still decides 403 vs 404, so a grant that cannot read never learns
+        // whether the project exists.
+        Err(ApiError::NotFound(_)) => match check(access, key) {
+            Ok(()) => Err(ApiError::not_found("project not found")),
+            Err(e) => Err(e),
+        },
+        Err(e) => Err(e),
+    }
+}
+
+/// Commit metadata from the project's git mirror via the forge reads: the
+/// commit subject (first line) and author name, or `None` when the mirror or
+/// commit is unavailable.
+async fn commit_meta_in(mirror: &std::path::Path, sha: &str) -> Option<(String, String)> {
+    let sha = sha.trim();
+    if sha.is_empty() {
+        return None;
+    }
+    let log = crate::host::forge::log_at(mirror, sha, None, 0, Some(1))
+        .await
+        .ok()?;
+    let commit = log.commits.into_iter().next()?;
+    Some((commit.subject, commit.author_name))
+}
+
+/// The account display name that triggered an attempt: the newest successful
+/// deploy/rollback audit row for the project + SHA, resolved through its
+/// principal; falls back to the linked deploy row's actor.
+async fn actor_for_attempt(
+    pool: &sqlx::SqlitePool,
+    project_id: &str,
+    sha: &str,
+    deployment_id: &str,
+) -> Option<String> {
+    let row: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT a.actor_id, p.display FROM audit_log a \
+         LEFT JOIN principal p ON p.id = a.actor_id \
+         WHERE a.project_id = ? AND a.sha = ? AND a.actor_id <> '' \
+         AND (a.action LIKE 'deploy.%' OR a.action = 'preview.create') \
+         AND a.outcome NOT IN ('refused','denied') \
+         ORDER BY a.id DESC LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(sha)
+    .fetch_optional(pool)
+    .await
+    .ok()?;
+    if let Some((actor_id, display)) = row {
+        if let Some(display) = display
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty())
+        {
+            return Some(display);
+        }
+        if !actor_id.trim().is_empty() {
+            return Some(actor_id);
+        }
+    }
+    let linked: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT d.actor FROM target_deployment td \
+         JOIN deploy d ON d.id = td.deploy_id WHERE td.id = ? LIMIT 1",
+    )
+    .bind(deployment_id)
+    .fetch_optional(pool)
+    .await
+    .ok()?;
+    linked.flatten().filter(|s| !s.trim().is_empty())
+}
+
+/// Whether an attempt's status string is terminal (target or v1 vocabulary).
+pub(crate) fn attempt_status_is_terminal(status: &str) -> bool {
+    matches!(
+        status,
+        "serving" | "superseded" | "failed" | "cancelled" | "stopped" | "success" | "stalled"
+    )
+}
+
+/// Fill deployment metadata (commit subject/author, actor, finishedAt) on a
+/// set of attempts, reading the project mirror at most once and each SHA at
+/// most once.
+pub(crate) async fn enrich_attempts(
+    state: &crate::AppState,
+    app: &crate::models::App,
+    attempts: &mut [TargetAttempt],
+) -> Result<(), ApiError> {
+    if attempts.is_empty() {
+        return Ok(());
+    }
+    let mut mirror: Option<Option<std::path::PathBuf>> = None;
+    let mut cache: std::collections::HashMap<String, Option<(String, String)>> =
+        std::collections::HashMap::new();
+    for attempt in attempts.iter_mut() {
+        let sha = attempt.sha.trim().to_string();
+        if !sha.is_empty() {
+            if !cache.contains_key(&sha) {
+                if mirror.is_none() {
+                    mirror = Some(crate::host::forge::read_mirror(state, &app.slug).await.ok());
+                }
+                let meta = match mirror.as_ref().and_then(|m| m.as_deref()) {
+                    Some(path) => commit_meta_in(path, &sha).await,
+                    None => None,
+                };
+                cache.insert(sha.clone(), meta);
+            }
+            if let Some((message, author)) = cache.get(&sha).cloned().flatten() {
+                attempt.commit_message = Some(message);
+                attempt.commit_author = Some(author);
+            }
+        }
+        if attempt.finished_at.is_none() && attempt_status_is_terminal(&attempt.status) {
+            attempt.finished_at = Some(attempt.updated_at.clone());
+        }
+        if attempt.actor.is_none() {
+            attempt.actor =
+                actor_for_attempt(&state.pool, &app.id, &attempt.sha, &attempt.id).await;
+        }
+    }
+    Ok(())
+}
+
+/// Fill the derived project fields (`url`, verified `domains`, and the newest
+/// deployment) for a page or single project read.
+pub(crate) async fn attach_project_extras(
+    state: &crate::AppState,
+    projects: &mut [Project],
+) -> Result<(), ApiError> {
+    if projects.is_empty() {
+        return Ok(());
+    }
+    let base = state.config.base_domain.trim().trim_end_matches('.');
+    let mut mirror: Option<Option<std::path::PathBuf>> = None;
+    for project in projects.iter_mut() {
+        let mut domains: Vec<String> = crate::db::list_domains_for(&state.pool, &project.id)
+            .await
+            .map_err(internal)?
+            .into_iter()
+            .filter(|domain| domain.status.is_verified())
+            .map(|domain| domain.hostname)
+            .collect();
+        domains.sort();
+        project.url = domains
+            .first()
+            .map(|hostname| format!("https://{hostname}"))
+            .unwrap_or_else(|| format!("https://{}.{}", project.slug, base));
+        project.domains = domains;
+        let row: Option<(String, String, String, String, String)> = sqlx::query_as(
+            "SELECT d.id, d.status, d.sha, d.created_at, d.updated_at \
+             FROM target_deployment d JOIN deployment_target t ON t.id = d.target_id \
+             WHERE t.app_id = ? ORDER BY d.created_at DESC, d.id DESC LIMIT 1",
+        )
+        .bind(&project.id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(internal)?;
+        project.last_deployment = match row {
+            Some((id, status, sha, created_at, updated_at)) => {
+                if mirror.is_none() {
+                    mirror = Some(
+                        crate::host::forge::read_mirror(state, &project.slug)
+                            .await
+                            .ok(),
+                    );
+                }
+                let commit_message = match mirror.as_ref().and_then(|m| m.as_deref()) {
+                    Some(path) => commit_meta_in(path, &sha).await.map(|(m, _)| m),
+                    None => None,
+                };
+                Some(LastDeployment {
+                    id,
+                    status,
+                    sha,
+                    created_at,
+                    updated_at,
+                    commit_message,
+                })
+            }
+            None => None,
+        };
+    }
+    Ok(())
 }
 
 fn require_instance_read(access: &Access) -> Result<(), ApiError> {
@@ -2354,6 +2711,9 @@ fn project_from_row(row: &ProjectRow, labels: BTreeMap<String, String>) -> Proje
         } else {
             row.serving_sha.clone()
         },
+        url: String::new(),
+        domains: Vec::new(),
+        last_deployment: None,
         created_at: row.created_at.clone(),
         updated_at: row.updated_at.clone(),
         // Read paths overwrite this from `edge_minute`; constructors only
@@ -2526,6 +2886,30 @@ async fn deployment_log_handler(
 
 #[utoipa::path(
     post,
+    path = "/api/v1/projects/{project_id}/deployments/{deployment_id}/cancel",
+    params(
+        ("project_id" = String, Path, description = "Project id"),
+        ("deployment_id" = String, Path, description = "Target deployment attempt id")
+    ),
+    responses(
+        (status = 200, description = "The updated deployment attempt", body = TargetAttempt),
+        (status = 404, description = "Deployment not found"),
+        (status = 409, description = "Deployment is terminal or past the point of no return")
+    ),
+    security(("grant" = []))
+)]
+async fn cancel_deployment_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path((project_id, deployment_id)): Path<(String, String)>,
+) -> Result<Json<TargetAttempt>, ApiError> {
+    cancel_deployment(&state, &access, &project_id, &deployment_id)
+        .await
+        .map(Json)
+}
+
+#[utoipa::path(
+    post,
     path = "/api/v1/projects/{project_id}/deployments",
     params(("project_id" = String, Path, description = "Project id")),
     request_body = TriggerDeploymentBody,
@@ -2674,6 +3058,9 @@ mod tests {
                 status: "running".into(),
                 desired_state: "running".into(),
                 serving_sha: None,
+                url: String::new(),
+                domains: Vec::new(),
+                last_deployment: None,
                 created_at: String::new(),
                 updated_at: String::new(),
                 last_request_at: None,

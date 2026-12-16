@@ -755,13 +755,10 @@ pub(crate) async fn resolve_scope(
     // is what a project grant names); an unknown address is checked against
     // the raw input so an unauthorized caller still reads 403, never a 404
     // project oracle.
-    let app = match db::get_app(&state.pool, project).await {
-        Ok(Some(app)) => Some(app),
-        Ok(None) => match db::get_app_by_slug(&state.pool, project).await {
-            Ok(app) => app,
-            Err(e) => return Err(datastore(e)),
-        },
-        Err(e) => return Err(datastore(e)),
+    let app = match super::farol_projects::resolve_project(&state.pool, project).await {
+        Ok(app) => Some(app),
+        Err(ApiError::NotFound(_)) => None,
+        Err(error) => return Err(scrub_error(error)),
     };
     let canonical = app.as_ref().map(|app| app.id.as_str()).unwrap_or(project);
     if !access.allows(scope, Some(canonical), target) {
