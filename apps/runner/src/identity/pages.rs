@@ -1486,12 +1486,38 @@ pub(super) async fn email_complete(
             );
         }
     }
-    // Possession of the code proves control of the stored address. On the
-    // first verification of an unverified account, claim it like Void's
-    // takeover: drop every passkey/session/token the account carried, so a
+    // Possession of the code proves control of the stored address. Re-read
+    // verification state inside the transaction; if this is the first
+    // verification of an unverified account, claim it like Void's takeover:
+    // drop every passkey/session/token/consent the account carried, so a
     // squatter who registered someone else's email cannot retain access.
-    if !user.email.is_empty() {
-        let first_verification = !user.email_verified;
+    let fresh: Result<Option<(String, i64)>, sqlx::Error> =
+        sqlx::query_as("SELECT email, email_verified FROM identity_user WHERE id = ?")
+            .bind(&user.id)
+            .fetch_optional(&mut *tx)
+            .await;
+    let Some((stored_email, verified)) = (match fresh {
+        Ok(row) => row,
+        Err(e) => {
+            tracing::error!(
+                error = format!("{e:#}"),
+                "identity email verification re-read failed"
+            );
+            return json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "authority_unavailable",
+                "Identity authority unavailable",
+            );
+        }
+    }) else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "authority_unavailable",
+            "Identity authority unavailable",
+        );
+    };
+    if !stored_email.is_empty() {
+        let first_verification = verified == 0;
         if let Err(e) = store::mark_email_verified(&mut tx, &user.id).await {
             tracing::error!(
                 error = format!("{e:#}"),

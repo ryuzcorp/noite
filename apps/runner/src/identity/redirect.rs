@@ -181,7 +181,7 @@ pub fn pattern_valid(pattern: &str) -> bool {
             }
         }
     }
-    !authority.is_empty()
+    true
 }
 
 fn regex_escape(c: char) -> String {
@@ -315,7 +315,14 @@ pub fn matches_pattern(pattern: &str, candidate: &str) -> bool {
             Some(p.to_string())
         }
     });
-    let cand_path = cand.path().to_string();
+    let cand_path = {
+        let p = cand.path();
+        if p.is_empty() {
+            "/".to_string()
+        } else {
+            p.to_string()
+        }
+    };
     let cand_query = cand.query();
 
     // Scheme

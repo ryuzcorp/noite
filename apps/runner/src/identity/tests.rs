@@ -2447,8 +2447,39 @@ async fn email_code_login_on_unverified_account_drops_squatter_passkey_and_sessi
     let attacker_me = id_get(&h, "/identity/me", Some(&attacker_cookie)).await;
     assert_eq!(attacker_me.status, StatusCode::OK);
 
+    // The squatter pre-approves an OIDC client and an edge project so those
+    // consents would carry over to the real owner without the takeover.
+    let now = crate::models::now_iso();
+    sqlx::query(
+        "INSERT INTO identity_client (id, name, public, open_to_all, created_at, updated_at) \
+         VALUES ('squat-client', 'Squat App', 1, 1, ?, ?)",
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(&h.state.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO identity_consent (client_id, user_id, scopes, granted_at) \
+         VALUES ('squat-client', ?, '[\"openid\"]', ?)",
+    )
+    .bind(&user_id)
+    .bind(&now)
+    .execute(&h.state.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO identity_edge_consent (user_id, project_id, host, granted_at) \
+         VALUES (?, 'squat-project', 'squat.localhost', ?)",
+    )
+    .bind(&user_id)
+    .bind(&now)
+    .execute(&h.state.pool)
+    .await
+    .unwrap();
+
     // Alice proves the address with an email code. First verification claims
-    // the account: the attacker's passkey and session disappear.
+    // the account: the attacker's passkey, session and consents disappear.
     let code = store::issue_email_code(&h.state.pool, &user_id)
         .await
         .unwrap();
@@ -2468,6 +2499,20 @@ async fn email_code_login_on_unverified_account_drops_squatter_passkey_and_sessi
             .is_empty(),
         "takeover must remove the squatter passkey"
     );
+    let oidc_consents: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM identity_consent WHERE user_id = ?")
+            .bind(&user_id)
+            .fetch_one(&h.state.pool)
+            .await
+            .unwrap();
+    assert_eq!(oidc_consents.0, 0, "takeover must drop OIDC consents");
+    let edge_consents: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM identity_edge_consent WHERE user_id = ?")
+            .bind(&user_id)
+            .fetch_one(&h.state.pool)
+            .await
+            .unwrap();
+    assert_eq!(edge_consents.0, 0, "takeover must drop edge consents");
     let attacker_me = id_get(&h, "/identity/me", Some(&attacker_cookie)).await;
     assert_eq!(attacker_me.status, StatusCode::UNAUTHORIZED);
     let alice_cookie = login
@@ -2702,5 +2747,111 @@ async fn open_signup_verification_mail_shares_per_target_budget() {
     .await;
     assert_eq!(complete.status, StatusCode::OK, "{}", complete.text());
     assert_eq!(complete.json()["email_verification_sent"], false);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn email_login_on_already_verified_account_keeps_consents() {
+    let h = Harness::new().await;
+    let user_id = seed_user(&h, "verified@example.com", "Verified User").await;
+    let now = crate::models::now_iso();
+    sqlx::query(
+        "INSERT INTO identity_client (id, name, public, open_to_all, created_at, updated_at) \
+         VALUES ('keep-client', 'Keep App', 1, 1, ?, ?)",
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(&h.state.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO identity_consent (client_id, user_id, scopes, granted_at) \
+         VALUES ('keep-client', ?, '[\"openid\"]', ?)",
+    )
+    .bind(&user_id)
+    .bind(&now)
+    .execute(&h.state.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO identity_edge_consent (user_id, project_id, host, granted_at) \
+         VALUES (?, 'keep-project', 'keep.localhost', ?)",
+    )
+    .bind(&user_id)
+    .bind(&now)
+    .execute(&h.state.pool)
+    .await
+    .unwrap();
+    let code = store::issue_email_code(&h.state.pool, &user_id)
+        .await
+        .unwrap();
+    let login = id_post_json(
+        &h,
+        "/identity/email/complete",
+        None,
+        json!({ "email": "verified@example.com", "code": code }),
+    )
+    .await;
+    assert_eq!(login.status, StatusCode::OK, "{}", login.text());
+    let oidc_consents: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM identity_consent WHERE user_id = ?")
+            .bind(&user_id)
+            .fetch_one(&h.state.pool)
+            .await
+            .unwrap();
+    assert_eq!(oidc_consents.0, 1);
+    let edge_consents: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM identity_edge_consent WHERE user_id = ?")
+            .bind(&user_id)
+            .fetch_one(&h.state.pool)
+            .await
+            .unwrap();
+    assert_eq!(edge_consents.0, 1);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn custom_scheme_redirect_adds_scheme_form_action_source() {
+    let h = Harness::new().await;
+    let user_id = seed_user(&h, "native@example.com", "Native User").await;
+    let session = seed_session(&h, &user_id).await;
+    let (client_id, _) =
+        create_test_client(&h, "Native App", true, vec!["myapp://cb"], vec![], true).await;
+    let q = authorize_query(&client_id, "myapp://cb", "openid", &[]);
+    let consent = id_get(&h, &format!("/authorize?{q}"), Some(&session)).await;
+    assert_eq!(consent.status, StatusCode::OK, "{}", consent.text());
+    assert!(
+        consent.text().contains("Authorize Native App"),
+        "{}",
+        consent.text()
+    );
+    let csp = consent.header("content-security-policy");
+    assert!(
+        csp.contains("form-action 'self' myapp:"),
+        "custom scheme missing from CSP: {csp}"
+    );
+
+    // Helper-level coverage of the origin shapes and dangerous-scheme refusal.
+    assert_eq!(
+        super::validated_form_origin("myapp://cb").as_deref(),
+        Some("myapp:")
+    );
+    assert_eq!(
+        super::validated_form_origin("https://app.example/cb?x=1").as_deref(),
+        Some("https://app.example")
+    );
+    assert_eq!(
+        super::validated_form_origin("http://127.0.0.1:19100/cb").as_deref(),
+        Some("http://127.0.0.1:19100")
+    );
+    for bad in [
+        "javascript:alert(1)",
+        "data:text/html,x",
+        "file:///etc/passwd",
+        "blob:https://app.example/id",
+        "https://user@app.example/cb",
+    ] {
+        assert_eq!(super::validated_form_origin(bad), None, "{bad}");
+    }
     h.finish().await;
 }
