@@ -1,7 +1,7 @@
 //! `void domain add|list|status|delete` backed by Noite's custom-domain
 //! service (`app_domain` + `domain_cf`, `service::domains`).
 //!
-//! Wire (stock `void` 1.15.0, `packages/void/src/cli/client.ts:2278-2310`,
+//! Wire (stock `void` 1.17.1, `packages/void/src/cli/client.ts:2278-2310`,
 //! `cli/domain.ts:105-277`):
 //! - `POST /projects/:id/domains {hostname}` -> `DomainResponse`
 //! - `GET /projects/:id/domains` -> `DomainResponse[]`

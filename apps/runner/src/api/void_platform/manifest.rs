@@ -14,8 +14,10 @@ use sha2::{Digest, Sha256};
 /// Manifest versions this platform honours. Every field the spike
 /// translates exists by v5; v6+ browser/run/images fields are capability-
 /// refused, never silently dropped. v7 adds workflows, v8 flags (refused),
-/// v9 Cloudflare Images (refused).
-const SUPPORTED: &[u64] = &[3, 4, 5, 6, 7, 8, 9];
+/// v9 Cloudflare Images (refused), v10 worker settings (`workersAi` /
+/// `versionMetadata` bindings, `limits.subRequests`, `placement`) which are
+/// capability-refused until the platform can honour them.
+const SUPPORTED: &[u64] = &[3, 4, 5, 6, 7, 8, 9, 10];
 
 /// Cello `compatibility_date` default: the deploy day (UTC), used only when
 /// the manifest omits `compatibilityDate`. The manifest carries the app's
@@ -187,6 +189,19 @@ pub fn manifest_type(manifest: &Value) -> &str {
         .get("type")
         .and_then(Value::as_str)
         .unwrap_or("void")
+}
+
+/// Upstream `isApplicationBindingName`: a valid Worker binding name that
+/// does not collide with runner-owned bindings.
+fn is_application_binding_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_' || b == b'$')
+        && name.len() <= 128
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+        && !name.starts_with("__")
+        && !matches!(name, "ASSETS" | "SEND_EMAIL" | "USAGE_EVENTS_QUEUE")
 }
 
 /// Upstream binding shape: `WORKFLOW_` plus 1–120 `[A-Z0-9_]`.
@@ -386,6 +401,32 @@ pub fn validate_manifest(
         return Err(Refusal::Capability {
             capability: "ai",
             message: "This Void platform does not enable Workers AI.".into(),
+        });
+    }
+    for (key, capability) in [("workersAi", "ai"), ("versionMetadata", "workerSettings")] {
+        let Some(binding) = bindings.and_then(|b| b.get(key)) else {
+            continue;
+        };
+        if version < 10 {
+            return Err(malformed(&format!(
+                "invalid manifest shape: bindings.{key} requires manifest version 10 or later"
+            )));
+        }
+        if !binding.as_str().is_some_and(is_application_binding_name) {
+            return Err(malformed(&format!(
+                "invalid manifest shape: bindings.{key} must be a valid binding name"
+            )));
+        }
+        return Err(if capability == "ai" {
+            Refusal::Capability {
+                capability,
+                message: "This Void platform does not enable Workers AI.".into(),
+            }
+        } else {
+            Refusal::Capability {
+                capability,
+                message: "This Void platform does not support the version metadata binding (`bindings.versionMetadata`, worker settings).".into(),
+            }
         });
     }
     if !binding_names("hyperdrive").is_empty() {
@@ -669,17 +710,44 @@ pub fn validate_manifest(
 
     // `limits.cpuMs` is the only limit Cello honours (`limits.cpu_ms`,
     // whole milliseconds, 1..=300000 — the workerd 5-minute ceiling; see
-    // cello/docs/reference/cloudflare-compat.md). Anything else in
-    // `limits` would die at activation, so refuse it here, loudly.
+    // cello/docs/reference/cloudflare-compat.md). `limits.subRequests` is
+    // a 1.17 manifest-v10 field: validated in the stock shape, then refused
+    // because the platform does not advertise `workerSettings`. Anything
+    // else in `limits` would die at activation, so refuse it here, loudly.
     if let Some(limits) = obj.get("limits") {
         let limits_obj = limits.as_object().ok_or_else(|| {
             Refusal::Malformed("invalid manifest shape: limits must be an object".into())
         })?;
         for key in limits_obj.keys() {
-            if key != "cpuMs" {
-                return Err(Refusal::Malformed(format!(
-                    "manifest limits.{key} is not supported on this platform"
-                )));
+            match key.as_str() {
+                "cpuMs" => {}
+                "subRequests" => {
+                    if version < 10 {
+                        return Err(Refusal::Malformed(
+                            "invalid manifest shape: limits.subRequests requires manifest version 10 or later"
+                                .into(),
+                        ));
+                    }
+                    let valid = limits_obj
+                        .get("subRequests")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|n| (1..=9_007_199_254_740_991).contains(&n));
+                    if !valid {
+                        return Err(Refusal::Malformed(
+                            "invalid manifest shape: limits.subRequests must be a positive integer"
+                                .into(),
+                        ));
+                    }
+                    return Err(Refusal::Capability {
+                        capability: "workerSettings",
+                        message: "This Void platform does not support manifest limits.subRequests (worker settings).".into(),
+                    });
+                }
+                other => {
+                    return Err(Refusal::Malformed(format!(
+                        "manifest limits.{other} is not supported on this platform"
+                    )));
+                }
             }
         }
         if let Some(cpu_ms) = limits_obj.get("cpuMs") {
@@ -690,6 +758,33 @@ pub fn validate_manifest(
                 ));
             }
         }
+    }
+    // Manifest v10 Worker settings: `placement` is validated against the
+    // stock shape, then refused (no Smart Placement on a single-host
+    // platform; the CLI gates it behind `/capabilities.workerSettings`).
+    if let Some(placement) = obj.get("placement") {
+        if version < 10 {
+            return Err(malformed(
+                "invalid manifest shape: placement requires manifest version 10 or later",
+            ));
+        }
+        let shape_ok = placement.as_object().is_some_and(|p| {
+            p.get("mode")
+                .and_then(Value::as_str)
+                .is_some_and(|mode| matches!(mode, "smart" | "off"))
+                && p.keys().all(|key| key == "mode" || key == "hint")
+                && p.get("hint").is_none_or(Value::is_string)
+        });
+        if !shape_ok {
+            return Err(malformed(
+                "invalid manifest shape: placement must be { mode: \"smart\" | \"off\", hint?: string }",
+            ));
+        }
+        return Err(Refusal::Capability {
+            capability: "workerSettings",
+            message: "This Void platform does not support manifest placement (worker settings)."
+                .into(),
+        });
     }
 
     let canonical_json = canonical(manifest);
@@ -1751,7 +1846,7 @@ mod tests {
 
     #[test]
     fn supported_versions_pass() {
-        for version in [3, 4, 5, 6, 7, 8, 9] {
+        for version in [3, 4, 5, 6, 7, 8, 9, 10] {
             assert!(
                 validate_manifest(&minimal(version), false, true).is_ok(),
                 "{version}"
@@ -1772,7 +1867,7 @@ mod tests {
 
     #[test]
     fn future_version_names_platform_upgrade() {
-        let err = validate_manifest(&minimal(10), false, true).unwrap_err();
+        let err = validate_manifest(&minimal(11), false, true).unwrap_err();
         let body = err.body();
         assert_eq!(
             body.get("error"),
@@ -1835,6 +1930,90 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(email.body().get("capability"), Some(&Value::from("email")));
+    }
+
+    #[test]
+    fn v10_worker_settings_are_shape_checked_then_capability_refused() {
+        // Version gating follows upstream: v10-only fields fail shape on
+        // older manifests before any capability check.
+        for version in [7, 9] {
+            for manifest in [
+                json!({ "version": version, "bindings": { "workersAi": "AI" } }),
+                json!({ "version": version, "bindings": { "versionMetadata": "VERSION_METADATA" } }),
+                json!({ "version": version, "bindings": {}, "limits": { "subRequests": 50 } }),
+                json!({ "version": version, "bindings": {}, "placement": { "mode": "off" } }),
+            ] {
+                let err = validate_manifest(&manifest, false, true).unwrap_err();
+                assert_eq!(
+                    err.status(),
+                    axum::http::StatusCode::BAD_REQUEST,
+                    "{manifest}"
+                );
+                assert!(
+                    err.body()
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .contains("manifest version 10"),
+                    "{manifest}: {:?}",
+                    err.body()
+                );
+            }
+        }
+        // Valid v10 fields are refused as the capability the CLI probes.
+        for (manifest, capability) in [
+            (
+                json!({ "version": 10, "bindings": { "workersAi": "AI" } }),
+                "ai",
+            ),
+            (
+                json!({ "version": 10, "bindings": { "versionMetadata": "VERSION_METADATA" } }),
+                "workerSettings",
+            ),
+            (
+                json!({ "version": 10, "bindings": {}, "limits": { "subRequests": 50 } }),
+                "workerSettings",
+            ),
+            (
+                json!({ "version": 10, "bindings": {}, "placement": { "mode": "smart" } }),
+                "workerSettings",
+            ),
+        ] {
+            let err = validate_manifest(&manifest, false, true).unwrap_err();
+            assert_eq!(
+                err.status(),
+                axum::http::StatusCode::NOT_IMPLEMENTED,
+                "{manifest}"
+            );
+            assert_eq!(
+                err.body().get("capability"),
+                Some(&Value::from(capability)),
+                "{manifest}: {:?}",
+                err.body()
+            );
+        }
+        // Malformed v10 field shapes are 400, matching the stock shape check.
+        for manifest in [
+            json!({ "version": 10, "bindings": { "workersAi": "__VOID" } }),
+            json!({ "version": 10, "bindings": { "versionMetadata": "bad name" } }),
+            json!({ "version": 10, "bindings": {}, "limits": { "subRequests": 0 } }),
+            json!({ "version": 10, "bindings": {}, "placement": { "mode": "maybe" } }),
+            json!({ "version": 10, "bindings": {}, "placement": { "mode": "off", "extra": 1 } }),
+            json!({ "version": 10, "bindings": {}, "placement": { "mode": "off", "hint": 1 } }),
+        ] {
+            let err = validate_manifest(&manifest, false, true).unwrap_err();
+            assert_eq!(
+                err.status(),
+                axum::http::StatusCode::BAD_REQUEST,
+                "{manifest}"
+            );
+            assert_eq!(
+                err.body().get("error"),
+                Some(&Value::from("invalid_manifest")),
+                "{manifest}: {:?}",
+                err.body()
+            );
+        }
     }
 
     #[test]

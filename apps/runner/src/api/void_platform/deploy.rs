@@ -2201,7 +2201,7 @@ mod tests {
             .expect("discovery");
         let (status, json) = response_json(res).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(json["platformVersion"], "1.15.0", "{json}");
+        assert_eq!(json["platformVersion"], "1.17.0", "{json}");
         assert_eq!(json["workerModuleStore"], true, "{json}");
         assert_eq!(json["directWorkerUpload"], true, "{json}");
         let res = app
@@ -2223,6 +2223,8 @@ mod tests {
             ("originalSources", true),
             ("flagship", false),
             ("images", false),
+            ("workersAi", false),
+            ("workerSettings", false),
         ] {
             assert_eq!(json[name], want, "{name}: {json}");
         }
