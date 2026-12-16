@@ -1,6 +1,7 @@
 import { expect, test, vi } from "vite-plus/test";
 
 import { dnsRecordRows, domainModel } from "./i/[instance]/p/[project]/domains.tsx";
+import voidConfig from "../void.config.ts";
 import { parseDotenv } from "./i/[instance]/p/[project]/env.tsx";
 import { describeCron } from "./i/[instance]/p/[project]/triggers.tsx";
 import type { SettingsDomain } from "./_lib/api.ts";
@@ -12,6 +13,18 @@ vi.mock("@stylexjs/stylex", async (importOriginal) => {
     create: (styles: Record<string, unknown>) => styles,
     keyframes: () => "",
   };
+});
+
+test("void D1 bindings carry a string database_id for deploy-time prerender", () => {
+  // Void 1.17 boots Miniflare over the built worker before uploading and
+  // passes each D1 binding's database_id straight into its options; a
+  // missing id makes the deploy fail before it reaches the platform.
+  const databases = voidConfig.cloudflare?.d1_databases ?? [];
+  expect(databases.length).toBeGreaterThan(0);
+  for (const database of databases) {
+    expect(typeof database.database_id).toBe("string");
+    expect(database.database_id?.length).toBeGreaterThan(0);
+  }
 });
 
 test("parseDotenv reads comments, exports, quotes, escapes, and inline comments", () => {
