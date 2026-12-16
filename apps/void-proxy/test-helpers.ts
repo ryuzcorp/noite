@@ -1,6 +1,7 @@
 // Shared fakes for the void-proxy tests: in-memory KV, edge cache, and the
 // fixed request/auth envelope helpers.
 /* oxlint-disable eslint/require-await -- test doubles mirror async platform interfaces */
+/* oxlint-disable eslint/max-classes-per-file -- in-memory KV and edge-cache test doubles live together */
 /* oxlint-disable anti-slop/no-runtime-typeof, anti-slop/no-unsafe-dictionary-type, anti-slop/no-known-value-widening -- test fakes shuttle untyped JSON bodies */
 import type { EdgeCache, Env, IsrKvNamespace, ProxyDeps } from "./src/env.ts";
 import { handleFetch } from "./worker.ts";

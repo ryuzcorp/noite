@@ -144,5 +144,7 @@ export const readProxyConfig = (env: Env): ProxyConfig => ({
     models: readAiModels(env),
   },
   email: readEmailConfig(env),
-  isr: env.ISR_CACHE ? { _tag: "Ready", value: env.ISR_CACHE } : { _tag: "Off" },
+  isr: env.ISR_CACHE
+    ? { _tag: "Ready", value: env.ISR_CACHE }
+    : { _tag: "Off" },
 });

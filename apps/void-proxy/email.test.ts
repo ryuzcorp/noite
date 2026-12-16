@@ -4,7 +4,6 @@
 import { describe, expect, test } from "vite-plus/test";
 
 import type { Env, ProxyDeps } from "./src/env.ts";
-import { handleFetch } from "./worker.ts";
 import {
   buildMime,
   makeEnv,
@@ -13,6 +12,7 @@ import {
   TEST_FROM,
   TEST_PROJECT_ID,
 } from "./test-helpers.ts";
+import { handleFetch } from "./worker.ts";
 
 const emailEnv = (overrides: Partial<Env> = {}): Env =>
   makeEnv({
@@ -43,6 +43,7 @@ const fakeRunner = (
 ): ProxyDeps => ({
   fetchUpstream: (url, init) => {
     seen.push({ url, init });
+
     return Promise.resolve(response);
   },
 });
@@ -50,15 +51,24 @@ const fakeRunner = (
 describe("email forwarding", () => {
   test("forwards the exact runtime body and pins the app token headers", async () => {
     const seen: SeenForward[] = [];
-    const response = new Response(
-      JSON.stringify({
+
+    const response = Response.json(
+      {
         ok: true,
-        ids: [{ recipient: "a@example.org", messageId: "m1", state: "provider_accepted" }],
+        ids: [
+          {
+            recipient: "a@example.org",
+            messageId: "m1",
+            state: "provider_accepted",
+          },
+        ],
         operationId: "op-1",
-      }),
+      },
       { headers: { "content-type": "application/json" }, status: 200 }
     );
+
     const body = emailBody();
+
     const { status, json } = await post(
       "/email/send",
       body,
@@ -72,7 +82,13 @@ describe("email forwarding", () => {
     expect(status).toBe(200);
     expect(json).toEqual({
       ok: true,
-      ids: [{ recipient: "a@example.org", messageId: "m1", state: "provider_accepted" }],
+      ids: [
+        {
+          recipient: "a@example.org",
+          messageId: "m1",
+          state: "provider_accepted",
+        },
+      ],
       operationId: "op-1",
     });
     expect(seen).toHaveLength(1);
@@ -81,7 +97,12 @@ describe("email forwarding", () => {
     const headers = seen[0]?.init.headers as Record<string, string>;
     expect(headers["content-type"]).toBe("application/json");
     expect(headers["x-noite-environment-id"]).toBe("env-1");
-    const sent = JSON.parse(String(seen[0]?.init.body)) as Record<string, unknown>;
+
+    const sent = JSON.parse(String(seen[0]?.init.body)) as Record<
+      string,
+      unknown
+    >;
+
     expect(sent).toMatchObject({
       from: TEST_FROM,
       idempotencyKey: "idem-1",
@@ -104,34 +125,47 @@ describe("email forwarding", () => {
   });
 
   test("preserves the runner's refusal status and JSON error code", async () => {
-    const response = new Response(
-      JSON.stringify({
+    const response = Response.json(
+      {
         ok: false,
-        error: { code: "QUOTA_EXCEEDED", message: "email recipient attempt quota exceeded" },
+        error: {
+          code: "QUOTA_EXCEEDED",
+          message: "email recipient attempt quota exceeded",
+        },
         operationId: "op-q",
-      }),
+      },
       { headers: { "content-type": "application/json" }, status: 429 }
     );
+
     const { status, json } = await post(
       "/email/send",
       emailBody(),
       emailEnv(),
       fakeRunner(response)
     );
+
     expect(status).toBe(429);
     expect(json).toEqual({
       ok: false,
-      error: { code: "QUOTA_EXCEEDED", message: "email recipient attempt quota exceeded" },
+      error: {
+        code: "QUOTA_EXCEEDED",
+        message: "email recipient attempt quota exceeded",
+      },
       operationId: "op-q",
     });
   });
 
   test("preserves partial delivery shapes with operationId", async () => {
-    const response = new Response(
-      JSON.stringify({
+    const response = Response.json(
+      {
         ok: false,
         deliveries: [
-          { recipient: "a@example.org", ok: true, messageId: "m1", state: "provider_accepted" },
+          {
+            recipient: "a@example.org",
+            ok: true,
+            messageId: "m1",
+            state: "provider_accepted",
+          },
           {
             recipient: "b@example.org",
             ok: false,
@@ -140,15 +174,17 @@ describe("email forwarding", () => {
           },
         ],
         operationId: "op-p",
-      }),
+      },
       { headers: { "content-type": "application/json" }, status: 200 }
     );
+
     const { status, json } = await post(
       "/email/send",
       emailBody({ recipients: ["a@example.org", "b@example.org"] }),
       emailEnv(),
       fakeRunner(response)
     );
+
     expect(status).toBe(200);
     expect(json).toMatchObject({ ok: false, operationId: "op-p" });
   });
@@ -157,7 +193,14 @@ describe("email forwarding", () => {
     const deps: ProxyDeps = {
       fetchUpstream: () => Promise.reject(new Error("network down")),
     };
-    const { status, json } = await post("/email/send", emailBody(), emailEnv(), deps);
+
+    const { status, json } = await post(
+      "/email/send",
+      emailBody(),
+      emailEnv(),
+      deps
+    );
+
     expect(status).toBe(502);
     expect(json).toMatchObject({
       ok: false,
@@ -167,12 +210,14 @@ describe("email forwarding", () => {
 
   test("a non-JSON upstream failure becomes UPSTREAM_ERROR", async () => {
     const response = new Response("runner exploded", { status: 500 });
+
     const { status, json } = await post(
       "/email/send",
       emailBody(),
       emailEnv(),
       fakeRunner(response)
     );
+
     expect(status).toBe(500);
     expect(json).toMatchObject({
       ok: false,
@@ -182,13 +227,22 @@ describe("email forwarding", () => {
 
   test("email off answers 501 before any forward", async () => {
     let called = false;
+
     const deps: ProxyDeps = {
       fetchUpstream: () => {
         called = true;
+
         return Promise.resolve(new Response("{}"));
       },
     };
-    const { status, json } = await post("/email/send", emailBody(), makeEnv(), deps);
+
+    const { status, json } = await post(
+      "/email/send",
+      emailBody(),
+      makeEnv(),
+      deps
+    );
+
     expect(status).toBe(501);
     expect(json).toEqual({ error: "email not configured" });
     expect(called).toBe(false);
@@ -200,18 +254,22 @@ describe("email forwarding", () => {
       emailBody(),
       emailEnv({ __VOID_API_ORIGIN: "" })
     );
+
     expect(status).toBe(502);
     expect(json).toEqual({ error: "email api origin is not configured" });
   });
 
   test("still enforces service-binding auth before forwarding", async () => {
     let called = false;
+
     const deps: ProxyDeps = {
       fetchUpstream: () => {
         called = true;
+
         return Promise.resolve(new Response("{}"));
       },
     };
+
     const res = await handleFetch(
       new Request("https://proxy/email/send", {
         body: JSON.stringify({
@@ -225,6 +283,7 @@ describe("email forwarding", () => {
       emailEnv(),
       deps
     );
+
     expect(res.status).toBe(403);
     expect(await res.json()).toEqual({ error: "invalid project token" });
     expect(called).toBe(false);

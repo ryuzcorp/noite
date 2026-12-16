@@ -36,13 +36,13 @@ const outcomeUnknown = (): Response =>
   );
 
 export const handleEmailSend = async (
-  env: Env,
+  _env: Env,
   config: ProxyConfig,
   body: Record<string, unknown>,
   _projectId: string,
   deps: ProxyDeps
 ): Promise<Response> => {
-  const email = config.email;
+  const { email } = config;
 
   if (email._tag === "Off") {
     return json({ error: "email not configured" }, 501);
@@ -56,22 +56,27 @@ export const handleEmailSend = async (
   const fetchImpl = deps.fetchUpstream ?? fetch;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), FORWARD_TIMEOUT_MS);
+
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+  };
+
+  if (environmentId !== null) {
+    headers["x-noite-environment-id"] = environmentId;
+  }
+
   let upstream: Response;
 
   try {
     upstream = await fetchImpl(`${apiOrigin}/void-proxy/email/send`, {
       body: JSON.stringify(body),
-      headers: {
-        "content-type": "application/json",
-        ...(environmentId === null
-          ? {}
-          : { "x-noite-environment-id": environmentId }),
-      },
+      headers,
       method: "POST",
       signal: controller.signal,
     });
   } catch {
     clearTimeout(timer);
+
     return outcomeUnknown();
   }
 
@@ -81,6 +86,7 @@ export const handleEmailSend = async (
     text = await upstream.text();
   } catch {
     clearTimeout(timer);
+
     return outcomeUnknown();
   } finally {
     clearTimeout(timer);
@@ -97,11 +103,15 @@ export const handleEmailSend = async (
   } catch {
     // Preserve Void's refusal shape for non-JSON upstream failures.
     const message = text.trim();
+
     return json(
       {
         error: {
           code: "UPSTREAM_ERROR",
-          message: message.length > 0 ? message.slice(0, 200) : "runner returned a non-JSON response",
+          message:
+            message.length > 0
+              ? message.slice(0, 200)
+              : "runner returned a non-JSON response",
         },
         ok: false,
       },
@@ -117,6 +127,3 @@ export const handleEmailSend = async (
 
   return json(parsed, upstream.status);
 };
-
-// `env` is reserved for future proxy-side checks; keep the signature stable.
-void (0 as unknown as Env);
