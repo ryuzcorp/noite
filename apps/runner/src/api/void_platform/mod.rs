@@ -20,7 +20,7 @@
 //! in-flight cancel all refuse loudly or stay unwired; the deploy log says
 //! which.
 
-mod analytics;
+pub(crate) mod analytics;
 pub(crate) mod auth;
 mod builds;
 pub(crate) mod cas_gc;
@@ -38,7 +38,7 @@ pub(crate) mod ops;
 mod project_admin;
 mod projects;
 pub(crate) mod remotedb;
-mod requests;
+pub(crate) mod requests;
 mod revalidate;
 #[cfg(test)]
 mod route_tests;

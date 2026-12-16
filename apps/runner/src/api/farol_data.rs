@@ -463,8 +463,15 @@ pub(crate) fn route_budget(method: &Method, path: &str) -> Duration {
     {
         return R2_DELETE_BUDGET;
     }
+    if data.starts_with("kv/") {
+        return KV_BUDGET;
+    }
     DEFAULT
 }
+
+/// Client-wait budget for KV routes: a `cello kv` call may find the fleet and
+/// reach the namespace cell before answering.
+pub(crate) const KV_BUDGET: Duration = Duration::from_secs(30);
 
 /// A spool file that deletes itself on drop: any early return — a refused
 /// upload, a failed put, a dropped handler — removes the partial file, so
@@ -489,7 +496,7 @@ impl Drop for SpoolGuard {
 /// An address segment (database, table, class, bucket, key, prefix, project,
 /// target) with no surrounding whitespace: padding is rejected, never
 /// silently trimmed, so `" a"` cannot act on `"a"`.
-fn segment<'a>(value: &'a str, what: &'static str) -> Result<&'a str, ApiError> {
+pub(crate) fn segment<'a>(value: &'a str, what: &'static str) -> Result<&'a str, ApiError> {
     if value.is_empty() || value != value.trim() {
         return Err(ApiError::bad(format!("invalid {what}")));
     }
@@ -500,7 +507,7 @@ fn segment<'a>(value: &'a str, what: &'static str) -> Result<&'a str, ApiError> 
 /// argv, buckets, and stderr, which must never reach the client. The chain
 /// is logged here; the body stays generic. Non-internal errors (bad input,
 /// missing rows, denials) already carry safe messages and pass through.
-fn scrub_error(error: ApiError) -> ApiError {
+pub(crate) fn scrub_error(error: ApiError) -> ApiError {
     match error {
         ApiError::Internal(message) => {
             tracing::warn!(message, "v2 data: backend failure (scrubbed from client)");
@@ -672,10 +679,10 @@ pub(super) struct DataApi;
 /// target's own storage (SPEC-V2 §4.2: preview grants never touch
 /// production bytes, and production grants addressing a preview never
 /// touch production bytes either).
-struct ResolvedScope {
-    app: App,
-    target_id: Option<String>,
-    env: Option<Environment>,
+pub(crate) struct ResolvedScope {
+    pub(crate) app: App,
+    pub(crate) target_id: Option<String>,
+    pub(crate) env: Option<Environment>,
 }
 
 /// Whether one raw SQL text is a single runnable statement: nonempty,
@@ -730,7 +737,7 @@ fn humansize(bytes: usize) -> String {
 /// yet reads as 404. Every denial writes its `denied` audit row
 /// (best-effort, never masking the denial): denials name the attempted
 /// `action`, never secrets or app data.
-async fn resolve_scope(
+pub(crate) async fn resolve_scope(
     state: &AppState,
     access: &Access,
     project: &str,
@@ -744,14 +751,22 @@ async fn resolve_scope(
         Some(t) if t.trim().is_empty() => None,
         Some(t) => Some(segment(t, "target")?),
     };
-    if !access.allows(scope, Some(project), target) {
-        audit_denied(state, access, action, project, target).await;
+    // Resolve an id or a slug before the scope check (the canonical row id
+    // is what a project grant names); an unknown address is checked against
+    // the raw input so an unauthorized caller still reads 403, never a 404
+    // project oracle.
+    let app = match super::farol_projects::resolve_project(&state.pool, project).await {
+        Ok(app) => Some(app),
+        Err(ApiError::NotFound(_)) => None,
+        Err(error) => return Err(scrub_error(error)),
+    };
+    let canonical = app.as_ref().map(|app| app.id.as_str()).unwrap_or(project);
+    if !access.allows(scope, Some(canonical), target) {
+        audit_denied(state, access, action, canonical, target).await;
         return Err(ApiError::forbidden("grant does not allow this data scope"));
     }
-    let app = match db::get_app(&state.pool, project).await {
-        Ok(Some(app)) => app,
-        Ok(None) => return Err(ApiError::not_found("project not found")),
-        Err(e) => return Err(datastore(e)),
+    let Some(app) = app else {
+        return Err(ApiError::not_found("project not found"));
     };
     // The target check runs after the scope gate and the project lookup,
     // so denials stay ordered 403 before 404.
@@ -870,7 +885,7 @@ async fn audit_denied(
 /// with 503 `mutation_busy` past [`MUTATION_CONCURRENCY`]. Returns the
 /// backend outcome to the handler, scrubbed of internals at the caller's
 /// edge.
-async fn run_mutation<T, F, Fut, E>(
+pub(crate) async fn run_mutation<T, F, Fut, E>(
     state: &AppState,
     access: &Access,
     action: &'static str,

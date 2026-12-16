@@ -11,6 +11,7 @@ use crate::models::{App, Environment};
 
 pub mod d1;
 pub mod durable;
+pub mod kv;
 pub mod r2;
 
 pub use d1::{
@@ -309,6 +310,53 @@ pub async fn d1_binding_map(
                 continue;
             }
             out.push((binding.to_string(), name.to_string()));
+        }
+    }
+    Ok(out)
+}
+
+/// One KV namespace bound in the deployed config: the app-facing binding
+/// name and the Cello namespace id `cello kv` addresses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KvBinding {
+    pub binding: String,
+    pub namespace_id: String,
+}
+
+/// KV namespaces bound in the deployed config, in declaration order. Reads
+/// the same recorded config [`list_storage`] does (a preview's own row when
+/// one is addressed, the app's production config otherwise).
+pub async fn kv_bindings(
+    cfg: &Config,
+    app: &App,
+    env: Option<&Environment>,
+) -> anyhow::Result<Vec<KvBinding>> {
+    let cfg_v = match env {
+        Some(env) => match env.deployed_config.as_deref() {
+            Some(text) => serde_json::from_str(text)?,
+            None => match deployed_wrangler(cfg, app).await? {
+                Some(value) => value,
+                None => return Ok(Vec::new()),
+            },
+        },
+        None => match deployed_wrangler(cfg, app).await? {
+            Some(value) => value,
+            None => return Ok(Vec::new()),
+        },
+    };
+    let mut out = Vec::new();
+    if let Some(Value::Array(namespaces)) = cfg_v.get("kv_namespaces") {
+        for entry in namespaces {
+            let binding = entry.get("binding").and_then(Value::as_str).unwrap_or("");
+            let id = entry.get("id").and_then(Value::as_str).unwrap_or("");
+            if binding.is_empty() || id.is_empty() {
+                continue;
+            }
+            out.push(KvBinding {
+                binding: binding.to_string(),
+                namespace_id: id.to_string(),
+            });
         }
     }
     Ok(out)

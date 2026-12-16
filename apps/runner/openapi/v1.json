@@ -47,6 +47,165 @@
         ],
         "type": "object"
       },
+      "AnalyticsPoint": {
+        "description": "One time bucket of the report series (`ts` is an ISO-8601 UTC bucket\nstart).",
+        "properties": {
+          "bots": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "humans": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "ts": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ts",
+          "humans",
+          "bots"
+        ],
+        "type": "object"
+      },
+      "AnalyticsReport": {
+        "description": "One dashboard analytics report.",
+        "properties": {
+          "range": {
+            "type": "string"
+          },
+          "recording": {
+            "description": "Whether the project's browser telemetry switch is on.",
+            "type": "boolean"
+          },
+          "series": {
+            "items": {
+              "$ref": "#/components/schemas/AnalyticsPoint"
+            },
+            "type": "array"
+          },
+          "top": {
+            "$ref": "#/components/schemas/AnalyticsTop"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/AnalyticsTotals"
+          }
+        },
+        "required": [
+          "range",
+          "totals",
+          "series",
+          "top",
+          "recording"
+        ],
+        "type": "object"
+      },
+      "AnalyticsSettings": {
+        "description": "`PUT .../analytics/settings` answer.",
+        "properties": {
+          "recording": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "recording"
+        ],
+        "type": "object"
+      },
+      "AnalyticsSettingsBody": {
+        "description": "`PUT .../analytics/settings` body.",
+        "properties": {
+          "recording": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "recording"
+        ],
+        "type": "object"
+      },
+      "AnalyticsTop": {
+        "properties": {
+          "browsers": {
+            "items": {
+              "$ref": "#/components/schemas/AnalyticsTopItem"
+            },
+            "type": "array"
+          },
+          "countries": {
+            "items": {
+              "$ref": "#/components/schemas/AnalyticsTopItem"
+            },
+            "type": "array"
+          },
+          "devices": {
+            "items": {
+              "$ref": "#/components/schemas/AnalyticsTopItem"
+            },
+            "type": "array"
+          },
+          "pages": {
+            "items": {
+              "$ref": "#/components/schemas/AnalyticsTopItem"
+            },
+            "type": "array"
+          },
+          "referrers": {
+            "items": {
+              "$ref": "#/components/schemas/AnalyticsTopItem"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "pages",
+          "referrers",
+          "countries",
+          "devices",
+          "browsers"
+        ],
+        "type": "object"
+      },
+      "AnalyticsTopItem": {
+        "description": "One top-list row: the dimension value and its view count.",
+        "properties": {
+          "value": {
+            "type": "string"
+          },
+          "views": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "value",
+          "views"
+        ],
+        "type": "object"
+      },
+      "AnalyticsTotals": {
+        "properties": {
+          "bots": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "humans": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "views": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "views",
+          "humans",
+          "bots"
+        ],
+        "type": "object"
+      },
       "Archive": {
         "description": "A one-hour presigned download of the revision's zip.",
         "properties": {
@@ -2467,6 +2626,103 @@
         ],
         "type": "object"
       },
+      "KvDeleteResult": {
+        "description": "One KV delete outcome.",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "type": "object"
+      },
+      "KvKeyView": {
+        "description": "One KV key in a listing.",
+        "properties": {
+          "expiration": {
+            "description": "Absolute expiry as Unix seconds, when the key expires.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "metadata": {
+            "description": "Stored metadata object, when present."
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "KvKeysPage": {
+        "description": "One bounded KV listing page.",
+        "properties": {
+          "keys": {
+            "items": {
+              "$ref": "#/components/schemas/KvKeyView"
+            },
+            "type": "array"
+          },
+          "nextCursor": {
+            "description": "Continuation cursor when more keys remain.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "keys"
+        ],
+        "type": "object"
+      },
+      "KvNamespaceView": {
+        "description": "One namespace bound in the deployed config.",
+        "properties": {
+          "binding": {
+            "description": "App-facing binding name (`env.CACHE`).",
+            "type": "string"
+          },
+          "namespaceId": {
+            "description": "Cello namespace id (`kv_namespaces[].id`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "binding",
+          "namespaceId"
+        ],
+        "type": "object"
+      },
+      "KvPutResult": {
+        "description": "One KV write outcome.",
+        "properties": {
+          "bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "key": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "key",
+          "bytes"
+        ],
+        "type": "object"
+      },
       "LastDeployment": {
         "description": "The newest deployment attempt attached to a project.",
         "properties": {
@@ -3903,6 +4159,88 @@
         "required": [
           "linkId",
           "path"
+        ],
+        "type": "object"
+      },
+      "RequestItem": {
+        "description": "One request feed entry.",
+        "properties": {
+          "colo": {
+            "description": "Cloudflare colo code from `Cf-Ray`, same trust rule.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "country": {
+            "description": "`Cf-Ipcountry` when the peer was the loopback path or a trusted\nCloudflare proxy.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "deploymentId": {
+            "description": "Serving deployment id when the runner can attribute the request to\none; access logs carry no per-request deployment id, so absent.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "durationMs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "host": {
+            "type": "string"
+          },
+          "kind": {
+            "description": "`worker`, `asset` or `edge`.",
+            "type": "string"
+          },
+          "method": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "status": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "ts": {
+            "description": "ISO-8601 UTC instant with milliseconds.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ts",
+          "method",
+          "host",
+          "path",
+          "status",
+          "durationMs",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "RequestsResponse": {
+        "description": "One request feed page, newest first.",
+        "properties": {
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "requests": {
+            "items": {
+              "$ref": "#/components/schemas/RequestItem"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "requests"
         ],
         "type": "object"
       },
@@ -5535,6 +5873,37 @@
         ],
         "type": "object"
       },
+      "TriggerCron": {
+        "description": "One cron trigger from the serving manifest. Scheduler state fields are\nabsent because the runner keeps none.",
+        "properties": {
+          "expression": {
+            "description": "Cron expression verbatim.",
+            "type": "string"
+          },
+          "lastRunAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lastStatus": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "nextRunAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "expression"
+        ],
+        "type": "object"
+      },
       "TriggerDeploymentBody": {
         "description": "`POST /api/v1/projects/{id}/deployments` body: which commit to drive on\nthe production target, why, and the key that makes a retry safe.",
         "properties": {
@@ -5562,6 +5931,38 @@
         ],
         "type": "object"
       },
+      "TriggerQueue": {
+        "description": "One queue binding declaration from the serving manifest.",
+        "properties": {
+          "backlog": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "binding": {
+            "description": "Binding name when the manifest declares one (producers always do; a\nWrangler consumer declaration may not).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "role": {
+            "description": "`producer` or `consumer`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "role"
+        ],
+        "type": "object"
+      },
       "TriggerRollbackBody": {
         "description": "`POST /api/v1/projects/{id}/rollback` body: the SHA to restore. The\ncurrently serving SHA is pinned as the rejected tip first, so\nreconciliation cannot redeploy it while the rollback runs.",
         "properties": {
@@ -5572,6 +5973,27 @@
         },
         "required": [
           "sha"
+        ],
+        "type": "object"
+      },
+      "TriggersResponse": {
+        "properties": {
+          "crons": {
+            "items": {
+              "$ref": "#/components/schemas/TriggerCron"
+            },
+            "type": "array"
+          },
+          "queues": {
+            "items": {
+              "$ref": "#/components/schemas/TriggerQueue"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "crons",
+          "queues"
         ],
         "type": "object"
       },
@@ -7181,6 +7603,123 @@
         "tags": []
       }
     },
+    "/api/v1/projects/{project_id}/analytics": {
+      "get": {
+        "operationId": "analytics_handler",
+        "parameters": [
+          {
+            "description": "Project id or slug",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "`24h`, `7d` (default), `30d` or `90d`.",
+            "in": "query",
+            "name": "range",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "`all`, `human` (default) or `bot`.",
+            "in": "query",
+            "name": "traffic",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "One of the project's hosts (public host or verified custom domain).",
+            "in": "query",
+            "name": "host",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnalyticsReport"
+                }
+              }
+            },
+            "description": "Project visit analytics report"
+          },
+          "403": {
+            "description": "Denied: missing project:read"
+          },
+          "404": {
+            "description": "Project not found"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
+    "/api/v1/projects/{project_id}/analytics/settings": {
+      "put": {
+        "operationId": "analytics_settings_handler",
+        "parameters": [
+          {
+            "description": "Project id or slug",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AnalyticsSettingsBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnalyticsSettings"
+                }
+              }
+            },
+            "description": "Recording switch persisted"
+          },
+          "403": {
+            "description": "Denied: missing project:deploy"
+          },
+          "404": {
+            "description": "Project not found"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
     "/api/v1/projects/{project_id}/archives": {
       "post": {
         "operationId": "archive_handler",
@@ -8553,6 +9092,318 @@
               }
             },
             "description": "Denied: missing data scope, target-scoped grant, or preview target"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
+    "/api/v1/projects/{project_id}/data/kv": {
+      "get": {
+        "operationId": "list_kv_handler",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "target",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/KvNamespaceView"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "KV namespaces bound in the deployed config"
+          },
+          "403": {
+            "description": "Denied: missing data scope, target-scoped grant, or preview target"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
+    "/api/v1/projects/{project_id}/data/kv/{binding}": {
+      "get": {
+        "operationId": "list_keys_handler",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "KV binding name",
+            "in": "path",
+            "name": "binding",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "target",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "prefix",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KvKeysPage"
+                }
+              }
+            },
+            "description": "One KV key page"
+          },
+          "403": {
+            "description": "Denied: missing data scope, target-scoped grant, or preview target"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
+    "/api/v1/projects/{project_id}/data/kv/{binding}/value": {
+      "delete": {
+        "operationId": "delete_value_handler",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "KV binding name",
+            "in": "path",
+            "name": "binding",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Key inside the namespace (arbitrary string, up to 512 bytes).",
+            "in": "query",
+            "name": "key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "target",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KvDeleteResult"
+                }
+              }
+            },
+            "description": "KV delete outcome"
+          },
+          "403": {
+            "description": "Denied: missing data write scope, target-scoped grant, or preview target"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      },
+      "get": {
+        "operationId": "get_value_handler",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "KV binding name",
+            "in": "path",
+            "name": "binding",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Key inside the namespace (arbitrary string, up to 512 bytes).",
+            "in": "query",
+            "name": "key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "target",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Raw KV value bytes, capped at 1 MiB (x-noite-truncated: 1 when capped)"
+          },
+          "403": {
+            "description": "Denied: missing data scope, target-scoped grant, or preview target"
+          },
+          "404": {
+            "description": "Key or namespace not found"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      },
+      "put": {
+        "operationId": "put_value_handler",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "KV binding name",
+            "in": "path",
+            "name": "binding",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Key inside the namespace (arbitrary string, up to 512 bytes).",
+            "in": "query",
+            "name": "key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "target",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KvPutResult"
+                }
+              }
+            },
+            "description": "KV write outcome"
+          },
+          "403": {
+            "description": "Denied: missing data write scope, target-scoped grant, or preview target"
+          },
+          "413": {
+            "description": "Value exceeds the 1 MiB cap"
           }
         },
         "security": [
@@ -11012,6 +11863,91 @@
         "tags": []
       }
     },
+    "/api/v1/projects/{project_id}/requests": {
+      "get": {
+        "operationId": "requests_handler",
+        "parameters": [
+          {
+            "description": "Project id or slug",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "`1h` (default), `24h` or `7d`.",
+            "in": "query",
+            "name": "range",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Status class (`2xx`/`3xx`/`4xx`/`5xx`) or exact code.",
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Exact query-less request path.",
+            "in": "query",
+            "name": "path",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Page size, clamped to 1–1000 (default 100).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Continuation cursor from `nextCursor`.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestsResponse"
+                }
+              }
+            },
+            "description": "Recent attributed edge requests, newest first"
+          },
+          "403": {
+            "description": "Denied: missing project:read"
+          },
+          "404": {
+            "description": "Project not found"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
     "/api/v1/projects/{project_id}/resume": {
       "post": {
         "operationId": "resume_handler",
@@ -12492,6 +13428,46 @@
               }
             },
             "description": "The tree listing"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
+    "/api/v1/projects/{project_id}/triggers": {
+      "get": {
+        "operationId": "triggers_handler",
+        "parameters": [
+          {
+            "description": "Project id or slug",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TriggersResponse"
+                }
+              }
+            },
+            "description": "Cron triggers and queue bindings from the serving manifest"
+          },
+          "403": {
+            "description": "Denied: missing project:read"
+          },
+          "404": {
+            "description": "Project not found"
           }
         },
         "security": [
