@@ -9,4 +9,9 @@ export default defineEnv({
   // provisions and reuses this secret automatically; set it explicitly when
   // deploying without Void's auth provisioning.
   BETTER_AUTH_SECRET: string().optional(),
+  // Optional pinned public console origin; CSRF checks and OAuth redirect
+  // URIs use it instead of the request URL when set.
+  CONSOLE_ORIGIN: string().optional(),
+  // Set to "1" only in local development to allow loopback instance targets.
+  CONSOLE_DEV: string().optional(),
 });

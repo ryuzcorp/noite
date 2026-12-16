@@ -3,6 +3,7 @@
 // tokens, and mark the instance needs_reconnect.
 import { defineHandler } from "void";
 
+import { consoleOriginFor } from "../../../pages/_lib/server/console-origin.ts";
 import { assertSameOriginCsrf } from "../../../pages/_lib/server/csrf.ts";
 import { disconnectInstance } from "../../../pages/_lib/server/connect.ts";
 import { errorResponse } from "../../../pages/_lib/server/errors.ts";
@@ -12,7 +13,7 @@ import { toPublicInstance } from "../../../pages/_lib/server/store.ts";
 
 export const DELETE = defineHandler(async (c) => {
   try {
-    assertSameOriginCsrf(c.req.raw);
+    assertSameOriginCsrf(c.req.raw, consoleOriginFor(c.req.raw, c.env));
     const session = requireFreshAuth();
     const db = dbFromContext(c);
     const vaultKey = await vaultKeyFromContext(c);

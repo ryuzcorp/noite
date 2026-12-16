@@ -130,3 +130,21 @@ test("aborting a parked read cancels the reader and ends the stream", async () =
   await done;
   expect(cancelled).toBe(true);
 });
+
+test("readStream sends the console CSRF header on its SSE request", async () => {
+  const seen: { headers: Headers | null } = { headers: null };
+  globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    seen.headers = new Headers(init?.headers);
+    return sseResponse(["data: hello\n\n"]);
+  }) as unknown as typeof fetch;
+  const controller = new AbortController();
+  for await (const frame of readStream(BASE, "/api/v1/events/stream", {
+    signal: controller.signal,
+  })) {
+    expect(frame.data).toBe("hello");
+    break;
+  }
+  controller.abort();
+  expect(seen.headers?.get("x-noite-console")).toBe("1");
+  expect(seen.headers?.get("accept")).toBe("text/event-stream");
+});

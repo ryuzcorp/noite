@@ -171,7 +171,10 @@ test("download fetches bytes same-origin, never a token URL", async () => {
     init?: RequestInit,
   ): Promise<Response> => {
     seen.push({ init: init ?? {}, url: String(url) });
-    return new Response(new Uint8Array([104, 105]), { status: 200 });
+    return new Response(new Uint8Array([104, 105]), {
+      status: 200,
+      headers: { "content-type": "text/html" },
+    });
   }) as typeof fetch;
   const blob = await downloadObject(BASE, "p1", "bkt", "a/b.bin");
   expect(seen.length).toBe(1);
@@ -180,6 +183,7 @@ test("download fetches bytes same-origin, never a token URL", async () => {
   expect(new Headers(init.headers).get("authorization")).toBeNull();
   expect(init.credentials).toBe("same-origin");
   expect(seen[0]?.url).toBe("/api/i/inst-1/projects/p1/data/r2/bkt/object/raw?key=a%2Fb.bin");
+  expect(blob.type).toBe("application/octet-stream");
   expect(await blob.text()).toBe("hi");
 });
 

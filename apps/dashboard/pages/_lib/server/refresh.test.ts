@@ -7,7 +7,12 @@ import { afterAll, beforeAll, beforeEach, expect, test } from "vite-plus/test";
 import { createTestEnv, type TestEnv } from "void/testing";
 
 import { ConsoleError } from "./errors.ts";
-import { ACCESS_REFRESH_SKEW_MS, ensureAccessToken, type RefreshOptions } from "./refresh.ts";
+import {
+  ACCESS_REFRESH_SKEW_MS,
+  DEFAULT_LEASE_TTL_MS,
+  ensureAccessToken,
+  type RefreshOptions,
+} from "./refresh.ts";
 import { getInstance, insertConnectedInstance } from "./store.ts";
 import { decryptToken, encryptToken, importVaultKey } from "./vault.ts";
 
@@ -56,9 +61,9 @@ async function seed(
     revocationEndpoint: "https://api.example.com/oauth/revoke",
     clientId: "https://app.noite.now",
     scope: options.scope ?? "project:read",
-    accessTokenEnc: await encryptToken(vaultKey, accessToken, INSTANCE_ID),
+    accessTokenEnc: await encryptToken(vaultKey, accessToken, INSTANCE_ID, "access"),
     accessExpiresAt: options.accessExpiresAt ?? NOW + 10 * 60_000,
-    refreshTokenEnc: await encryptToken(vaultKey, refreshToken, INSTANCE_ID),
+    refreshTokenEnc: await encryptToken(vaultKey, refreshToken, INSTANCE_ID, "refresh"),
     now: NOW,
   });
 }
@@ -137,7 +142,9 @@ test("concurrent refreshes elect one leader through the D1 lease", async () => {
   expect(row?.refresh_lease_owner).toBeNull();
   expect(row?.refresh_lease_until).toBeNull();
   if (row?.refresh_token_enc !== null && row?.refresh_token_enc !== undefined) {
-    expect(await decryptToken(vaultKey, row.refresh_token_enc, INSTANCE_ID)).toBe("rt_refresh_2");
+    expect(await decryptToken(vaultKey, row.refresh_token_enc, INSTANCE_ID, "refresh")).toBe(
+      "rt_refresh_2",
+    );
   }
 });
 
@@ -295,4 +302,43 @@ test("a lost token response clears the vault instead of replaying the rotated to
   const again = await ensureAccessToken(options, INSTANCE_ID).catch((caught: unknown) => caught);
   expect(again).toBeInstanceOf(ConsoleError);
   expect(tokenCalls).toBe(1);
+});
+
+test("the default lease is about 30 s and an expired lease cannot write rotated tokens", async () => {
+  expect(DEFAULT_LEASE_TTL_MS).toBe(30_000);
+  await seed({ accessExpiresAt: NOW - 1 });
+  let clock = NOW;
+  let tokenCalls = 0;
+  const options = runtime(
+    (async (input: string | URL | Request) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url === TOKEN_ENDPOINT) {
+        tokenCalls += 1;
+        // Overrun the lease between claim and final write.
+        clock = NOW + 30_000 + 1;
+        return Response.json({
+          access_token: "nt_late",
+          refresh_token: "rt_late",
+          token_type: "Bearer",
+          expires_in: 900,
+        });
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    }) as typeof fetch,
+    { now: () => clock, leaseTtlMs: 30_000 },
+  );
+  const error = await ensureAccessToken(options, INSTANCE_ID).catch((caught: unknown) => caught);
+  expect(error).toBeInstanceOf(ConsoleError);
+  if (error instanceof ConsoleError) {
+    expect(error.code).toBe("refresh_lease_lost");
+    expect(error.status).toBe(503);
+  }
+  expect(tokenCalls).toBe(1);
+  const row = await getInstance(db, INSTANCE_ID);
+  expect(row?.status).toBe("ok");
+  if (row?.refresh_token_enc !== null && row?.refresh_token_enc !== undefined) {
+    expect(await decryptToken(vaultKey, row.refresh_token_enc, INSTANCE_ID, "refresh")).toBe(
+      "rt_refresh_1",
+    );
+  }
 });

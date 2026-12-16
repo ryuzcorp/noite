@@ -5,7 +5,7 @@
 
 import { SCOPES } from "../scopes.ts";
 import { ConsoleError } from "./errors.ts";
-import { fetchNoRedirect, type FetchLike } from "./http.ts";
+import { fetchNoRedirect, readJsonLimited, type FetchLike } from "./http.ts";
 import {
   assertPublicInstanceTarget,
   isLoopbackOrigin,
@@ -158,27 +158,17 @@ async function discoverInstance(
       cache: "no-store",
       signal: AbortSignal.timeout(10_000),
     });
-  } catch (error) {
-    throw new ConsoleError(
-      502,
-      "discovery_unreachable",
-      error instanceof Error
-        ? `Cannot reach the instance: ${error.message}`
-        : "Cannot reach the instance.",
-    );
+  } catch {
+    throw new ConsoleError(502, "discovery_unreachable", "Cannot reach the instance.");
   }
   if (!response.ok) {
-    throw new ConsoleError(
-      502,
-      "discovery_failed",
-      `Instance discovery answered ${response.status}.`,
-    );
+    throw new ConsoleError(502, "discovery_failed", "Instance discovery failed.");
   }
   let body: unknown;
   try {
-    body = await response.json();
+    body = await readJsonLimited(response);
   } catch {
-    throw new ConsoleError(502, "discovery_invalid", "Discovery did not answer JSON.");
+    throw new ConsoleError(502, "discovery_invalid", "Discovery did not answer valid JSON.");
   }
   return parseDiscovery(apiOrigin, body);
 }
@@ -191,16 +181,16 @@ export function buildAuthorizeUrl(input: {
   state: string;
   challenge: string;
 }): string {
-  const params = new URLSearchParams();
-  params.set("response_type", "code");
-  params.set("client_id", input.clientId);
-  params.set("redirect_uri", input.redirectUri);
-  params.set("scope", input.scope);
-  params.set("resource", RESOURCE);
-  params.set("state", input.state);
-  params.set("code_challenge", input.challenge);
-  params.set("code_challenge_method", "S256");
-  return `${input.authorizationEndpoint}?${params.toString()}`;
+  const url = new URL(input.authorizationEndpoint);
+  url.searchParams.set("response_type", "code");
+  url.searchParams.set("client_id", input.clientId);
+  url.searchParams.set("redirect_uri", input.redirectUri);
+  url.searchParams.set("scope", input.scope);
+  url.searchParams.set("resource", RESOURCE);
+  url.searchParams.set("state", input.state);
+  url.searchParams.set("code_challenge", input.challenge);
+  url.searchParams.set("code_challenge_method", "S256");
+  return url.toString();
 }
 
 async function createPendingAndAuthorize(
@@ -343,7 +333,7 @@ export function validateCallbackQuery(input: CallbackValidationInput): PendingRo
     throw new ConsoleError(400, "expired_state", "This connection request expired. Start again.");
   }
   const iss = query.get("iss");
-  if (iss !== null && trimSlash(iss) !== trimSlash(pending.issuer)) {
+  if (iss === null || trimSlash(iss) !== trimSlash(pending.issuer)) {
     throw new ConsoleError(400, "iss_mismatch", "The reply names another issuer. Start again.");
   }
   const error = query.get("error");
@@ -401,6 +391,9 @@ export async function completeConnect(
     throw error;
   }
   const code = input.query.get("code") ?? "";
+  if (!options.allowLoopback) {
+    await assertPublicInstanceTarget(row.api_origin, options.resolveHost ?? resolveHostPublicDns);
+  }
   const fetchImpl = options.fetchImpl ?? fetch;
   let response: Response;
   try {
@@ -422,29 +415,21 @@ export async function completeConnect(
       cache: "no-store",
       signal: AbortSignal.timeout(15_000),
     });
-  } catch (error) {
+  } catch {
     throw new ConsoleError(
       502,
       "token_exchange_unreachable",
-      error instanceof Error
-        ? `Cannot reach the instance token endpoint: ${error.message}`
-        : "Cannot reach the instance token endpoint.",
+      "Cannot reach the instance token endpoint.",
     );
   }
   if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
     await deletePending(options.db, row.state);
-    let description = `Token exchange answered ${response.status}.`;
-    try {
-      const body = (await response.json()) as { error?: unknown; error_description?: unknown };
-      if (typeof body.error_description === "string" && body.error_description !== "") {
-        description = body.error_description;
-      } else if (typeof body.error === "string" && body.error !== "") {
-        description = body.error;
-      }
-    } catch {
-      // Keep the status-derived description.
-    }
-    throw new ConsoleError(502, "token_exchange_failed", description);
+    throw new ConsoleError(
+      502,
+      "token_exchange_failed",
+      "The instance rejected the token exchange.",
+    );
   }
   let token: {
     access_token?: unknown;
@@ -453,7 +438,7 @@ export async function completeConnect(
     scope?: unknown;
   };
   try {
-    token = (await response.json()) as typeof token;
+    token = (await readJsonLimited(response)) as typeof token;
   } catch {
     await deletePending(options.db, row.state);
     throw new ConsoleError(502, "token_exchange_invalid", "Token exchange did not answer JSON.");
@@ -483,8 +468,18 @@ export async function completeConnect(
   const grantedScope =
     typeof token.scope === "string" && token.scope.trim() !== "" ? token.scope.trim() : row.scope;
   const instanceId = row.instance_id ?? crypto.randomUUID();
-  const accessTokenEnc = await encryptToken(options.vaultKey, token.access_token, instanceId);
-  const refreshTokenEnc = await encryptToken(options.vaultKey, token.refresh_token, instanceId);
+  const accessTokenEnc = await encryptToken(
+    options.vaultKey,
+    token.access_token,
+    instanceId,
+    "access",
+  );
+  const refreshTokenEnc = await encryptToken(
+    options.vaultKey,
+    token.refresh_token,
+    instanceId,
+    "refresh",
+  );
   const accessExpiresAt = nowMs + Math.floor(expiresIn * 1000);
   if (row.instance_id === null) {
     await insertConnectedInstance(options.db, {
@@ -546,6 +541,7 @@ export async function disconnectInstance(
         options.vaultKey,
         existing.refresh_token_enc,
         existing.id,
+        "refresh",
       );
       const fetchImpl = options.fetchImpl ?? fetch;
       await fetchNoRedirect(fetchImpl, existing.revocation_endpoint, {

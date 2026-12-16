@@ -12,6 +12,16 @@ export function isStateChangingMethod(method: string): boolean {
   return upper !== "GET" && upper !== "HEAD" && upper !== "OPTIONS";
 }
 
+/** Every proxy request (including GET/SSE) must carry the console header or
+ * be a same-origin fetch; cross-site navigations carry neither. */
+export function assertConsoleRequestHeader(request: Request): void {
+  const header = request.headers.get(CONSOLE_HEADER);
+  const site = request.headers.get("sec-fetch-site");
+  if (header !== CONSOLE_HEADER_VALUE && site !== "same-origin") {
+    throw new ConsoleError(403, "csrf_failed", "Missing console request header.");
+  }
+}
+
 export function assertSameOriginCsrf(request: Request, consoleOrigin?: string): void {
   if (!isStateChangingMethod(request.method)) {
     return;

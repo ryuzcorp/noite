@@ -9,8 +9,8 @@ import {
   OAUTH_NONCE_COOKIE,
   readCookie,
 } from "../../pages/_lib/server/connect.ts";
+import { allowsLoopbackTargets, consoleOriginFor } from "../../pages/_lib/server/console-origin.ts";
 import { ConsoleError } from "../../pages/_lib/server/errors.ts";
-import { isLoopbackOrigin } from "../../pages/_lib/server/origins.ts";
 import { dbFromContext, vaultKeyFromContext } from "../../pages/_lib/server/runtime.ts";
 import { currentConsoleSession } from "../../pages/_lib/server/session.ts";
 import { getPending } from "../../pages/_lib/server/store.ts";
@@ -29,7 +29,7 @@ function redirect(location: string, cookie: string): Response {
 export const GET = defineHandler(async (c) => {
   const request = c.req.raw;
   const url = new URL(request.url);
-  const consoleOrigin = url.origin;
+  const consoleOrigin = consoleOriginFor(request, c.env);
   const clearCookie = clearOAuthNonceCookie(consoleOrigin);
   const session = currentConsoleSession();
   if (session === null) {
@@ -45,10 +45,8 @@ export const GET = defineHandler(async (c) => {
   }
   if (db !== null && state !== "") {
     const pending = await getPending(db, state).catch(() => null);
-    if (pending !== null && pending.owner_user_id === session.user.id) {
-      retrySuffix = pending.instance_id
-        ? `&retry_instance=${encodeURIComponent(pending.instance_id)}`
-        : `&retry_url=${encodeURIComponent(pending.api_origin)}&retry_name=${encodeURIComponent(pending.display_name)}`;
+    if (pending !== null && pending.owner_user_id === session.user.id && pending.instance_id) {
+      retrySuffix = `&retry_instance=${encodeURIComponent(pending.instance_id)}`;
     }
   }
   try {
@@ -57,7 +55,7 @@ export const GET = defineHandler(async (c) => {
       {
         db: dbFromContext(c),
         vaultKey,
-        allowLoopback: isLoopbackOrigin(consoleOrigin),
+        allowLoopback: allowsLoopbackTargets(consoleOrigin, c.env),
       },
       {
         userId: session.user.id,
@@ -70,13 +68,10 @@ export const GET = defineHandler(async (c) => {
   } catch (error) {
     if (error instanceof ConsoleError) {
       return redirect(
-        `/instances?connect_error=${encodeURIComponent(error.code)}&connect_message=${encodeURIComponent(error.message)}${retrySuffix}`,
+        `/instances?connect_error=${encodeURIComponent(error.code)}${retrySuffix}`,
         clearCookie,
       );
     }
-    return redirect(
-      `/instances?connect_error=connect_failed&connect_message=${encodeURIComponent("Connection failed.")}${retrySuffix}`,
-      clearCookie,
-    );
+    return redirect(`/instances?connect_error=connect_failed${retrySuffix}`, clearCookie);
   }
 });
