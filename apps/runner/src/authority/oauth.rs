@@ -45,21 +45,21 @@ pub struct ResolvedClient {
     pub allow_refresh: bool,
 }
 
-/// The pre-known first-party dashboard: same-origin redirects only, never
-/// a refresh token (it holds access tokens in memory and re-runs
-/// `prompt=none`).
+/// The pre-known first-party console: same-origin redirects only. It may
+/// request `offline_access` for a rotating 30-day refresh family (the
+/// console server keeps the tokens server-side).
 pub fn first_party_client() -> ResolvedClient {
     ResolvedClient {
         id: FIRST_PARTY_CLIENT_ID.to_string(),
         display: "Noite dashboard".to_string(),
         redirect_uris: vec!["https://app.noite.now/oauth/callback".to_string()],
-        allow_refresh: false,
+        allow_refresh: true,
     }
 }
 
 /// Localhost dev client: any loopback redirect validates (the OS assigns the
-/// native client's port, so pinning it would break every restart), but like
-/// the dashboard it never earns a refresh token.
+/// native client's port, so pinning it would break every restart); like the
+/// first-party console it may request `offline_access` for a rotating family.
 pub const DEV_CLIENT_ID: &str = "http://localhost";
 
 pub fn dev_client() -> ResolvedClient {
@@ -67,7 +67,7 @@ pub fn dev_client() -> ResolvedClient {
         id: DEV_CLIENT_ID.to_string(),
         display: "Localhost dev dashboard".to_string(),
         redirect_uris: Vec::new(),
-        allow_refresh: false,
+        allow_refresh: true,
     }
 }
 
@@ -1212,6 +1212,47 @@ mod tests {
         use_refresh(&mut conn, &second, "c1")
             .await
             .expect("still live");
+    }
+
+    /// Rotation renews the 30-day expiry on the successor token, so a
+    /// family used at least every 30 days never expires.
+    #[tokio::test]
+    async fn refresh_rotation_slides_expiry() {
+        let (pool, _guard) = pool().await;
+        create_principal(&pool, "p1", "operator", "p1")
+            .await
+            .expect("principal");
+        let mut conn = pool.acquire().await.expect("conn");
+        let (family, first) = mint_refresh_family(&mut conn, &refresh_fixture("c1", "p1"))
+            .await
+            .expect("mint");
+        let old_expires = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        sqlx::query("UPDATE oauth_refresh SET expires_at = ? WHERE token_digest = ?")
+            .bind(&old_expires)
+            .bind(crate::authority::bearer_digest(&first))
+            .execute(&mut *conn)
+            .await
+            .expect("backdate");
+        use_refresh(&mut conn, &first, "c1").await.expect("use");
+        let (_, next) = mint_refresh_in_family(&mut conn, &family, &refresh_fixture("c1", "p1"))
+            .await
+            .expect("rotate");
+        let next_expires: String =
+            sqlx::query_scalar("SELECT expires_at FROM oauth_refresh WHERE token_digest = ?")
+                .bind(crate::authority::bearer_digest(&next))
+                .fetch_one(&mut *conn)
+                .await
+                .expect("expiry");
+        let old: chrono::DateTime<chrono::Utc> = chrono::DateTime::parse_from_rfc3339(&old_expires)
+            .expect("old")
+            .with_timezone(&chrono::Utc);
+        let new: chrono::DateTime<chrono::Utc> =
+            chrono::DateTime::parse_from_rfc3339(&next_expires)
+                .expect("new")
+                .with_timezone(&chrono::Utc);
+        assert!(new > old, "{next_expires} !> {old_expires}");
+        let expected = chrono::Utc::now() + chrono::Duration::seconds(REFRESH_TTL_SECS);
+        assert!((new - expected).num_seconds().abs() < 60, "{next_expires}");
     }
 
     /// Consent covers subsets on the same resource only.
