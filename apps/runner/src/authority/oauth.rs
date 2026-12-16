@@ -16,11 +16,13 @@ use crate::models::{new_id, now_iso};
 pub const CODE_TTL_SECS: i64 = 600;
 /// Access tokens are 15-minute grants on exactly one resource.
 pub const ACCESS_TTL_SECS: i64 = 15 * 60;
-/// Refresh tokens rotate on each use and die absolutely after 30 days.
+/// Refresh tokens rotate on each use; each rotation renews a 30-day
+/// sliding expiry on the successor (a family used at least every 30 days
+/// stays live until revoked or reused).
 pub const REFRESH_TTL_SECS: i64 = 30 * 86400;
 /// The scope that asks for a refresh token. Not a [`Scope`]: it never
-/// reaches a grant row, it only gates refresh issuance at the token
-/// endpoint, and the dashboard never requests it.
+/// reaches a grant row, it gates refresh issuance at the token endpoint
+/// and is stored as the offline-approval marker in `oauth_consent.scopes`.
 pub const OFFLINE_SCOPE: &str = "offline_access";
 /// Pre-known first-party client: trusted without a CIMD fetch.
 pub const FIRST_PARTY_CLIENT_ID: &str = "https://app.noite.now";
@@ -51,28 +53,30 @@ pub struct ResolvedClient {
 pub fn first_party_client() -> ResolvedClient {
     ResolvedClient {
         id: FIRST_PARTY_CLIENT_ID.to_string(),
-        display: "Noite dashboard".to_string(),
+        display: "Noite Console".to_string(),
         redirect_uris: vec!["https://app.noite.now/oauth/callback".to_string()],
         allow_refresh: true,
     }
 }
 
-/// Localhost dev client: any loopback redirect validates (the OS assigns the
-/// native client's port, so pinning it would break every restart); like the
-/// first-party console it may request `offline_access` for a rotating family.
+/// Localhost dev client: any loopback host and port validates (the OS
+/// assigns the native client's port, so pinning it would break every
+/// restart), but the path is pinned to `/oauth/callback`. Refresh is enabled
+/// only when the runner's public origin is loopback (dev/local installs).
 pub const DEV_CLIENT_ID: &str = "http://localhost";
 
-pub fn dev_client() -> ResolvedClient {
+pub fn dev_client(allow_refresh: bool) -> ResolvedClient {
     ResolvedClient {
         id: DEV_CLIENT_ID.to_string(),
         display: "Localhost dev dashboard".to_string(),
         redirect_uris: Vec::new(),
-        allow_refresh: true,
+        allow_refresh,
     }
 }
 
 /// Whether `candidate` is a usable redirect for `client`: registered-set
-/// match, except the dev client which accepts any loopback URL.
+/// match, except the dev client which accepts any loopback host/port on the
+/// pinned `/oauth/callback` path.
 pub fn redirect_ok_for(client: &ResolvedClient, candidate: &str) -> bool {
     if redirect_matches(&client.redirect_uris, candidate) {
         return true;
@@ -80,7 +84,7 @@ pub fn redirect_ok_for(client: &ResolvedClient, candidate: &str) -> bool {
     client.id == DEV_CLIENT_ID
         && matches!(
             parse_redirect_uri(candidate),
-            Some(RedirectUri::Loopback { .. })
+            Some(RedirectUri::Loopback { path, .. }) if path == "/oauth/callback"
         )
 }
 
@@ -909,6 +913,23 @@ pub async fn revoke_refresh_family(
     Ok(done.rows_affected() > 0)
 }
 
+/// Revoke every live refresh family of one principal: entitlement
+/// revocation and principal disable call this in the same transaction so a
+/// refresh family never outlives the standing that justified it.
+pub async fn revoke_principal_refresh_families(
+    conn: &mut SqliteConnection,
+    principal_id: &str,
+) -> Result<u64, sqlx::Error> {
+    let done = sqlx::query(
+        "UPDATE oauth_refresh_family SET revoked_at = ? WHERE principal_id = ? AND revoked_at IS NULL",
+    )
+    .bind(now_iso())
+    .bind(principal_id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(done.rows_affected())
+}
+
 // ---------------------------------------------------------------------------
 // Consents
 // ---------------------------------------------------------------------------
@@ -975,11 +996,20 @@ pub async fn find_consent(
 }
 
 /// `prompt=none` may re-issue only when the request fits inside stored
-/// consent: every requested scope already granted, same resource.
-pub fn consent_covers(consent: &ConsentView, scopes: &[String], resource: &Resource) -> bool {
+/// consent: every requested scope already granted, same resource, and
+/// `offline_access` approved whenever the request asks for it.
+pub fn consent_covers(
+    consent: &ConsentView,
+    scopes: &[String],
+    resource: &Resource,
+    offline: bool,
+) -> bool {
     let (wanted_type, wanted_project, wanted_target) = resource.parts();
     let (got_type, got_project, got_target) = consent.resource.parts();
     if (wanted_type, wanted_project, wanted_target) != (got_type, got_project, got_target) {
+        return false;
+    }
+    if offline && !consent.scopes.iter().any(|g| g == OFFLINE_SCOPE) {
         return false;
     }
     scopes.iter().all(|s| consent.scopes.iter().any(|g| g == s))
@@ -1278,24 +1308,60 @@ mod tests {
         assert!(consent_covers(
             &view,
             &["project:read".to_string()],
-            &Resource::Instance
+            &Resource::Instance,
+            false
+        ));
+        assert!(consent_covers(
+            &view,
+            &["project:read".to_string()],
+            &Resource::Instance,
+            true
         ));
         assert!(!consent_covers(
             &view,
             &["project:deploy".to_string()],
-            &Resource::Instance
+            &Resource::Instance,
+            false
         ));
         assert!(!consent_covers(
             &view,
             &["project:read".to_string()],
             &Resource::Project {
                 project_id: "p".to_string()
-            }
+            },
+            false
         ));
         assert!(find_consent(&pool, "p1", "other")
             .await
             .expect("db")
             .is_none());
+        // Without an offline approval marker, offline requests are not
+        // covered even though the access scopes are.
+        record_consent(
+            &pool,
+            "p1",
+            "c1",
+            &["project:read".to_string()],
+            &Resource::Instance,
+        )
+        .await
+        .expect("record");
+        let view = find_consent(&pool, "p1", "c1")
+            .await
+            .expect("db")
+            .expect("consent");
+        assert!(consent_covers(
+            &view,
+            &["project:read".to_string()],
+            &Resource::Instance,
+            false
+        ));
+        assert!(!consent_covers(
+            &view,
+            &["project:read".to_string()],
+            &Resource::Instance,
+            true
+        ));
     }
     /// PKCE shape gate: S256 only, challenge present and base64url-shaped.
     #[test]
@@ -1348,12 +1414,14 @@ mod tests {
         assert!(consent_covers(
             &view,
             &["project:read".to_string()],
-            &Resource::Instance
+            &Resource::Instance,
+            false
         ));
         assert!(!consent_covers(
             &view,
             &["project:deploy".to_string()],
-            &Resource::Instance
+            &Resource::Instance,
+            false
         ));
     }
 

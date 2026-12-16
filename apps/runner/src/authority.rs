@@ -30,11 +30,11 @@ pub use approve::{
 };
 #[cfg(test)]
 pub use approve::{create_approval, NewApproval};
-pub use audit::{write_audit, AuditEntry};
+pub use audit::{write_audit, write_audit_with_extra_scopes, AuditEntry};
 pub use grants::{
-    create_entitlement, create_grant, get_grant, held_access, list_grants, revoke_grant,
-    revoke_grant_by_digest, revoke_grant_match, revoke_principal_grants, GrantMeta, NewEntitlement,
-    NewGrant, RevokeResolution,
+    create_entitlement, create_grant, get_grant, held_access, held_refresh_access, list_grants,
+    revoke_grant, revoke_grant_by_digest, revoke_grant_match, revoke_principal_grants, GrantMeta,
+    NewEntitlement, NewGrant, RevokeResolution,
 };
 pub use passkey::{
     credential_for_auth, encode_cred_id, list_credentials, record_assertion, record_user_handle,

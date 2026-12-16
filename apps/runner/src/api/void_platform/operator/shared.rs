@@ -258,6 +258,7 @@ pub(super) async fn revoke_instance_admin_standing(
     .bind(principal_id)
     .execute(&mut *conn)
     .await?;
+    crate::authority::oauth::revoke_principal_refresh_families(&mut *conn, principal_id).await?;
     Ok(())
 }
 

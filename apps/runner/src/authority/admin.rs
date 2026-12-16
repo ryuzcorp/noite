@@ -1331,7 +1331,7 @@ async fn mutate_in(
             if *revoke_others {
                 revoked_passkeys = remove_all_credentials(&mut **conn, &principal_id).await?;
                 revoked_sessions = revoke_principal_sessions(&mut **conn, &principal_id).await?;
-                revoked_grants = revoke_principal_grants(&mut **conn, &principal_id).await?;
+                revoked_grants = revoke_principal_grants(conn, &principal_id).await?;
             }
             let (_, recover_token) = mint_token(
                 &mut **conn,

@@ -32,6 +32,32 @@ pub async fn write_audit<'e, E>(executor: E, entry: &AuditEntry) -> Result<(), s
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
+    write_audit_with_extra_scopes(executor, entry, &[]).await
+}
+
+/// Append one audit row with fixed extra scope words appended after the
+/// validated [`Scope`] set. Used for OAuth's `offline_access` refresh-family
+/// marker: it is not a grant scope, never validates into one, but the audit
+/// row records whether a refresh family was minted.
+pub async fn write_audit_with_extra_scopes<'e, E>(
+    executor: E,
+    entry: &AuditEntry,
+    extra_scopes: &[&str],
+) -> Result<(), sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let scopes = if extra_scopes.is_empty() {
+        scopes_json(&entry.scopes)
+    } else {
+        let mut words: Vec<String> = entry
+            .scopes
+            .iter()
+            .map(|s| s.as_str().to_string())
+            .collect();
+        words.extend(extra_scopes.iter().map(|s| (*s).to_string()));
+        serde_json::json!(words).to_string()
+    };
     sqlx::query(
         "INSERT INTO audit_log (ts, actor_id, grant_id, action, project_id, target_id, sha, scopes, outcome) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -43,7 +69,7 @@ where
     .bind(&entry.project_id)
     .bind(&entry.target_id)
     .bind(&entry.sha)
-    .bind(scopes_json(&entry.scopes))
+    .bind(scopes)
     .bind(&entry.outcome)
     .execute(executor)
     .await?;
