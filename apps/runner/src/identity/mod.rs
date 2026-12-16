@@ -22,24 +22,37 @@ pub use edge::EdgeIdentity;
 #[allow(unused_imports)]
 pub use store::{normalize_binding_host, SESSION_COOKIE};
 
-/// CSP `form-action` origin for an already-validated redirect target. The
-/// consent/logout forms POST same-origin and then 302 to this origin;
-/// Chromium enforces `form-action` on that redirect hop too. Only http/https
-/// URLs with a host and no userinfo are accepted; anything else is `None`
-/// (the caller keeps `form-action 'self'` and fails closed to same-origin).
+/// CSP `form-action` source for an already-validated redirect target. The
+/// consent/logout forms POST same-origin and then 302 to this target;
+/// Chromium enforces `form-action` on that redirect hop too. HTTP(S) targets
+/// return their origin; a validated custom scheme (native clients such as
+/// `myapp://cb`) returns `<scheme>:`. Rejects userinfo and dangerous schemes;
+/// anything else is `None` (the caller keeps `form-action 'self'`).
 pub(crate) fn validated_form_origin(raw: &str) -> Option<String> {
     let url = reqwest::Url::parse(raw).ok()?;
-    if !matches!(url.scheme(), "http" | "https")
-        || !url.username().is_empty()
-        || url.password().is_some()
+    if !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let scheme = url.scheme();
+    if matches!(scheme, "http" | "https") {
+        let host = url.host_str()?;
+        return Some(match url.port() {
+            Some(port) => format!("{}://{host}:{port}", scheme),
+            None => format!("{scheme}://{host}"),
+        });
+    }
+    let mut bytes = scheme.bytes();
+    let first = bytes.next()?;
+    if !first.is_ascii_alphabetic()
+        || !bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        || matches!(
+            scheme,
+            "javascript" | "data" | "vbscript" | "file" | "blob" | "about"
+        )
     {
         return None;
     }
-    let host = url.host_str()?;
-    Some(match url.port() {
-        Some(port) => format!("{}://{host}:{port}", url.scheme()),
-        None => format!("{}://{host}", url.scheme()),
-    })
+    Some(format!("{scheme}:"))
 }
 
 #[cfg(test)]

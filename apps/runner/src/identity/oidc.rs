@@ -211,6 +211,7 @@ fn filter_scopes(raw: Option<&str>) -> Vec<String> {
     out
 }
 
+#[allow(clippy::result_large_err)]
 async fn client_by_id(state: &AppState, id: &str) -> Result<Option<Client>, Response> {
     store::get_client(&state.pool, id).await.map_err(|e| {
         tracing::error!(error = format!("{e:#}"), "identity client lookup failed");
@@ -916,6 +917,7 @@ fn percent_decode(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+#[allow(clippy::result_large_err)]
 async fn authenticate_client(
     state: &AppState,
     headers: &HeaderMap,
@@ -1036,6 +1038,7 @@ fn scoped_claims(user: &store::User, scopes: &[String], groups: &[String]) -> Ma
     claims
 }
 
+#[allow(clippy::result_large_err, clippy::too_many_arguments)]
 async fn mint_tokens_for(
     state: &AppState,
     conn: &mut sqlx::SqliteConnection,
@@ -1141,7 +1144,7 @@ async fn token_endpoint(
             authorization_code_grant(&state, &client, &form, &signing_key).await
         }
         "refresh_token" => refresh_token_grant(&state, &client, &form, &signing_key).await,
-        other if other.is_empty() => oauth_error(
+        "" => oauth_error(
             StatusCode::BAD_REQUEST,
             "invalid_request",
             "grant_type is required",
@@ -1249,7 +1252,7 @@ async fn authorization_code_grant(
             );
         }
     }
-    let user = match store::get_user_conn(&mut *tx, &claims.user_id).await {
+    let user = match store::get_user_conn(&mut tx, &claims.user_id).await {
         Ok(Some(user)) if !user.disabled => user,
         Ok(_) => {
             return oauth_error(
@@ -1266,7 +1269,7 @@ async fn authorization_code_grant(
             );
         }
     };
-    match store::client_allows_user_conn(&mut *tx, client, &user.id).await {
+    match store::client_allows_user_conn(&mut tx, client, &user.id).await {
         Ok(true) => {}
         Ok(false) => {
             return oauth_error(
@@ -1367,7 +1370,7 @@ async fn refresh_token_grant(
         }
         scopes = wanted;
     }
-    let user = match store::get_user_conn(&mut *tx, &record.user_id).await {
+    let user = match store::get_user_conn(&mut tx, &record.user_id).await {
         Ok(Some(user)) if !user.disabled => user,
         Ok(_) => {
             return oauth_error(
@@ -1384,7 +1387,7 @@ async fn refresh_token_grant(
             );
         }
     };
-    match store::client_allows_user_conn(&mut *tx, client, &user.id).await {
+    match store::client_allows_user_conn(&mut tx, client, &user.id).await {
         Ok(true) => {}
         Ok(false) => {
             return oauth_error(

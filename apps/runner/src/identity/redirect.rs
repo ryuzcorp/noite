@@ -17,6 +17,7 @@
 //! - query: `*` matches any characters except `/`; `**` is refused. When a
 //!   pattern has a query, the candidate must carry exactly the same parameter
 //!   names, no more and no fewer, in any order.
+//!
 //! Host names compare case-insensitively and default ports (`https` 443,
 //! `http` 80) are normalized away.
 
@@ -180,10 +181,6 @@ pub fn pattern_valid(pattern: &str) -> bool {
             }
         }
     }
-    let authority_no_user = authority;
-    if authority_no_user.is_empty() {
-        return false;
-    }
     true
 }
 
@@ -318,7 +315,14 @@ pub fn matches_pattern(pattern: &str, candidate: &str) -> bool {
             Some(p.to_string())
         }
     });
-    let cand_path = cand.path().to_string();
+    let cand_path = {
+        let p = cand.path();
+        if p.is_empty() {
+            "/".to_string()
+        } else {
+            p.to_string()
+        }
+    };
     let cand_query = cand.query();
 
     // Scheme
@@ -466,12 +470,10 @@ mod tests {
             "https://photos.example.com:*/callback",
             "https://photos.example.com:8443/callback"
         ));
-        assert!(
-            matches_pattern(
-                "*://photos.example.com/callback",
-                "http://localhost/callback"
-            ) == false
-        );
+        assert!(!matches_pattern(
+            "*://photos.example.com/callback",
+            "http://localhost/callback"
+        ));
         assert!(matches_pattern(
             "https://photos.example.com/callback?tenant=*",
             "https://photos.example.com/callback?tenant=family"

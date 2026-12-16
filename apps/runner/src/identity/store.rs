@@ -772,18 +772,25 @@ pub async fn consume_email_code(
 }
 
 /// Claim an unverified account by verified email ownership (Void takeover):
-/// remove every enrolled passkey and revoke every identity/access/refresh/
-/// edge session, inside the caller's transaction. Runs only on the first
-/// email-code verification of an account whose email was still unverified.
+/// remove every enrolled passkey, every pre-approved OIDC and edge consent,
+/// and revoke every identity/access/refresh/edge session, inside the caller's
+/// transaction. Runs only on the first email-code verification of an account
+/// whose email was still unverified.
 pub async fn take_over_unverified_account(
     conn: &mut SqliteConnection,
     user_id: &str,
 ) -> Result<(), sqlx::Error> {
     let now = now_iso();
-    sqlx::query("DELETE FROM identity_passkey WHERE user_id = ?")
-        .bind(user_id)
-        .execute(&mut *conn)
-        .await?;
+    for delete in [
+        "DELETE FROM identity_passkey WHERE user_id = ?",
+        "DELETE FROM identity_consent WHERE user_id = ?",
+        "DELETE FROM identity_edge_consent WHERE user_id = ?",
+    ] {
+        sqlx::query(delete)
+            .bind(user_id)
+            .execute(&mut *conn)
+            .await?;
+    }
     for sql in [
         "UPDATE identity_session SET revoked_at = COALESCE(revoked_at, ?) WHERE user_id = ?",
         "UPDATE identity_access_token SET revoked_at = COALESCE(revoked_at, ?) WHERE user_id = ?",
@@ -1037,14 +1044,15 @@ pub async fn consume_challenge(
     id: &str,
 ) -> Result<ChallengeView, ChallengeError> {
     let now = now_iso();
-    let row: Option<(
+    type ChallengeRow = (
         String,
         Option<String>,
         Option<String>,
         String,
         String,
         String,
-    )> = sqlx::query_as(
+    );
+    let row: Option<ChallengeRow> = sqlx::query_as(
         "UPDATE identity_challenge SET consumed_at = ? \
              WHERE id = ? AND consumed_at IS NULL AND expires_at > ? \
              RETURNING kind, user_id, token_digest, challenge, rp_id, origin",
@@ -1825,9 +1833,18 @@ pub struct SigningKeyRow {
     pub retired_at: Option<String>,
 }
 
+type SigningKeyDbRow = (
+    String,
+    String,
+    Vec<u8>,
+    Vec<u8>,
+    String,
+    String,
+    Option<String>,
+);
+
 pub async fn active_signing_key(pool: &SqlitePool) -> Result<Option<SigningKeyRow>, sqlx::Error> {
-    let row: Option<(String, String, Vec<u8>, Vec<u8>, String, String, Option<String>)> =
-        sqlx::query_as(
+    let row: Option<SigningKeyDbRow> = sqlx::query_as(
             "SELECT kid, alg, nonce, sealed_private, public_jwk, created_at, retired_at \
              FROM identity_signing_key WHERE retired_at IS NULL ORDER BY created_at DESC, kid DESC LIMIT 1",
         )
@@ -1836,17 +1853,7 @@ pub async fn active_signing_key(pool: &SqlitePool) -> Result<Option<SigningKeyRo
     Ok(row.map(signing_row))
 }
 
-fn signing_row(
-    r: (
-        String,
-        String,
-        Vec<u8>,
-        Vec<u8>,
-        String,
-        String,
-        Option<String>,
-    ),
-) -> SigningKeyRow {
+fn signing_row(r: SigningKeyDbRow) -> SigningKeyRow {
     SigningKeyRow {
         kid: r.0,
         alg: r.1,
@@ -1859,15 +1866,7 @@ fn signing_row(
 }
 
 pub async fn list_signing_keys(pool: &SqlitePool) -> Result<Vec<SigningKeyRow>, sqlx::Error> {
-    let rows: Vec<(
-        String,
-        String,
-        Vec<u8>,
-        Vec<u8>,
-        String,
-        String,
-        Option<String>,
-    )> = sqlx::query_as(
+    let rows: Vec<SigningKeyDbRow> = sqlx::query_as(
         "SELECT kid, alg, nonce, sealed_private, public_jwk, created_at, retired_at \
              FROM identity_signing_key ORDER BY created_at DESC, kid DESC",
     )
