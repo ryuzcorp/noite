@@ -192,7 +192,9 @@ jobs:
           identity_client
           identity_consent
           identity_edge_code
+          identity_edge_consent
           identity_edge_session
+          identity_email_attempt
           identity_email_code
           identity_group
           identity_group_member

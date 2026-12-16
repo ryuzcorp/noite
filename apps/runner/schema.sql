@@ -1572,11 +1572,21 @@ CREATE TABLE IF NOT EXISTS identity_email_code (
   id TEXT PRIMARY KEY NOT NULL,
   user_id TEXT NOT NULL REFERENCES identity_user(id) ON DELETE CASCADE,
   code_digest TEXT NOT NULL,
+  failed_attempts INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   expires_at TEXT NOT NULL,
   consumed_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_identity_email_code_user ON identity_email_code(user_id);
+
+-- Per-user email-code failure window: five misses in 15 minutes locks email
+-- sign-in/verification and burns every live code; a correct code resets it.
+CREATE TABLE IF NOT EXISTS identity_email_attempt (
+  user_id TEXT PRIMARY KEY NOT NULL REFERENCES identity_user(id) ON DELETE CASCADE,
+  failed_attempts INTEGER NOT NULL DEFAULT 0,
+  window_started_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
 
 -- Edge authorization hand-off (IdentityEdge contract): one-time code bound
 -- to (project_id, host), 60 s TTL, single use.
@@ -1609,3 +1619,14 @@ CREATE TABLE IF NOT EXISTS identity_edge_session (
 );
 CREATE INDEX IF NOT EXISTS idx_identity_edge_session_digest ON identity_edge_session(token_digest);
 CREATE INDEX IF NOT EXISTS idx_identity_edge_session_user ON identity_edge_session(user_id);
+
+-- First-use consent for `/edge/authorize` per (user, project): the visitor
+-- approves handing their identity (email only when verified, name, groups)
+-- to the project's host. Revocable from the account page.
+CREATE TABLE IF NOT EXISTS identity_edge_consent (
+  user_id TEXT NOT NULL REFERENCES identity_user(id) ON DELETE CASCADE,
+  project_id TEXT NOT NULL,
+  host TEXT NOT NULL,
+  granted_at TEXT NOT NULL,
+  PRIMARY KEY (user_id, project_id)
+);

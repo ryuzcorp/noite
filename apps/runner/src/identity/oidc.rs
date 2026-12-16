@@ -22,7 +22,9 @@ use crate::config::Config;
 use crate::AppState;
 
 use super::jwt;
-use super::pages::{identity_cookie, identity_origin};
+use super::pages::{
+    id_token_hint_matches, identity_cookie, identity_origin, same_origin_or_fetch_site,
+};
 use super::redirect;
 use super::store::{
     self, Client, KNOWN_SCOPES, SCOPE_EMAIL, SCOPE_GROUPS, SCOPE_OPENID, SCOPE_PROFILE,
@@ -362,6 +364,10 @@ fn escape_html(s: &str) -> String {
 }
 
 fn html_page(title: &str, body: &str) -> Response {
+    html_page_with_form_action(title, body, "")
+}
+
+fn html_page_with_form_action(title: &str, body: &str, extra_form_action: &str) -> Response {
     let nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rand::random::<[u8; 16]>());
     let html = format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
@@ -380,7 +386,7 @@ fn html_page(title: &str, body: &str) -> Response {
                 header::CONTENT_SECURITY_POLICY,
                 &format!(
                     "default-src 'none'; style-src 'nonce-{nonce}'; img-src 'none'; \
-                     frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+                     frame-ancestors 'none'; base-uri 'none'; form-action 'self'{extra_form_action}"
                 ),
             ),
         ],
@@ -445,7 +451,10 @@ fn consent_page(
         fields = fields,
     );
     let _ = state;
-    html_page(&format!("Authorize {}", client.name), &body)
+    let extra = super::validated_form_origin(&req.redirect_uri)
+        .map(|origin| format!(" {origin}"))
+        .unwrap_or_default();
+    html_page_with_form_action(&format!("Authorize {}", client.name), &body, &extra)
 }
 
 async fn authorize(
@@ -1551,11 +1560,94 @@ async fn userinfo_post(
 // End session
 // ---------------------------------------------------------------------------
 
+async fn logout_redirect_target(
+    state: &AppState,
+    params: &HashMap<String, String>,
+) -> Option<String> {
+    let post_logout = params
+        .get("post_logout_redirect_uri")
+        .filter(|s| !s.is_empty() && s.len() <= 2048)?
+        .clone();
+    let client_id = match param(params, "client_id") {
+        Some(id) => Some(id),
+        None => match param(params, "id_token_hint") {
+            Some(hint) => match jwt::jwks(&state.pool).await {
+                Ok(jwks) => jwt::verify_jwt(&jwks, &hint).ok().and_then(|payload| {
+                    payload.get("aud").and_then(|a| match a {
+                        Value::String(s) => Some(s.clone()),
+                        Value::Array(items) => {
+                            items.first().and_then(|v| v.as_str()).map(str::to_string)
+                        }
+                        _ => None,
+                    })
+                }),
+                Err(_) => None,
+            },
+            None => None,
+        },
+    }?;
+    let client = store::get_client(&state.pool, &client_id).await.ok()??;
+    if !redirect::matches_any(&client.post_logout_redirect_uris, &post_logout) {
+        return None;
+    }
+    if let Some(state_val) = param(params, "state") {
+        append_query(&post_logout, &[("state", &state_val)])
+    } else {
+        Some(post_logout)
+    }
+}
+
 async fn end_session_common(
     state: &AppState,
     headers: HeaderMap,
     params: &HashMap<String, String>,
+    is_post: bool,
 ) -> Response {
+    let hint_matches = id_token_hint_matches(
+        state,
+        &headers,
+        params.get("id_token_hint").map(String::as_str),
+    )
+    .await;
+    let confirmed = is_post && params.get("confirm").map(String::as_str) == Some("1");
+    if confirmed && !same_origin_or_fetch_site(state, &headers) {
+        return oauth_error(
+            StatusCode::FORBIDDEN,
+            "invalid_request",
+            "Logout confirmation requires a same-origin request",
+        );
+    }
+    let target = logout_redirect_target(state, params).await;
+    if !hint_matches && !confirmed {
+        // Without a matching id_token_hint, logout needs explicit
+        // confirmation first: a cross-site link cannot sign the user out.
+        let mut fields = String::new();
+        for (key, value) in params {
+            if matches!(
+                key.as_str(),
+                "id_token_hint" | "post_logout_redirect_uri" | "state" | "client_id"
+            ) {
+                fields.push_str(&format!(
+                    "<input type=\"hidden\" name=\"{}\" value=\"{}\">",
+                    escape_html(key),
+                    escape_html(value)
+                ));
+            }
+        }
+        let body = format!(
+            "<h1>Sign out of Noite ID?</h1>\
+             <p>This will end your Noite ID session on this browser.</p>\
+             <form method=\"post\" action=\"/end_session\">\
+             <input type=\"hidden\" name=\"confirm\" value=\"1\">{fields}\
+             <button type=\"submit\">Sign out</button></form>"
+        );
+        let extra = target
+            .as_deref()
+            .and_then(super::validated_form_origin)
+            .map(|origin| format!(" {origin}"))
+            .unwrap_or_default();
+        return html_page_with_form_action("Sign out", &body, &extra);
+    }
     let mut clear_cookie = None;
     if let Some(token) = identity_cookie(&headers) {
         if let Ok(Some(session)) = store::load_session(&state.pool, &token).await {
@@ -1567,42 +1659,6 @@ async fn end_session_common(
             "{}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
             store::SESSION_COOKIE
         ));
-    }
-    let redirect_to = params
-        .get("post_logout_redirect_uri")
-        .filter(|s| !s.is_empty() && s.len() <= 2048)
-        .cloned();
-    let mut target = None;
-    if let Some(post_logout) = redirect_to {
-        let client_id = match param(params, "client_id") {
-            Some(id) => Some(id),
-            None => match param(params, "id_token_hint") {
-                Some(hint) => match jwt::jwks(&state.pool).await {
-                    Ok(jwks) => jwt::verify_jwt(&jwks, &hint).ok().and_then(|payload| {
-                        payload.get("aud").and_then(|a| match a {
-                            Value::String(s) => Some(s.clone()),
-                            Value::Array(items) => {
-                                items.first().and_then(|v| v.as_str()).map(str::to_string)
-                            }
-                            _ => None,
-                        })
-                    }),
-                    Err(_) => None,
-                },
-                None => None,
-            },
-        };
-        if let Some(client_id) = client_id {
-            if let Ok(Some(client)) = store::get_client(&state.pool, &client_id).await {
-                if redirect::matches_any(&client.post_logout_redirect_uris, &post_logout) {
-                    if let Some(state_val) = param(params, "state") {
-                        target = append_query(&post_logout, &[("state", &state_val)]);
-                    } else {
-                        target = Some(post_logout.clone());
-                    }
-                }
-            }
-        }
     }
     let mut res = match target {
         Some(loc) => redirect_response(loc),
@@ -1624,7 +1680,7 @@ async fn end_session_get(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    end_session_common(&state, headers, &params).await
+    end_session_common(&state, headers, &params, false).await
 }
 
 async fn end_session_post(
@@ -1632,7 +1688,7 @@ async fn end_session_post(
     headers: HeaderMap,
     Form(params): Form<HashMap<String, String>>,
 ) -> Response {
-    end_session_common(&state, headers, &params).await
+    end_session_common(&state, headers, &params, true).await
 }
 
 #[allow(dead_code)]

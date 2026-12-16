@@ -24,8 +24,14 @@ pub const ACCESS_TOKEN_TTL_SECS: i64 = 3600;
 pub const REFRESH_TOKEN_TTL_SECS: i64 = 30 * 86400;
 pub const ID_TOKEN_TTL_SECS: i64 = 3600;
 pub const EMAIL_CODE_TTL_SECS: i64 = 600;
+/// Five misses on one code (or per user within the window) burn the code and
+/// lock email verification for that user for 15 minutes.
+pub const EMAIL_CODE_MAX_FAILURES: i64 = 5;
+pub const EMAIL_USER_FAIL_WINDOW_SECS: i64 = 15 * 60;
 pub const EDGE_CODE_TTL_SECS: i64 = 60;
+#[allow(dead_code)]
 pub const EDGE_SESSION_IDLE_SECS: i64 = 24 * 3600;
+#[allow(dead_code)]
 pub const EDGE_SESSION_ABSOLUTE_SECS: i64 = 30 * 86400;
 
 pub const SCOPE_OPENID: &str = "openid";
@@ -646,35 +652,169 @@ pub async fn issue_email_code(pool: &SqlitePool, user_id: &str) -> Result<String
     Ok(value)
 }
 
-/// Consume the newest live code for `user_id`. Returns whether it matched.
+async fn record_email_user_failure(
+    conn: &mut SqliteConnection,
+    user_id: &str,
+    now: &str,
+) -> Result<(), sqlx::Error> {
+    let cutoff = (Utc::now() - Duration::seconds(EMAIL_USER_FAIL_WINDOW_SECS))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let row: Option<(i64, String)> = sqlx::query_as(
+        "SELECT failed_attempts, window_started_at FROM identity_email_attempt WHERE user_id = ?",
+    )
+    .bind(user_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let (fresh, prev, started) = match row {
+        Some((prev, started)) if started > cutoff => (true, prev, started),
+        _ => (false, 0, now.to_string()),
+    };
+    let next = if fresh { prev + 1 } else { 1 };
+    sqlx::query(
+        "INSERT INTO identity_email_attempt (user_id, failed_attempts, window_started_at, updated_at) \
+         VALUES (?, ?, ?, ?) \
+         ON CONFLICT(user_id) DO UPDATE SET failed_attempts = excluded.failed_attempts, \
+           window_started_at = excluded.window_started_at, updated_at = excluded.updated_at",
+    )
+    .bind(user_id)
+    .bind(next)
+    .bind(&started)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    if next >= EMAIL_CODE_MAX_FAILURES {
+        sqlx::query(
+            "UPDATE identity_email_code SET consumed_at = COALESCE(consumed_at, ?) \
+             WHERE user_id = ? AND consumed_at IS NULL",
+        )
+        .bind(now)
+        .bind(user_id)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Verify the newest live code for `user_id` (only the newest is accepted).
+/// Wrong guesses increment per-code and per-user counters; five misses burn
+/// the code and lock the user's email verification for the failure window.
+/// A match consumes the code and resets the user failure window. Runs inside
+/// the caller's `BEGIN IMMEDIATE` transaction so failures persist even when
+/// the handler returns 401.
 pub async fn consume_email_code(
     conn: &mut SqliteConnection,
     user_id: &str,
     code: &str,
 ) -> Result<bool, sqlx::Error> {
     let now = now_iso();
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT id, code_digest FROM identity_email_code \
-         WHERE user_id = ? AND consumed_at IS NULL AND expires_at > ? ORDER BY created_at DESC LIMIT 5",
+    let cutoff = (Utc::now() - Duration::seconds(EMAIL_USER_FAIL_WINDOW_SECS))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let locked: Option<(i64, String)> = sqlx::query_as(
+        "SELECT failed_attempts, window_started_at FROM identity_email_attempt WHERE user_id = ?",
+    )
+    .bind(user_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some((failed, started)) = locked {
+        if started > cutoff && failed >= EMAIL_CODE_MAX_FAILURES {
+            sqlx::query(
+                "UPDATE identity_email_code SET consumed_at = COALESCE(consumed_at, ?) \
+                 WHERE user_id = ? AND consumed_at IS NULL",
+            )
+            .bind(&now)
+            .bind(user_id)
+            .execute(&mut *conn)
+            .await?;
+            return Ok(false);
+        }
+    }
+    let row: Option<(String, String, i64)> = sqlx::query_as(
+        "SELECT id, code_digest, failed_attempts FROM identity_email_code \
+         WHERE user_id = ? AND consumed_at IS NULL AND expires_at > ? \
+         ORDER BY rowid DESC LIMIT 1",
     )
     .bind(user_id)
     .bind(&now)
-    .fetch_all(&mut *conn)
+    .fetch_optional(&mut *conn)
     .await?;
-    for (id, stored) in rows {
-        if constant_time_eq::constant_time_eq(
-            stored.as_bytes(),
-            digest(&format!("{id}:{code}")).as_bytes(),
-        ) {
-            sqlx::query("UPDATE identity_email_code SET consumed_at = ? WHERE id = ?")
-                .bind(&now)
-                .bind(&id)
-                .execute(&mut *conn)
-                .await?;
-            return Ok(true);
-        }
+    let Some((id, stored, failed_attempts)) = row else {
+        return Ok(false);
+    };
+    if constant_time_eq::constant_time_eq(
+        stored.as_bytes(),
+        digest(&format!("{id}:{code}")).as_bytes(),
+    ) {
+        sqlx::query("UPDATE identity_email_code SET consumed_at = ? WHERE id = ?")
+            .bind(&now)
+            .bind(&id)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("DELETE FROM identity_email_attempt WHERE user_id = ?")
+            .bind(user_id)
+            .execute(&mut *conn)
+            .await?;
+        return Ok(true);
     }
+    let next_failed = failed_attempts + 1;
+    sqlx::query(
+        "UPDATE identity_email_code SET failed_attempts = ?, \
+         consumed_at = CASE WHEN ? THEN COALESCE(consumed_at, ?) ELSE consumed_at END \
+         WHERE id = ?",
+    )
+    .bind(next_failed)
+    .bind(next_failed >= EMAIL_CODE_MAX_FAILURES)
+    .bind(&now)
+    .bind(&id)
+    .execute(&mut *conn)
+    .await?;
+    record_email_user_failure(&mut *conn, user_id, &now).await?;
     Ok(false)
+}
+
+/// Claim an unverified account by verified email ownership (Void takeover):
+/// remove every enrolled passkey and revoke every identity/access/refresh/
+/// edge session, inside the caller's transaction. Runs only on the first
+/// email-code verification of an account whose email was still unverified.
+pub async fn take_over_unverified_account(
+    conn: &mut SqliteConnection,
+    user_id: &str,
+) -> Result<(), sqlx::Error> {
+    let now = now_iso();
+    sqlx::query("DELETE FROM identity_passkey WHERE user_id = ?")
+        .bind(user_id)
+        .execute(&mut *conn)
+        .await?;
+    for sql in [
+        "UPDATE identity_session SET revoked_at = COALESCE(revoked_at, ?) WHERE user_id = ?",
+        "UPDATE identity_access_token SET revoked_at = COALESCE(revoked_at, ?) WHERE user_id = ?",
+        "UPDATE identity_refresh_token SET revoked_at = COALESCE(revoked_at, ?) WHERE user_id = ?",
+        "UPDATE identity_edge_session SET revoked_at = COALESCE(revoked_at, ?) WHERE user_id = ?",
+    ] {
+        sqlx::query(sql)
+            .bind(&now)
+            .bind(user_id)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Mark a user's stored email as verified (after a code proves possession or
+/// an admin invitation names the address). A user with no email stays false.
+pub async fn mark_email_verified(
+    conn: &mut SqliteConnection,
+    user_id: &str,
+) -> Result<(), sqlx::Error> {
+    let now = now_iso();
+    sqlx::query(
+        "UPDATE identity_user SET email_verified = 1, updated_at = ? \
+         WHERE id = ? AND email <> ''",
+    )
+    .bind(&now)
+    .bind(user_id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1771,6 +1911,99 @@ pub async fn insert_signing_key(
 // Edge hand-off tables (owned by identity::edge)
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone)]
+pub struct EdgeConsent {
+    pub project_id: String,
+    pub host: String,
+    pub granted_at: String,
+    pub project_name: String,
+}
+
+pub async fn edge_consent_exists(
+    pool: &SqlitePool,
+    user_id: &str,
+    project_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let row: Option<(i64,)> =
+        sqlx::query_as("SELECT 1 FROM identity_edge_consent WHERE user_id = ? AND project_id = ?")
+            .bind(user_id)
+            .bind(project_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.is_some())
+}
+
+pub async fn save_edge_consent(
+    conn: &mut SqliteConnection,
+    user_id: &str,
+    project_id: &str,
+    host: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO identity_edge_consent (user_id, project_id, host, granted_at) \
+         VALUES (?, ?, ?, ?) \
+         ON CONFLICT(user_id, project_id) DO UPDATE SET host = excluded.host, granted_at = excluded.granted_at",
+    )
+    .bind(user_id)
+    .bind(project_id)
+    .bind(host)
+    .bind(now_iso())
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+pub async fn list_edge_consents(
+    pool: &SqlitePool,
+    user_id: &str,
+) -> Result<Vec<EdgeConsent>, sqlx::Error> {
+    let rows: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT c.project_id, c.host, c.granted_at, COALESCE(a.name, a.slug) \
+         FROM identity_edge_consent c LEFT JOIN app a ON a.id = c.project_id \
+         WHERE c.user_id = ? ORDER BY c.granted_at DESC",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| EdgeConsent {
+            project_name: r.3.unwrap_or_else(|| r.0.clone()),
+            project_id: r.0,
+            host: r.1,
+            granted_at: r.2,
+        })
+        .collect())
+}
+
+/// Revoke a project consent and kill every edge session this user holds on
+/// that project.
+pub async fn revoke_edge_consent(
+    pool: &SqlitePool,
+    user_id: &str,
+    project_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let now = now_iso();
+    let deleted =
+        sqlx::query("DELETE FROM identity_edge_consent WHERE user_id = ? AND project_id = ?")
+            .bind(user_id)
+            .bind(project_id)
+            .execute(&mut *tx)
+            .await?;
+    sqlx::query(
+        "UPDATE identity_edge_session SET revoked_at = COALESCE(revoked_at, ?) \
+         WHERE user_id = ? AND project_id = ?",
+    )
+    .bind(&now)
+    .bind(user_id)
+    .bind(project_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(deleted.rows_affected() > 0)
+}
+
 pub async fn insert_edge_code(
     pool: &SqlitePool,
     code_digest: &str,
@@ -1795,6 +2028,7 @@ pub async fn insert_edge_code(
     Ok(())
 }
 
+#[allow(dead_code)]
 pub async fn insert_edge_session(
     pool: &SqlitePool,
     token_digest: &str,
