@@ -995,9 +995,10 @@ async fn protected_project_preview_hosts_sign_in_through_noite_id() {
     .unwrap();
     let identity_session = {
         let mut conn = h.state.pool.acquire().await.unwrap();
-        let (_, token) = identity_store::create_session(&mut conn, &user.id)
-            .await
-            .unwrap();
+        let (_, token) =
+            identity_store::create_session(&mut conn, &user.id, identity_store::AUTH_PASSKEY)
+                .await
+                .unwrap();
         identity_store::save_edge_consent(&mut conn, &user.id, &app.id, "previewapp.localhost")
             .await
             .unwrap();
@@ -1059,9 +1060,10 @@ async fn members_only_preview_of_protected_project_requires_both_gates() {
     .unwrap();
     let identity_session = {
         let mut conn = h.state.pool.acquire().await.unwrap();
-        let (_, token) = identity_store::create_session(&mut conn, &user.id)
-            .await
-            .unwrap();
+        let (_, token) =
+            identity_store::create_session(&mut conn, &user.id, identity_store::AUTH_PASSKEY)
+                .await
+                .unwrap();
         identity_store::save_edge_consent(&mut conn, &user.id, &app.id, "membersapp.localhost")
             .await
             .unwrap();
