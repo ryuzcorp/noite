@@ -153,9 +153,9 @@ describe("routing", () => {
   test("GET /health reports configured bindings", async () => {
     const env = makeEnv({
       ISR_CACHE: new FakeKv(),
-      MAIL_IDEMPOTENCY: new FakeKv(),
       NOITE_AI_BASE_URL: "https://ai.example.com/v1",
-      VOID_PROXY_SMTP_HOST: "smtp.example.com",
+      __VOID_API_ORIGIN: "https://api.example.test",
+      __VOID_EMAIL_ENABLED: "1",
     });
 
     const res = await handleFetch(new Request("https://proxy/health"), env);
@@ -165,9 +165,7 @@ describe("routing", () => {
         ai: true,
         aiRun: true,
         email: true,
-        emailDomain: true,
         isrCache: true,
-        mailKv: true,
       },
       ok: true,
     });
@@ -185,23 +183,14 @@ describe("routing", () => {
         ai: false,
         aiRun: false,
         email: false,
-        emailDomain: true,
         isrCache: false,
-        mailKv: false,
       },
       ok: true,
     });
   });
 
-  test("GET /health email agrees with the SMTP config the handler accepts", async () => {
-    // Host present but plaintext without the operator allowance: `readSmtpConfig`
-    // refuses, so `/health` must not advertise email as ready.
-    const env = makeEnv({
-      MAIL_IDEMPOTENCY: new FakeKv(),
-      VOID_PROXY_EMAIL_ALLOWLIST: "@example.org",
-      VOID_PROXY_SMTP_HOST: "smtp.example.com",
-      VOID_PROXY_SMTP_MODE: "plain",
-    });
+  test("GET /health marks email misconfigured when the API origin is missing", async () => {
+    const env = makeEnv({ __VOID_EMAIL_ENABLED: "1" });
 
     const health = await handleFetch(new Request("https://proxy/health"), env);
     expect(await health.json()).toMatchObject({
@@ -221,10 +210,7 @@ describe("routing", () => {
     );
 
     expect(status).toBe(502);
-    expect(json).toMatchObject({
-      error: { code: "UPSTREAM_ERROR" },
-      ok: false,
-    });
+    expect(json).toEqual({ error: "email api origin is not configured" });
   });
 
   test("POST /health is a 405", async () => {
@@ -827,8 +813,6 @@ describe("/revalidate edge purge", () => {
       "src/config.ts",
       "src/routes.ts",
       "src/revalidate.ts",
-      "src/email/validate.ts",
-      "src/email/smtp.ts",
       "src/email/send.ts",
       "src/ai-utils.ts",
       "src/ai.ts",

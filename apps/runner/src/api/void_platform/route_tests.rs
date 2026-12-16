@@ -303,7 +303,7 @@ async fn project_scope_before_existence_everywhere() {
             false,
         ),
         ("GET", "/projects/{id}/email/destinations", false),
-        ("POST", "/projects/{id}/email/destinations", false),
+        ("POST", "/projects/{id}/email/destinations", true),
         (
             "DELETE",
             "/projects/{id}/email/destinations/{destination_id}",
@@ -312,13 +312,13 @@ async fn project_scope_before_existence_everywhere() {
         ("GET", "/projects/{id}/email/settings", false),
         ("PUT", "/projects/{id}/email/alias", true),
         ("GET", "/projects/{id}/email/domains", false),
-        ("POST", "/projects/{id}/email/domains", false),
+        ("POST", "/projects/{id}/email/domains", true),
         ("GET", "/projects/{id}/email/domains/example.com", false),
         ("DELETE", "/projects/{id}/email/domains/example.com", false),
         (
             "POST",
             "/projects/{id}/email/domains/example.com/rotate-secret",
-            false,
+            true,
         ),
         (
             "POST",
@@ -526,9 +526,10 @@ async fn read_grant_on_own_stubs_reads_501() {
         ),
         ("PUT", "/projects/app_2/database-url", None),
     ] {
+        let expects_json = path.contains("/email/") && (method == "POST" || method == "PUT");
         let (status, body) = roundtrip(
             router_app(&state),
-            req(method, path.to_string(), Some(&deployer), false),
+            req(method, path.to_string(), Some(&deployer), expects_json),
         )
         .await;
         assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{method} {path}");

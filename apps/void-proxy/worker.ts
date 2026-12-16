@@ -31,10 +31,10 @@
 
 /* oxlint-disable anti-slop/no-runtime-typeof, anti-slop/no-unsafe-dictionary-type, anti-slop/no-unknown-parameters, anti-slop/no-unknown-returns, anti-slop/no-known-value-widening -- untyped-JSON I/O boundary: every handler validates untrusted bodies field-by-field, so typeof-narrowing and open dictionaries are the job, not slop */
 
-import { handleAiProvider, handleAiRun } from "./src/ai.ts";
 import { handleAiToMarkdown } from "./src/ai-markdown.ts";
 import { handleAiModels } from "./src/ai-models.ts";
 import { aiGate } from "./src/ai-utils.ts";
+import { handleAiProvider, handleAiRun } from "./src/ai.ts";
 import {
   asString,
   assertNever,
@@ -57,12 +57,10 @@ const handleHealth = (config: ProxyConfig): Response =>
     bindings: {
       ai: config.ai._tag === "Ready",
       aiRun: config.ai._tag === "Ready",
-      // Agrees with what `readSmtpConfig` would accept, so a green probe can
-      // never precede a 100 % send failure.
+      // Agrees with what the `/email/send` forwarding handler accepts: the
+      // runner advertised email and the API origin is usable.
       email: config.email._tag === "Ready",
-      emailDomain: config.senderDomain._tag === "Ready",
       isrCache: config.isr._tag === "Ready",
-      mailKv: config.mailKv._tag === "Ready",
     },
     ok: true,
   });
@@ -169,6 +167,10 @@ export const handleFetch = async (
     case "EmailSend": {
       if (config.email._tag === "Off") {
         return json({ error: "email not configured" }, 501);
+      }
+
+      if (config.email._tag === "Misconfigured") {
+        return json({ error: config.email.detail }, 502);
       }
 
       return handleEmailSend(env, config, body, projectId, deps);
