@@ -9,14 +9,11 @@ import type {
   InviteRequest,
   InviteResponse,
   InviteSummary,
-  OAuthError,
   Project,
-  RunnerErrorBody,
   TargetAttempt,
 } from "./api.ts";
-import { consoleFetch } from "./console.ts";
 import { shortSha } from "./format.ts";
-import { API_TIMEOUT_MS, listProjects, proxyUrl, retryAfterMs, RunnerError } from "./runner.ts";
+import { callRunner, listProjects } from "./runner.ts";
 import { SCOPES } from "./scopes.ts";
 
 // Re-export the existing invite client functions/types so instance pages
@@ -93,7 +90,7 @@ export interface InstanceInfo {
 }
 
 export function getInstanceInfo(runnerUrl: string): Promise<InstanceInfo> {
-  return call<InstanceInfo>(runnerUrl, "/api/v1/instance");
+  return callRunner<InstanceInfo>(runnerUrl, "/api/v1/instance");
 }
 
 // --- Members (`instance:admin`) ----------------------------------------------
@@ -112,11 +109,11 @@ export interface MemberSummary {
 }
 
 export function listMembers(runnerUrl: string): Promise<MemberSummary[]> {
-  return call<MemberSummary[]>(runnerUrl, "/api/v1/members");
+  return callRunner<MemberSummary[]>(runnerUrl, "/api/v1/members");
 }
 
 export async function removeMember(runnerUrl: string, principalId: string): Promise<void> {
-  await call<unknown>(runnerUrl, `/api/v1/members/${encodeURIComponent(principalId)}`, {
+  await callRunner<unknown>(runnerUrl, `/api/v1/members/${encodeURIComponent(principalId)}`, {
     method: "DELETE",
   });
 }
@@ -156,15 +153,15 @@ export interface AddOidcTrustBody {
 }
 
 export function listOidcTrust(runnerUrl: string): Promise<OidcTrustPolicy[]> {
-  return call<OidcTrustPolicy[]>(runnerUrl, "/api/v1/oidc-trust");
+  return callRunner<OidcTrustPolicy[]>(runnerUrl, "/api/v1/oidc-trust");
 }
 
 export function addOidcTrust(runnerUrl: string, body: AddOidcTrustBody): Promise<OidcTrustPolicy> {
-  return call<OidcTrustPolicy>(runnerUrl, "/api/v1/oidc-trust", { method: "POST", body });
+  return callRunner<OidcTrustPolicy>(runnerUrl, "/api/v1/oidc-trust", { method: "POST", body });
 }
 
 export async function deleteOidcTrust(runnerUrl: string, id: string): Promise<void> {
-  await call<unknown>(runnerUrl, `/api/v1/oidc-trust/${encodeURIComponent(id)}`, {
+  await callRunner<unknown>(runnerUrl, `/api/v1/oidc-trust/${encodeURIComponent(id)}`, {
     method: "DELETE",
   });
 }
@@ -226,7 +223,7 @@ export function filterAuditEntries(
 }
 
 export function listAudit(runnerUrl: string, input: AuditQueryInput = {}): Promise<AuditPage> {
-  return call<AuditPage>(runnerUrl, `/api/v1/audit${auditQuery(input)}`);
+  return callRunner<AuditPage>(runnerUrl, `/api/v1/audit${auditQuery(input)}`);
 }
 
 // --- Usage (`instance:usage` or `instance:admin`) ----------------------------
@@ -280,7 +277,7 @@ export function usageQuery(input: UsageQueryInput = {}): string {
 }
 
 export function listUsage(runnerUrl: string, input: UsageQueryInput = {}): Promise<UsagePage> {
-  return call<UsagePage>(runnerUrl, `/api/v1/usage${usageQuery(input)}`);
+  return callRunner<UsagePage>(runnerUrl, `/api/v1/usage${usageQuery(input)}`);
 }
 
 // --- Project helpers ---------------------------------------------------------
@@ -304,72 +301,6 @@ export async function listAllProjects(runnerUrl: string): Promise<ProjectView[]>
 }
 
 // --- Transport ---------------------------------------------------------------
-
-async function readFailure(res: Response): Promise<RunnerError> {
-  const text = await res.text().catch(() => "");
-  const retryMs = retryAfterMs(res.headers.get("retry-after"));
-  try {
-    const body = JSON.parse(text) as Partial<RunnerErrorBody & OAuthError>;
-    if (typeof body.error === "string") {
-      return new RunnerError(
-        res.status,
-        body.error,
-        typeof body.error_description === "string" ? body.error_description : body.error,
-        retryMs,
-      );
-    }
-    if (typeof body.code === "string" && typeof body.message === "string") {
-      return new RunnerError(res.status, body.code, body.message, retryMs);
-    }
-  } catch {
-    // Fall through to the generic mapping below.
-  }
-  return new RunnerError(res.status, "http_error", `Runner answered ${res.status}.`, retryMs);
-}
-
-interface CallOptions {
-  method?: string;
-  body?: unknown;
-  signal?: AbortSignal;
-}
-
-async function call<T>(proxyBase: string, path: string, options: CallOptions = {}): Promise<T> {
-  const headers: Record<string, string> = {};
-  if (options.body !== undefined) {
-    headers["content-type"] = "application/json";
-  }
-  let res: Response;
-  try {
-    res = await consoleFetch(proxyUrl(proxyBase, path), {
-      method: options.method ?? "GET",
-      headers,
-      body: options.body === undefined ? undefined : JSON.stringify(options.body),
-      signal: options.signal ?? AbortSignal.timeout(API_TIMEOUT_MS),
-    });
-  } catch (error) {
-    if (options.signal?.aborted === true) {
-      throw new RunnerError(0, "aborted", "Request cancelled.");
-    }
-    throw new RunnerError(
-      0,
-      "network_error",
-      error instanceof Error
-        ? `Cannot reach the runner: ${error.message}`
-        : "Cannot reach the runner.",
-    );
-  }
-  if (!res.ok) {
-    throw await readFailure(res);
-  }
-  if (res.status === 204) {
-    return undefined as T;
-  }
-  const text = await res.text();
-  if (text.trim() === "") {
-    return undefined as T;
-  }
-  return JSON.parse(text) as T;
-}
 
 /** Narrow helper used by pages that only need an invite request object. */
 export function inviteRequest(input: {

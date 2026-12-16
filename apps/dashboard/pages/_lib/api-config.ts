@@ -7,7 +7,7 @@
 
 import type { EnvVarView } from "./api.ts";
 import { consoleFetch } from "./console.ts";
-import { API_TIMEOUT_MS, proxyUrl, retryAfterMs, RunnerError } from "./runner.ts";
+import { API_TIMEOUT_MS, proxyUrl, retryAfterMs, RunnerError, callRunner } from "./runner.ts";
 
 interface RawResponse {
   status: number;
@@ -83,41 +83,6 @@ function errorFrom(raw: RawResponse): RunnerError {
   );
 }
 
-async function call<T>(
-  proxyBase: string,
-  path: string,
-  options: { method?: string; body?: unknown; signal?: AbortSignal } = {},
-): Promise<T> {
-  const raw = await send(proxyBase, path, options);
-  if (!raw.ok) {
-    throw errorFrom(raw);
-  }
-  if (raw.text.trim() === "") {
-    return undefined as T;
-  }
-  try {
-    return JSON.parse(raw.text) as T;
-  } catch {
-    throw new RunnerError(
-      raw.status,
-      "bad_response",
-      "Runner answered with invalid JSON.",
-      raw.retryAfterMs,
-    );
-  }
-}
-
-async function callVoid(
-  proxyBase: string,
-  path: string,
-  options: { method?: string; body?: unknown; signal?: AbortSignal } = {},
-): Promise<void> {
-  const raw = await send(proxyBase, path, options);
-  if (!raw.ok) {
-    throw errorFrom(raw);
-  }
-}
-
 function projectPath(projectId: string, suffix: string): string {
   return `/api/v1/projects/${encodeURIComponent(projectId)}${suffix}`;
 }
@@ -144,7 +109,7 @@ export function setProjectEnv(
   body: SetProjectEnvBody,
   targetId?: string,
 ): Promise<EnvVarView> {
-  return call<EnvVarView>(runnerUrl, envPath(projectId, targetId), { body, method: "POST" });
+  return callRunner<EnvVarView>(runnerUrl, envPath(projectId, targetId), { body, method: "POST" });
 }
 
 // --- Project labels ----------------------------------------------------------
@@ -164,7 +129,7 @@ export function patchProjectLabels(
   projectId: string,
   body: PatchLabelsBody,
 ): Promise<ProjectLabels> {
-  return call<ProjectLabels>(runnerUrl, projectPath(projectId, "/labels"), {
+  return callRunner<ProjectLabels>(runnerUrl, projectPath(projectId, "/labels"), {
     body,
     method: "PATCH",
   });
@@ -172,7 +137,7 @@ export function patchProjectLabels(
 
 /** `DELETE /api/v1/projects/{id}` (202 accepted purge or 204 done). */
 export function deleteProject(runnerUrl: string, projectId: string): Promise<void> {
-  return callVoid(runnerUrl, projectPath(projectId, ""), { method: "DELETE" });
+  return callRunner<void>(runnerUrl, projectPath(projectId, ""), { method: "DELETE" });
 }
 
 // --- Running state and fences ------------------------------------------------
@@ -186,7 +151,7 @@ export interface ProjectStateView {
 }
 
 export function getProjectState(runnerUrl: string, projectId: string): Promise<ProjectStateView> {
-  return call<ProjectStateView>(runnerUrl, projectPath(projectId, "/state"));
+  return callRunner<ProjectStateView>(runnerUrl, projectPath(projectId, "/state"));
 }
 
 export function putProjectState(
@@ -194,7 +159,7 @@ export function putProjectState(
   projectId: string,
   state: string,
 ): Promise<ProjectStateView> {
-  return call<ProjectStateView>(runnerUrl, projectPath(projectId, "/state"), {
+  return callRunner<ProjectStateView>(runnerUrl, projectPath(projectId, "/state"), {
     body: { state },
     method: "PUT",
   });
@@ -274,7 +239,7 @@ export function resumeProject(
   projectId: string,
   body: ResumeBody,
 ): Promise<ResumeReceipt> {
-  return call<ResumeReceipt>(runnerUrl, projectPath(projectId, "/resume"), {
+  return callRunner<ResumeReceipt>(runnerUrl, projectPath(projectId, "/resume"), {
     body,
     method: "POST",
   });
@@ -302,7 +267,7 @@ export interface ProjectTriggers {
 }
 
 export function getProjectTriggers(runnerUrl: string, projectId: string): Promise<ProjectTriggers> {
-  return call<ProjectTriggers>(runnerUrl, projectPath(projectId, "/triggers"));
+  return callRunner<ProjectTriggers>(runnerUrl, projectPath(projectId, "/triggers"));
 }
 
 // --- Project deploy tokens (runner-core) ------------------------------------
@@ -332,7 +297,7 @@ export function listProjectTokens(
   runnerUrl: string,
   projectId: string,
 ): Promise<ProjectTokenSummary[]> {
-  return call<ProjectTokenSummary[]>(runnerUrl, projectPath(projectId, "/tokens"));
+  return callRunner<ProjectTokenSummary[]>(runnerUrl, projectPath(projectId, "/tokens"));
 }
 
 export function createProjectToken(
@@ -340,7 +305,7 @@ export function createProjectToken(
   projectId: string,
   body: CreateProjectTokenBody,
 ): Promise<ProjectTokenCreated> {
-  return call<ProjectTokenCreated>(runnerUrl, projectPath(projectId, "/tokens"), {
+  return callRunner<ProjectTokenCreated>(runnerUrl, projectPath(projectId, "/tokens"), {
     body,
     method: "POST",
   });
@@ -351,7 +316,11 @@ export function revokeProjectToken(
   projectId: string,
   tokenId: string,
 ): Promise<void> {
-  return callVoid(runnerUrl, projectPath(projectId, `/tokens/${encodeURIComponent(tokenId)}`), {
-    method: "DELETE",
-  });
+  return callRunner<void>(
+    runnerUrl,
+    projectPath(projectId, `/tokens/${encodeURIComponent(tokenId)}`),
+    {
+      method: "DELETE",
+    },
+  );
 }

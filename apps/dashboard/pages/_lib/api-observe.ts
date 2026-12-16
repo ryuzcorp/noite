@@ -3,10 +3,7 @@
 // `pages/_lib/runner.ts` (cookies + CSRF header, never a bearer), and every
 // query builder is pure so the wire names stay testable.
 
-import { consoleFetch } from "./console.ts";
-import { proxyUrl, retryAfterMs, RunnerError } from "./runner.ts";
-
-const OBSERVE_TIMEOUT_MS = 30_000;
+import { callRunner } from "./runner.ts";
 
 export type AnalyticsRange = "24h" | "7d" | "30d" | "90d";
 export type AnalyticsTraffic = "all" | "human" | "bot";
@@ -199,75 +196,12 @@ export function metricsHoursForRange(range: AnalyticsRange): number {
   return 2160;
 }
 
-interface ObserveCallOptions {
-  method?: string;
-  body?: unknown;
-  signal?: AbortSignal;
-}
-
-async function readError(res: Response): Promise<RunnerError> {
-  const text = await res.text().catch(() => "");
-  const retryMs = retryAfterMs(res.headers.get("retry-after"));
-  try {
-    const body = JSON.parse(text) as Record<string, unknown>;
-    if (typeof body["code"] === "string" && typeof body["message"] === "string") {
-      return new RunnerError(res.status, body["code"], body["message"], retryMs);
-    }
-    if (typeof body["error"] === "string") {
-      const message =
-        typeof body["error_description"] === "string" ? body["error_description"] : body["error"];
-      return new RunnerError(res.status, body["error"], message, retryMs);
-    }
-  } catch {
-    // Non-JSON error body: fall through to the status mapping.
-  }
-  if (res.status === 404 && text.trim() === "") {
-    return new RunnerError(res.status, "not_found", "Not found on this instance.", retryMs);
-  }
-  return new RunnerError(res.status, "http_error", `Runner answered ${res.status}.`, retryMs);
-}
-
-async function observeCall<T>(
-  runnerUrl: string,
-  path: string,
-  options: ObserveCallOptions = {},
-): Promise<T> {
-  const headers: Record<string, string> = {};
-  if (options.body !== undefined) {
-    headers["content-type"] = "application/json";
-  }
-  let res: Response;
-  try {
-    res = await consoleFetch(proxyUrl(runnerUrl, path), {
-      method: options.method ?? "GET",
-      headers,
-      body: options.body === undefined ? undefined : JSON.stringify(options.body),
-      signal: options.signal ?? AbortSignal.timeout(OBSERVE_TIMEOUT_MS),
-    });
-  } catch (error) {
-    if (options.signal?.aborted === true) {
-      throw new RunnerError(0, "aborted", "Request cancelled.");
-    }
-    throw new RunnerError(
-      0,
-      "network_error",
-      error instanceof Error
-        ? `Cannot reach the runner: ${error.message}`
-        : "Cannot reach the runner.",
-    );
-  }
-  if (!res.ok) {
-    throw await readError(res);
-  }
-  return (await res.json()) as T;
-}
-
 export function getAnalytics(
   runnerUrl: string,
   projectId: string,
   input: AnalyticsQueryInput,
 ): Promise<AnalyticsResponse> {
-  return observeCall<AnalyticsResponse>(
+  return callRunner<AnalyticsResponse>(
     runnerUrl,
     `/api/v1/projects/${encodeURIComponent(projectId)}/analytics${analyticsQuery(input)}`,
   );
@@ -278,7 +212,7 @@ export function putAnalyticsSettings(
   projectId: string,
   body: AnalyticsSettingsBody,
 ): Promise<AnalyticsSettingsResponse> {
-  return observeCall<AnalyticsSettingsResponse>(
+  return callRunner<AnalyticsSettingsResponse>(
     runnerUrl,
     `/api/v1/projects/${encodeURIComponent(projectId)}/analytics/settings`,
     { method: "PUT", body },
@@ -290,7 +224,7 @@ export function listRequests(
   projectId: string,
   input: RequestsQueryInput,
 ): Promise<RequestsResponse> {
-  return observeCall<RequestsResponse>(
+  return callRunner<RequestsResponse>(
     runnerUrl,
     `/api/v1/projects/${encodeURIComponent(projectId)}/requests${requestsQuery(input)}`,
   );
@@ -301,7 +235,7 @@ export function listLogEntries(
   projectId: string,
   input: LogEntriesQuery = {},
 ): Promise<LogEntry[]> {
-  return observeCall<LogEntry[]>(
+  return callRunner<LogEntry[]>(
     runnerUrl,
     `/api/v1/projects/${encodeURIComponent(projectId)}/logs/entries${logEntriesQuery(input)}`,
   );

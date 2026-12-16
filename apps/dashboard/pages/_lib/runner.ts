@@ -151,6 +151,8 @@ export interface CallOptions {
   method?: string;
   body?: unknown;
   signal?: AbortSignal;
+  /** Per-call timeout when no `signal` is given (default API_TIMEOUT_MS). */
+  timeoutMs?: number;
 }
 
 /** JSON call through the console proxy. Routes on the fresh-auth list
@@ -178,7 +180,7 @@ async function callOnce<T>(proxyBase: string, path: string, options: CallOptions
       method: options.method ?? "GET",
       headers,
       body: options.body === undefined ? undefined : JSON.stringify(options.body),
-      signal: options.signal ?? AbortSignal.timeout(API_TIMEOUT_MS),
+      signal: options.signal ?? AbortSignal.timeout(options.timeoutMs ?? API_TIMEOUT_MS),
     });
   } catch (error) {
     if (options.signal?.aborted === true) {
@@ -195,7 +197,16 @@ async function callOnce<T>(proxyBase: string, path: string, options: CallOptions
   if (!res.ok) {
     throw await readError(res);
   }
-  return (await res.json()) as T;
+  // 204 and empty bodies (deletes, revokes) resolve to undefined.
+  const text = res.status === 204 ? "" : await res.text();
+  if (text.trim() === "") {
+    return undefined as T;
+  }
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new RunnerError(res.status, "bad_response", "Runner answered with invalid JSON.");
+  }
 }
 // --- Invites (`instance:admin` only) ------------------------------------------
 

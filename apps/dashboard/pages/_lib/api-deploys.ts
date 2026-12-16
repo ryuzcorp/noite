@@ -7,14 +7,10 @@
 // `GET .../data/kv`, and the extended project/attempt field views).
 
 import type { AppMetric, Project, TargetAttempt, TargetSummary } from "./api.ts";
-import { consoleFetch } from "./console.ts";
 import {
-  API_TIMEOUT_MS,
+  callRunner,
   deploymentStatus,
   getProject,
-  proxyUrl,
-  retryAfterMs,
-  RunnerError,
   triggerDeployment,
   type ListDeploymentsInput,
 } from "./runner.ts";
@@ -58,62 +54,6 @@ export interface KvBinding {
   namespaceId: string;
 }
 
-async function readError(res: Response): Promise<RunnerError> {
-  const text = await res.text().catch(() => "");
-  const retry = retryAfterMs(res.headers.get("retry-after"));
-  try {
-    const body = JSON.parse(text) as Record<string, unknown>;
-    if (typeof body["error"] === "string") {
-      const message =
-        typeof body["error_description"] === "string" ? body["error_description"] : body["error"];
-      return new RunnerError(res.status, body["error"], message, retry);
-    }
-    if (typeof body["code"] === "string" && typeof body["message"] === "string") {
-      return new RunnerError(res.status, body["code"], body["message"], retry);
-    }
-  } catch {
-    // Falls through to the generic mapping below.
-  }
-  return new RunnerError(res.status, "http_error", `Runner answered ${res.status}.`, retry);
-}
-
-interface CallOptions {
-  method?: string;
-  body?: unknown;
-  signal?: AbortSignal;
-}
-
-async function call<T>(runnerUrl: string, path: string, options: CallOptions = {}): Promise<T> {
-  const headers: Record<string, string> = {};
-  if (options.body !== undefined) {
-    headers["content-type"] = "application/json";
-  }
-  let res: Response;
-  try {
-    res = await consoleFetch(proxyUrl(runnerUrl, path), {
-      method: options.method ?? "GET",
-      headers,
-      body: options.body === undefined ? undefined : JSON.stringify(options.body),
-      signal: options.signal ?? AbortSignal.timeout(API_TIMEOUT_MS),
-    });
-  } catch (error) {
-    if (options.signal?.aborted === true) {
-      throw new RunnerError(0, "aborted", "Request cancelled.");
-    }
-    throw new RunnerError(
-      0,
-      "network_error",
-      error instanceof Error
-        ? `Cannot reach the runner: ${error.message}`
-        : "Cannot reach the runner.",
-    );
-  }
-  if (!res.ok) {
-    throw await readError(res);
-  }
-  return (await res.json()) as T;
-}
-
 /** Project read preserving the optional deploy fields runner-core sends. */
 export async function getProjectDeploys(
   runnerUrl: string,
@@ -137,7 +77,7 @@ export function getPreviewDetail(
   projectId: string,
   targetId: string,
 ): Promise<PreviewDetail> {
-  return call<PreviewDetail>(
+  return callRunner<PreviewDetail>(
     runnerUrl,
     `/api/v1/projects/${encodeURIComponent(projectId)}/previews/${encodeURIComponent(targetId)}`,
   );
@@ -149,7 +89,7 @@ export function cancelDeployment(
   projectId: string,
   deploymentId: string,
 ): Promise<DeploymentAttempt> {
-  return call<DeploymentAttempt>(
+  return callRunner<DeploymentAttempt>(
     runnerUrl,
     `/api/v1/projects/${encodeURIComponent(projectId)}/deployments/${encodeURIComponent(deploymentId)}/cancel`,
     { method: "POST" },
@@ -172,7 +112,10 @@ export function promoteDeployment(
 
 /** Bound KV namespaces (runner-observe's data route). */
 export function listKvBindings(runnerUrl: string, projectId: string): Promise<KvBinding[]> {
-  return call<KvBinding[]>(runnerUrl, `/api/v1/projects/${encodeURIComponent(projectId)}/data/kv`);
+  return callRunner<KvBinding[]>(
+    runnerUrl,
+    `/api/v1/projects/${encodeURIComponent(projectId)}/data/kv`,
+  );
 }
 
 // --- Pure models -------------------------------------------------------------
