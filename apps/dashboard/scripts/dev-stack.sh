@@ -74,11 +74,8 @@ ensure_env() {
     return 0
   fi
   command -v openssl >/dev/null 2>&1 || die "openssl is required to generate dev secrets"
-  local vault_key setup_token auth_secret runner_token admin_email
-  admin_email="dev@console.local"
+  local vault_key runner_token
   vault_key="$(openssl rand -base64 32)"
-  setup_token="$(openssl rand -hex 24)"
-  auth_secret="$(openssl rand -hex 32)"
   runner_token="$(openssl rand -hex 24)"
   umask 077
   cat > "$ENV_FILE" <<EOF
@@ -92,10 +89,7 @@ export CONSOLE_ORIGIN='$CONSOLE_ORIGIN'
 export API_ORIGIN='$API_ORIGIN'
 export DIRECT_RUNNER='$DIRECT_RUNNER'
 export GIT_REMOTE_BASE='$GIT_REMOTE_BASE'
-export NOITE_ADMIN_EMAIL='$admin_email'
-export CONSOLE_SETUP_TOKEN='$setup_token'
 export CONSOLE_VAULT_KEY='$vault_key'
-export BETTER_AUTH_SECRET='$auth_secret'
 export RUNNER_TOKEN='$runner_token'
 export CONSOLE_DEV_SEED='1'
 EOF
@@ -173,8 +167,8 @@ ensure_dashboard_deps() {
 ensure_void_symlink() {
   local target="$STATE_DIR/console-state"
   mkdir -p "$target"
-  # Void generates modules (e.g. better-auth-db.ts) in the real .void state
-  # directory that import bare `void/*` packages. With .void symlinked out of
+  # Void generates modules (e.g. db.d.ts) in the real .void state directory
+  # that import bare `void/*` packages. With .void symlinked out of
   # the app tree, Node resolves those from the state directory's ancestors, so
   # expose the app's node_modules beside the generated files.
   if [ ! -e "$target/node_modules" ] && [ ! -L "$target/node_modules" ]; then
@@ -234,7 +228,7 @@ find_console_db() {
       metadata.sqlite) continue ;;
     esac
     if sqlite3 -cmd ".timeout 3000" "$f" \
-      "SELECT 1 FROM sqlite_master WHERE type='table' AND name='user' LIMIT 1;" 2>/dev/null | grep -qx 1; then
+      "SELECT 1 FROM sqlite_master WHERE type='table' AND name='console_user' LIMIT 1;" 2>/dev/null | grep -qx 1; then
       printf '%s\n' "$f"
       shopt -u nullglob
       return 0
@@ -273,10 +267,7 @@ start_console() {
       --property=WorkingDirectory="$DASH_DIR" \
       --setenv=HOME="$HOME" \
       --setenv=PATH="$PATH" \
-      --setenv=NOITE_ADMIN_EMAIL="$NOITE_ADMIN_EMAIL" \
-      --setenv=CONSOLE_SETUP_TOKEN="$CONSOLE_SETUP_TOKEN" \
       --setenv=CONSOLE_VAULT_KEY="$CONSOLE_VAULT_KEY" \
-      --setenv=BETTER_AUTH_SECRET="$BETTER_AUTH_SECRET" \
       --setenv=CONSOLE_DEV_SEED=1 --setenv=CONSOLE_DEV=1 \
       /bin/sh -c 'exec "$1" dev --host "$2" --port "$3" --strictPort >> "$4" 2>&1' \
       noite-console "$VP_BIN" "$CONSOLE_HOST" "$CONSOLE_PORT" "$STATE_DIR/console.log" \
@@ -299,10 +290,7 @@ start_console() {
   if [ "$mode" != "systemd" ]; then
     (
       cd "$DASH_DIR"
-      NOITE_ADMIN_EMAIL="$NOITE_ADMIN_EMAIL" \
-      CONSOLE_SETUP_TOKEN="$CONSOLE_SETUP_TOKEN" \
       CONSOLE_VAULT_KEY="$CONSOLE_VAULT_KEY" \
-      BETTER_AUTH_SECRET="$BETTER_AUTH_SECRET" \
       CONSOLE_DEV_SEED=1 CONSOLE_DEV=1 \
         nohup setsid "$VP_BIN" dev --host "$CONSOLE_HOST" --port "$CONSOLE_PORT" --strictPort \
           > "$STATE_DIR/console.log" 2>&1 < /dev/null &
@@ -379,36 +367,26 @@ cmd_up() {
 
 mint_console_cookie() {
   local db="$1" email="$2"
-  local now_ms user_id session_id session_token expires_ms token_encoded
+  local now_ms user_id session_id session_token token_hash expires_ms
   now_ms="$(node -e 'process.stdout.write(String(Date.now()))')"
-  user_id="$(sqlite3 -cmd ".timeout 5000" "$db" "SELECT id FROM user WHERE email = '$email' LIMIT 1;")"
+  user_id="$(sqlite3 -cmd ".timeout 5000" "$db" "SELECT id FROM console_user WHERE email = '$email' LIMIT 1;")"
   if [ -z "$user_id" ]; then
     user_id="$(node -e 'process.stdout.write(crypto.randomUUID())')"
     sqlite3 -cmd ".timeout 5000" "$db" <<SQL
-INSERT INTO user (id, name, email, emailVerified, role, image, createdAt, updatedAt)
-VALUES ('$user_id', 'Console Dev', '$email', 1, 'admin', NULL, $now_ms, $now_ms);
+INSERT INTO console_user (id, display_name, email, created_at, last_seen_at)
+VALUES ('$user_id', 'Console Dev', '$email', $now_ms, $now_ms);
 SQL
   fi
-  sqlite3 -cmd ".timeout 5000" "$db" <<SQL
-INSERT INTO console_meta (key, value) VALUES ('bootstrap_owner', '$email')
-  ON CONFLICT(key) DO NOTHING;
-DELETE FROM session WHERE userId = '$user_id';
-SQL
   session_id="$(node -e 'process.stdout.write(crypto.randomUUID())')"
   session_token="$(openssl rand -hex 32)"
+  token_hash="$(printf '%s' "$session_token" | sha256sum | awk '{print $1}')"
   expires_ms=$(( now_ms + 7 * 24 * 3600 * 1000 ))
   sqlite3 -cmd ".timeout 5000" "$db" <<SQL
-INSERT INTO session (id, expiresAt, token, createdAt, updatedAt, ipAddress, userAgent, userId)
-VALUES ('$session_id', $expires_ms, '$session_token', $now_ms, $now_ms, NULL, 'noite-console-dev', '$user_id');
+DELETE FROM console_session WHERE user_id = '$user_id';
+INSERT INTO console_session (id, token_hash, user_id, created_at, fresh_auth_at, last_seen_at, expires_at)
+VALUES ('$session_id', '$token_hash', '$user_id', $now_ms, $now_ms, $now_ms, $expires_ms);
 SQL
-  token_encoded="$(node -e '
-const crypto = require("node:crypto");
-const token = process.argv[1];
-const secret = process.argv[2];
-const signature = crypto.createHmac("sha256", secret).update(token).digest("base64");
-process.stdout.write(encodeURIComponent(`${token}.${signature}`));
-' "$session_token" "$BETTER_AUTH_SECRET")"
-  printf 'better-auth.session_token=%s\n' "$token_encoded" > "$COOKIE_FILE"
+  printf '__Host-noite_console=%s\n' "$session_token" > "$COOKIE_FILE"
   chmod 600 "$COOKIE_FILE"
 }
 
@@ -923,7 +901,7 @@ cmd_seed() {
   ensure_runner_identity
   local db
   db="$(find_console_db || true)"
-  [ -n "$db" ] || die "console D1 database with the user table was not found under $STATE_DIR/console-state"
+  [ -n "$db" ] || die "console D1 database with the console_user table was not found under $STATE_DIR/console-state"
   log "seeding console session into local D1 ($db)"
   mint_console_cookie "$db" "dev@console.local"
   local cookie
@@ -960,6 +938,13 @@ cmd_seed() {
   seed_git_project "acme-docs"
 
   connect_console_instance
+  local seeded_instance_id
+  seeded_instance_id="$(cat "$INSTANCE_FILE")"
+  sqlite3 -cmd ".timeout 5000" "$db" <<SQL
+UPDATE instance SET signin_enabled = 1 WHERE id = '$seeded_instance_id';
+UPDATE console_session SET fresh_auth_instance_id = '$seeded_instance_id'
+WHERE user_id = (SELECT owner_user_id FROM instance WHERE id = '$seeded_instance_id');
+SQL
 
   seed_traffic
   verify_console_proxy
@@ -973,8 +958,7 @@ cmd_status() {
   fi
   load_env
   printf 'Compose project:   %s\n' "$PROJECT"
-  printf 'Console:           %s (login: %s/login, setup: %s/setup?token=%s)\n' \
-    "$CONSOLE_ORIGIN" "$CONSOLE_ORIGIN" "$CONSOLE_ORIGIN" "$CONSOLE_SETUP_TOKEN"
+  printf 'Console:           %s (login: %s/login)\n' "$CONSOLE_ORIGIN" "$CONSOLE_ORIGIN"
   printf 'Runner API:        %s\n' "$API_ORIGIN"
   printf 'Runner direct:     %s\n' "$DIRECT_RUNNER"
   printf 'Git remote base:   http://git.%s:%s/<slug>\n' "$BASE_DOMAIN" "$HTTP_PORT"
@@ -985,7 +969,7 @@ cmd_status() {
     value="${cookie#*=}"
     printf 'Login method:      dev-seeded console session (CONSOLE_DEV_SEED=1; no WebAuthn ceremony)\n'
     printf 'Cookie header:     Cookie: %s\n' "$cookie"
-    printf 'Cookie for WebKit: name=better-auth.session_token value=%s domain=127.0.0.1 path=/ httpOnly=true sameSite=Lax\n' "$value"
+    printf 'Cookie for WebKit: name=__Host-noite_console value=%s domain=127.0.0.1 path=/ httpOnly=true secure=true sameSite=Lax\n' "$value"
     if [ -f "$INSTANCE_FILE" ]; then
       printf 'Console instance:  %s\n' "$(cat "$INSTANCE_FILE")"
     fi

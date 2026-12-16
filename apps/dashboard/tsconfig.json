@@ -21,5 +21,5 @@
     "resolveJsonModule": true,
     "verbatimModuleSyntax": true
   },
-  "include": ["pages", "routes", "middleware", "db", "auth.ts", "env.ts"]
+  "include": ["pages", "routes", "middleware", "db", "env.ts"]
 }

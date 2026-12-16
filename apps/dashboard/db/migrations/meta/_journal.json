@@ -15,6 +15,13 @@
       "when": 1797422002850,
       "tag": "20261216115322_narrow_randall_flagg",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1797455477424,
+      "tag": "20261216211117_console_instance_signin",
+      "breakpoints": true
     }
   ]
 }

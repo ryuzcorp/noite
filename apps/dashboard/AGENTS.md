@@ -1,8 +1,11 @@
 # AGENTS.md
 
 Noite Console (`app.noite.now`) on the VICE app template: a Void Worker on D1
-that owns passkey accounts, sessions, connected-instance metadata, and the
-encrypted runner-token vault. The browser never holds runner tokens; every
+that owns console users/sessions created by signing in with a Noite instance,
+connected-instance metadata, and the encrypted runner-token vault. The console
+has no accounts of its own (no Better Auth, no passkeys stored here): the
+instance's Noite ID operator flow authenticates the user and the same OAuth
+flow connects the instance. The browser never holds runner tokens; every
 runner API call goes to the same-origin proxy `/api/i/<instanceId>/*` with the
 HttpOnly console session cookie.
 
@@ -14,8 +17,7 @@ HttpOnly console session cookie.
   After a runner change, regen the snapshot and update `api.ts` — `api.test.ts` fails otherwise.
 - Server code lives in `pages/_lib/server/` (runtime helpers, vault, connect
   flow, refresh, proxy, session, D1 store) and route handlers in `routes/`.
-  Global middleware is in `middleware/` and runs in numeric order after
-  Void's built-in auth middleware.
+  Global middleware is in `middleware/` and runs in numeric order.
 - Checks: `bun run check` then `bun run build` before calling anything done.
 - Never use `/v1` or `RUNNER_TOKEN`. No forge/PR/source/web-commit views.
 - Security invariants below are load-bearing; tests pin them in
@@ -27,80 +29,95 @@ HttpOnly console session cookie.
   (`access_token_enc`, `refresh_token_enc`) are read only by server modules;
   public instance responses use `toPublicInstance()`. Never log tokens or put
   them in URLs, cookies, localStorage, or SSR props.
-- **Passkey-only auth.** `auth.ts` configures Void's Better Auth integration
-  with `@better-auth/passkey` and disables email/password. Sessions are
-  host-only `HttpOnly`, `SameSite=Lax` cookies (`Secure` on https), 7-day
-  sliding (`updateAge` hourly) with a 30-day absolute cap enforced by
-  `middleware/03.auth.ts` and `currentConsoleSession()`.
-- **Bootstrap is closed after the first user.** While no user exists,
-  `/setup` registers the first passkey only for the configured
-  `NOITE_ADMIN_EMAIL` identity and becomes the console `admin`; when
-  `CONSOLE_SETUP_TOKEN` is set the request must also carry it (constant-time
-  server-side check in `pages/_lib/server/bootstrap.ts`). The atomic
-  `console_meta` `bootstrap_owner` claim admits one concurrent registration.
-  Later sign-ups require an admin invitation (`console_invitation`, hashed
-  token, 7-day expiry, accepted once) or open registration (off by default)
-  through `auth.ts`; roles live in the Better Auth user `role` field.
-- **Console admin routes.** `/api/console/*` requires the signed-in user
-  role `admin` (`requireConsoleAdmin`) and is CSRF-covered; non-admins get 403.
-  Do not expose Better Auth admin endpoints or accept a role from sign-up input.
-- **Fresh passkey step-up.** Destructive actions (instance disconnect,
-  passkey delete/add) require a passkey assertion within five minutes:
-  `requireFreshAuth()` in `pages/_lib/server/session.ts`; middleware
-  `03.auth.ts` enforces it for passkey management endpoints and
-  `routes/api/instances/[id].ts` for disconnect. Re-authenticating with a
-  passkey creates a new session with a new `createdAt`.
+- **Instance sign-in.** The console has no accounts of its own. `POST
+  /api/auth/signin` starts an OAuth pending row in `signin` mode; the callback
+  exchanges the code, calls `GET <apiOrigin>/api/v1/me` (refusing
+  `identity_unavailable` when it fails or `principal.id` is missing), and
+  requires the token response `auth_time`. Only instances with
+  `signin_enabled = 1` are sign-in keys: a matching row without it is refused
+  with `signin_not_enabled`, an enabled row signs in as its owner with rotated
+  tokens, and otherwise the new `console_user` plus `signin_enabled = 1`
+  instance are inserted atomically with `db.batch` (a UNIQUE race re-reads the
+  winner and signs in as that owner). The new session stores
+  `fresh_auth_at = min(auth_time * 1000, now)`, `fresh_auth_instance_id` set to
+  the signed-in instance, and deletes any session behind the incoming cookie.
+- **Sessions.** Cookie `__Host-noite_console`: host-only, `HttpOnly`,
+  `Secure`, `SameSite=Lax`, `Path=/`. The cookie value is a 32-byte random
+  token; D1 `console_session.token_hash` stores only its SHA-256 hash. Sessions
+  slide for 7 days with at most one write per hour and are capped at 30 days
+  absolute, resolved once per request in `middleware/03.auth.ts` and exposed
+  through `currentConsoleSession()` / `requireConsoleSession()`. Sign-out
+  (`POST /api/auth/signout`) deletes the row and clears the cookie. No roles
+  and no `requireConsoleAdmin`.
+- **Fresh instance step-up.** Destructive actions require `fresh_auth_at`
+  within five minutes and bound to the target instance:
+  `requireFreshAuth(instanceId)` in `pages/_lib/server/session.ts`. Future
+  `fresh_auth_at` values beyond 60 s of skew are stale. Disconnect and
+  destructive runner proxy routes pass their target instance; the Account
+  page's Sign-in toggle accepts fresh auth from any instance with
+  `signin_enabled = 1`. A step-up (`POST /api/auth/stepup { instanceId?, next }`)
+  runs the instance authorize flow with `prompt=login&max_age=0` in `stepup`
+  mode; the callback requires token `auth_time >=` pending `created_at`
+  seconds, verifies the same console user and principal, sets `fresh_auth_at =
+  now` and `fresh_auth_instance_id` to that instance, stores the rotated tokens
+  and returns to `next`. Client `pages/_lib/step-up.ts` does a full-page
+  navigation targeted at the action's instance; the user re-runs the action on
+  return.
 - **CSRF.** Every state-changing `/api/*` request (including proxied non-GET
-  and Better Auth POSTs) requires an exact `Origin` matching the console
-  origin plus `x-noite-console: 1`. `middleware/02.csrf.ts` and
-  `assertSameOriginCsrf()` enforce it; route handlers/proxy also check when
-  called directly. Browser code must go through `consoleFetch()`
-  (`pages/_lib/console.ts`), the single wrapper that adds the header and
-  same-origin credentials. Never add a new raw state-changing fetch.
-- **Auth client.** `pages/_lib/auth-client.ts` creates the Better Auth client
-  with the CSRF header on every request and wraps passkey list/delete/sign-out
-  through `consoleFetch()`. Passkey registration context carries the name,
-  email, optional `setupToken` (bootstrap) and optional `inviteToken` (signup)
-  in the passkey plugin `context`; `auth.ts` validates the bootstrap or
-  invitation/open-registration gate in both `resolveUser` and
-  `afterVerification`. The production passkey path must
-  never gain a test-only bypass — tests fake WebAuthn by calling the exported
-  `consolePasskeyOptions` callbacks with a fake internal adapter.
+  and auth POSTs) requires an exact `Origin` matching the console origin plus
+  `x-noite-console: 1`. `middleware/02.csrf.ts` and `assertSameOriginCsrf()`
+  enforce it; route handlers/proxy also check when called directly. Browser
+  code must go through `consoleFetch()` (`pages/_lib/console.ts`), the single
+  wrapper that adds the header and same-origin credentials. Never add a new
+  raw state-changing fetch.
 
 ## Instance registry, OAuth, and vault
 
 - D1 binding `DB` is declared in `void.config.ts`; schema is `db/schema.ts`
   with committed migrations under `db/migrations/` generated by `void db
-  generate` (Void also emits Better Auth tables). Every query is
-  parameterized; no string-interpolated SQL.
-  `NOITE_ADMIN_EMAIL` and `CONSOLE_VAULT_KEY` (base64 32 bytes)
-  are required in `env.ts`; `CONSOLE_SETUP_TOKEN` is optional; `BETTER_AUTH_SECRET` is used by Void auth (local dev
-  fallback, auto-provisioned on Void deploy, declared optional in `env.ts`).
-  Local values go in `apps/dashboard/.env` (never commit it).
+  generate`. Every query is parameterized; no string-interpolated SQL.
+  `CONSOLE_VAULT_KEY` (base64 32 bytes) is required in `env.ts`; `CONSOLE_ORIGIN`
+  and `CONSOLE_DEV` are optional. Local values go in `apps/dashboard/.env`
+  (never commit it).
 - Vault (`pages/_lib/server/vault.ts`): AES-GCM via WebCrypto, key from
   `CONSOLE_VAULT_KEY`, blob `v1.<iv>.<ciphertext>`, AAD = instance id. AAD
   mismatch/tamper must fail closed. Never store plaintext tokens.
 - Connect (`pages/_lib/server/connect.ts`):
-  - Normalize `{url}` to a canonical `https://` origin; reject credentials,
-    paths, queries/fragments, and non-https except loopback in development
+  - Normalize `{url}` (or a bare host such as `noite.now`) to a canonical
+    `https://` origin; reject credentials, paths, queries/fragments, and
+    non-https except loopback in development
     (`allowLoopback` is derived from a loopback console origin). Production
     also resolves the host and refuses private, loopback, link-local and
     reserved IPv4/IPv6 targets via the DNS-over-HTTPS guard in
     `origins.ts`.
   - Discovery at `/.well-known/oauth-authorization-server`; issuer and every
     endpoint must share the instance origin (`parseDiscovery`).
-  - Pending flow is server-side (`oauth_pending`, 10-minute TTL, PKCE S256
-    verifier, state, nonce) and bound to the browser by an HttpOnly
-    `noite_oauth_nonce` cookie. Callback validates state, owner, nonce expiry,
-    optional `iss`, and requires a refresh token (`offline_access`).
+  - Sign-in discovery retries `https://api.<host>` when the typed origin is
+    not `api.` and discovery fails. Pending flow is server-side
+    (`oauth_pending` with `mode` `signin|connect|reconnect|stepup` and
+    `return_to`, 10-minute TTL, PKCE S256 verifier, state, nonce) and bound to
+    the browser by an HttpOnly `__Host-noite_oauth_nonce` cookie on https
+    (plain `noite_oauth_nonce` only for loopback dev). The callback does not
+    require an existing session in `signin` mode; `connect`/`reconnect`/
+    `stepup` require the matching owner. Callback validates state, owner,
+    nonce, expiry, `iss`, requires a refresh token (`offline_access`), and
+    calls `/api/v1/me`. Connect adds new rows with `signin_enabled = 0` and
+    refuses `instance_claimed` when the `(api_origin, principal_id)` pair
+    belongs to another console user; reconnect/stepup refuse
+    `principal_mismatch`. `instance.signin_enabled` marks sign-in keys; the
+    last enabled instance cannot be disabled, and disconnect refuses the last
+    sign-in instance while other instances remain (`last_signin_instance`).
   - Client id is `https://app.noite.now` in production and the pre-known dev
     id `http://localhost` on loopback consoles; redirect is
     `<console origin>/oauth/callback`. Scopes are all `pages/_lib/scopes.ts`
     entries plus `offline_access`; store the granted scope set from the token
     response.
 - Disconnect (`disconnectInstance`) revokes the refresh token at the
-  discovered revocation endpoint best-effort, then clears the vault and marks
-  `needs_reconnect`.
+  discovered revocation endpoint best-effort and deletes the instance row.
+  Disconnecting the user's last instance deletes the console user, all its
+  sessions and instances, and signs out. The Account page's sign-in toggle
+  requires fresh auth from an already enabled sign-in instance; the last
+  sign-in instance cannot be disabled.
 - **Single-flight refresh** (`pages/_lib/server/refresh.ts`): the runner
   rotates refresh tokens and kills the family on reuse. Only one isolate may
   refresh: claim the D1 lease (`refresh_lease_until` / `refresh_lease_owner`)
@@ -127,10 +144,12 @@ HttpOnly console session cookie.
   endpoint functions/DTOs in `api.ts`.
 - Unauthenticated document requests to app pages redirect to `/login`
   (`middleware/03.auth.ts` + `pages/_lib/auth-paths.ts`; keep the protected
-  page list in sync with new pages). `/login`, `/setup`, and `/signup` are public.
-- Minimal functional pages (no design work in this backend slice):
-  `/setup`, `/login`, `/instances`, `/account`; existing operator pages keep
-  working against the proxy.
+  page list in sync with new pages). Only `/login` is public (plus the
+  `/oauth/callback` route).
+- Functional pages: `/login` (instance sign-in with the verbatim copy),
+  `/instances`, `/account` (name/email, connected instances with per-instance
+  Sign-in toggles, sign out); existing operator pages keep working against the
+  proxy.
 - `Link` from `@ilha/void` navigates without a reload. Changing the selected
   instance via `?i=` is a document-level selection (`GET /api/me?i=`), so use
   a real anchor/document navigation where selecting an instance must reload
@@ -138,30 +157,30 @@ HttpOnly console session cookie.
 
 ## Void
 
-Void's generated Worker runs its auth middleware first (populating
-`getSession()`/`getUser()` in AsyncLocalStorage), then global `middleware/*`
-files in numeric order, then route handlers. `routes/*` handlers export HTTP
-method functions with `defineHandler`; `pages/*.tsx` are document routes with
-optional `.server.ts` `head`. Global middleware `02.csrf.ts` returns JSON on
-CSRF failure; `03.auth.ts` handles the 30-day cap, protected-page redirects and
-fresh-auth gates without blocking static assets or auth endpoints. Middleware
+No `auth.ts` exists, so Void does not run Better Auth middleware. Global
+`middleware/*` files run in numeric order, then route handlers. `routes/*`
+handlers export HTTP method functions with `defineHandler`; `pages/*.tsx` are
+document routes with optional `.server.ts` `head`. Global middleware
+`02.csrf.ts` returns JSON on CSRF failure; `03.auth.ts` resolves the console
+session cookie into a `requestLocal` (and handles sliding expiry, the 30-day
+cap, and protected-page redirects) without blocking static assets. Middleware
 must keep `await next()` for streaming responses.
 
 ## Files
 
-- `auth.ts` — Better Auth passkey config and bootstrap callbacks.
-- `env.ts` — declared server secrets.
+- `env.ts` — declared server secrets (`CONSOLE_VAULT_KEY`, optional origin/dev).
 - `db/schema.ts`, `db/migrations/` — Drizzle console schema and SQL migrations.
 - `middleware/00.security-headers.ts` — framing/sniffing headers.
 - `middleware/01.not-found.ts` — branded 404 rewrite.
 - `middleware/02.csrf.ts` — Origin + `x-noite-console` enforcement.
-- `middleware/03.auth.ts` — session cap, protected-page redirect, fresh-auth gates.
-- `routes/api/me.ts`, `routes/api/instances/*`, `routes/oauth/callback.ts`,
-  `routes/api/i/[instanceId]/[...path].ts` — server API handlers.
-- `pages/_lib/server/` — vault, bootstrap, origins, store, connect, refresh,
-  proxy, session, runtime, CSRF, typed errors, tests.
-- `pages/_lib/console.ts` — console state + `consoleFetch` + current instance.
-- `pages/_lib/auth-client.ts` — passkey auth client/helpers + step-up.
+- `middleware/03.auth.ts` — session cookie resolution, sliding expiry, protected-page redirect.
+- `routes/api/me.ts`, `routes/api/auth/*`, `routes/api/instances/*`,
+  `routes/oauth/callback.ts`, `routes/api/i/[instanceId]/[...path].ts` —
+  server API handlers.
+- `pages/_lib/server/` — vault, origins, store, connect, refresh, proxy,
+  session, rate-limit, runtime, CSRF, typed errors, tests.
+- `pages/_lib/console.ts` — console state + `consoleFetch` + current instance + sign-out.
+- `pages/_lib/step-up.ts` — full-page instance step-up navigation.
 - `pages/_lib/runner.ts` — runner endpoint functions over the proxy.
 - `pages/_lib/api.ts`, `pages/_lib/api/v1.ts` — runner DTOs/contract mirror.
 - `pages/layout.tsx`, `pages/_ui.tsx`, `pages/_nav.ts`, new console pages.

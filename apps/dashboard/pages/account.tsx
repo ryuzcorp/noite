@@ -1,9 +1,10 @@
-// Account: signed-in console identity, passkey management (add/remove with a
-// fresh passkey step-up), and sign out.
+// Account: signed-in console identity, connected instances, and sign out.
 
+import { Link } from "@ilha/void";
+import { Switch, SwitchThumb } from "@ilha/ui-sdk/switch";
 import * as stylex from "@stylexjs/stylex";
-import { badge } from "coatx/badge";
 import { button } from "coatx/button";
+import { switchRoot, switchThumb } from "coatx/switch";
 import { colors } from "coatx/tokens.stylex";
 import {
   table,
@@ -16,19 +17,18 @@ import {
 } from "coatx/table";
 import { atom, watch } from "ilha";
 
-import { ConfirmDialog, DetailGrid, FormField, PlainInput } from "./_instance-kit.tsx";
-import { Blank, Muted, Panel, Section, TableActionsHead } from "./_kit.tsx";
+import { consoleFailure, DetailGrid } from "./_instance-kit.tsx";
+import { Blank, Muted, Panel, Section, Status } from "./_kit.tsx";
 import {
-  authClient,
-  deletePasskey,
-  listPasskeys,
-  PasskeyRequestError,
+  consoleFetch,
+  loadConsole,
+  readConsoleState,
   signOutConsole,
-  stepUpWithPasskey,
-  type PasskeySummary,
-} from "./_lib/auth-client.ts";
-import { loadConsole, readConsoleState } from "./_lib/console.ts";
-import { LoadingRows, Note, PageHeader, Row, Subtle } from "./_ui.tsx";
+  type InstanceSummary,
+} from "./_lib/console.ts";
+import { timeAgo } from "./_lib/format.ts";
+import { beginStepUp } from "./_lib/step-up.ts";
+import { LoadingRows, Note, PageHeader, Row } from "./_ui.tsx";
 
 const styles = stylex.create({
   stack: {
@@ -42,148 +42,39 @@ const styles = stylex.create({
     gap: "0.75rem",
     padding: "0.875rem 1rem",
   },
-  addRow: {
-    display: "flex",
-    flexWrap: "wrap",
-    alignItems: "flex-end",
-    gap: "0.5rem",
+  origin: {
+    fontFamily: "var(--font-mono)",
+    fontSize: "0.75rem",
+    color: colors.mutedForeground,
+    overflowWrap: "anywhere",
   },
-  passkeyName: {
-    fontWeight: 600,
+  signinCell: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "0.35rem",
+  },
+  switchControl: {
+    display: "flex",
+    alignItems: "center",
+    gap: "0.5rem",
+    fontSize: "0.8125rem",
     color: colors.foreground,
   },
-  syncedBadge: {
-    marginInlineStart: "0.4rem",
-  },
-  actions: {
-    display: "flex",
-    justifyContent: "flex-end",
+  switchHint: {
+    fontSize: "0.75rem",
+    color: colors.mutedForeground,
   },
 });
 
-interface PasskeyAuthFailure {
-  code: string;
-  message: string;
-  status: number;
-}
-
-function passkeyFailure(result: { data: unknown; error: unknown }): PasskeyAuthFailure | null {
-  if (result.data) {
-    return null;
-  }
-  const error = result.error;
-  if (typeof error !== "object" || error === null) {
-    return { code: "", message: "Passkey request failed.", status: 0 };
-  }
-  const record = error as { code?: unknown; message?: unknown; status?: unknown };
-  return {
-    code: typeof record.code === "string" ? record.code : "",
-    message: typeof record.message === "string" ? record.message : "Passkey request failed.",
-    status: typeof record.status === "number" ? record.status : 0,
-  };
-}
-
-function passkeyLabel(passkey: PasskeySummary): string {
-  if (typeof passkey.name === "string" && passkey.name.trim() !== "") {
-    return passkey.name.trim();
-  }
-  return `Passkey ${passkey.id.slice(0, 8)}`;
-}
-
-function passkeyDate(passkey: PasskeySummary): string {
-  if (passkey.createdAt === undefined || passkey.createdAt === null) {
-    return "";
-  }
-  const time = new Date(passkey.createdAt).getTime();
-  return Number.isFinite(time) ? new Date(time).toISOString().slice(0, 10) : "";
-}
-
 export default function Account() {
   const state = readConsoleState();
-  const passkeys = atom<PasskeySummary[] | null>(null);
-  const passkeyName = atom("");
   const working = atom(false);
+  const togglingId = atom<string | null>(null);
   const problem = atom<string | null>(null);
-  const notice = atom<string | null>(null);
-  const confirmRemove = atom<PasskeySummary | null>(null);
-
-  async function refreshPasskeys(): Promise<void> {
-    try {
-      passkeys.set(await listPasskeys());
-    } catch (error) {
-      problem.set(error instanceof Error ? error.message : "Could not load passkeys.");
-    }
-  }
 
   watch.once(() => {
     void loadConsole(true);
-    void refreshPasskeys();
   });
-
-  async function addPasskey(): Promise<void> {
-    problem.set(null);
-    notice.set(null);
-    working.set(true);
-    try {
-      const name = passkeyName().trim();
-      let result = await authClient.passkey.addPasskey({ name: name === "" ? undefined : name });
-      let failure = passkeyFailure(result);
-      if (
-        failure !== null &&
-        (failure.code === "SESSION_NOT_FRESH" ||
-          failure.code === "SESSION_REQUIRED" ||
-          failure.status === 401 ||
-          failure.status === 403)
-      ) {
-        const step = await stepUpWithPasskey();
-        if (!step.ok) {
-          problem.set(step.message);
-          return;
-        }
-        result = await authClient.passkey.addPasskey({ name: name === "" ? undefined : name });
-        failure = passkeyFailure(result);
-      }
-      if (!result.data) {
-        problem.set(failure?.message ?? "Could not add the passkey.");
-        return;
-      }
-      passkeyName.set("");
-      notice.set("Passkey added.");
-      await refreshPasskeys();
-    } catch (error) {
-      problem.set(error instanceof Error ? error.message : "Could not add the passkey.");
-    } finally {
-      working.set(false);
-    }
-  }
-
-  async function removePasskeyById(id: string): Promise<void> {
-    problem.set(null);
-    notice.set(null);
-    working.set(true);
-    try {
-      try {
-        await deletePasskey(id);
-      } catch (error) {
-        if (!(error instanceof PasskeyRequestError) || error.code !== "fresh_auth_required") {
-          throw error;
-        }
-        const step = await stepUpWithPasskey();
-        if (!step.ok) {
-          problem.set(step.message);
-          return;
-        }
-        await deletePasskey(id);
-      }
-      notice.set("Passkey removed.");
-      await refreshPasskeys();
-    } catch (error) {
-      problem.set(error instanceof Error ? error.message : "Could not remove the passkey.");
-    } finally {
-      confirmRemove.set(null);
-      working.set(false);
-    }
-  }
 
   async function signOut(): Promise<void> {
     working.set(true);
@@ -197,23 +88,65 @@ export default function Account() {
     }
   }
 
+  async function toggleSignin(instance: InstanceSummary, enabled: boolean): Promise<void> {
+    if (togglingId() !== null) {
+      return;
+    }
+    togglingId.set(instance.id);
+    problem.set(null);
+    try {
+      const response = await consoleFetch(`/api/instances/${encodeURIComponent(instance.id)}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ signinEnabled: enabled }),
+      });
+      if (response.status === 403) {
+        const failure = await consoleFailure(response);
+        if (failure.code === "fresh_auth_required") {
+          const stepUpInstance = instance.signinEnabled
+            ? instance
+            : instances.find((item) => item.signinEnabled);
+          if (stepUpInstance === undefined) {
+            problem.set("Enable sign-in on an instance first.");
+            return;
+          }
+          try {
+            await beginStepUp({ instanceId: stepUpInstance.id, next: "/account" });
+          } catch (error) {
+            problem.set(error instanceof Error ? error.message : "Verification failed.");
+          }
+          return;
+        }
+        problem.set(failure.message);
+        return;
+      }
+      if (!response.ok) {
+        const failure = await consoleFailure(response);
+        problem.set(failure.message);
+        return;
+      }
+      await loadConsole(true);
+    } catch (error) {
+      problem.set(error instanceof Error ? error.message : "Could not update sign-in.");
+    } finally {
+      togglingId.set(null);
+    }
+  }
+
   const user = state.user;
-  const rows = passkeys();
-  const pending = confirmRemove();
-  const canRemove = (rows?.length ?? 0) > 1;
+  const instances = state.instances;
+  const enabledCount = instances.filter((instance) => instance.signinEnabled).length;
 
   return (
     <div class={stylex.attrs(styles.stack).class}>
-      <PageHeader title="Account" description="Your console identity, passkeys, and session." />
+      <PageHeader
+        title="Account"
+        description="Who you are signed in as, and the instances you can sign in with."
+      />
 
       {problem() === null ? null : (
         <Note tone="destructive" title="Account problem">
           {problem()}
-        </Note>
-      )}
-      {notice() === null ? null : (
-        <Note tone="success" title="Done">
-          {notice()}
         </Note>
       )}
 
@@ -222,7 +155,10 @@ export default function Account() {
           <DetailGrid
             items={[
               { label: "Name", value: user?.name ?? "Loading account…" },
-              { label: "Email", value: user?.email ?? "Loading account…" },
+              {
+                label: "Email",
+                value: user?.email ?? (user === null ? "Loading account…" : "Not set"),
+              },
             ]}
           />
           <div class={stylex.attrs(styles.pad).class}>
@@ -241,43 +177,29 @@ export default function Account() {
       </Section>
 
       <Section
-        title="Passkeys"
-        aside={<span>{rows === null ? "loading" : `${rows.length} registered`}</span>}
+        title="Connected instances"
+        aside={
+          <span>
+            {state.status === "loading" && instances.length === 0
+              ? "loading"
+              : instances.length === 0
+                ? "none"
+                : `${instances.length} total`}
+          </span>
+        }
       >
-        <Panel>
-          <div class={stylex.attrs(styles.pad).class}>
-            <Subtle>
-              Register more than one passkey so a lost device does not lock you out. Adding or
-              removing a passkey asks for a fresh passkey check.
-            </Subtle>
-            <div class={stylex.attrs(styles.addRow).class}>
-              <FormField id="passkey-name" labelText="New passkey name">
-                <PlainInput
-                  id="passkey-name"
-                  value={passkeyName()}
-                  placeholder="Laptop"
-                  onInput={(value) => passkeyName.set(value)}
-                />
-              </FormField>
-              <button
-                type="button"
-                class={button()}
-                disabled={working()}
-                onclick={() => void addPasskey()}
-              >
-                {working() ? "Waiting for passkey…" : "Add passkey"}
-              </button>
-            </div>
-          </div>
-        </Panel>
-
-        {rows === null ? (
-          problem() === null ? (
-            <LoadingRows count={2} />
-          ) : null
-        ) : rows.length === 0 ? (
+        {state.status === "loading" && instances.length === 0 ? (
+          <LoadingRows count={2} />
+        ) : instances.length === 0 ? (
           <Panel>
-            <Blank text="No passkeys registered." />
+            <Blank
+              text="No instances connected."
+              action={
+                <Link href="/instances" class={button({ size: "sm" })}>
+                  Connect instance
+                </Link>
+              }
+            />
           </Panel>
         ) : (
           <Panel>
@@ -285,76 +207,69 @@ export default function Account() {
               <table class={table()}>
                 <thead class={tableHeader()}>
                   <tr class={tableRow()}>
-                    <th class={tableHead()}>Passkey</th>
-                    <th class={tableHead()}>Added</th>
-                    <TableActionsHead />
+                    <th class={tableHead()}>Instance</th>
+                    <th class={tableHead()}>Origin</th>
+                    <th class={tableHead()}>Status</th>
+                    <th class={tableHead()}>Sign-in</th>
+                    <th class={tableHead()}>Last used</th>
                   </tr>
                 </thead>
                 <tbody class={tableBody()}>
-                  {rows.map((passkey) => (
-                    <tr key={passkey.id} class={tableRow()}>
-                      <td class={tableCell()}>
-                        <span class={stylex.attrs(styles.passkeyName).class}>
-                          {passkeyLabel(passkey)}
-                        </span>
-                        {passkey.backedUp === true ? (
-                          <span
-                            class={`${badge({ variant: "outline" })} ${stylex.attrs(styles.syncedBadge).class}`}
-                          >
-                            synced
+                  {instances.map((instance) => {
+                    const lastSignin = instance.signinEnabled && enabledCount <= 1;
+                    const busy = togglingId() === instance.id;
+                    return (
+                      <tr key={instance.id} class={tableRow()}>
+                        <td class={tableCell()}>{instance.displayName}</td>
+                        <td class={tableCell()}>
+                          <span class={stylex.attrs(styles.origin).class}>
+                            {instance.apiOrigin}
                           </span>
-                        ) : null}
-                      </td>
-                      <td class={tableCell()}>
-                        <Muted>
-                          {passkeyDate(passkey) === "" ? "registered" : passkeyDate(passkey)}
-                        </Muted>
-                      </td>
-                      <td class={`${tableCell()} ${stylex.attrs(styles.actions).class}`}>
-                        <button
-                          type="button"
-                          class={button({ variant: "outline", size: "sm" })}
-                          disabled={working() || !canRemove}
-                          onclick={() => confirmRemove.set(passkey)}
-                        >
-                          Remove
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
+                        </td>
+                        <td class={tableCell()}>
+                          <Status status={instance.status} />
+                        </td>
+                        <td class={tableCell()}>
+                          <div class={stylex.attrs(styles.signinCell).class}>
+                            <div class={stylex.attrs(styles.switchControl).class}>
+                              <Switch
+                                checked={instance.signinEnabled}
+                                disabled={busy || working() || lastSignin}
+                                aria-label={`Allow sign-in on ${instance.displayName}`}
+                                onCheckedChange={(checked) =>
+                                  void toggleSignin(instance, checked === true)
+                                }
+                                class={(switchState) =>
+                                  switchRoot({ checked: switchState.checked })
+                                }
+                              >
+                                <SwitchThumb
+                                  class={(thumbState) =>
+                                    switchThumb({ checked: thumbState.checked })
+                                  }
+                                />
+                              </Switch>
+                              <span>{instance.signinEnabled ? "Enabled" : "Off"}</span>
+                            </div>
+                            {lastSignin ? (
+                              <span class={stylex.attrs(styles.switchHint).class}>
+                                At least one instance must allow sign-in.
+                              </span>
+                            ) : null}
+                          </div>
+                        </td>
+                        <td class={tableCell()}>
+                          <Muted>{timeAgo(instance.lastUsedAt)}</Muted>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
           </Panel>
         )}
-        {!canRemove && rows !== null && rows.length === 1 ? (
-          <Muted>The last passkey cannot be removed.</Muted>
-        ) : null}
       </Section>
-
-      <ConfirmDialog
-        open={pending !== null}
-        title="Remove passkey?"
-        description={
-          pending === null
-            ? ""
-            : `You will no longer be able to sign in with ${passkeyLabel(pending)}.`
-        }
-        confirmLabel="Remove passkey"
-        destructive
-        working={working()}
-        onOpenChange={(open) => {
-          if (!open) {
-            confirmRemove.set(null);
-          }
-        }}
-        onConfirm={() => {
-          const target = confirmRemove();
-          if (target !== null) {
-            void removePasskeyById(target.id);
-          }
-        }}
-      />
     </div>
   );
 }

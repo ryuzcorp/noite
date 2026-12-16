@@ -12,11 +12,11 @@ import { parseConsolePath } from "./route.ts";
 
 export type InstanceKind = "connected" | "managed";
 export type InstanceStatus = "ok" | "needs_reconnect" | "unreachable";
-export type AccountRole = "admin" | "member";
 
 export interface InstanceSummary {
   id: string;
   kind: InstanceKind;
+  signinEnabled: boolean;
   displayName: string;
   apiOrigin: string;
   issuer: string;
@@ -32,8 +32,7 @@ export interface InstanceSummary {
 export interface ConsoleUser {
   id: string;
   name: string;
-  email: string;
-  role: AccountRole;
+  email: string | null;
 }
 
 export interface ConsoleState {
@@ -164,12 +163,7 @@ async function fetchConsoleState(force: boolean): Promise<void> {
           error: "unauthenticated",
         };
         emit();
-        if (
-          typeof window !== "undefined" &&
-          !location.pathname.startsWith("/login") &&
-          !location.pathname.startsWith("/setup") &&
-          !location.pathname.startsWith("/signup")
-        ) {
+        if (typeof window !== "undefined" && !location.pathname.startsWith("/login")) {
           window.location.assign(
             `/login?next=${encodeURIComponent(`${location.pathname}${location.search}`)}`,
           );
@@ -205,6 +199,35 @@ async function fetchConsoleState(force: boolean): Promise<void> {
     }
   })();
   await inflight;
+}
+
+export async function signOutConsole(): Promise<void> {
+  const response = await consoleFetch("/api/auth/signout", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: "{}",
+  });
+  if (!response.ok) {
+    let message = `Sign-out answered ${response.status}.`;
+    try {
+      const body = (await response.json()) as { message?: unknown };
+      if (typeof body.message === "string" && body.message !== "") {
+        message = body.message;
+      }
+    } catch {
+      // Keep the fallback message for non-JSON errors.
+    }
+    throw new Error(message);
+  }
+  state = {
+    status: "idle",
+    user: null,
+    instances: [],
+    currentInstanceId: null,
+    error: null,
+  };
+  loadedExplicit = null;
+  emit();
 }
 
 export async function loadConsole(force = false): Promise<ConsoleState> {

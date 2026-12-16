@@ -1,6 +1,6 @@
-// GET /api/me — the signed-in console user, owned instances (public fields
-// only, never tokens), and the current instance: explicit ?i=<id> when it is
-// owned, else the most recently used instance.
+// GET /api/me — the signed-in console user, session metadata, owned instances
+// (public fields only, never tokens), and the current instance: explicit
+// ?i=<id> when it is owned, else the most recently used instance.
 import { defineHandler } from "void";
 
 import { errorResponse } from "../../pages/_lib/server/errors.ts";
@@ -30,6 +30,7 @@ export const GET = defineHandler(async (c) => {
     return c.json(
       {
         user: session.user,
+        session: session.session,
         instances: instances.map(toPublicInstance),
         currentInstanceId: current?.id ?? null,
       },

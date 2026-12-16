@@ -510,13 +510,13 @@ export function Sidebar({
       <div class={sidebarFooter()}>
         <Link href="/account" onclick={onnavigate} class={stylex.attrs(styles.account).class}>
           <span class={stylex.attrs(styles.avatar).class}>
-            {user === null ? "?" : initials(user.name || user.email)}
+            {user === null ? "?" : initials(user.name || user.email || "")}
           </span>
           <span class={stylex.attrs(styles.accountText).class}>
             <span class={stylex.attrs(styles.truncate).class}>
               {user === null ? "Account" : user.name || "Account"}
             </span>
-            {user === null ? null : (
+            {user === null || user.email === null ? null : (
               <span class={stylex.attrs(styles.accountEmail).class}>{user.email}</span>
             )}
           </span>
@@ -701,7 +701,7 @@ export function paletteEntries(
   }
   entries.push(
     { value: "/instances", label: "Connect an instance", group: "Actions" },
-    { value: "/account", label: "Account and passkeys", group: "Actions" },
+    { value: "/account", label: "Account", group: "Actions" },
   );
   return entries;
 }

@@ -13,7 +13,7 @@ import {
   ensureAccessToken,
   type RefreshOptions,
 } from "./refresh.ts";
-import { getInstance, insertConnectedInstance } from "./store.ts";
+import { getInstance, insertConnectedInstance, insertConsoleUser } from "./store.ts";
 import { decryptToken, encryptToken, importVaultKey } from "./vault.ts";
 
 const NOW = 1_800_000_000_000;
@@ -33,6 +33,13 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   await t.reset();
+  await insertConsoleUser(db, {
+    id: "user-1",
+    display_name: "Ada",
+    email: "ada@example.com",
+    created_at: NOW,
+    last_seen_at: NOW,
+  });
 });
 
 afterAll(async () => {
@@ -49,9 +56,17 @@ async function seed(
 ): Promise<void> {
   const accessToken = options.accessToken ?? "nt_access_1";
   const refreshToken = options.refreshToken ?? "rt_refresh_1";
+  await db
+    .prepare(
+      `INSERT OR IGNORE INTO console_user (id, display_name, email, created_at, last_seen_at)
+       VALUES ('user-1', 'Ada', 'ada@example.com', ?, ?)`,
+    )
+    .bind(NOW, NOW)
+    .run();
   await insertConnectedInstance(db, {
     id: INSTANCE_ID,
     ownerUserId: "user-1",
+    principalId: "principal-1",
     kind: "connected",
     displayName: "Production",
     apiOrigin: "https://api.example.com",
