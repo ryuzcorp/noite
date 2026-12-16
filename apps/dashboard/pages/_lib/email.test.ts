@@ -2,6 +2,7 @@ import { expect, test } from "vite-plus/test";
 
 import {
   defaultSender,
+  emailDestinationAddedAt,
   emailDomainAddedAt,
   emailDomainTxtRecord,
   emailStatusLabel,
@@ -57,6 +58,32 @@ test("usagePercent clamps the monthly allowance bar to 0..100", () => {
   expect(usagePercent(50, 200)).toBe(25);
   expect(usagePercent(300, 200)).toBe(100);
   expect(usagePercent(3, 0)).toBe(0);
+});
+
+test("emailDestinationAddedAt picks the earliest retained log for the address", () => {
+  const logs = [
+    {
+      timestamp: "2026-12-16T10:05:00Z",
+      direction: "sent",
+      operationId: "op-2",
+      recipient: "Alice@Example.com",
+      status: "verification_sent",
+      errorCode: null,
+      providerReference: null,
+    },
+    {
+      timestamp: "2026-12-16T10:00:00Z",
+      direction: "sent",
+      operationId: "op-1",
+      recipient: "alice@example.com",
+      status: "verification_sent",
+      errorCode: null,
+      providerReference: null,
+    },
+  ];
+  expect(emailDestinationAddedAt("alice@example.com", logs)).toBe("2026-12-16T10:00:00Z");
+  expect(emailDestinationAddedAt("bob@example.com", logs)).toBeNull();
+  expect(emailDestinationAddedAt("alice@example.com", null)).toBeNull();
 });
 
 test("emailDomainAddedAt prefers the outbound readiness timestamp", () => {

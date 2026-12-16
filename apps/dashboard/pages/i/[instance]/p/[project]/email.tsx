@@ -41,6 +41,7 @@ import {
   addEmailDestination,
   addEmailDomain,
   defaultSender,
+  emailDestinationAddedAt,
   emailDomainAddedAt,
   emailDomainTxtRecord,
   emailStatusLabel,
@@ -633,44 +634,51 @@ export default function ProjectEmailPage() {
                       </tr>
                     </thead>
                     <tbody class={tableBody()}>
-                      {destinationRows.map((destination) => (
-                        <tr key={destination.id} class={tableRow()}>
-                          <td class={tableCell()}>
-                            <Mono title={destination.address}>{destination.address}</Mono>
-                          </td>
-                          <td class={tableCell()}>
-                            <Status
-                              status={destination.status}
-                              label={emailStatusLabel(destination.status)}
-                            />
-                          </td>
-                          <td class={tableCell()}>
-                            <Muted>Not recorded</Muted>
-                          </td>
-                          <td class={tableCell()}>
-                            <div class={stylex.attrs(styles.actions).class}>
-                              {destination.status === "pending" ? (
+                      {destinationRows.map((destination) => {
+                        const addedAt = emailDestinationAddedAt(destination.address, logRows);
+                        return (
+                          <tr key={destination.id} class={tableRow()}>
+                            <td class={tableCell()}>
+                              <Mono title={destination.address}>{destination.address}</Mono>
+                            </td>
+                            <td class={tableCell()}>
+                              <Status
+                                status={destination.status}
+                                label={emailStatusLabel(destination.status)}
+                              />
+                            </td>
+                            <td class={tableCell()}>
+                              {addedAt === null ? (
+                                <Muted>Not recorded</Muted>
+                              ) : (
+                                <Muted title={absoluteTime(addedAt)}>{timeAgo(addedAt)}</Muted>
+                              )}
+                            </td>
+                            <td class={tableCell()}>
+                              <div class={stylex.attrs(styles.actions).class}>
+                                {destination.status === "pending" ? (
+                                  <button
+                                    type="button"
+                                    class={button({ variant: "outline", size: "sm" })}
+                                    disabled={workingDestination() !== null}
+                                    onclick={() => void resendVerification(destination)}
+                                  >
+                                    Resend verification
+                                  </button>
+                                ) : null}
                                 <button
                                   type="button"
-                                  class={button({ variant: "outline", size: "sm" })}
+                                  class={button({ variant: "ghost", size: "sm" })}
                                   disabled={workingDestination() !== null}
-                                  onclick={() => void resendVerification(destination)}
+                                  onclick={() => confirmRemoveDestination.set(destination)}
                                 >
-                                  Resend verification
+                                  Remove
                                 </button>
-                              ) : null}
-                              <button
-                                type="button"
-                                class={button({ variant: "ghost", size: "sm" })}
-                                disabled={workingDestination() !== null}
-                                onclick={() => confirmRemoveDestination.set(destination)}
-                              >
-                                Remove
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      ))}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>

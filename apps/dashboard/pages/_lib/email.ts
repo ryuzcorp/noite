@@ -254,6 +254,28 @@ export function usagePercent(attempts: number, limit: number): number {
   return Math.min(100, Math.max(0, Math.round((attempts / limit) * 100)));
 }
 
+/** Earliest retained log timestamp for a recipient ("Added"); the platform
+ * destinations route does not return a creation time. */
+export function emailDestinationAddedAt(
+  address: string,
+  logs: readonly EmailLog[] | null | undefined,
+): string | null {
+  const needle = address.trim().toLowerCase();
+  let earliest: string | null = null;
+  let earliestMs = Number.POSITIVE_INFINITY;
+  for (const log of logs ?? []) {
+    if (log.recipient.trim().toLowerCase() !== needle) {
+      continue;
+    }
+    const at = Date.parse(log.timestamp);
+    if (Number.isFinite(at) && at < earliestMs) {
+      earliestMs = at;
+      earliest = log.timestamp;
+    }
+  }
+  return earliest;
+}
+
 /** Earliest retained timestamp we can report for a custom domain ("Added"). */
 export function emailDomainAddedAt(domain: EmailDomain): string | null {
   const observed =

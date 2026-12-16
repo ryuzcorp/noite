@@ -47,6 +47,11 @@ const styles = stylex.create({
     fontSize: "0.875rem",
     color: colors.mutedForeground,
   },
+  infoMono: {
+    fontFamily: "var(--font-mono)",
+    fontSize: "0.8125rem",
+    overflowWrap: "anywhere",
+  },
 });
 
 function SettingsBody({ instance, runnerUrl }: { instance: InstanceSummary; runnerUrl: string }) {
@@ -122,7 +127,8 @@ function SettingsBody({ instance, runnerUrl }: { instance: InstanceSummary; runn
             value:
               info.ai?.enabled === true ? (
                 <span>
-                  OpenAI-compatible · <Mono>{info.ai.upstreamHost}</Mono>
+                  OpenAI-compatible ·{" "}
+                  <span class={stylex.attrs(styles.infoMono).class}>{info.ai.upstreamHost}</span>
                 </span>
               ) : (
                 <a
@@ -140,7 +146,7 @@ function SettingsBody({ instance, runnerUrl }: { instance: InstanceSummary; runn
             value:
               info.email?.enabled === true ? (
                 <span>
-                  <Mono>{info.email.domain}</Mono> ·{" "}
+                  <span class={stylex.attrs(styles.infoMono).class}>{info.email.domain}</span> ·{" "}
                   {instanceRecipientPolicyText(info.email.recipients)}
                 </span>
               ) : (
@@ -160,7 +166,7 @@ function SettingsBody({ instance, runnerUrl }: { instance: InstanceSummary; runn
               info.identity?.issuer === undefined || info.identity.issuer === "" ? (
                 <Muted>Unavailable</Muted>
               ) : (
-                <Mono>{info.identity.issuer}</Mono>
+                <span class={stylex.attrs(styles.infoMono).class}>{info.identity.issuer}</span>
               ),
           },
         ];

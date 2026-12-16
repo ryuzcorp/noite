@@ -76,6 +76,13 @@ const styles = stylex.create({
     gap: "0.5rem",
     minWidth: 0,
   },
+  secretInput: {
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: 0,
+    minWidth: 0,
+    width: "auto",
+  },
   monoInput: {
     fontFamily: "var(--font-mono)",
     fontSize: "0.8125rem",
@@ -227,7 +234,7 @@ export function SecretOnceField({ value, label }: { value: string; label: string
       <div class={stylex.attrs(styles.secretRow).class}>
         <input
           aria-label={label}
-          class={`${input()} ${stylex.attrs(styles.monoInput).class}`}
+          class={`${input()} ${stylex.attrs(styles.secretInput, styles.monoInput).class}`}
           type="text"
           readonly
           value={value}
