@@ -26,9 +26,10 @@
 //! request sees the new `project_protection` row.
 
 use std::collections::HashSet;
+use std::net::{IpAddr, SocketAddr};
 
 use axum::{
-    extract::State,
+    extract::{ConnectInfo, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -61,6 +62,35 @@ const CLOUDFLARE_LOGOUT_PATH: &str = "/cdn-cgi/access/logout";
 /// Project id supplied by the edge from its route table (caddy forward_auth
 /// `header_up`); the runner resolves the project from this header only.
 const PROJECT_HEADER: &str = "x-noite-project";
+/// Client IP supplied by Caddy's forward_auth `header_up` (overwriting any
+/// client copy), used only to bound pending login states per client.
+const CLIENT_IP_HEADER: &str = "x-noite-client-ip";
+
+fn canonical_ip(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => v6.to_string(),
+        },
+        IpAddr::V4(v4) => v4.to_string(),
+    }
+}
+
+fn is_loopback_peer(peer: SocketAddr) -> bool {
+    match peer.ip() {
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        IpAddr::V4(v4) => v4.is_loopback(),
+    }
+}
+
+fn client_ip(headers: &HeaderMap, peer: SocketAddr) -> String {
+    header_text(headers, CLIENT_IP_HEADER)
+        .and_then(|value| value.parse::<IpAddr>().ok())
+        .map(canonical_ip)
+        .unwrap_or_else(|| canonical_ip(peer.ip()))
+}
 
 fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers
@@ -498,7 +528,22 @@ async fn handle_logout(state: &AppState, headers: &HeaderMap) -> Response {
 }
 
 /// `GET /v1/edge/void-access`: Caddy `forward_auth` for Void project hosts.
-pub async fn void_access(State(state): State<AppState>, headers: HeaderMap) -> Response {
+///
+/// Only a loopback peer (Caddy's forward_auth on the same host) may call this:
+/// the project header is trusted from Caddy only, and a public request must
+/// never use this endpoint as a project-existence or protection oracle.
+pub async fn void_access(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_loopback_peer(peer) {
+        return text_error(StatusCode::FORBIDDEN, "loopback peer required");
+    }
+    let client_cap = state
+        .config
+        .edge_sees_clients()
+        .then(|| client_ip(&headers, peer));
     let Some(host) = original_host(&headers).map(str::to_string) else {
         return text_error(StatusCode::BAD_REQUEST, "missing host");
     };
@@ -603,6 +648,7 @@ pub async fn void_access(State(state): State<AppState>, headers: HeaderMap) -> R
         &authority::bearer_digest(&state_token),
         &app.id,
         &binding_host,
+        client_cap.as_deref(),
         current_url.as_str(),
         &expires_at,
     )

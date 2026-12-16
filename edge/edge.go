@@ -534,6 +534,13 @@ func loadTable(path string) (*Table, error) {
 
 // ServeHTTP implements caddyhttp.MiddlewareHandler.
 func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
+	// The project input header is platform-owned. Delete any client copy
+	// before route dispatch on every shape — api, id, git and fallback,
+	// not only app routes: Caddy's forward_auth sets it only for
+	// @void_access, while the plain platform proxies pass request headers
+	// straight to the runner, where /v1/edge/void-access and the beacon
+	// endpoints would otherwise treat a forged project id as trusted input.
+	r.Header.Del(accessProjectInputHeader)
 	snap := shared.snapshot()
 	if snap.phase != PhaseLoaded {
 		// Booting (nothing pushed yet) and Draining (the last instance

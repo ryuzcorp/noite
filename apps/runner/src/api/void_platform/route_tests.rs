@@ -17,6 +17,22 @@ fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+async fn caddy_admin_stub() -> String {
+    let app = axum::Router::new().route(
+        "/edge/routes",
+        axum::routing::get(|| async { axum::Json(serde_json::json!({ "generation": 1 })) })
+            .post(|| async { axum::Json(serde_json::json!({ "accepted": true })) }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind admin stub");
+    let addr = listener.local_addr().expect("admin addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}")
+}
+
 async fn void_test_state() -> AppState {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
@@ -38,6 +54,8 @@ async fn void_test_state() -> AppState {
         .join(format!("void-routes-test-{}", crate::models::new_id()))
         .to_string_lossy()
         .into_owned();
+    cfg.caddy_admin_url = caddy_admin_stub().await;
+    cfg.routes_path = format!("{}/routes.json", cfg.work_dir);
     let (tip_tx, _tip_rx) = crate::host::tips::channel();
     let (log_notify, _log_rx) = tokio::sync::watch::channel(0u64);
     AppState {
@@ -596,6 +614,78 @@ async fn read_grant_on_own_stubs_reads_501() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["error"], "no public request");
+}
+
+#[tokio::test]
+async fn zero_trust_non_accepted_route_push_is_an_error() {
+    let (mut state, _, _) = two_apps().await;
+    let mut cfg = (*state.config).clone();
+    cfg.caddy_admin_url = "http://127.0.0.1:1".into();
+    cfg.routes_path = format!("{}/routes-fail.json", cfg.work_dir);
+    state.config = std::sync::Arc::new(cfg);
+    let (_, deployer) = mint(
+        &state,
+        "p-zt-fail",
+        vec![Scope::ProjectRead, Scope::ProjectDeploy],
+        Resource::Project {
+            project_id: "app_2".to_string(),
+        },
+    )
+    .await;
+
+    // The setting is stored, but the handler refuses success until the edge
+    // accepts the updated table.
+    let (status, body) = roundtrip(
+        router_app(&state),
+        Request::builder()
+            .method("PUT")
+            .uri("/projects/app_2/zero-trust")
+            .header("authorization", format!("Bearer {deployer}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({"protected": true}).to_string(),
+            ))
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["error"], "internal_error");
+    assert_eq!(body["message"], "edge route update failed");
+    assert!(
+        crate::protection::get(&state.pool, "app_2")
+            .await
+            .unwrap()
+            .protected
+    );
+    let outcome: String = sqlx::query_scalar(
+        "SELECT outcome FROM audit_log WHERE action = 'project.zero_trust' \
+         ORDER BY rowid DESC LIMIT 1",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(outcome, "edge_push_failed");
+
+    let (status, body) = roundtrip(
+        router_app(&state),
+        post(
+            "/projects/app_2/zero-trust/reconcile".to_string(),
+            Some(&deployer),
+            serde_json::json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["error"], "internal_error");
+    assert_eq!(body["message"], "edge route update failed");
+    let outcome: String = sqlx::query_scalar(
+        "SELECT outcome FROM audit_log WHERE action = 'project.zero_trust.reconcile' \
+         ORDER BY rowid DESC LIMIT 1",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(outcome, "edge_push_failed");
 }
 
 /// A target-scoped grant cannot use the project-level data plane, even on

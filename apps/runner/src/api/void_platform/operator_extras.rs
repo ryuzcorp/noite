@@ -869,6 +869,22 @@ mod tests {
         invitation.id
     }
 
+    async fn caddy_admin_stub() -> String {
+        let app = axum::Router::new().route(
+            "/edge/routes",
+            axum::routing::get(|| async { axum::Json(serde_json::json!({ "generation": 1 })) })
+                .post(|| async { axum::Json(serde_json::json!({ "accepted": true })) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind admin stub");
+        let addr = listener.local_addr().expect("admin addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
     async fn test_state() -> AppState {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
@@ -901,6 +917,8 @@ mod tests {
             ))
             .to_string_lossy()
             .into_owned();
+        cfg.caddy_admin_url = caddy_admin_stub().await;
+        cfg.routes_path = format!("{}/routes.json", cfg.work_dir);
         let (tip_tx, _tip_rx) = crate::host::tips::channel();
         let (log_notify, _log_rx) = tokio::sync::watch::channel(0u64);
         AppState {
@@ -1438,6 +1456,59 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["ok"], true);
         assert_eq!(body["configuration"]["status"], "ready");
+    }
+
+    #[tokio::test]
+    async fn zero_trust_operator_project_set_reports_failed_push() {
+        let mut state = test_state().await;
+        let token = admin_session(&state).await;
+        sqlx::query(
+            "INSERT INTO app (id, slug, name, subdomain, git_prefix, fleet_bucket, created_at, updated_at) \
+             VALUES ('p1', 'proj-one', 'Proj One', 'proj-one', 'g', 'b', ?, ?)",
+        )
+        .bind(now_iso())
+        .bind(now_iso())
+        .execute(&state.pool)
+        .await
+        .expect("app row");
+        let mut cfg = (*state.config).clone();
+        cfg.caddy_admin_url = "http://127.0.0.1:1".into();
+        cfg.routes_path = format!("{}/routes-fail.json", cfg.work_dir);
+        state.config = std::sync::Arc::new(cfg);
+
+        let (status, body, _) = call(
+            app(&state),
+            post_req(
+                "/operator/v1/zero-trust/projects/p1",
+                Some(&token),
+                json!({"protected": true}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["error"], "internal_error");
+        assert_eq!(
+            body["message"],
+            "The operator request failed. Inspect platform events before retrying a mutation."
+        );
+        assert!(
+            crate::protection::get(&state.pool, "p1")
+                .await
+                .unwrap()
+                .protected
+        );
+
+        let (status, body, _) = call(
+            app(&state),
+            post_req(
+                "/operator/v1/zero-trust/projects/p1/reconcile",
+                Some(&token),
+                json!({}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["error"], "internal_error");
     }
 
     #[tokio::test]
