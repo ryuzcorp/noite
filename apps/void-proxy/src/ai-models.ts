@@ -1,3 +1,13 @@
+import {
+  fetchAiUpstream,
+  isEmbeddingModelName,
+  isImageModelName,
+  readJsonBody,
+  upstreamErrorResponse,
+  upstreamHeaders,
+  upstreamUrl,
+  UpstreamRedirectError,
+} from "./ai-utils.ts";
 /**
  * `POST /ai/models`: list the configured OpenAI-compatible upstream's models
  * (`GET {baseUrl}/models`) and map them to the Cloudflare model-list shape
@@ -14,14 +24,6 @@
 import { asString, isRecord, json } from "./auth.ts";
 import type { AiSettings } from "./config.ts";
 import type { ProxyDeps } from "./env.ts";
-import {
-  isEmbeddingModelName,
-  isImageModelName,
-  readJsonBody,
-  upstreamErrorResponse,
-  upstreamHeaders,
-  upstreamUrl,
-} from "./ai-utils.ts";
 
 interface ModelTask {
   readonly description: string;
@@ -84,29 +86,8 @@ const sourceEntries = (data: unknown): unknown[] | null => {
   return null;
 };
 
-export const handleAiModels = async (
-  ai: AiSettings,
-  body: Record<string, unknown>,
-  deps: ProxyDeps
-): Promise<Response> => {
-  const upstream = deps.fetchUpstream ?? fetch;
-  const response = await upstream(upstreamUrl(ai.baseUrl, "models"), {
-    headers: upstreamHeaders(ai.apiKey, false),
-    method: "GET",
-  });
-
-  if (!response.ok) {
-    return upstreamErrorResponse(response);
-  }
-
-  const data = await readJsonBody(response);
-  const entries = sourceEntries(data);
-
-  if (!entries) {
-    return json({ error: "invalid upstream response" }, 502);
-  }
-
-  let models: CloudflareModel[] = [];
+const mapModelEntries = (entries: unknown[]): CloudflareModel[] => {
+  const models: CloudflareModel[] = [];
 
   for (const entry of entries) {
     if (!isRecord(entry)) {
@@ -120,6 +101,7 @@ export const handleAiModels = async (
     }
 
     const id = rawId;
+
     const tags = Array.isArray(entry.tags)
       ? entry.tags.filter((tag): tag is string => typeof tag === "string")
       : [];
@@ -136,13 +118,20 @@ export const handleAiModels = async (
     });
   }
 
-  const params = isRecord(body.inputs) ? body.inputs : {};
+  return models;
+};
+
+const filterModels = (
+  models: CloudflareModel[],
+  params: Record<string, unknown>
+): CloudflareModel[] => {
+  let filtered = models;
   const taskFilter = asString(params.task)?.trim();
 
   if (taskFilter) {
     const wanted = normalizeTask(taskFilter);
 
-    models = models.filter(
+    filtered = filtered.filter(
       (model) =>
         normalizeTask(model.task.name) === wanted ||
         normalizeTask(model.task.id) === wanted
@@ -152,7 +141,7 @@ export const handleAiModels = async (
   const search = asString(params.search)?.trim().toLowerCase();
 
   if (search) {
-    models = models.filter(
+    filtered = filtered.filter(
       (model) =>
         model.id.toLowerCase().includes(search) ||
         model.name.toLowerCase().includes(search) ||
@@ -160,16 +149,19 @@ export const handleAiModels = async (
     );
   }
 
-  const source = params.source;
+  const { source } = params;
 
   if (typeof source === "number") {
-    models = models.filter((model) => model.source === source);
+    filtered = filtered.filter((model) => model.source === source);
   }
 
   const page =
-    typeof params.page === "number" && Number.isInteger(params.page) && params.page > 0
+    typeof params.page === "number" &&
+    Number.isInteger(params.page) &&
+    params.page > 0
       ? params.page
       : 1;
+
   const perPage =
     typeof params.per_page === "number" &&
     Number.isInteger(params.per_page) &&
@@ -179,8 +171,51 @@ export const handleAiModels = async (
 
   if (perPage !== null) {
     const start = (page - 1) * perPage;
-    models = models.slice(start, start + perPage);
+
+    return filtered.slice(start, start + perPage);
   }
 
-  return json(models);
+  return filtered;
+};
+
+export const handleAiModels = async (
+  ai: AiSettings,
+  body: Record<string, unknown>,
+  deps: ProxyDeps
+): Promise<Response> => {
+  const upstream = deps.fetchUpstream ?? fetch;
+  let response: Response;
+
+  try {
+    response = await fetchAiUpstream(
+      upstream,
+      upstreamUrl(ai.baseUrl, "models"),
+      {
+        headers: upstreamHeaders(ai.apiKey, false),
+        method: "GET",
+      }
+    );
+  } catch (error) {
+    if (error instanceof UpstreamRedirectError) {
+      return error.toResponse();
+    }
+
+    throw error;
+  }
+
+  if (!response.ok) {
+    return upstreamErrorResponse(response);
+  }
+
+  const data = await readJsonBody(response);
+  const entries = sourceEntries(data);
+
+  if (!entries) {
+    return json({ error: "invalid upstream response" }, 502);
+  }
+
+  const models = mapModelEntries(entries);
+  const params = isRecord(body.inputs) ? body.inputs : {};
+
+  return json(filterModels(models, params));
 };
