@@ -5,6 +5,7 @@ CREATE TABLE `console_session` (
 	`user_id` text NOT NULL,
 	`created_at` integer NOT NULL,
 	`fresh_auth_at` integer NOT NULL,
+	`fresh_auth_instance_id` text,
 	`last_seen_at` integer NOT NULL,
 	`expires_at` integer NOT NULL,
 	FOREIGN KEY (`user_id`) REFERENCES `console_user`(`id`) ON UPDATE no action ON DELETE cascade
@@ -60,6 +61,7 @@ CREATE TABLE `__new_instance` (
 	`id` text PRIMARY KEY NOT NULL,
 	`owner_user_id` text NOT NULL,
 	`principal_id` text NOT NULL,
+	`signin_enabled` integer DEFAULT 0 NOT NULL,
 	`kind` text DEFAULT 'connected' NOT NULL,
 	`display_name` text NOT NULL,
 	`api_origin` text NOT NULL,

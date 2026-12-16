@@ -938,6 +938,13 @@ cmd_seed() {
   seed_git_project "acme-docs"
 
   connect_console_instance
+  local seeded_instance_id
+  seeded_instance_id="$(cat "$INSTANCE_FILE")"
+  sqlite3 -cmd ".timeout 5000" "$db" <<SQL
+UPDATE instance SET signin_enabled = 1 WHERE id = '$seeded_instance_id';
+UPDATE console_session SET fresh_auth_instance_id = '$seeded_instance_id'
+WHERE user_id = (SELECT owner_user_id FROM instance WHERE id = '$seeded_instance_id');
+SQL
 
   seed_traffic
   verify_console_proxy

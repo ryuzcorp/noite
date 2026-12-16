@@ -10,6 +10,7 @@ function instance(id: string, name: string, scopes: string[] = []): InstanceSumm
   return {
     id,
     kind: "connected",
+    signinEnabled: false,
     displayName: name,
     apiOrigin: `https://api.${id}.example`,
     issuer: `https://api.${id}.example`,

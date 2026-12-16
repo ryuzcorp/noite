@@ -1,8 +1,10 @@
 // Account: signed-in console identity, connected instances, and sign out.
 
 import { Link } from "@ilha/void";
+import { Switch, SwitchThumb } from "@ilha/ui-sdk/switch";
 import * as stylex from "@stylexjs/stylex";
 import { button } from "coatx/button";
+import { switchRoot, switchThumb } from "coatx/switch";
 import { colors } from "coatx/tokens.stylex";
 import {
   table,
@@ -15,10 +17,17 @@ import {
 } from "coatx/table";
 import { atom, watch } from "ilha";
 
-import { DetailGrid } from "./_instance-kit.tsx";
+import { consoleFailure, DetailGrid } from "./_instance-kit.tsx";
 import { Blank, Muted, Panel, Section, Status } from "./_kit.tsx";
-import { loadConsole, readConsoleState, signOutConsole } from "./_lib/console.ts";
+import {
+  consoleFetch,
+  loadConsole,
+  readConsoleState,
+  signOutConsole,
+  type InstanceSummary,
+} from "./_lib/console.ts";
 import { timeAgo } from "./_lib/format.ts";
+import { beginStepUp } from "./_lib/step-up.ts";
 import { LoadingRows, Note, PageHeader, Row } from "./_ui.tsx";
 
 const styles = stylex.create({
@@ -39,11 +48,28 @@ const styles = stylex.create({
     color: colors.mutedForeground,
     overflowWrap: "anywhere",
   },
+  signinCell: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "0.35rem",
+  },
+  switchControl: {
+    display: "flex",
+    alignItems: "center",
+    gap: "0.5rem",
+    fontSize: "0.8125rem",
+    color: colors.foreground,
+  },
+  switchHint: {
+    fontSize: "0.75rem",
+    color: colors.mutedForeground,
+  },
 });
 
 export default function Account() {
   const state = readConsoleState();
   const working = atom(false);
+  const togglingId = atom<string | null>(null);
   const problem = atom<string | null>(null);
 
   watch.once(() => {
@@ -62,8 +88,54 @@ export default function Account() {
     }
   }
 
+  async function toggleSignin(instance: InstanceSummary, enabled: boolean): Promise<void> {
+    if (togglingId() !== null) {
+      return;
+    }
+    togglingId.set(instance.id);
+    problem.set(null);
+    try {
+      const response = await consoleFetch(`/api/instances/${encodeURIComponent(instance.id)}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ signinEnabled: enabled }),
+      });
+      if (response.status === 403) {
+        const failure = await consoleFailure(response);
+        if (failure.code === "fresh_auth_required") {
+          const stepUpInstance = instance.signinEnabled
+            ? instance
+            : instances.find((item) => item.signinEnabled);
+          if (stepUpInstance === undefined) {
+            problem.set("Enable sign-in on an instance first.");
+            return;
+          }
+          try {
+            await beginStepUp({ instanceId: stepUpInstance.id, next: "/account" });
+          } catch (error) {
+            problem.set(error instanceof Error ? error.message : "Verification failed.");
+          }
+          return;
+        }
+        problem.set(failure.message);
+        return;
+      }
+      if (!response.ok) {
+        const failure = await consoleFailure(response);
+        problem.set(failure.message);
+        return;
+      }
+      await loadConsole(true);
+    } catch (error) {
+      problem.set(error instanceof Error ? error.message : "Could not update sign-in.");
+    } finally {
+      togglingId.set(null);
+    }
+  }
+
   const user = state.user;
   const instances = state.instances;
+  const enabledCount = instances.filter((instance) => instance.signinEnabled).length;
 
   return (
     <div class={stylex.attrs(styles.stack).class}>
@@ -138,24 +210,60 @@ export default function Account() {
                     <th class={tableHead()}>Instance</th>
                     <th class={tableHead()}>Origin</th>
                     <th class={tableHead()}>Status</th>
+                    <th class={tableHead()}>Sign-in</th>
                     <th class={tableHead()}>Last used</th>
                   </tr>
                 </thead>
                 <tbody class={tableBody()}>
-                  {instances.map((instance) => (
-                    <tr key={instance.id} class={tableRow()}>
-                      <td class={tableCell()}>{instance.displayName}</td>
-                      <td class={tableCell()}>
-                        <span class={stylex.attrs(styles.origin).class}>{instance.apiOrigin}</span>
-                      </td>
-                      <td class={tableCell()}>
-                        <Status status={instance.status} />
-                      </td>
-                      <td class={tableCell()}>
-                        <Muted>{timeAgo(instance.lastUsedAt)}</Muted>
-                      </td>
-                    </tr>
-                  ))}
+                  {instances.map((instance) => {
+                    const lastSignin = instance.signinEnabled && enabledCount <= 1;
+                    const busy = togglingId() === instance.id;
+                    return (
+                      <tr key={instance.id} class={tableRow()}>
+                        <td class={tableCell()}>{instance.displayName}</td>
+                        <td class={tableCell()}>
+                          <span class={stylex.attrs(styles.origin).class}>
+                            {instance.apiOrigin}
+                          </span>
+                        </td>
+                        <td class={tableCell()}>
+                          <Status status={instance.status} />
+                        </td>
+                        <td class={tableCell()}>
+                          <div class={stylex.attrs(styles.signinCell).class}>
+                            <div class={stylex.attrs(styles.switchControl).class}>
+                              <Switch
+                                checked={instance.signinEnabled}
+                                disabled={busy || working() || lastSignin}
+                                aria-label={`Allow sign-in on ${instance.displayName}`}
+                                onCheckedChange={(checked) =>
+                                  void toggleSignin(instance, checked === true)
+                                }
+                                class={(switchState) =>
+                                  switchRoot({ checked: switchState.checked })
+                                }
+                              >
+                                <SwitchThumb
+                                  class={(thumbState) =>
+                                    switchThumb({ checked: thumbState.checked })
+                                  }
+                                />
+                              </Switch>
+                              <span>{instance.signinEnabled ? "Enabled" : "Off"}</span>
+                            </div>
+                            {lastSignin ? (
+                              <span class={stylex.attrs(styles.switchHint).class}>
+                                At least one instance must allow sign-in.
+                              </span>
+                            ) : null}
+                          </div>
+                        </td>
+                        <td class={tableCell()}>
+                          <Muted>{timeAgo(instance.lastUsedAt)}</Muted>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

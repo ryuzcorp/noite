@@ -7,7 +7,7 @@ import { defineHandler } from "void";
 import {
   clearOAuthNonceCookie,
   completeConnect,
-  OAUTH_NONCE_COOKIE,
+  oauthNonceCookieName,
   readCookie,
 } from "../../pages/_lib/server/connect.ts";
 import { allowsLoopbackTargets, consoleOriginFor } from "../../pages/_lib/server/console-origin.ts";
@@ -66,7 +66,7 @@ export const GET = defineHandler(async (c) => {
         sessionId: session?.session.id ?? null,
         consoleOrigin,
         query: url.searchParams,
-        nonceCookie: readCookie(request.headers.get("cookie"), OAUTH_NONCE_COOKIE),
+        nonceCookie: readCookie(request.headers.get("cookie"), oauthNonceCookieName(consoleOrigin)),
       },
     );
     if (result.mode === "signin") {

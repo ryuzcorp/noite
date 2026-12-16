@@ -8,9 +8,12 @@ import {
   createConsoleSession,
   deleteSessionByToken,
   FRESH_AUTH_WINDOW_MS,
+  FRESH_AUTH_FUTURE_SKEW_MS,
   hashSessionToken,
   loadConsoleSession,
+  markSessionFresh,
   requireFreshAuth,
+  requireFreshAuthAny,
   sessionCookie,
   SESSION_ABSOLUTE_MAX_MS,
   SESSION_SLIDING_MS,
@@ -73,6 +76,23 @@ test("session cookie is a __Host cookie with HttpOnly/Secure/Lax/Path=/ and stor
   const loaded = await loadConsoleSession(db, created.token, NOW);
   expect(loaded?.info.user).toEqual({ id: "user-1", name: "Ada", email: "ada@example.com" });
   expect(loaded?.info.session.freshAuthAt).toBe(new Date(NOW).toISOString());
+  expect(loaded?.info.session.freshAuthInstanceId).toBeNull();
+});
+
+test("markSessionFresh binds fresh auth to the instance and createConsoleSession stores it", async () => {
+  await seedUser();
+  const created = await createConsoleSession(db, "user-1", NOW, {
+    freshAuthInstanceId: "inst-a",
+  });
+  expect(created.info.session.freshAuthInstanceId).toBe("inst-a");
+  const loaded = await loadConsoleSession(db, created.token, NOW);
+  expect(loaded?.info.session.freshAuthInstanceId).toBe("inst-a");
+  await markSessionFresh(db, created.info.session.id, "user-1", NOW + 1000, "inst-b");
+  const row = await db
+    .prepare("SELECT fresh_auth_at, fresh_auth_instance_id FROM console_session WHERE id = ?")
+    .bind(created.info.session.id)
+    .first<{ fresh_auth_at: number; fresh_auth_instance_id: string }>();
+  expect(row).toEqual({ fresh_auth_at: NOW + 1000, fresh_auth_instance_id: "inst-b" });
 });
 
 test("sliding expiry refreshes at most once an hour and extends seven days", async () => {
@@ -138,7 +158,10 @@ test("deleting by token removes the session row", async () => {
   expect(await loadConsoleSession(db, created.token, NOW)).toBeNull();
 });
 
-function infoAt(freshAuthAt: number): ConsoleSessionInfo {
+function infoAt(
+  freshAuthAt: number,
+  freshAuthInstanceId: string | null = "inst-1",
+): ConsoleSessionInfo {
   return {
     user: { id: "user-1", name: "Ada", email: "ada@example.com" },
     session: {
@@ -146,21 +169,39 @@ function infoAt(freshAuthAt: number): ConsoleSessionInfo {
       createdAt: new Date(NOW).toISOString(),
       expiresAt: new Date(NOW + SESSION_SLIDING_MS).toISOString(),
       freshAuthAt: new Date(freshAuthAt).toISOString(),
+      freshAuthInstanceId,
     },
   };
 }
 
-test("requireFreshAuth accepts a session authenticated in the last five minutes and refuses stale ones", async () => {
+test("requireFreshAuth accepts a fresh passkey assertion on the target instance only", async () => {
   const now = Date.now();
   await t.run(() => {
     setConsoleSession(infoAt(now - 60_000));
-    expect(requireFreshAuth().user.id).toBe("user-1");
+    expect(requireFreshAuth("inst-1").user.id).toBe("user-1");
+    expect(() => requireFreshAuth("inst-2")).toThrow(
+      expect.objectContaining({ code: "fresh_auth_required" }),
+    );
+    expect(requireFreshAuthAny(["inst-1", "inst-2"]).user.id).toBe("user-1");
+    expect(() => requireFreshAuthAny(["inst-2"])).toThrow(
+      expect.objectContaining({ code: "fresh_auth_required" }),
+    );
   });
+  await t.run(() => {
+    setConsoleSession(infoAt(now - 60_000, null));
+    expect(() => requireFreshAuth("inst-1")).toThrow(
+      expect.objectContaining({ code: "fresh_auth_required" }),
+    );
+  });
+});
+
+test("requireFreshAuth refuses stale and far-future fresh_auth_at values", async () => {
+  const now = Date.now();
   await t.run(() => {
     setConsoleSession(infoAt(now - FRESH_AUTH_WINDOW_MS));
     let caught: unknown;
     try {
-      requireFreshAuth();
+      requireFreshAuth("inst-1");
     } catch (error) {
       caught = error;
     }
@@ -171,10 +212,20 @@ test("requireFreshAuth accepts a session authenticated in the last five minutes 
     }
   });
   await t.run(() => {
+    setConsoleSession(infoAt(Date.now() + FRESH_AUTH_FUTURE_SKEW_MS + 10_000));
+    expect(() => requireFreshAuth("inst-1")).toThrow(
+      expect.objectContaining({ code: "fresh_auth_required" }),
+    );
+  });
+  await t.run(() => {
+    setConsoleSession(infoAt(Date.now() + 30_000));
+    expect(requireFreshAuth("inst-1").user.id).toBe("user-1");
+  });
+  await t.run(() => {
     setConsoleSession(null);
     let caught: unknown;
     try {
-      requireFreshAuth();
+      requireFreshAuth("inst-1");
     } catch (error) {
       caught = error;
     }

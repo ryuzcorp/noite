@@ -1,8 +1,9 @@
 // Console sessions: an HttpOnly host-only cookie whose value is a 32-byte
 // random token; D1 stores only its SHA-256 hash. Sessions slide for 7 days
 // with at most one write per hour, and never outlive 30 days. `fresh_auth_at`
-// records the last passkey-backed instance flow; requireFreshAuth enforces a
-// five-minute window for destructive actions.
+// records the last passkey-backed instance flow and `fresh_auth_instance_id`
+// names the instance it came from; requireFreshAuth enforces a five-minute
+// window bound to the instance a destructive action targets.
 
 import { requestLocal } from "void";
 
@@ -21,6 +22,7 @@ export const SESSION_SLIDING_MS = 7 * 24 * 60 * 60 * 1000;
 export const SESSION_ABSOLUTE_MAX_MS = 30 * 24 * 60 * 60 * 1000;
 export const SESSION_TOUCH_INTERVAL_MS = 60 * 60 * 1000;
 export const FRESH_AUTH_WINDOW_MS = 5 * 60 * 1000;
+export const FRESH_AUTH_FUTURE_SKEW_MS = 60_000;
 
 export interface ConsoleSessionUser {
   id: string;
@@ -35,6 +37,7 @@ export interface ConsoleSessionInfo {
     createdAt: string;
     expiresAt: string;
     freshAuthAt: string;
+    freshAuthInstanceId: string | null;
   };
 }
 
@@ -106,16 +109,45 @@ export function requireConsoleSession(): ConsoleSessionInfo {
   return current;
 }
 
-/** Require a passkey-backed instance sign-in within the last five minutes. */
-export function requireFreshAuth(): ConsoleSessionInfo {
+function isFreshAuthTime(session: ConsoleSessionInfo, nowMs = Date.now()): boolean {
+  const freshAt = Date.parse(session.session.freshAuthAt);
+  if (!Number.isFinite(freshAt)) {
+    return false;
+  }
+  if (freshAt - nowMs > FRESH_AUTH_FUTURE_SKEW_MS) {
+    return false;
+  }
+  return nowMs - freshAt < FRESH_AUTH_WINDOW_MS;
+}
+
+function freshAuthRequired(): ConsoleError {
+  return new ConsoleError(
+    403,
+    "fresh_auth_required",
+    "Verify with your passkey on the instance to perform this action.",
+  );
+}
+
+/** Require a passkey-backed instance assertion within the last five minutes,
+ * bound to the instance the action targets. */
+export function requireFreshAuth(instanceId: string): ConsoleSessionInfo {
   const current = requireConsoleSession();
-  const freshAt = Date.parse(current.session.freshAuthAt);
-  if (!Number.isFinite(freshAt) || Date.now() - freshAt >= FRESH_AUTH_WINDOW_MS) {
-    throw new ConsoleError(
-      403,
-      "fresh_auth_required",
-      "Verify with your passkey on the instance to perform this action.",
-    );
+  if (
+    !isFreshAuthTime(current) ||
+    current.session.freshAuthInstanceId === null ||
+    current.session.freshAuthInstanceId !== instanceId
+  ) {
+    throw freshAuthRequired();
+  }
+  return current;
+}
+
+/** Require fresh auth from any of the allowed sign-in instances. */
+export function requireFreshAuthAny(instanceIds: readonly string[]): ConsoleSessionInfo {
+  const current = requireConsoleSession();
+  const from = current.session.freshAuthInstanceId;
+  if (!isFreshAuthTime(current) || from === null || !instanceIds.includes(from)) {
+    throw freshAuthRequired();
   }
   return current;
 }
@@ -126,6 +158,7 @@ function sessionInfoFromRow(row: {
   session_expires_at: number;
   session_last_seen_at?: number;
   fresh_auth_at: number;
+  fresh_auth_instance_id: string | null;
   user_id: string;
   display_name: string;
   email: string | null;
@@ -141,6 +174,7 @@ function sessionInfoFromRow(row: {
       createdAt: new Date(row.session_created_at).toISOString(),
       expiresAt: new Date(row.session_expires_at).toISOString(),
       freshAuthAt: new Date(row.fresh_auth_at).toISOString(),
+      freshAuthInstanceId: row.fresh_auth_instance_id ?? null,
     },
   };
 }
@@ -197,7 +231,7 @@ export async function createConsoleSession(
   db: D1Database,
   userId: string,
   nowMs: number,
-  options: { freshAuthAt?: number } = {},
+  options: { freshAuthAt?: number; freshAuthInstanceId?: string | null } = {},
 ): Promise<CreatedConsoleSession> {
   const token = randomBase64Url(32);
   const tokenHash = await hashSessionToken(token);
@@ -210,6 +244,7 @@ export async function createConsoleSession(
     userId,
     createdAt: nowMs,
     freshAuthAt,
+    freshAuthInstanceId: options.freshAuthInstanceId ?? null,
     lastSeenAt: nowMs,
     expiresAt,
   });
@@ -226,14 +261,15 @@ export async function markSessionFresh(
   sessionId: string,
   userId: string,
   nowMs: number,
+  instanceId: string,
 ): Promise<void> {
   const result = await db
     .prepare(
       `UPDATE console_session
-       SET fresh_auth_at = ?, last_seen_at = ?
+       SET fresh_auth_at = ?, fresh_auth_instance_id = ?, last_seen_at = ?
        WHERE id = ? AND user_id = ?`,
     )
-    .bind(nowMs, nowMs, sessionId, userId)
+    .bind(nowMs, instanceId, nowMs, sessionId, userId)
     .run();
   if ((result.meta.changes ?? 0) !== 1) {
     throw new ConsoleError(

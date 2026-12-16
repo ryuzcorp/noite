@@ -24,6 +24,8 @@ export const consoleSession = sqliteTable(
       .references(() => consoleUser.id, { onDelete: "cascade" }),
     createdAt: integer("created_at").notNull(),
     freshAuthAt: integer("fresh_auth_at").notNull(),
+    /** Instance whose passkey assertion produced `freshAuthAt`. */
+    freshAuthInstanceId: text("fresh_auth_instance_id"),
     lastSeenAt: integer("last_seen_at").notNull(),
     expiresAt: integer("expires_at").notNull(),
   },
@@ -43,6 +45,8 @@ export const instance = sqliteTable(
       .references(() => consoleUser.id, { onDelete: "cascade" }),
     /** Operator principal on the instance that this connection authenticated. */
     principalId: text("principal_id").notNull(),
+    /** 1 when this instance may create a console session (sign in). */
+    signinEnabled: integer("signin_enabled").notNull().default(0),
     /** connected | managed */
     kind: text("kind").notNull().default("connected"),
     displayName: text("display_name").notNull(),

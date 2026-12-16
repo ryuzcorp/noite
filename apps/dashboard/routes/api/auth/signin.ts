@@ -11,20 +11,9 @@ import {
 import { serializeOAuthNonceCookie, startSignin } from "../../../pages/_lib/server/connect.ts";
 import { assertSameOriginCsrf } from "../../../pages/_lib/server/csrf.ts";
 import { ConsoleError, errorResponse } from "../../../pages/_lib/server/errors.ts";
-import { allowSigninStart } from "../../../pages/_lib/server/rate-limit.ts";
+import { isLoopbackOrigin } from "../../../pages/_lib/server/origins.ts";
+import { allowSigninStart, signinClientKey } from "../../../pages/_lib/server/rate-limit.ts";
 import { dbFromContext, readJsonObject } from "../../../pages/_lib/server/runtime.ts";
-
-function clientIp(request: Request): string {
-  const cf = request.headers.get("cf-connecting-ip");
-  if (cf !== null && cf.trim() !== "") {
-    return cf.trim();
-  }
-  const forwarded = request.headers.get("x-forwarded-for");
-  if (forwarded !== null && forwarded.trim() !== "") {
-    return forwarded.split(",")[0]?.trim() ?? "unknown";
-  }
-  return "local";
-}
 
 export const POST = defineHandler(async (c) => {
   try {
@@ -37,7 +26,10 @@ export const POST = defineHandler(async (c) => {
     if (rawUrl.trim() === "") {
       throw new ConsoleError(400, "invalid_instance_url", "Enter an instance URL.");
     }
-    if (!allowSigninStart(clientIp(request))) {
+    const rateKey = signinClientKey(request, { loopback: isLoopbackOrigin(consoleOrigin) });
+    if (rateKey === null) {
+      console.warn("sign-in rate limit skipped: missing x-noite-client-ip");
+    } else if (!allowSigninStart(rateKey)) {
       throw new ConsoleError(429, "rate_limited", "Too many sign-in attempts. Try again later.");
     }
     const next = typeof body["next"] === "string" ? body["next"] : null;

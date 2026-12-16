@@ -42,6 +42,13 @@
           "notNull": true,
           "autoincrement": false
         },
+        "fresh_auth_instance_id": {
+          "name": "fresh_auth_instance_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
         "last_seen_at": {
           "name": "last_seen_at",
           "type": "integer",
@@ -157,6 +164,14 @@
           "primaryKey": false,
           "notNull": true,
           "autoincrement": false
+        },
+        "signin_enabled": {
+          "name": "signin_enabled",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "default": 0
         },
         "kind": {
           "name": "kind",

@@ -11,6 +11,34 @@ interface Bucket {
 
 const buckets = new Map<string, Bucket>();
 
+function isIpLiteral(value: string): boolean {
+  if (value.length === 0 || value.length > 64) {
+    return false;
+  }
+  const parts = value.split(".");
+  if (parts.length === 4) {
+    return parts.every((part) => {
+      if (!/^\d{1,3}$/u.test(part)) {
+        return false;
+      }
+      const number = Number(part);
+      return number >= 0 && number <= 255;
+    });
+  }
+  return value.includes(":") && /^[0-9a-fA-F:]+$/u.test(value);
+}
+
+/** Key sign-in starts by the edge-attested client IP, never by client-forged
+ * forwarding headers. Loopback dev keeps one local bucket; unattributed
+ * production traffic is not collapsed into a shared bucket. */
+export function signinClientKey(request: Request, options: { loopback: boolean }): string | null {
+  const edgeIp = request.headers.get("x-noite-client-ip")?.trim() ?? "";
+  if (isIpLiteral(edgeIp)) {
+    return `ip:${edgeIp.toLowerCase()}`;
+  }
+  return options.loopback ? "local" : null;
+}
+
 /** Record one sign-in start for `clientIp`; false when the window is full. */
 export function allowSigninStart(clientIp: string, nowMs = Date.now()): boolean {
   if (buckets.size > 10_000) {

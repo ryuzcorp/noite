@@ -20,6 +20,7 @@ export interface ConsoleSessionRow {
   user_id: string;
   created_at: number;
   fresh_auth_at: number;
+  fresh_auth_instance_id: string | null;
   last_seen_at: number;
   expires_at: number;
 }
@@ -30,6 +31,7 @@ export interface ConsoleSessionWithUser {
   session_expires_at: number;
   session_last_seen_at: number;
   fresh_auth_at: number;
+  fresh_auth_instance_id: string | null;
   user_id: string;
   display_name: string;
   email: string | null;
@@ -39,6 +41,7 @@ export interface InstanceRow {
   id: string;
   owner_user_id: string;
   principal_id: string;
+  signin_enabled: number;
   kind: InstanceKind;
   display_name: string;
   api_origin: string;
@@ -85,6 +88,7 @@ export interface PendingRow {
 export interface PublicInstance {
   id: string;
   kind: InstanceKind;
+  signinEnabled: boolean;
   displayName: string;
   apiOrigin: string;
   issuer: string;
@@ -108,6 +112,7 @@ export function toPublicInstance(row: InstanceRow): PublicInstance {
   return {
     id: row.id,
     kind: row.kind,
+    signinEnabled: row.signin_enabled === 1,
     displayName: row.display_name,
     apiOrigin: row.api_origin,
     issuer: row.issuer,
@@ -130,17 +135,23 @@ export async function getConsoleUser(db: D1Database, id: string): Promise<Consol
     .first<ConsoleUserRow>();
 }
 
-export async function insertConsoleUser(
+function consoleUserInsertStatement(
   db: D1Database,
   row: Pick<ConsoleUserRow, "id" | "display_name" | "email" | "created_at" | "last_seen_at">,
-): Promise<void> {
-  await db
+): D1PreparedStatement {
+  return db
     .prepare(
       `INSERT INTO console_user (id, display_name, email, created_at, last_seen_at)
        VALUES (?, ?, ?, ?, ?)`,
     )
-    .bind(row.id, row.display_name, row.email, row.created_at, row.last_seen_at)
-    .run();
+    .bind(row.id, row.display_name, row.email, row.created_at, row.last_seen_at);
+}
+
+export async function insertConsoleUser(
+  db: D1Database,
+  row: Pick<ConsoleUserRow, "id" | "display_name" | "email" | "created_at" | "last_seen_at">,
+): Promise<void> {
+  await consoleUserInsertStatement(db, row).run();
 }
 
 export async function touchConsoleUser(db: D1Database, id: string, nowMs: number): Promise<void> {
@@ -176,14 +187,15 @@ export async function insertConsoleSession(
     userId: string;
     createdAt: number;
     freshAuthAt: number;
+    freshAuthInstanceId: string | null;
     lastSeenAt: number;
     expiresAt: number;
   },
 ): Promise<void> {
   await db
     .prepare(
-      `INSERT INTO console_session (id, token_hash, user_id, created_at, fresh_auth_at, last_seen_at, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO console_session (id, token_hash, user_id, created_at, fresh_auth_at, fresh_auth_instance_id, last_seen_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       row.id,
@@ -191,6 +203,7 @@ export async function insertConsoleSession(
       row.userId,
       row.createdAt,
       row.freshAuthAt,
+      row.freshAuthInstanceId,
       row.lastSeenAt,
       row.expiresAt,
     )
@@ -205,8 +218,8 @@ export async function getConsoleSessionWithUser(
     .prepare(
       `SELECT s.id AS session_id, s.created_at AS session_created_at,
               s.expires_at AS session_expires_at, s.last_seen_at AS session_last_seen_at,
-              s.fresh_auth_at AS fresh_auth_at, s.user_id AS user_id,
-              u.display_name AS display_name, u.email AS email
+              s.fresh_auth_at AS fresh_auth_at, s.fresh_auth_instance_id AS fresh_auth_instance_id,
+              s.user_id AS user_id, u.display_name AS display_name, u.email AS email
        FROM console_session s
        JOIN console_user u ON u.id = s.user_id
        WHERE s.token_hash = ?
@@ -337,6 +350,7 @@ export interface ConnectedInstanceInput {
   id: string;
   ownerUserId: string;
   principalId: string;
+  signinEnabled?: boolean;
   kind: InstanceKind;
   displayName: string;
   apiOrigin: string;
@@ -352,24 +366,25 @@ export interface ConnectedInstanceInput {
   now: number;
 }
 
-export async function insertConnectedInstance(
+function connectedInstanceInsertStatement(
   db: D1Database,
   input: ConnectedInstanceInput,
-): Promise<void> {
-  await db
+): D1PreparedStatement {
+  return db
     .prepare(
       `INSERT INTO instance (
-         id, owner_user_id, principal_id, kind, display_name, api_origin, issuer,
+         id, owner_user_id, principal_id, signin_enabled, kind, display_name, api_origin, issuer,
          authorization_endpoint, token_endpoint, revocation_endpoint, client_id,
          scope, status, status_message, access_token_enc, access_expires_at,
          refresh_token_enc, refresh_lease_until, refresh_lease_owner,
          created_at, updated_at, last_used_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ok', NULL, ?, ?, ?, NULL, NULL, ?, ?, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ok', NULL, ?, ?, ?, NULL, NULL, ?, ?, ?)`,
     )
     .bind(
       input.id,
       input.ownerUserId,
       input.principalId,
+      input.signinEnabled === true ? 1 : 0,
       input.kind,
       input.displayName,
       input.apiOrigin,
@@ -385,8 +400,26 @@ export async function insertConnectedInstance(
       input.now,
       input.now,
       input.now,
-    )
-    .run();
+    );
+}
+
+export async function insertConnectedInstance(
+  db: D1Database,
+  input: ConnectedInstanceInput,
+): Promise<void> {
+  await connectedInstanceInsertStatement(db, input).run();
+}
+
+/** Insert the first console user and its sign-in instance in one transaction. */
+export async function insertUserAndInstance(
+  db: D1Database,
+  user: Pick<ConsoleUserRow, "id" | "display_name" | "email" | "created_at" | "last_seen_at">,
+  instance: ConnectedInstanceInput,
+): Promise<void> {
+  await db.batch([
+    consoleUserInsertStatement(db, user),
+    connectedInstanceInsertStatement(db, instance),
+  ]);
 }
 
 export async function updateReconnectedInstance(
@@ -430,21 +463,33 @@ export async function updateReconnectedInstance(
   return (result.meta.changes ?? 0) === 1;
 }
 
-export async function disconnectInstanceRow(
+export async function deleteInstanceRow(
   db: D1Database,
   id: string,
   ownerUserId: string,
+): Promise<boolean> {
+  const results = await db.batch([
+    db
+      .prepare("DELETE FROM oauth_pending WHERE owner_user_id = ? AND instance_id = ?")
+      .bind(ownerUserId, id),
+    db.prepare("DELETE FROM instance WHERE id = ? AND owner_user_id = ?").bind(id, ownerUserId),
+  ]);
+  return (results[1]?.meta.changes ?? 0) === 1;
+}
+
+export async function setInstanceSigninEnabled(
+  db: D1Database,
+  id: string,
+  ownerUserId: string,
+  enabled: boolean,
   nowMs: number,
 ): Promise<boolean> {
   const result = await db
     .prepare(
-      `UPDATE instance SET
-         access_token_enc = NULL, access_expires_at = NULL, refresh_token_enc = NULL,
-         refresh_lease_until = NULL, refresh_lease_owner = NULL,
-         status = 'needs_reconnect', status_message = 'Disconnected', updated_at = ?
+      `UPDATE instance SET signin_enabled = ?, updated_at = ?
        WHERE id = ? AND owner_user_id = ?`,
     )
-    .bind(nowMs, id, ownerUserId)
+    .bind(enabled ? 1 : 0, nowMs, id, ownerUserId)
     .run();
   return (result.meta.changes ?? 0) === 1;
 }

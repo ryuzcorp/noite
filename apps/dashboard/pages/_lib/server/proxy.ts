@@ -293,7 +293,7 @@ export async function handleProxyRequest(
       );
     }
     if (isFreshAuthRequired(request.method, suffix)) {
-      requireFreshAuth();
+      requireFreshAuth(instance.id);
     }
     const target = resolveProxyTarget(suffix);
     if (target.voidRoute && VOID_EMAIL_METHODS[request.method.toUpperCase()] !== true) {

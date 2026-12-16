@@ -16,6 +16,7 @@ export type InstanceStatus = "ok" | "needs_reconnect" | "unreachable";
 export interface InstanceSummary {
   id: string;
   kind: InstanceKind;
+  signinEnabled: boolean;
   displayName: string;
   apiOrigin: string;
   issuer: string;

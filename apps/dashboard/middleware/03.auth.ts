@@ -108,6 +108,9 @@ export default defineMiddleware(async (c, next) => {
   }
 
   await next();
+  if (session !== null) {
+    c.res.headers.set("cache-control", "no-store");
+  }
   if (refreshCookie !== null) {
     c.res.headers.append("Set-Cookie", refreshCookie);
   }

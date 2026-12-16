@@ -21,6 +21,8 @@ const CONNECT_ERROR_MESSAGES: Record<string, string> = {
   principal_mismatch: "This connection belongs to a different operator identity.",
   private_target: "This instance address is not a public destination.",
   rate_limited: "Too many sign-in attempts. Try again later.",
+  signin_not_enabled:
+    "This instance is connected to a console account but is not allowed to sign in. Sign in with your sign-in instance and enable it on the Account page.",
   state_binding_mismatch: "The connect reply is not bound to this browser. Start again.",
   stale_auth: "This verification is stale. Verify with your passkey again.",
   state_mismatch: "The connect reply was not for this request. Start again.",

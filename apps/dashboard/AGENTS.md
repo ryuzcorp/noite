@@ -32,10 +32,15 @@ HttpOnly console session cookie.
 - **Instance sign-in.** The console has no accounts of its own. `POST
   /api/auth/signin` starts an OAuth pending row in `signin` mode; the callback
   exchanges the code, calls `GET <apiOrigin>/api/v1/me` (refusing
-  `identity_unavailable` when it fails or `principal.id` is missing), signs in
-  the existing `(api_origin, principal_id)` owner with rotated tokens or
-  creates a `console_user` from the principal/identity name and email plus an
-  instance row, then starts a session with `fresh_auth_at = now`.
+  `identity_unavailable` when it fails or `principal.id` is missing), and
+  requires the token response `auth_time`. Only instances with
+  `signin_enabled = 1` are sign-in keys: a matching row without it is refused
+  with `signin_not_enabled`, an enabled row signs in as its owner with rotated
+  tokens, and otherwise the new `console_user` plus `signin_enabled = 1`
+  instance are inserted atomically with `db.batch` (a UNIQUE race re-reads the
+  winner and signs in as that owner). The new session stores
+  `fresh_auth_at = min(auth_time * 1000, now)`, `fresh_auth_instance_id` set to
+  the signed-in instance, and deletes any session behind the incoming cookie.
 - **Sessions.** Cookie `__Host-noite_console`: host-only, `HttpOnly`,
   `Secure`, `SameSite=Lax`, `Path=/`. The cookie value is a 32-byte random
   token; D1 `console_session.token_hash` stores only its SHA-256 hash. Sessions
@@ -44,14 +49,20 @@ HttpOnly console session cookie.
   through `currentConsoleSession()` / `requireConsoleSession()`. Sign-out
   (`POST /api/auth/signout`) deletes the row and clears the cookie. No roles
   and no `requireConsoleAdmin`.
-- **Fresh instance step-up.** Destructive actions (instance disconnect and
-  destructive runner proxy routes) require `fresh_auth_at` within five
-  minutes: `requireFreshAuth()` in `pages/_lib/server/session.ts`. A step-up
-  (`POST /api/auth/stepup { instanceId?, next }`) runs the instance authorize
-  flow with `prompt=login&max_age=0` in `stepup` mode; the callback verifies
-  the same console user and principal, sets `fresh_auth_at = now`, stores the
-  rotated tokens and returns to `next`. Client `pages/_lib/step-up.ts` does a
-  full-page navigation to that flow; the user re-runs the action on return.
+- **Fresh instance step-up.** Destructive actions require `fresh_auth_at`
+  within five minutes and bound to the target instance:
+  `requireFreshAuth(instanceId)` in `pages/_lib/server/session.ts`. Future
+  `fresh_auth_at` values beyond 60 s of skew are stale. Disconnect and
+  destructive runner proxy routes pass their target instance; the Account
+  page's Sign-in toggle accepts fresh auth from any instance with
+  `signin_enabled = 1`. A step-up (`POST /api/auth/stepup { instanceId?, next }`)
+  runs the instance authorize flow with `prompt=login&max_age=0` in `stepup`
+  mode; the callback requires token `auth_time >=` pending `created_at`
+  seconds, verifies the same console user and principal, sets `fresh_auth_at =
+  now` and `fresh_auth_instance_id` to that instance, stores the rotated tokens
+  and returns to `next`. Client `pages/_lib/step-up.ts` does a full-page
+  navigation targeted at the action's instance; the user re-runs the action on
+  return.
 - **CSRF.** Every state-changing `/api/*` request (including proxied non-GET
   and auth POSTs) requires an exact `Origin` matching the console origin plus
   `x-noite-console: 1`. `middleware/02.csrf.ts` and `assertSameOriginCsrf()`
@@ -85,22 +96,28 @@ HttpOnly console session cookie.
     not `api.` and discovery fails. Pending flow is server-side
     (`oauth_pending` with `mode` `signin|connect|reconnect|stepup` and
     `return_to`, 10-minute TTL, PKCE S256 verifier, state, nonce) and bound to
-    the browser by an HttpOnly `noite_oauth_nonce` cookie. The callback does
-    not require an existing session in `signin` mode; `connect`/`reconnect`/
+    the browser by an HttpOnly `__Host-noite_oauth_nonce` cookie on https
+    (plain `noite_oauth_nonce` only for loopback dev). The callback does not
+    require an existing session in `signin` mode; `connect`/`reconnect`/
     `stepup` require the matching owner. Callback validates state, owner,
     nonce, expiry, `iss`, requires a refresh token (`offline_access`), and
-    calls `/api/v1/me`. Connect refuses `instance_claimed` when the
-    `(api_origin, principal_id)` pair belongs to another console user;
-    reconnect/stepup refuse `principal_mismatch`.
+    calls `/api/v1/me`. Connect adds new rows with `signin_enabled = 0` and
+    refuses `instance_claimed` when the `(api_origin, principal_id)` pair
+    belongs to another console user; reconnect/stepup refuse
+    `principal_mismatch`. `instance.signin_enabled` marks sign-in keys; the
+    last enabled instance cannot be disabled, and disconnect refuses the last
+    sign-in instance while other instances remain (`last_signin_instance`).
   - Client id is `https://app.noite.now` in production and the pre-known dev
     id `http://localhost` on loopback consoles; redirect is
     `<console origin>/oauth/callback`. Scopes are all `pages/_lib/scopes.ts`
     entries plus `offline_access`; store the granted scope set from the token
     response.
 - Disconnect (`disconnectInstance`) revokes the refresh token at the
-  discovered revocation endpoint best-effort, then clears the vault and marks
-  `needs_reconnect`. Disconnecting the user's last instance deletes the console
-  user, all its sessions and instances, and signs out.
+  discovered revocation endpoint best-effort and deletes the instance row.
+  Disconnecting the user's last instance deletes the console user, all its
+  sessions and instances, and signs out. The Account page's sign-in toggle
+  requires fresh auth from an already enabled sign-in instance; the last
+  sign-in instance cannot be disabled.
 - **Single-flight refresh** (`pages/_lib/server/refresh.ts`): the runner
   rotates refresh tokens and kills the family on reuse. Only one isolate may
   refresh: claim the D1 lease (`refresh_lease_until` / `refresh_lease_owner`)
@@ -130,8 +147,9 @@ HttpOnly console session cookie.
   page list in sync with new pages). Only `/login` is public (plus the
   `/oauth/callback` route).
 - Functional pages: `/login` (instance sign-in with the verbatim copy),
-  `/instances`, `/account` (name/email, connected instances, sign out);
-  existing operator pages keep working against the proxy.
+  `/instances`, `/account` (name/email, connected instances with per-instance
+  Sign-in toggles, sign out); existing operator pages keep working against the
+  proxy.
 - `Link` from `@ilha/void` navigates without a reload. Changing the selected
   instance via `?i=` is a document-level selection (`GET /api/me?i=`), so use
   a real anchor/document navigation where selecting an instance must reload

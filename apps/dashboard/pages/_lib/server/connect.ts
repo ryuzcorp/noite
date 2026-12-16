@@ -15,19 +15,21 @@ import {
 } from "./origins.ts";
 import { createConsoleSession, type CreatedConsoleSession, markSessionFresh } from "./session.ts";
 import {
+  deleteConsoleSessionById,
   deleteConsoleUser,
+  deleteInstanceRow,
   deletePending,
-  disconnectInstanceRow,
   getInstance,
   getInstanceByOriginPrincipal,
   getOwnedInstance,
   getPending,
   insertConnectedInstance,
-  insertConsoleUser,
   insertPending,
+  insertUserAndInstance,
   listInstances,
   mostRecentlyUsedInstance,
   purgeExpiredPending,
+  setInstanceSigninEnabled,
   updateReconnectedInstance,
   type InstanceRow,
   type PendingMode,
@@ -42,8 +44,11 @@ export const RESOURCE = "noite:instance";
 export const CONSOLE_CLIENT_ID = "https://app.noite.now";
 export const DEV_CLIENT_ID = "http://localhost";
 export const PENDING_TTL_MS = 10 * 60 * 1000;
-export const OAUTH_NONCE_COOKIE = "noite_oauth_nonce";
+export const OAUTH_NONCE_COOKIE = "__Host-noite_oauth_nonce";
+export const DEV_OAUTH_NONCE_COOKIE = "noite_oauth_nonce";
 export const PENDING_TTL_SECONDS = Math.floor(PENDING_TTL_MS / 1000);
+const SIGNIN_NOT_ENABLED_MESSAGE =
+  "This instance is connected to a console account but is not allowed to sign in. Sign in with your sign-in instance and enable it on the Account page.";
 
 export interface DiscoveryMetadata {
   issuer: string;
@@ -67,16 +72,28 @@ function timingSafeEqualText(left: string, right: string): boolean {
   return diff === 0;
 }
 
+/** Production nonce cookies use the __Host prefix; loopback dev keeps the
+ * plain name so the http dev origin can set it without Domain/Secure. */
+export function oauthNonceCookieName(consoleOrigin: string): string {
+  return isLoopbackOrigin(consoleOrigin) ? DEV_OAUTH_NONCE_COOKIE : OAUTH_NONCE_COOKIE;
+}
+
 /** Short-lived HttpOnly, SameSite=Lax cookie binding the OAuth round-trip
  * to the browser that started it. Host-only; Secure on https origins. */
 export function serializeOAuthNonceCookie(consoleOrigin: string, nonce: string): string {
+  const loopback = isLoopbackOrigin(consoleOrigin);
+  const name = oauthNonceCookieName(consoleOrigin);
   const secure = consoleOrigin.startsWith("https://") ? "; Secure" : "";
-  return `${OAUTH_NONCE_COOKIE}=${nonce}; Path=/oauth/callback; HttpOnly; SameSite=Lax; Max-Age=${PENDING_TTL_SECONDS}${secure}`;
+  const path = loopback ? "/oauth/callback" : "/";
+  return `${name}=${nonce}; Path=${path}; HttpOnly${secure}; SameSite=Lax; Max-Age=${PENDING_TTL_SECONDS}`;
 }
 
 export function clearOAuthNonceCookie(consoleOrigin: string): string {
+  const loopback = isLoopbackOrigin(consoleOrigin);
+  const name = oauthNonceCookieName(consoleOrigin);
   const secure = consoleOrigin.startsWith("https://") ? "; Secure" : "";
-  return `${OAUTH_NONCE_COOKIE}=; Path=/oauth/callback; HttpOnly; SameSite=Lax; Max-Age=0${secure}`;
+  const path = loopback ? "/oauth/callback" : "/";
+  return `${name}=; Path=${path}; HttpOnly${secure}; SameSite=Lax; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT`;
 }
 
 export function readCookie(header: string | null, name: string): string | null {
@@ -120,7 +137,11 @@ export function sanitizeReturnTo(raw: string | null | undefined, fallback: strin
     if (parsed.origin !== "https://console.invalid") {
       return fallback;
     }
-    return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+    const normalized = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+    if (normalized.startsWith("//") || normalized.startsWith("/\\")) {
+      return fallback;
+    }
+    return normalized;
   } catch {
     return fallback;
   }
@@ -837,20 +858,25 @@ export async function completeConnect(
       row.api_origin,
       me.principal.id,
     );
-    const signedInInstanceId = existing === null ? crypto.randomUUID() : existing.id;
-    const accessTokenEnc = await encryptToken(
+    if (existing !== null && existing.signin_enabled !== 1) {
+      await deletePending(options.db, row.state);
+      throw new ConsoleError(403, "signin_not_enabled", SIGNIN_NOT_ENABLED_MESSAGE);
+    }
+    let signedInInstanceId = existing === null ? crypto.randomUUID() : existing.id;
+    let accessTokenEnc = await encryptToken(
       options.vaultKey,
       accessToken,
       signedInInstanceId,
       "access",
     );
-    const refreshTokenEnc = await encryptToken(
+    let refreshTokenEnc = await encryptToken(
       options.vaultKey,
       refreshToken,
       signedInInstanceId,
       "refresh",
     );
     let ownerUserId: string;
+    let reconnected = existing !== null;
     if (existing !== null) {
       ownerUserId = existing.owner_user_id;
       const updated = await updateReconnectedInstance(options.db, {
@@ -875,40 +901,99 @@ export async function completeConnect(
     } else {
       ownerUserId = crypto.randomUUID();
       const fallbackName = new URL(row.api_origin).hostname;
-      await insertConsoleUser(options.db, {
-        id: ownerUserId,
-        display_name: displayNameFor(me, fallbackName),
-        email: me.identity?.email ?? null,
-        created_at: nowMs,
-        last_seen_at: nowMs,
-      });
-      await insertConnectedInstance(options.db, {
-        id: signedInInstanceId,
-        ownerUserId,
-        principalId: me.principal.id,
-        kind: row.kind,
-        displayName: row.display_name,
-        apiOrigin: row.api_origin,
-        issuer: row.issuer,
-        authorizationEndpoint: row.authorization_endpoint,
-        tokenEndpoint: row.token_endpoint,
-        revocationEndpoint: row.revocation_endpoint,
-        clientId: row.client_id,
-        scope: grantedScope,
-        accessTokenEnc,
-        accessExpiresAt,
-        refreshTokenEnc,
-        now: nowMs,
-      });
+      try {
+        await insertUserAndInstance(
+          options.db,
+          {
+            id: ownerUserId,
+            display_name: displayNameFor(me, fallbackName),
+            email: me.identity?.email ?? null,
+            created_at: nowMs,
+            last_seen_at: nowMs,
+          },
+          {
+            id: signedInInstanceId,
+            ownerUserId,
+            principalId: me.principal.id,
+            signinEnabled: true,
+            kind: row.kind,
+            displayName: row.display_name,
+            apiOrigin: row.api_origin,
+            issuer: row.issuer,
+            authorizationEndpoint: row.authorization_endpoint,
+            tokenEndpoint: row.token_endpoint,
+            revocationEndpoint: row.revocation_endpoint,
+            clientId: row.client_id,
+            scope: grantedScope,
+            accessTokenEnc,
+            accessExpiresAt,
+            refreshTokenEnc,
+            now: nowMs,
+          },
+        );
+      } catch (error) {
+        const raced = await getInstanceByOriginPrincipal(
+          options.db,
+          row.api_origin,
+          me.principal.id,
+        );
+        if (raced === null) {
+          await deletePending(options.db, row.state);
+          throw error;
+        }
+        if (raced.signin_enabled !== 1) {
+          await deletePending(options.db, row.state);
+          throw new ConsoleError(403, "signin_not_enabled", SIGNIN_NOT_ENABLED_MESSAGE);
+        }
+        ownerUserId = raced.owner_user_id;
+        signedInInstanceId = raced.id;
+        reconnected = true;
+        accessTokenEnc = await encryptToken(
+          options.vaultKey,
+          accessToken,
+          signedInInstanceId,
+          "access",
+        );
+        refreshTokenEnc = await encryptToken(
+          options.vaultKey,
+          refreshToken,
+          signedInInstanceId,
+          "refresh",
+        );
+        const updated = await updateReconnectedInstance(options.db, {
+          id: raced.id,
+          ownerUserId,
+          displayName: raced.display_name,
+          issuer: row.issuer,
+          authorizationEndpoint: row.authorization_endpoint,
+          tokenEndpoint: row.token_endpoint,
+          revocationEndpoint: row.revocation_endpoint,
+          clientId: row.client_id,
+          scope: grantedScope,
+          accessTokenEnc,
+          accessExpiresAt,
+          refreshTokenEnc,
+          now: nowMs,
+        });
+        if (!updated) {
+          await deletePending(options.db, row.state);
+          throw new ConsoleError(404, "instance_not_found", "Instance not found.");
+        }
+      }
     }
+    if (input.sessionId !== null && input.sessionId !== undefined && input.sessionId !== "") {
+      await deleteConsoleSessionById(options.db, input.sessionId);
+    }
+    const freshAuthAt = Math.min(authTime * 1000, nowMs);
     const session = await createConsoleSession(options.db, ownerUserId, nowMs, {
-      freshAuthAt: authTime * 1000,
+      freshAuthAt,
+      freshAuthInstanceId: signedInInstanceId,
     });
     await deletePending(options.db, row.state);
     return {
       mode: "signin",
       instanceId: signedInInstanceId,
-      reconnected: existing !== null,
+      reconnected,
       userId: ownerUserId,
       returnTo: row.return_to ?? "/instances",
       session,
@@ -972,6 +1057,7 @@ export async function completeConnect(
       id: instanceId,
       ownerUserId: userId,
       principalId: me.principal.id,
+      signinEnabled: false,
       kind: row.kind,
       displayName: row.display_name,
       apiOrigin: row.api_origin,
@@ -1049,7 +1135,7 @@ export async function completeConnect(
       await deletePending(options.db, row.state);
       throw new ConsoleError(404, "instance_not_found", "Instance not found.");
     }
-    await markSessionFresh(options.db, input.sessionId, userId, nowMs);
+    await markSessionFresh(options.db, input.sessionId, userId, nowMs, existing.id);
     await deletePending(options.db, row.state);
     return {
       mode: "stepup",
@@ -1101,9 +1187,10 @@ export interface DisconnectResult {
   signedOut: boolean;
 }
 
-/** Revoke the refresh token best-effort, then either clear the connection or,
- * when this was the user's last instance, delete the console account and all
- * of its sessions. */
+/** Revoke the refresh token best-effort and delete a user-initiated
+ * connection; disconnecting the user's only instance deletes the console
+ * account and all of its sessions. The last sign-in instance stays while
+ * other instances remain. */
 export async function disconnectInstance(
   options: ConnectRuntimeOptions & { vaultKey: CryptoKey },
   input: { userId: string; instanceId: string },
@@ -1111,6 +1198,18 @@ export async function disconnectInstance(
   const existing = await getOwnedInstance(options.db, input.instanceId, input.userId);
   if (existing === null) {
     throw new ConsoleError(404, "instance_not_found", "Instance not found.");
+  }
+  const owned = await listInstances(options.db, input.userId);
+  const lastOnly = owned.length <= 1;
+  if (!lastOnly && existing.signin_enabled === 1) {
+    const enabledCount = owned.filter((row) => row.signin_enabled === 1).length;
+    if (enabledCount <= 1) {
+      throw new ConsoleError(
+        409,
+        "last_signin_instance",
+        "Enable sign-in on another instance before disconnecting the last sign-in instance.",
+      );
+    }
   }
   if (existing.refresh_token_enc !== null) {
     try {
@@ -1140,28 +1239,58 @@ export async function disconnectInstance(
       // Revocation is best-effort: the console still drops its tokens.
     }
   }
-  const owned = await listInstances(options.db, input.userId);
-  if (owned.length <= 1) {
+  if (lastOnly) {
     await deleteConsoleUser(options.db, input.userId, existing.id);
     return { instance: null, signedOut: true };
   }
+  const deleted = await deleteInstanceRow(options.db, existing.id, input.userId);
+  if (!deleted) {
+    throw new ConsoleError(404, "instance_not_found", "Instance not found.");
+  }
+  return { instance: null, signedOut: false };
+}
+
+export interface SetInstanceSigninInput {
+  userId: string;
+  instanceId: string;
+  enabled: boolean;
+}
+
+/** Toggle whether an owned instance is a sign-in key. The last enabled
+ * instance cannot be disabled. Fresh-auth binding is enforced by the route. */
+export async function setInstanceSignin(
+  options: { db: D1Database; now?: () => number },
+  input: SetInstanceSigninInput,
+): Promise<InstanceRow> {
+  const owned = await listInstances(options.db, input.userId);
+  const existing = owned.find((row) => row.id === input.instanceId);
+  if (existing === undefined) {
+    throw new ConsoleError(404, "instance_not_found", "Instance not found.");
+  }
+  if (!input.enabled && existing.signin_enabled === 1) {
+    const enabledCount = owned.filter((row) => row.signin_enabled === 1).length;
+    if (enabledCount <= 1) {
+      throw new ConsoleError(
+        409,
+        "last_signin_instance",
+        "Enable sign-in on another instance before disabling the last sign-in instance.",
+      );
+    }
+  }
   const nowMs = (options.now ?? Date.now)();
-  const cleared = await disconnectInstanceRow(options.db, existing.id, input.userId, nowMs);
-  if (!cleared) {
+  const updated = await setInstanceSigninEnabled(
+    options.db,
+    existing.id,
+    input.userId,
+    input.enabled,
+    nowMs,
+  );
+  if (!updated) {
     throw new ConsoleError(404, "instance_not_found", "Instance not found.");
   }
   return {
-    instance: {
-      ...existing,
-      access_token_enc: null,
-      access_expires_at: null,
-      refresh_token_enc: null,
-      refresh_lease_until: null,
-      refresh_lease_owner: null,
-      status: "needs_reconnect",
-      status_message: "Disconnected",
-      updated_at: nowMs,
-    },
-    signedOut: false,
+    ...existing,
+    signin_enabled: input.enabled ? 1 : 0,
+    updated_at: nowMs,
   };
 }

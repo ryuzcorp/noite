@@ -26,27 +26,43 @@ Browser --HttpOnly cookie + x-noite-console--> app.noite.now (Void Worker)
   `signin` pending OAuth row, and redirects through the instance. On the
   callback the console exchanges the code, calls `GET <apiOrigin>/api/v1/me`
   with the new access token, and refuses `identity_unavailable` when the
-  identity or `principal.id` is missing. A matching `(api_origin, principal_id)`
-  instance row signs in as its owner and rotates its tokens; otherwise the
-  console creates a `console_user` from the principal/identity name and email
-  and a new instance row. The callback starts a session with `fresh_auth_at =
-  now` and returns to `return_to` or `/instances`.
+  identity or `principal.id` is missing. Only instances with
+  `signin_enabled = 1` are sign-in keys; a matching `(api_origin, principal_id)`
+  row without it is refused with `signin_not_enabled`, and a matching enabled
+  row signs in as its owner with rotated tokens. Otherwise the console creates a
+  `console_user` and a `signin_enabled = 1` instance atomically with
+  `db.batch`; on a UNIQUE race it re-reads the winning owner and signs in as
+  them. The callback requires the token response `auth_time`, starts a session
+  with `fresh_auth_at = min(auth_time * 1000, now)` and
+  `fresh_auth_instance_id` set to the signed-in instance, deletes any session
+  behind the incoming cookie, and returns to `return_to` or `/instances`.
 - **Console identity model.** `console_user` (`id`, `display_name`, nullable
   `email`, timestamps), `console_session` (`id`, SHA-256 `token_hash`, `user_id`,
-  `created_at`, `fresh_auth_at`, `last_seen_at`, `expires_at`),
-  `instance.principal_id` with a unique `(api_origin, principal_id)` index, and
-  `oauth_pending.mode` (`signin` | `connect` | `reconnect` | `stepup`) plus
-  `return_to`. There are no console roles or invitations.
+  `created_at`, `fresh_auth_at`, `fresh_auth_instance_id`, `last_seen_at`,
+  `expires_at`), `instance.principal_id` and `instance.signin_enabled` with a
+  unique `(api_origin, principal_id)` index, and `oauth_pending.mode` (`signin`
+  | `connect` | `reconnect` | `stepup`) plus `return_to`. There are no console
+  roles or invitations.
 - **Sessions.** Host-only `__Host-noite_console` cookie: `HttpOnly`, `Secure`,
   `SameSite=Lax`, `Path=/`. The cookie value is a 32-byte random token; only its
   SHA-256 hash is stored in D1. Sessions slide for 7 days (at most one expiry
-  write per hour) and are capped at 30 days absolute. `requireFreshAuth()`
-  requires `fresh_auth_at` within the last five minutes and gates destructive
-  actions (instance disconnect and destructive runner proxy routes). A step-up
-  (`POST /api/auth/stepup { instanceId?, next }`) runs the instance authorize
-  flow with `prompt=login&max_age=0`; the callback verifies the same console
-  user and principal, sets `fresh_auth_at = now`, stores the rotated tokens, and
-  returns to `next`. Sign-out deletes the session row and clears the cookie.
+  write per hour) and are capped at 30 days absolute. `requireFreshAuth(instanceId)`
+  requires `fresh_auth_at` within the last five minutes (future values beyond
+  60 s of skew are stale) bound to `fresh_auth_instance_id === instanceId`; it
+  gates the target instance's disconnect and destructive runner proxy routes.
+  Account-level sign-in toggles accept fresh auth from any instance currently
+  marked `signin_enabled = 1`. A step-up (`POST /api/auth/stepup { instanceId?,
+  next }`) runs the instance authorize flow with `prompt=login&max_age=0`; the
+  callback requires the token response `auth_time >=` the pending row's
+  `created_at` seconds, verifies the same console user and principal, sets
+  `fresh_auth_at = now` and `fresh_auth_instance_id = <target instance>`, stores
+  the rotated tokens, and returns to `next`. Sign-out deletes the session row
+  and clears the cookie. Responses that resolved a session carry
+  `cache-control: no-store`.
+- **Nonce cookie.** OAuth round-trips bind the browser with
+  `__Host-noite_oauth_nonce` (`Secure`, `Path=/`, `HttpOnly`, `SameSite=Lax`) on
+  production origins; loopback development keeps the plain
+  `noite_oauth_nonce` name.
 - **Instance registry + token vault.** D1 table `instance` stores owner,
   principal id, kind (`connected` | `managed`), display name, API origin,
   issuer, endpoints, granted scope, status (`ok` | `needs_reconnect` |
@@ -63,12 +79,17 @@ Browser --HttpOnly cookie + x-noite-console--> app.noite.now (Void Worker)
   share the instance origin, and store a 10-minute server-side pending row with
   PKCE verifier and browser-binding nonce cookie. The callback validates state,
   owner, nonce cookie, expiry and `iss`, exchanges the code server-side, and
-  calls `/api/v1/me`. Connect refuses `instance_claimed` when the
-  `(api_origin, principal_id)` pair belongs to another console user; reconnect
-  refuses `principal_mismatch` when the returned principal differs from the
-  stored one. Disconnect revokes the refresh token best-effort, then either
-  clears the vault and marks `needs_reconnect` or, for the user's last instance,
-  deletes the console user, all its sessions and its instances (signing out).
+  calls `/api/v1/me`. Connect adds new instances with `signin_enabled = 0` and
+  refuses `instance_claimed` when the `(api_origin, principal_id)` pair belongs
+  to another console user; reconnect refuses `principal_mismatch` when the
+  returned principal differs from the stored one. The Account page's per-instance
+  Sign-in toggle (`PATCH /api/instances/:id { signinEnabled }`) needs fresh auth
+  from an already enabled sign-in instance; the last sign-in instance cannot be
+  disabled (`last_signin_instance`). A user-initiated disconnect revokes the
+  refresh token best-effort and deletes the instance row. Disconnecting the last
+  sign-in instance while other instances remain is refused
+  (`last_signin_instance`); disconnecting the user's only instance deletes the
+  console user, all its sessions and its instances (signing out).
 - **Proxy.** `/api/i/<instanceId>/*` forwards to `<api origin>/api/v1/*` with
   `Authorization: Bearer <access token>`, forwards only an allowlist of
   request and response headers (no cookies, CORS, or hop-by-hop headers),
@@ -172,7 +193,8 @@ committed migrations; callback tests mock the runner's `/oauth/token` and
   `next` redirect; remembers the last instance in `localStorage`.
 - `/instances` — connect, reconnect, disconnect, list instances; disconnecting
   the last instance warns and signs out.
-- `/account` — signed-in name/email, connected instances and sign out.
+- `/account` — signed-in name/email, connected instances with per-instance
+  Sign-in toggles (the last sign-in instance is locked on), and sign out.
 - `/` and the existing control-plane pages (`/projects`, `/deploy`,
   `/deployments`, `/metrics`, `/errors`, `/env`, `/data`, `/ci`, `/replay`,
   `/invites`, `/project-settings`, `/settings`) — protected document pages;
@@ -186,8 +208,9 @@ committed migrations; callback tests mock the runner's `/oauth/token` and
 - `POST /api/auth/signout` — delete the current session and clear the cookie.
 - `GET|POST /api/instances` — list or start a connect flow.
 - `POST /api/instances/:id/reconnect` — start reconnect OAuth flow.
+- `PATCH /api/instances/:id` — fresh-auth-gated sign-in toggle.
 - `DELETE /api/instances/:id` — fresh-auth-gated disconnect; deletes the
-  account and signs out when it was the last instance.
+  instance row, or the account and signs out when it was the last instance.
 - `GET /oauth/callback` — OAuth callback for signin/connect/reconnect/step-up
   (state + nonce binding).
 - `GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS /api/i/:instanceId/*` — instance

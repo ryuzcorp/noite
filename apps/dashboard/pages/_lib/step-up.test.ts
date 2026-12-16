@@ -45,7 +45,10 @@ test("a fresh_auth_required runner call navigates to the instance step-up flow a
   expect(fetchMock).toHaveBeenCalledTimes(2);
   expect(String(fetchMock.mock.calls[1]?.[0])).toBe("/api/auth/stepup");
   const init = fetchMock.mock.calls[1]?.[1];
-  expect(JSON.parse(String(init?.body))).toEqual({ next: "/i/inst-1/p/p1/env?view=1" });
+  expect(JSON.parse(String(init?.body))).toEqual({
+    instanceId: "inst",
+    next: "/i/inst-1/p/p1/env?view=1",
+  });
 });
 
 test("beginStepUp sends the explicit instanceId and next", async () => {

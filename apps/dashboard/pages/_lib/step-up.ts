@@ -62,14 +62,21 @@ export async function beginStepUp(
   window.location.assign(data.authorizeUrl);
 }
 
-export async function withFreshAuth<T>(run: () => Promise<T>): Promise<T> {
+export async function withFreshAuth<T>(
+  run: () => Promise<T>,
+  options: { instanceId?: string } = {},
+): Promise<T> {
   try {
     return await run();
   } catch (error) {
     if (!isFreshAuthRequired(error)) {
       throw error;
     }
-    await beginStepUp();
+    await beginStepUp(
+      options.instanceId === undefined || options.instanceId === ""
+        ? {}
+        : { instanceId: options.instanceId },
+    );
     throw new StepUpRedirectError();
   }
 }

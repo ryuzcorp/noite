@@ -5,16 +5,20 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "vite-plus/test";
 import { createTestEnv, type TestEnv } from "void/testing";
 
+import { PATCH as patchInstanceSignin } from "../../../routes/api/instances/[id].ts";
 import { SCOPES } from "../scopes.ts";
 import {
+  clearOAuthNonceCookie,
   completeConnect,
   disconnectInstance,
   fetchRunnerMe,
+  oauthNonceCookieName,
   parseDiscovery,
   parseRunnerMe,
   PENDING_TTL_MS,
   sanitizeReturnTo,
   serializeOAuthNonceCookie,
+  setInstanceSignin,
   startConnect,
   startReconnect,
   startSignin,
@@ -23,8 +27,20 @@ import {
 } from "./connect.ts";
 import { ConsoleError, isConsoleError } from "./errors.ts";
 import { assertPublicInstanceTarget, normalizeInstanceOrigin } from "./origins.ts";
-import { getInstance, getPending, insertConnectedInstance, type InstanceRow } from "./store.ts";
-import { createConsoleSession, hashSessionToken } from "./session.ts";
+import {
+  getInstance,
+  getPending,
+  insertConnectedInstance,
+  insertUserAndInstance,
+  listInstances,
+  type InstanceRow,
+} from "./store.ts";
+import {
+  createConsoleSession,
+  hashSessionToken,
+  setConsoleSession,
+  type ConsoleSessionInfo,
+} from "./session.ts";
 import { decryptToken, encryptToken, importVaultKey, s256CodeChallenge } from "./vault.ts";
 
 const NOW = 1_800_000_000_000;
@@ -64,11 +80,16 @@ async function seedConsoleUser(id: string, name = "Ada", email: string | null = 
 
 async function seedUserAndSession(
   userId: string,
-  options: { freshAuthAt?: number; createdAt?: number } = {},
+  options: {
+    freshAuthAt?: number;
+    createdAt?: number;
+    freshAuthInstanceId?: string | null;
+  } = {},
 ): Promise<{ sessionId: string; token: string }> {
   await seedConsoleUser(userId);
   const created = await createConsoleSession(db, userId, options.createdAt ?? NOW, {
     freshAuthAt: options.freshAuthAt ?? NOW,
+    freshAuthInstanceId: options.freshAuthInstanceId ?? null,
   });
   return { sessionId: created.info.session.id, token: created.token };
 }
@@ -84,6 +105,7 @@ async function seedInstanceFor(
     id,
     ownerUserId,
     principalId,
+    signinEnabled: overrides.signin_enabled === 1,
     kind: "connected",
     displayName: "Production",
     apiOrigin,
@@ -201,6 +223,52 @@ async function startedFlow(
 async function instanceCount(): Promise<number> {
   const row = await db.prepare("SELECT COUNT(*) AS count FROM instance").first<{ count: number }>();
   return Number(row?.count ?? 0);
+}
+
+/** Simulate a concurrent insert winning the origin/principal lookup race by
+ * hiding the first lookup and returning the real row afterwards. */
+function racingInstanceLookup(inner: D1Database): D1Database {
+  let skippedFirst = false;
+  return new Proxy(inner, {
+    get(target, property) {
+      if (property === "prepare") {
+        return (query: string) => {
+          const statement = target.prepare(query);
+          if (!query.includes("FROM instance WHERE api_origin = ? AND principal_id = ?")) {
+            return statement;
+          }
+          return new Proxy(statement, {
+            get(stmtTarget, stmtProperty) {
+              if (stmtProperty === "bind") {
+                return (...args: unknown[]) => {
+                  const bound = statement.bind(...args);
+                  return new Proxy(bound, {
+                    get(boundTarget, boundProperty) {
+                      if (boundProperty === "first") {
+                        return async () => {
+                          if (!skippedFirst) {
+                            skippedFirst = true;
+                            return null;
+                          }
+                          return boundTarget.first();
+                        };
+                      }
+                      const value = Reflect.get(boundTarget, boundProperty, boundTarget);
+                      return typeof value === "function" ? value.bind(boundTarget) : value;
+                    },
+                  });
+                };
+              }
+              const value = Reflect.get(stmtTarget, stmtProperty, stmtTarget);
+              return typeof value === "function" ? value.bind(stmtTarget) : value;
+            },
+          });
+        };
+      }
+      const value = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }) as D1Database;
 }
 
 describe("instance origin validation", () => {
@@ -381,12 +449,21 @@ describe("pending connect flow", () => {
     expect(pending.instance_id).toBeNull();
 
     const cookie = serializeOAuthNonceCookie(CONSOLE_ORIGIN, started.nonce);
-    expect(cookie).toContain(`noite_oauth_nonce=${started.nonce}`);
+    expect(oauthNonceCookieName(CONSOLE_ORIGIN)).toBe("__Host-noite_oauth_nonce");
+    expect(cookie).toContain(`__Host-noite_oauth_nonce=${started.nonce}`);
+    expect(cookie).toContain("Path=/;");
     expect(cookie).toContain("HttpOnly");
     expect(cookie).toContain("SameSite=Lax");
     expect(cookie).toContain("Secure");
     expect(cookie).toContain(`Max-Age=${PENDING_TTL_MS / 1000}`);
     expect(cookie).not.toContain("Domain=");
+    const devCookie = serializeOAuthNonceCookie("http://127.0.0.1:5199", "dev-nonce");
+    expect(oauthNonceCookieName("http://127.0.0.1:5199")).toBe("noite_oauth_nonce");
+    expect(devCookie).toContain("noite_oauth_nonce=dev-nonce");
+    expect(devCookie).not.toContain("__Host-");
+    expect(devCookie).toContain("Path=/oauth/callback");
+    expect(devCookie).not.toContain("Secure");
+    expect(clearOAuthNonceCookie(CONSOLE_ORIGIN)).toContain("__Host-noite_oauth_nonce=;");
   });
 
   test("exchange stores encrypted tokens, narrows scope from the token response, and finishes", async () => {
@@ -439,6 +516,7 @@ describe("pending connect flow", () => {
     }
     expect(row.status).toBe("ok");
     expect(row.owner_user_id).toBe("user-1");
+    expect(row.signin_enabled).toBe(0);
     expect(row.scope).toBe("project:read project:deploy");
     expect(row.access_token_enc).not.toContain("nt_access_token");
     expect(row.refresh_token_enc).not.toContain("rt_refresh_token");
@@ -801,6 +879,113 @@ describe("pending connect flow", () => {
 });
 
 describe("instance sign-in flows", () => {
+  test("insertUserAndInstance rolls back the user when the instance hits a UNIQUE conflict", async () => {
+    await seedConsoleUser("owner-1");
+    await seedInstanceFor("owner-1", { id: "inst-existing", principal_id: "principal-1" });
+    await expect(
+      insertUserAndInstance(
+        db,
+        {
+          id: "orphan-user",
+          display_name: "Orphan",
+          email: null,
+          created_at: NOW,
+          last_seen_at: NOW,
+        },
+        {
+          id: "inst-new",
+          ownerUserId: "orphan-user",
+          principalId: "principal-1",
+          signinEnabled: true,
+          kind: "connected",
+          displayName: "Production",
+          apiOrigin: API_ORIGIN,
+          issuer: API_ORIGIN,
+          authorizationEndpoint: `${API_ORIGIN}/oauth/authorize`,
+          tokenEndpoint: `${API_ORIGIN}/oauth/token`,
+          revocationEndpoint: `${API_ORIGIN}/oauth/revoke`,
+          clientId: CONSOLE_ORIGIN,
+          scope: "project:read",
+          accessTokenEnc: "a",
+          accessExpiresAt: NOW,
+          refreshTokenEnc: "r",
+          now: NOW,
+        },
+      ),
+    ).rejects.toThrow();
+    expect(await getInstance(db, "inst-new")).toBeNull();
+    const orphan = await db
+      .prepare("SELECT COUNT(*) AS count FROM console_user WHERE id = ?")
+      .bind("orphan-user")
+      .first<{ count: number }>();
+    expect(Number(orphan?.count)).toBe(0);
+  });
+
+  test("sign-in recovers from a UNIQUE race by signing in as the existing owner", async () => {
+    await seedConsoleUser("owner-1", "Owner");
+    await seedInstanceFor("owner-1", {
+      id: "inst-raced",
+      principal_id: "principal-1",
+      signin_enabled: 1,
+    });
+    const started = await startSignin(
+      {
+        db,
+        allowLoopback: false,
+        now: () => NOW,
+        fetchImpl: fakeFetch(),
+        resolveHost: publicResolver,
+      },
+      { consoleOrigin: CONSOLE_ORIGIN, rawUrl: API_ORIGIN },
+    );
+    const result = await completeConnect(
+      {
+        db: racingInstanceLookup(db),
+        vaultKey,
+        allowLoopback: false,
+        now: () => NOW + 5000,
+        fetchImpl: fakeFetch({
+          token: {
+            access_token: "nt_raced_access",
+            refresh_token: "rt_raced_refresh",
+            token_type: "Bearer",
+            expires_in: 900,
+            auth_time: Math.floor(NOW / 1000),
+          },
+        }),
+        resolveHost: publicResolver,
+      },
+      {
+        userId: null,
+        consoleOrigin: CONSOLE_ORIGIN,
+        query: new URLSearchParams({ code: "code-1", state: started.state, iss: API_ORIGIN }),
+        nonceCookie: started.nonce,
+      },
+    );
+    expect(result.mode).toBe("signin");
+    expect(result.userId).toBe("owner-1");
+    expect(result.instanceId).toBe("inst-raced");
+    expect(result.reconnected).toBe(true);
+    const users = await db
+      .prepare("SELECT COUNT(*) AS count FROM console_user")
+      .first<{ count: number }>();
+    expect(Number(users?.count)).toBe(1);
+    const rows = await listInstances(db, "owner-1");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.signin_enabled).toBe(1);
+    const row = await getInstance(db, "inst-raced");
+    if (row?.access_token_enc !== null && row?.access_token_enc !== undefined) {
+      expect(await decryptToken(vaultKey, row.access_token_enc, row.id, "access")).toBe(
+        "nt_raced_access",
+      );
+    }
+    if (row?.refresh_token_enc !== null && row?.refresh_token_enc !== undefined) {
+      expect(await decryptToken(vaultKey, row.refresh_token_enc, row.id, "refresh")).toBe(
+        "rt_raced_refresh",
+      );
+    }
+  });
+
   test("sign-in creates a console user, connects the instance and starts a fresh session", async () => {
     const calls: string[] = [];
     const started = await startSignin(
@@ -867,14 +1052,156 @@ describe("instance sign-in flows", () => {
     const instance = await getInstance(db, result.instanceId);
     expect(instance?.owner_user_id).toBe(result.userId);
     expect(instance?.principal_id).toBe("principal-1");
+    expect(instance?.signin_enabled).toBe(1);
     expect(await getPending(db, started.state)).toBeNull();
     const session = await db
       .prepare("SELECT * FROM console_session WHERE user_id = ?")
       .bind(result.userId)
-      .first<{ fresh_auth_at: number; token_hash: string }>();
+      .first<{
+        fresh_auth_at: number;
+        fresh_auth_instance_id: string | null;
+        token_hash: string;
+      }>();
     expect(session?.fresh_auth_at).toBe(NOW - 60_000);
+    expect(session?.fresh_auth_instance_id).toBe(result.instanceId);
     expect(session?.token_hash).not.toBe(result.session.token);
     expect(session?.token_hash).toBe(await hashSessionToken(result.session.token));
+  });
+
+  test("sign-in clamps a future auth_time to the callback time", async () => {
+    const started = await startSignin(
+      {
+        db,
+        allowLoopback: false,
+        now: () => NOW,
+        fetchImpl: fakeFetch(),
+        resolveHost: publicResolver,
+      },
+      { consoleOrigin: CONSOLE_ORIGIN, rawUrl: API_ORIGIN },
+    );
+    const callbackNow = NOW + 5000;
+    const result = await completeConnect(
+      {
+        db,
+        vaultKey,
+        allowLoopback: false,
+        now: () => callbackNow,
+        fetchImpl: fakeFetch({
+          token: {
+            access_token: "nt_access_token",
+            refresh_token: "rt_refresh_token",
+            token_type: "Bearer",
+            expires_in: 900,
+            scope: "project:read project:deploy",
+            auth_time: Math.floor((NOW + 24 * 60 * 60_000) / 1000),
+          },
+        }),
+        resolveHost: publicResolver,
+      },
+      {
+        userId: null,
+        consoleOrigin: CONSOLE_ORIGIN,
+        query: new URLSearchParams({ code: "code-1", state: started.state, iss: API_ORIGIN }),
+        nonceCookie: started.nonce,
+      },
+    );
+    const session = await db
+      .prepare(
+        "SELECT fresh_auth_at, fresh_auth_instance_id FROM console_session WHERE user_id = ?",
+      )
+      .bind(result.userId)
+      .first<{ fresh_auth_at: number; fresh_auth_instance_id: string | null }>();
+    expect(session).toEqual({
+      fresh_auth_at: callbackNow,
+      fresh_auth_instance_id: result.instanceId,
+    });
+  });
+
+  test("sign-in refuses rows whose instance cannot sign in", async () => {
+    await seedConsoleUser("user-1");
+    await seedInstanceFor("user-1", { id: "inst-connected", signin_enabled: 0 });
+    const started = await startSignin(
+      {
+        db,
+        allowLoopback: false,
+        now: () => NOW,
+        fetchImpl: fakeFetch(),
+        resolveHost: publicResolver,
+      },
+      { consoleOrigin: CONSOLE_ORIGIN, rawUrl: API_ORIGIN },
+    );
+    await expect(
+      completeConnect(
+        {
+          db,
+          vaultKey,
+          allowLoopback: false,
+          now: () => NOW + 5000,
+          fetchImpl: fakeFetch(),
+          resolveHost: publicResolver,
+        },
+        {
+          userId: null,
+          consoleOrigin: CONSOLE_ORIGIN,
+          query: new URLSearchParams({ code: "code-1", state: started.state, iss: API_ORIGIN }),
+          nonceCookie: started.nonce,
+        },
+      ),
+    ).rejects.toMatchObject({
+      code: "signin_not_enabled",
+      message:
+        "This instance is connected to a console account but is not allowed to sign in. Sign in with your sign-in instance and enable it on the Account page.",
+    });
+    expect(await getPending(db, started.state)).toBeNull();
+    const sessions = await db
+      .prepare("SELECT COUNT(*) AS count FROM console_session")
+      .first<{ count: number }>();
+    expect(Number(sessions?.count)).toBe(0);
+  });
+
+  test("sign-in with an incoming cookie session deletes that session before issuing a new one", async () => {
+    const old = await seedUserAndSession("user-old", {
+      freshAuthInstanceId: "inst-old",
+    });
+    const started = await startSignin(
+      {
+        db,
+        allowLoopback: false,
+        now: () => NOW,
+        fetchImpl: fakeFetch(),
+        resolveHost: publicResolver,
+      },
+      { consoleOrigin: CONSOLE_ORIGIN, rawUrl: API_ORIGIN },
+    );
+    const result = await completeConnect(
+      {
+        db,
+        vaultKey,
+        allowLoopback: false,
+        now: () => NOW + 5000,
+        fetchImpl: fakeFetch(),
+        resolveHost: publicResolver,
+      },
+      {
+        userId: "user-old",
+        sessionId: old.sessionId,
+        consoleOrigin: CONSOLE_ORIGIN,
+        query: new URLSearchParams({ code: "code-1", state: started.state, iss: API_ORIGIN }),
+        nonceCookie: started.nonce,
+      },
+    );
+    expect(result.session).not.toBeNull();
+    const oldRow = await db
+      .prepare("SELECT COUNT(*) AS count FROM console_session WHERE id = ?")
+      .bind(old.sessionId)
+      .first<{ count: number }>();
+    expect(Number(oldRow?.count)).toBe(0);
+    const rows = await db
+      .prepare("SELECT id FROM console_session WHERE user_id = ?")
+      .bind(result.userId)
+      .all<{ id: string }>();
+    expect(rows.results ?? []).toHaveLength(1);
+    expect(rows.results?.[0]?.id).toBe(result.session?.info.session.id);
   });
 
   test("sign-in refuses a token response without auth_time", async () => {
@@ -1000,6 +1327,7 @@ describe("instance sign-in flows", () => {
     );
     expect(second.userId).toBe(first.userId);
     expect(second.instanceId).toBe(first.instanceId);
+    expect(second.reconnected).toBe(true);
     expect(second.session?.token).not.toBe(first.session?.token);
     const count = await db
       .prepare("SELECT COUNT(*) AS count FROM console_user")
@@ -1007,6 +1335,7 @@ describe("instance sign-in flows", () => {
     expect(Number(count?.count)).toBe(1);
     const row = await getInstance(db, first.instanceId);
     expect(row?.scope).toBe("project:read project:deploy");
+    expect(row?.signin_enabled).toBe(1);
     if (row?.access_token_enc !== null && row?.access_token_enc !== undefined) {
       expect(await decryptToken(vaultKey, row.access_token_enc, row.id, "access")).toBe(
         "nt_new_access",
@@ -1152,10 +1481,11 @@ describe("instance sign-in flows", () => {
     expect(result.mode).toBe("stepup");
     expect(result.returnTo).toBe("/i/inst-step/p/p1?tab=env");
     const session = await db
-      .prepare("SELECT fresh_auth_at FROM console_session WHERE id = ?")
+      .prepare("SELECT fresh_auth_at, fresh_auth_instance_id FROM console_session WHERE id = ?")
       .bind(seeded.sessionId)
-      .first<{ fresh_auth_at: number }>();
+      .first<{ fresh_auth_at: number; fresh_auth_instance_id: string | null }>();
     expect(session?.fresh_auth_at).toBe(stepNow);
+    expect(session?.fresh_auth_instance_id).toBe("inst-step");
     const row = await getInstance(db, "inst-step");
     if (row?.access_token_enc !== null && row?.access_token_enc !== undefined) {
       expect(await decryptToken(vaultKey, row.access_token_enc, row.id, "access")).toBe(
@@ -1165,7 +1495,10 @@ describe("instance sign-in flows", () => {
   });
 
   test("step-up refuses stale or missing auth_time with stale_auth", async () => {
-    const seeded = await seedUserAndSession("user-1", { freshAuthAt: NOW });
+    const seeded = await seedUserAndSession("user-1", {
+      freshAuthAt: NOW,
+      freshAuthInstanceId: "inst-other",
+    });
     await seedInstanceFor("user-1", { id: "inst-step", principal_id: "principal-1" });
 
     async function runStepup(authTime: number | null) {
@@ -1212,10 +1545,11 @@ describe("instance sign-in flows", () => {
     await expect(runStepup(null)).rejects.toMatchObject({ code: "stale_auth" });
 
     const session = await db
-      .prepare("SELECT fresh_auth_at FROM console_session WHERE id = ?")
+      .prepare("SELECT fresh_auth_at, fresh_auth_instance_id FROM console_session WHERE id = ?")
       .bind(seeded.sessionId)
-      .first<{ fresh_auth_at: number }>();
+      .first<{ fresh_auth_at: number; fresh_auth_instance_id: string | null }>();
     expect(session?.fresh_auth_at).toBe(NOW);
+    expect(session?.fresh_auth_instance_id).toBe("inst-other");
     const row = await getInstance(db, "inst-step");
     if (row?.refresh_token_enc !== null && row?.refresh_token_enc !== undefined) {
       expect(await decryptToken(vaultKey, row.refresh_token_enc, row.id, "refresh")).toBe("rt_old");
@@ -1329,7 +1663,7 @@ describe("instance sign-in flows", () => {
     await seedConsoleUser("user-1");
     const first = await createConsoleSession(db, "user-1", NOW);
     const second = await createConsoleSession(db, "user-1", NOW);
-    await seedInstanceFor("user-1", { id: "inst-last" });
+    await seedInstanceFor("user-1", { id: "inst-last", signin_enabled: 1 });
     const result = await disconnectInstance(
       { db, vaultKey, allowLoopback: false, now: () => NOW + 1000, fetchImpl: fakeFetch() },
       { userId: "user-1", instanceId: "inst-last" },
@@ -1347,21 +1681,25 @@ describe("instance sign-in flows", () => {
     expect(first.token).not.toBe(second.token);
   });
 
-  test("disconnecting one of several instances keeps the account", async () => {
+  test("disconnecting one of several instances deletes it and keeps the account", async () => {
     await seedConsoleUser("user-1");
-    const session = await createConsoleSession(db, "user-1", NOW);
-    await seedInstanceFor("user-1", { id: "inst-a" });
+    const session = await createConsoleSession(db, "user-1", NOW, {
+      freshAuthInstanceId: "inst-b",
+    });
+    await seedInstanceFor("user-1", { id: "inst-a", signin_enabled: 1 });
     await seedInstanceFor("user-1", {
       id: "inst-b",
       principal_id: "principal-2",
+      signin_enabled: 1,
       api_origin: "https://api2.example.com",
     });
     const result = await disconnectInstance(
       { db, vaultKey, allowLoopback: false, now: () => NOW + 1000, fetchImpl: fakeFetch() },
       { userId: "user-1", instanceId: "inst-a" },
     );
-    expect(result.signedOut).toBe(false);
-    expect(result.instance?.status).toBe("needs_reconnect");
+    expect(result).toEqual({ instance: null, signedOut: false });
+    expect(await getInstance(db, "inst-a")).toBeNull();
+    expect(await getInstance(db, "inst-b")).not.toBeNull();
     const row = await db
       .prepare("SELECT COUNT(*) AS count FROM console_user WHERE id = ?")
       .bind("user-1")
@@ -1372,6 +1710,154 @@ describe("instance sign-in flows", () => {
       .bind(session.info.session.id)
       .first<{ count: number }>();
     expect(Number(sessionRow?.count)).toBe(1);
+  });
+
+  test("disconnecting the last sign-in instance while another remains is refused", async () => {
+    await seedConsoleUser("user-1");
+    await seedInstanceFor("user-1", { id: "inst-a", signin_enabled: 1 });
+    await seedInstanceFor("user-1", {
+      id: "inst-b",
+      principal_id: "principal-2",
+      signin_enabled: 0,
+      api_origin: "https://api2.example.com",
+    });
+    await expect(
+      disconnectInstance(
+        { db, vaultKey, allowLoopback: false, now: () => NOW + 1000, fetchImpl: fakeFetch() },
+        { userId: "user-1", instanceId: "inst-a" },
+      ),
+    ).rejects.toMatchObject({ code: "last_signin_instance" });
+    expect(await getInstance(db, "inst-a")).not.toBeNull();
+    expect(await getInstance(db, "inst-b")).not.toBeNull();
+
+    await setInstanceSignin(
+      { db, now: () => NOW + 2000 },
+      { userId: "user-1", instanceId: "inst-b", enabled: true },
+    );
+    const result = await disconnectInstance(
+      { db, vaultKey, allowLoopback: false, now: () => NOW + 3000, fetchImpl: fakeFetch() },
+      { userId: "user-1", instanceId: "inst-a" },
+    );
+    expect(result.signedOut).toBe(false);
+    expect(await getInstance(db, "inst-a")).toBeNull();
+    expect((await getInstance(db, "inst-b"))?.signin_enabled).toBe(1);
+  });
+
+  test("sign-in toggle route accepts only fresh auth from an enabled sign-in instance", async () => {
+    await seedConsoleUser("user-1");
+    await seedInstanceFor("user-1", { id: "inst-a", signin_enabled: 1 });
+    await seedInstanceFor("user-1", {
+      id: "inst-b",
+      principal_id: "principal-2",
+      signin_enabled: 0,
+      api_origin: "https://api2.example.com",
+    });
+    const callPatch = async (
+      instanceId: string,
+      freshAuthInstanceId: string,
+      enabled: boolean,
+    ): Promise<Response> => {
+      const request = new Request(`https://app.noite.now/api/instances/${instanceId}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ signinEnabled: enabled }),
+      });
+      const headers = new Headers(request.headers);
+      headers.set("origin", CONSOLE_ORIGIN);
+      headers.set("x-noite-console", "1");
+      const wrapped = new Proxy(request, {
+        get(target, property) {
+          if (property === "headers") {
+            return headers;
+          }
+          const value = Reflect.get(target, property, target) as unknown;
+          return typeof value === "function"
+            ? (value as (...args: unknown[]) => unknown).bind(target)
+            : value;
+        },
+      });
+      const context = {
+        req: {
+          raw: wrapped,
+          url: wrapped.url,
+          method: "PATCH",
+          param: (name: string) => (name === "id" ? instanceId : undefined),
+        },
+        env: { DB: db, CONSOLE_ORIGIN },
+        json: (body: unknown, status = 200, responseHeaders: HeadersInit = {}) =>
+          Response.json(body, { status, headers: responseHeaders }),
+      };
+      return t.run(async () => {
+        const now = Date.now();
+        const info: ConsoleSessionInfo = {
+          user: { id: "user-1", name: "Ada", email: "ada@example.com" },
+          session: {
+            id: "session-1",
+            createdAt: new Date(now).toISOString(),
+            expiresAt: new Date(now + 60_000).toISOString(),
+            freshAuthAt: new Date(now - 1000).toISOString(),
+            freshAuthInstanceId,
+          },
+        };
+        setConsoleSession(info);
+        return patchInstanceSignin(context as never) as Promise<Response>;
+      });
+    };
+
+    const wrongInstance = await callPatch("inst-b", "inst-b", true);
+    expect(wrongInstance.status).toBe(403);
+    expect(await wrongInstance.json()).toMatchObject({ code: "fresh_auth_required" });
+
+    const lastDisable = await callPatch("inst-a", "inst-a", false);
+    expect(lastDisable.status).toBe(409);
+    expect(await lastDisable.json()).toMatchObject({ code: "last_signin_instance" });
+
+    const enabledB = await callPatch("inst-b", "inst-a", true);
+    expect(enabledB.status).toBe(200);
+    expect((await getInstance(db, "inst-b"))?.signin_enabled).toBe(1);
+
+    const disabledA = await callPatch("inst-a", "inst-b", false);
+    expect(disabledA.status).toBe(200);
+    expect((await getInstance(db, "inst-a"))?.signin_enabled).toBe(0);
+
+    const lastAgain = await callPatch("inst-b", "inst-b", false);
+    expect(lastAgain.status).toBe(409);
+    expect(await lastAgain.json()).toMatchObject({ code: "last_signin_instance" });
+  });
+
+  test("sign-in toggle enables another instance and refuses disabling the last sign-in instance", async () => {
+    await seedConsoleUser("user-1");
+    await seedInstanceFor("user-1", { id: "inst-a", signin_enabled: 1 });
+    await seedInstanceFor("user-1", {
+      id: "inst-b",
+      principal_id: "principal-2",
+      signin_enabled: 0,
+      api_origin: "https://api2.example.com",
+    });
+    await expect(
+      setInstanceSignin(
+        { db, now: () => NOW + 1000 },
+        { userId: "user-1", instanceId: "inst-a", enabled: false },
+      ),
+    ).rejects.toMatchObject({ code: "last_signin_instance" });
+    const enabledB = await setInstanceSignin(
+      { db, now: () => NOW + 2000 },
+      { userId: "user-1", instanceId: "inst-b", enabled: true },
+    );
+    expect(enabledB.signin_enabled).toBe(1);
+    expect((await getInstance(db, "inst-b"))?.signin_enabled).toBe(1);
+    const disabledA = await setInstanceSignin(
+      { db, now: () => NOW + 3000 },
+      { userId: "user-1", instanceId: "inst-a", enabled: false },
+    );
+    expect(disabledA.signin_enabled).toBe(0);
+    expect((await getInstance(db, "inst-a"))?.signin_enabled).toBe(0);
+    await expect(
+      setInstanceSignin(
+        { db, now: () => NOW + 4000 },
+        { userId: "user-1", instanceId: "inst-b", enabled: false },
+      ),
+    ).rejects.toMatchObject({ code: "last_signin_instance" });
   });
 
   test("parseRunnerMe requires principal.id and keeps identity nullable", () => {
@@ -1391,6 +1877,9 @@ describe("instance sign-in flows", () => {
     );
     expect(sanitizeReturnTo("//evil.example", "/instances")).toBe("/instances");
     expect(sanitizeReturnTo("https://evil.example", "/instances")).toBe("/instances");
+    expect(sanitizeReturnTo("/.//evil.example", "/instances")).toBe("/instances");
+    expect(sanitizeReturnTo("/..//evil.example", "/instances")).toBe("/instances");
+    expect(sanitizeReturnTo("/.\\/evil.example", "/instances")).toBe("/instances");
     expect(sanitizeReturnTo("/i/x?y=1#z", "/instances")).toBe("/i/x?y=1#z");
   });
 

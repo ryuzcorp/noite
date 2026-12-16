@@ -567,13 +567,14 @@ test("destructive runner routes require fresh passkey auth", async () => {
     { method: "POST", suffix: "invites" },
   ];
   const now = Date.now();
-  const session = (freshAt: number): ConsoleSessionInfo => ({
+  const session = (freshAt: number, instanceId: string = INSTANCE_ID): ConsoleSessionInfo => ({
     user: { id: "user-1", email: "ada@example.com", name: "Ada" },
     session: {
       id: "s1",
       createdAt: new Date(now).toISOString(),
       expiresAt: new Date(now + 7 * 24 * 60 * 60_000).toISOString(),
       freshAuthAt: new Date(freshAt).toISOString(),
+      freshAuthInstanceId: instanceId,
     },
   });
   for (const route of gated) {
@@ -602,6 +603,20 @@ test("destructive runner routes require fresh passkey auth", async () => {
     });
     expect(stale.status).toBe(403);
     expect(await stale.json()).toMatchObject({ code: "fresh_auth_required" });
+    expect(upstreamCalls).toBe(0);
+
+    const wrongInstance = await t.run(() => {
+      setConsoleSession(session(now, "other-instance"));
+      return handleProxyRequest(runtimeWith(fetchImpl), {
+        userId: "user-1",
+        instanceId: INSTANCE_ID,
+        request,
+        suffix: route.suffix,
+        consoleOrigin: CONSOLE_ORIGIN,
+      });
+    });
+    expect(wrongInstance.status).toBe(403);
+    expect(await wrongInstance.json()).toMatchObject({ code: "fresh_auth_required" });
     expect(upstreamCalls).toBe(0);
 
     const fresh = await t.run(() => {

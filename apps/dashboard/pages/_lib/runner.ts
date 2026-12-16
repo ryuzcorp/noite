@@ -156,6 +156,18 @@ export interface CallOptions {
   timeoutMs?: number;
 }
 
+function proxyInstanceId(proxyBase: string): string | undefined {
+  const match = /^\/api\/i\/([^/?#]+)/u.exec(proxyBase);
+  if (match === null || match[1] === undefined) {
+    return undefined;
+  }
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return undefined;
+  }
+}
+
 /** JSON call through the console proxy. Routes on the fresh-auth list
  * (`destructive-routes.ts`) prompt for a passkey on `fresh_auth_required`
  * and retry once, so every page gets step-up without wiring it. */
@@ -165,7 +177,9 @@ export function callRunner<T>(
   options: CallOptions = {},
 ): Promise<T> {
   if (isFreshAuthRequired(options.method ?? "GET", path)) {
-    return withFreshAuth(() => callOnce<T>(proxyBase, path, options));
+    return withFreshAuth(() => callOnce<T>(proxyBase, path, options), {
+      instanceId: proxyInstanceId(proxyBase),
+    });
   }
   return callOnce<T>(proxyBase, path, options);
 }
