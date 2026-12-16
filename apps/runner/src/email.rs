@@ -28,10 +28,61 @@ pub const MAX_ADDRESS_LEN: usize = 320;
 
 const SMTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const SMTP_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+const SMTP_TLS_TIMEOUT: Duration = Duration::from_secs(15);
+pub const SMTP_TOTAL_DEADLINE: Duration = Duration::from_secs(30);
 const SMTP_MAX_LINE_BYTES: usize = 8192;
 const SMTP_MAX_REPLY_LINES: usize = 128;
 const SMTP_MESSAGE_ID_MAX_CHARS: usize = 128;
 const SMTP_REPLY_TEXT_MAX_CHARS: usize = 200;
+
+/// Local parts reserved for platform mail and domain operations. Project
+/// slugs and aliases share this one namespace so no tenant can impersonate
+/// the platform's verification sender.
+pub const RESERVED_LOCAL_PARTS: &[&str] = &[
+    "abuse",
+    "admin",
+    "hostmaster",
+    "mailer-daemon",
+    "no-reply",
+    "noreply",
+    "postmaster",
+    "root",
+    "webmaster",
+];
+
+pub fn local_part_reserved(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    RESERVED_LOCAL_PARTS.contains(&lower.as_str())
+}
+
+/// Whether an alias/project local part still conflicts with another
+/// project's permanent email alias.
+pub async fn alias_taken(
+    pool: &sqlx::SqlitePool,
+    name: &str,
+    exclude_app_id: Option<&str>,
+) -> sqlx::Result<bool> {
+    let found: Option<String> = match exclude_app_id {
+        Some(exclude) => {
+            sqlx::query_scalar(
+                "SELECT project_id FROM email_project_settings WHERE alias = ? AND project_id != ? LIMIT 1",
+            )
+            .bind(name)
+            .bind(exclude)
+            .fetch_optional(pool)
+            .await?
+        }
+        None => {
+            sqlx::query_scalar(
+                "SELECT project_id FROM email_project_settings WHERE alias = ? LIMIT 1",
+            )
+            .bind(name)
+            .fetch_optional(pool)
+            .await?
+        }
+    };
+    Ok(found.is_some())
+}
 
 /// Shared email helper failures. Per-recipient SMTP outcomes are carried by
 /// [`RecipientOutcome`]; this type is for configuration/MIME/transport setup.
@@ -155,6 +206,8 @@ pub enum MimeRefusal {
     InvalidBase64,
     TooLargeDecoded,
     HeadersTooLarge,
+    BareLineEnding,
+    HeaderControl,
 }
 
 /// Decode and bound a base64 MIME payload (5 MiB decoded, 16 KiB custom
@@ -173,7 +226,41 @@ pub fn validate_mime(mime_base64: &str) -> Result<Vec<u8>, MimeRefusal> {
     if !custom_headers_within_limit(&raw) {
         return Err(MimeRefusal::HeadersTooLarge);
     }
+    validate_mime_safety(&raw)?;
     Ok(raw)
+}
+
+/// Reject bare CR/LF (SMTP smuggling via `<CR>.<CR>`) and raw control
+/// characters in the top-level header block.
+pub fn validate_mime_safety(raw: &[u8]) -> Result<(), MimeRefusal> {
+    let mut index = 0;
+    while index < raw.len() {
+        if raw[index] == b'\r' {
+            if raw.get(index + 1) != Some(&b'\n') {
+                return Err(MimeRefusal::BareLineEnding);
+            }
+            index += 2;
+            continue;
+        }
+        if raw[index] == b'\n' {
+            return Err(MimeRefusal::BareLineEnding);
+        }
+        index += 1;
+    }
+    let header_end = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .unwrap_or(raw.len());
+    for &byte in &raw[..header_end] {
+        let allowed = byte == b'\r'
+            || byte == b'\n'
+            || byte == b'\t'
+            || (0x20..=0x7e).contains(&byte);
+        if !allowed {
+            return Err(MimeRefusal::HeaderControl);
+        }
+    }
+    Ok(())
 }
 
 fn custom_headers_within_limit(raw: &[u8]) -> bool {
@@ -232,6 +319,9 @@ fn custom_headers_within_limit(raw: &[u8]) -> bool {
 /// sender, or `None` when it matches. Exactly one `From:` header holding one
 /// mailbox is required.
 pub fn mime_from_mismatch(raw: &[u8], envelope_from: &str) -> Option<String> {
+    if validate_mime_safety(raw).is_err() {
+        return Some("MIME contains unsafe line endings or header control characters".into());
+    }
     let mut from_values: Vec<String> = Vec::new();
     let mut current: Option<String> = None;
     let in_headers = true;
@@ -687,7 +777,10 @@ async fn tls_upgrade(
     let server_name =
         ServerName::try_from(host.to_string()).map_err(|e| format!("invalid TLS server name: {e}"))?;
     let connector = TlsConnector::from(config);
-    connector.connect(server_name, tcp).await.map_err(|e| e.to_string())
+    tokio::time::timeout(SMTP_TLS_TIMEOUT, connector.connect(server_name, tcp))
+        .await
+        .map_err(|_| "smtp TLS handshake timed out".to_string())?
+        .map_err(|e| e.to_string())
 }
 
 async fn connect_smtp(params: &SmtpParams<'_>) -> Result<SmtpConn, String> {
@@ -866,6 +959,9 @@ pub async fn smtp_submit(
             conn.command(Some("STARTTLS"), |c| c == 220)
                 .await
                 .map_err(|f| (smtp_failure_text(&f), f.reply))?;
+            // Drop any plaintext bytes left buffered before the TLS upgrade
+            // (response-injection defence, CVE-2011-0411 class).
+            conn.buffer.clear();
             let stream = std::mem::replace(&mut conn.stream, Stream::Closed);
             let tcp = match stream {
                 Stream::Plain(tcp) => tcp,
@@ -899,7 +995,7 @@ pub async fn smtp_submit(
             {
                 Ok(_) => accepted.push(recipient.clone()),
                 Err(fail) => {
-                    let permanent = fail
+                    let _permanent = fail
                         .reply
                         .as_ref()
                         .map(|r| r.code >= 500)
@@ -911,11 +1007,7 @@ pub async fn smtp_submit(
                             ok: false,
                             message_id: None,
                             state: Some("failed".to_string()),
-                            code: Some(if permanent {
-                                "UNVERIFIED_DESTINATION".to_string()
-                            } else {
-                                "UPSTREAM_ERROR".to_string()
-                            }),
+                            code: Some("UPSTREAM_ERROR".to_string()),
                             message: Some(smtp_failure_text(&fail)),
                         },
                     );

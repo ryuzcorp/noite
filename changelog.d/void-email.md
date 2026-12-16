@@ -5,6 +5,7 @@
 ### Changed
 
 - Operator email settings are `NOITE_SMTP_HOST`, `NOITE_SMTP_PORT`, `NOITE_SMTP_SECURITY`, `NOITE_SMTP_USERNAME`, `NOITE_SMTP_PASSWORD`, `NOITE_EMAIL_DOMAIN`, `NOITE_EMAIL_RECIPIENTS`, `NOITE_EMAIL_MONTHLY_LIMIT` and `NOITE_EMAIL_MINUTE_LIMIT`. The old `NOITE_VOID_SMTP_*` / `NOITE_VOID_EMAIL_*` names and the proxy's per-app `VOID_PROXY_SMTP_*` settings and static allowlist are removed.
+- Verification mail links now carry their token only in the URL fragment and confirm with a POST; verification sends are rate-limited per address and per project and count toward recipient-attempt quotas. Safe CRLF MIME validation, normalized idempotency digests with pending-send replay as `OUTCOME_UNKNOWN`, reserved `noreply` local parts and admin-managed domain enforcement on project routes close the email review findings; SMTP credentials are redacted from debug config output.
 
 ### Operator action required
 

@@ -82,7 +82,14 @@ pub fn public_router() -> Router<AppState> {
         .route("/auth/cli/approve", post(auth::login_approve_handler))
         .route("/auth/cli/token", post(auth::login_token_handler))
         .route("/void-upload/asset/{token}", put(deploy::put_asset_handler))
-        .route("/email/verify/{token}", get(email::verify_email_handler))
+        .route(
+            "/email/verify",
+            get(email::verify_email_page_handler).post(email::verify_email_post_handler),
+        )
+        .route(
+            "/email/verify/{token}",
+            get(email::verify_email_link_page_handler),
+        )
         .route(
             "/void-proxy/email/send",
             post(email::proxy_send_handler)

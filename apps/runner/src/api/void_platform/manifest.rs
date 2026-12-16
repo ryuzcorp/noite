@@ -364,6 +364,7 @@ pub fn validate_manifest_with_ai(
 
 /// Manifest validation with only the email capability flag (the install's
 /// default helper for tests and single-feature callers).
+#[allow(dead_code)]
 pub fn validate_manifest_with_email(
     manifest: &Value,
     edge_enforces_https: bool,

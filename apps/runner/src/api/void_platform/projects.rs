@@ -183,6 +183,7 @@ pub struct ResolveQuery {
 pub(crate) fn valid_slug(slug: &str) -> bool {
     !slug.is_empty()
         && slug.len() <= 63
+        && !crate::email::local_part_reserved(slug)
         && slug
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')

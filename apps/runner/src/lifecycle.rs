@@ -49,6 +49,9 @@ pub fn sha_same(a: &str, b: &str) -> bool {
 /// [`crate::host::edge_table::platform_routes`], so they reserve exactly
 /// what the edge serves — the two cannot drift.
 pub fn slug_ok(cfg: &Config, slug: &str) -> bool {
+    if crate::email::local_part_reserved(slug) {
+        return false;
+    }
     // `_control` is the control plane's telemetry/cgroup key, not a host:
     // no app may take it even if a future slug grammar would allow it.
     if slug == crate::host::control::SLUG {

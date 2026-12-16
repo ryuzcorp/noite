@@ -48,6 +48,10 @@ const DOMAIN_CHALLENGE_LABEL: &str = "_noite-email";
 const DOMAIN_VERIFY_PREFIX: &str = "noite-email-verify=";
 const POLICY_SETTING_KEY: &str = "email.recipients_policy";
 const DOMAINS_MANAGEMENT_SETTING_KEY: &str = "email.domains_management";
+const VERIFICATION_OP_PREFIX: &str = "verify:";
+const VERIFICATION_COOLDOWN_SECS: i64 = 600;
+const VERIFICATION_PROJECT_DAILY_CAP: i64 = 20;
+const VERIFICATION_TARGET_DAILY_CAP: i64 = 5;
 
 fn capability_email() -> Response {
     (
@@ -88,6 +92,17 @@ async fn effective_domains_management(state: &AppState) -> String {
         Some("admin") => "admin".to_string(),
         _ => "self-serve".to_string(),
     }
+}
+
+async fn ensure_self_serve_email_domains(state: &AppState) -> Option<Response> {
+    if effective_domains_management(state).await == "admin" {
+        return Some(err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "email domains are managed by the instance operator".into(),
+        ));
+    }
+    None
 }
 
 fn now_iso() -> String {
@@ -457,6 +472,10 @@ pub async fn destinations_add_handler(
             .into_response();
         }
         Some((id, _)) => {
+            let verification_op = match reserve_verification_mail(&state, &app, &address).await {
+                Ok(op) => op,
+                Err(response) => return response,
+            };
             let token = new_token();
             let digest = token_digest(&token);
             let expires = iso_after(now, Duration::days(7));
@@ -482,16 +501,22 @@ pub async fn destinations_add_handler(
                 send_verification_mail(&state, &app, &address, &token).await
             {
                 tracing::warn!(error = %error, "email verification mail failed");
+                finish_verification_mail(&state, &app.id, &verification_op, false).await;
                 return err(
                     StatusCode::BAD_GATEWAY,
                     "email_delivery_failed",
                     format!("verification email could not be sent: {error}"),
                 );
             }
+            finish_verification_mail(&state, &app.id, &verification_op, true).await;
             mark_first_allowed_as_creator(&state, &app.id, &address).await;
             (id, "pending".to_string(), false)
         }
         None => {
+            let verification_op = match reserve_verification_mail(&state, &app, &address).await {
+                Ok(op) => op,
+                Err(response) => return response,
+            };
             let id = format!("ed_{}", models::new_id());
             let token = new_token();
             let digest = token_digest(&token);
@@ -521,12 +546,14 @@ pub async fn destinations_add_handler(
                 send_verification_mail(&state, &app, &address, &token).await
             {
                 tracing::warn!(error = %error, "email verification mail failed");
+                finish_verification_mail(&state, &app.id, &verification_op, false).await;
                 return err(
                     StatusCode::BAD_GATEWAY,
                     "email_delivery_failed",
                     format!("verification email could not be sent: {error}"),
                 );
             }
+            finish_verification_mail(&state, &app.id, &verification_op, true).await;
             mark_first_allowed_as_creator(&state, &app.id, &address).await;
             (id, "pending".to_string(), true)
         }
@@ -642,6 +669,7 @@ fn valid_alias(alias: &str) -> bool {
         && alias.len() <= 63
         && !alias.starts_with('-')
         && !alias.ends_with('-')
+        && !email::local_part_reserved(alias)
         && alias
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
@@ -723,6 +751,24 @@ pub async fn alias_handler(
             "alias_unavailable",
             "that email alias is already used by another project".into(),
         );
+    }
+    match email::alias_taken(&state.pool, &alias, Some(&app.id)).await {
+        Ok(true) => {
+            return err(
+                StatusCode::CONFLICT,
+                "alias_unavailable",
+                "that email alias is already taken".into(),
+            )
+        }
+        Ok(false) => {}
+        Err(e) => {
+            tracing::error!(error = %e, "email alias check failed");
+            return err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "email store unavailable".into(),
+            );
+        }
     }
     let insert = sqlx::query(
         "INSERT INTO email_project_settings (project_id, alias, created_at) VALUES (?, ?, ?)",
@@ -1033,6 +1079,9 @@ pub async fn domains_add_handler(
     if let Some(res) = ensure_enabled(&state) {
         return res;
     }
+    if let Some(res) = ensure_self_serve_email_domains(&state).await {
+        return res;
+    }
     let Some(domain) = query_string(body.get("domain")).map(normalize_domain) else {
         return err(
             StatusCode::BAD_REQUEST,
@@ -1203,6 +1252,9 @@ pub async fn domain_sync_handler(
     if let Some(res) = ensure_enabled(&state) {
         return res;
     }
+    if let Some(res) = ensure_self_serve_email_domains(&state).await {
+        return res;
+    }
     let domain = normalize_domain(&domain);
     let mut row = match load_domain(&state, &domain).await {
         Ok(Some(row)) if row.project_id == app.id => row,
@@ -1274,6 +1326,9 @@ pub async fn domain_rotate_secret_handler(
         Err(res) => return res,
     };
     if let Some(res) = ensure_enabled(&state) {
+        return res;
+    }
+    if let Some(res) = ensure_self_serve_email_domains(&state).await {
         return res;
     }
     let domain = normalize_domain(&domain);
@@ -1350,6 +1405,9 @@ pub async fn domain_remove_handler(
     if let Some(res) = ensure_enabled(&state) {
         return res;
     }
+    if let Some(res) = ensure_self_serve_email_domains(&state).await {
+        return res;
+    }
     let domain = normalize_domain(&domain);
     let row = match load_domain(&state, &domain).await {
         Ok(Some(row)) if row.project_id == app.id => row,
@@ -1395,15 +1453,96 @@ pub async fn domain_remove_handler(
 // Public verification link
 // ---------------------------------------------------------------------------
 
-pub async fn verify_email_handler(
-    State(state): State<AppState>,
-    Path(token): Path<String>,
-) -> Response {
-    if token.is_empty() || token.len() > 256 || !token.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
-        return (StatusCode::NOT_FOUND, Html("<h1>Verification link is invalid or expired.</h1>".to_string()))
+fn confirmation_page_html(embedded_token: Option<&str>) -> String {
+    let embedded = match embedded_token {
+        Some(token) => serde_json::to_string(token)
+            .unwrap_or_else(|_| "\"\"".into())
+            .replace('<', "\\u003c"),
+        None => "null".into(),
+    };
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="referrer" content="no-referrer"><title>Verify email</title></head>
+<body>
+<h1>Verify your email address</h1>
+<p id="status">Click the button below to confirm this address.</p>
+<button id="confirm" type="button">Verify email</button>
+<script>
+const embeddedToken = {embedded};
+const token = decodeURIComponent(location.hash.slice(1)) || embeddedToken || "";
+const status = document.getElementById("status");
+const button = document.getElementById("confirm");
+button.addEventListener("click", async () => {{
+  button.disabled = true;
+  status.textContent = "Verifying...";
+  try {{
+    const response = await fetch("/email/verify", {{
+      method: "POST",
+      headers: {{ "content-type": "application/json" }},
+      body: JSON.stringify({{ token }})
+    }});
+    const body = await response.json().catch(() => ({{}}));
+    status.textContent = body.message || (response.ok ? "Email verified." : "Verification failed.");
+  }} catch (error) {{
+    status.textContent = "Verification is temporarily unavailable.";
+  }}
+}});
+if (!token) {{
+  status.textContent = "Verification link is invalid or has expired.";
+  button.disabled = true;
+}}
+</script>
+</body>
+</html>"#
+    )
+}
+
+/// Link token stays in the URL fragment so it never reaches access logs.
+pub async fn verify_email_page_handler() -> Response {
+    Html(confirmation_page_html(None)).into_response()
+}
+
+/// Non-mutating confirmation page for a token carried in the path; GET never
+/// verifies, the page's button POSTs to `/email/verify`.
+pub async fn verify_email_link_page_handler(Path(token): Path<String>) -> Response {
+    if token.is_empty()
+        || token.len() > 256
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return (
+            StatusCode::GONE,
+            Html("<h1>Verification link is invalid or has expired.</h1>".to_string()),
+        )
             .into_response();
     }
-    let digest = token_digest(&token);
+    Html(confirmation_page_html(Some(&token))).into_response()
+}
+
+pub async fn verify_email_post_handler(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let Some(token) = body.get("token").and_then(Value::as_str) else {
+        return err_json(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "verification token is required",
+        );
+    };
+    if token.is_empty()
+        || token.len() > 256
+        || !token.bytes().all(|b| (0x21..=0x7e).contains(&b))
+    {
+        return err_json(
+            StatusCode::GONE,
+            "not_found",
+            "Verification link is invalid or has expired.",
+        );
+    }
+    let digest = token_digest(token);
     let now = now_iso();
     let updated = sqlx::query(
         "UPDATE email_destination SET status = 'verified', verified_at = ?, \
@@ -1417,30 +1556,23 @@ pub async fn verify_email_handler(
     .execute(&state.pool)
     .await;
     match updated {
-        Ok(result) if result.rows_affected() > 0 => (
-            StatusCode::OK,
-            Html(
-                "<h1>Email verified.</h1><p>You can return to your terminal and run <code>void email destinations</code>.</p>"
-                    .to_string(),
-            ),
-        )
-            .into_response(),
-        Ok(_) => {
-            // Already verified (token cleared) and a repeated click on the
-            // original link cannot be distinguished; report expired/unknown.
-            (
-                StatusCode::GONE,
-                Html("<h1>Verification link is invalid or has expired.</h1>".to_string()),
-            )
-                .into_response()
-        }
+        Ok(result) if result.rows_affected() > 0 => Json(json!({
+            "ok": true,
+            "message": "Email verified. You can return to your terminal and run void email destinations.",
+        }))
+        .into_response(),
+        Ok(_) => err_json(
+            StatusCode::GONE,
+            "not_found",
+            "Verification link is invalid or has expired.",
+        ),
         Err(e) => {
             tracing::error!(error = %e, "email verification failed");
-            (
+            err_json(
                 StatusCode::SERVICE_UNAVAILABLE,
-                Html("<h1>Verification is temporarily unavailable.</h1>".to_string()),
+                "temporarily_unavailable",
+                "Verification is temporarily unavailable.",
             )
-                .into_response()
         }
     }
 }
@@ -1448,6 +1580,248 @@ pub async fn verify_email_handler(
 // ---------------------------------------------------------------------------
 // Destination verification mail and creator auto-registration
 // ---------------------------------------------------------------------------
+
+fn escape_plain(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            ch if ch.is_control() => out.push(' '),
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
+async fn reserve_verification_mail(
+    state: &AppState,
+    app: &App,
+    address: &str,
+) -> Result<String, Response> {
+    let operation_id = format!("{VERIFICATION_OP_PREFIX}{}", models::new_id());
+    let now = Utc::now();
+    let now_text = now.to_rfc3339_opts(SecondsFormat::Millis, true);
+    let cooldown_cutoff = iso_after(now, Duration::seconds(-VERIFICATION_COOLDOWN_SECS));
+    let daily_cutoff = iso_after(now, Duration::days(-1));
+    let month_start = Utc
+        .with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0)
+        .single()
+        .unwrap_or(now)
+        .to_rfc3339_opts(SecondsFormat::Millis, true);
+    let minute_cutoff = iso_after(now, Duration::seconds(-60));
+    let mut tx = match crate::authority::begin_immediate(&state.pool).await {
+        Ok(tx) => tx,
+        Err(e) => {
+            tracing::error!(error = %e, "email verification transaction failed");
+            return Err(err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "email store unavailable".into(),
+            ));
+        }
+    };
+    let cooldown: i64 = match sqlx::query_scalar(
+        "SELECT COUNT(*) FROM email_log WHERE recipient = ? \
+         AND operation_id LIKE 'verify:%' AND timestamp >= ?",
+    )
+    .bind(address)
+    .bind(&cooldown_cutoff)
+    .fetch_one(&mut *tx)
+    .await
+    {
+        Ok(value) => value,
+        Err(e) => {
+            tracing::error!(error = %e, "email verification cooldown read failed");
+            return Err(err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "email store unavailable".into(),
+            ));
+        }
+    };
+    if cooldown > 0 {
+        return Err(err_json(
+            StatusCode::TOO_MANY_REQUESTS,
+            "RATE_LIMITED",
+            "a verification email was sent recently; wait before requesting another.",
+        ));
+    }
+    let target_daily: i64 = match sqlx::query_scalar(
+        "SELECT COUNT(*) FROM email_log WHERE recipient = ? \
+         AND operation_id LIKE 'verify:%' AND timestamp >= ?",
+    )
+    .bind(address)
+    .bind(&daily_cutoff)
+    .fetch_one(&mut *tx)
+    .await
+    {
+        Ok(value) => value,
+        Err(e) => {
+            tracing::error!(error = %e, "email verification target cap read failed");
+            return Err(err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "email store unavailable".into(),
+            ));
+        }
+    };
+    let project_daily: i64 = match sqlx::query_scalar(
+        "SELECT COUNT(*) FROM email_log WHERE project_id = ? \
+         AND operation_id LIKE 'verify:%' AND timestamp >= ?",
+    )
+    .bind(&app.id)
+    .bind(&daily_cutoff)
+    .fetch_one(&mut *tx)
+    .await
+    {
+        Ok(value) => value,
+        Err(e) => {
+            tracing::error!(error = %e, "email verification project cap read failed");
+            return Err(err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "email store unavailable".into(),
+            ));
+        }
+    };
+    if target_daily >= VERIFICATION_TARGET_DAILY_CAP
+        || project_daily >= VERIFICATION_PROJECT_DAILY_CAP
+    {
+        return Err(err_json(
+            StatusCode::TOO_MANY_REQUESTS,
+            "RATE_LIMITED",
+            "verification email limit reached; try again later.",
+        ));
+    }
+    let limit_row: Option<(Option<i64>, Option<i64>)> = match sqlx::query_as(
+        "SELECT monthly, burst FROM email_limit WHERE project_id = ?",
+    )
+    .bind(&app.id)
+    .fetch_optional(&mut *tx)
+    .await
+    {
+        Ok(row) => row,
+        Err(e) => {
+            tracing::error!(error = %e, "email verification limits read failed");
+            return Err(err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "email store unavailable".into(),
+            ));
+        }
+    };
+    let monthly_limit = limit_row
+        .as_ref()
+        .and_then(|(monthly, _)| *monthly)
+        .map(|value| value.clamp(0, i64::from(u32::MAX)))
+        .unwrap_or(i64::from(state.config.void_proxy.email_monthly_limit));
+    let minute_limit = limit_row
+        .as_ref()
+        .and_then(|(_, burst)| *burst)
+        .map(|value| value.clamp(0, i64::from(u32::MAX)))
+        .unwrap_or(i64::from(state.config.void_proxy.email_minute_limit));
+    let month_attempts: i64 = match sqlx::query_scalar(
+        "SELECT COUNT(*) FROM email_log WHERE project_id = ? AND direction = 'sent' AND timestamp >= ?",
+    )
+    .bind(&app.id)
+    .bind(&month_start)
+    .fetch_one(&mut *tx)
+    .await
+    {
+        Ok(value) => value,
+        Err(e) => {
+            tracing::error!(error = %e, "email verification quota read failed");
+            return Err(err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "email store unavailable".into(),
+            ));
+        }
+    };
+    let minute_attempts: i64 = match sqlx::query_scalar(
+        "SELECT COUNT(*) FROM email_log WHERE project_id = ? AND direction = 'sent' AND timestamp >= ?",
+    )
+    .bind(&app.id)
+    .bind(&minute_cutoff)
+    .fetch_one(&mut *tx)
+    .await
+    {
+        Ok(value) => value,
+        Err(e) => {
+            tracing::error!(error = %e, "email verification quota read failed");
+            return Err(err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "email store unavailable".into(),
+            ));
+        }
+    };
+    if month_attempts + 1 > monthly_limit || minute_attempts + 1 > minute_limit {
+        return Err(body_error_with_op(
+            "QUOTA_EXCEEDED",
+            "email recipient attempt quota exceeded",
+            StatusCode::TOO_MANY_REQUESTS,
+            Some(&operation_id),
+        ));
+    }
+    if let Err(e) = sqlx::query(
+        "INSERT INTO email_log \
+         (project_id, operation_id, timestamp, direction, recipient, status) \
+         VALUES (?, ?, ?, 'sent', ?, 'verification_pending')",
+    )
+    .bind(&app.id)
+    .bind(&operation_id)
+    .bind(&now_text)
+    .bind(address)
+    .execute(&mut *tx)
+    .await
+    {
+        tracing::error!(error = %e, "email verification attempt reserve failed");
+        return Err(err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+            "email store unavailable".into(),
+        ));
+    }
+    if let Err(e) = tx.commit().await {
+        tracing::error!(error = %e, "email verification reservation commit failed");
+        return Err(err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+            "email store unavailable".into(),
+        ));
+    }
+    Ok(operation_id)
+}
+
+async fn finish_verification_mail(
+    state: &AppState,
+    project_id: &str,
+    operation_id: &str,
+    sent: bool,
+) {
+    let status = if sent {
+        "verification_sent"
+    } else {
+        "verification_failed"
+    };
+    if let Err(e) = sqlx::query(
+        "UPDATE email_log SET status = ?, error_code = ? WHERE project_id = ? AND operation_id = ?",
+    )
+    .bind(status)
+    .bind(if sent { None } else { Some("UPSTREAM_ERROR") })
+    .bind(project_id)
+    .bind(operation_id)
+    .execute(&state.pool)
+    .await
+    {
+        tracing::warn!(error = %e, "email verification log update failed");
+    }
+}
 
 async fn send_verification_mail(
     state: &AppState,
@@ -1460,16 +1834,17 @@ async fn send_verification_mail(
         return Err(email::EmailError::NotConfigured);
     }
     let link = format!(
-        "{}/email/verify/{}",
+        "{}/email/verify#{}",
         state.config.public_api_origin(),
         token
     );
-    let subject = format!("Verify your email address for {}", app.slug);
+    let slug = escape_plain(&app.slug);
+    let subject = format!("Verify your email address for {slug}");
     let text = format!(
         "Verify that you want to receive email from the project {slug} at {address}.\n\n\
          Click this link to verify the address:\n\n{link}\n\n\
          If you did not request this, ignore this message.\n",
-        slug = app.slug,
+        slug = slug,
         address = address,
         link = link,
     );
@@ -1574,8 +1949,14 @@ pub(crate) async fn ensure_creator_destination(
         return;
     }
     if email_enabled(state) {
-        if let Err(error) = send_verification_mail(state, app, &creator_email, &token).await {
-            tracing::warn!(error = %error, address = %creator_email, "email creator verification mail failed");
+        if let Ok(verification_op) = reserve_verification_mail(state, app, &creator_email).await {
+            match send_verification_mail(state, app, &creator_email, &token).await {
+                Ok(()) => finish_verification_mail(state, &app.id, &verification_op, true).await,
+                Err(error) => {
+                    tracing::warn!(error = %error, address = %creator_email, "email creator verification mail failed");
+                    finish_verification_mail(state, &app.id, &verification_op, false).await;
+                }
+            }
         }
     }
 }
@@ -1610,6 +1991,16 @@ impl From<MimeRefusal> for (StatusCode, &'static str, String) {
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "MIME_ERROR",
                 "custom headers exceed the 16 KiB limit".to_string(),
+            ),
+            MimeRefusal::BareLineEnding => (
+                StatusCode::BAD_REQUEST,
+                "MIME_ERROR",
+                "mime must use CRLF line endings".to_string(),
+            ),
+            MimeRefusal::HeaderControl => (
+                StatusCode::BAD_REQUEST,
+                "MIME_ERROR",
+                "mime headers contain control characters".to_string(),
             ),
         }
     }
@@ -1753,6 +2144,14 @@ fn validate_sender(
         ));
     }
     if domain == shared_domain {
+        let reserved_prefix = local.split('+').next().unwrap_or("");
+        if email::local_part_reserved(reserved_prefix) {
+            return Err(Refusal::new(
+                StatusCode::OK,
+                "INVALID_FROM",
+                "from local part is reserved for the platform".to_string(),
+            ));
+        }
         if !shared_local_ok(local) {
             return Err(Refusal::new(
                 StatusCode::OK,
@@ -1783,13 +2182,69 @@ fn validate_sender(
     ))
 }
 
-fn payload_digest(from: &str, recipients: &[Mailbox], mime_base64: &str) -> String {
-    // Explicit unit separators between every field: addresses are strict
-    // addr-specs and base64 has no U+001F, so the material is unambiguous.
+/// Normalize random MIME fields Void's builder adds per attempt (`Message-ID`,
+/// `Date`, multipart boundaries) before hashing idempotent payloads.
+fn normalize_mime_for_digest(raw: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(raw);
+    let (headers, body) = text
+        .split_once("\r\n\r\n")
+        .map_or((text.as_ref(), ""), |(headers, body)| (headers, body));
+    let mut kept_headers = String::new();
+    let mut skipping = false;
+    for line in headers.split("\r\n") {
+        if skipping && (line.starts_with(' ') || line.starts_with('\t')) {
+            continue;
+        }
+        skipping = false;
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("message-id:") || lower.starts_with("date:") {
+            skipping = true;
+            continue;
+        }
+        kept_headers.push_str(line);
+        kept_headers.push_str("\r\n");
+    }
+    let mut boundaries: Vec<String> = Vec::new();
+    for line in kept_headers.split("\r\n") {
+        let lower = line.to_ascii_lowercase();
+        let mut search = 0;
+        while let Some(offset) = lower[search..].find("boundary=") {
+            let value_start = search + offset + "boundary=".len();
+            let rest = line[value_start..].trim_start();
+            let value = if let Some(stripped) = rest.strip_prefix('"') {
+                stripped.split('"').next().unwrap_or("")
+            } else {
+                rest.split(';').next().unwrap_or("").trim()
+            };
+            if !value.is_empty() {
+                boundaries.push(value.to_string());
+            }
+            search = value_start + value.len().min(lower.len().saturating_sub(value_start));
+        }
+    }
+    let mut normalized_body = body.to_string();
+    for (index, boundary) in boundaries.iter().enumerate() {
+        kept_headers = kept_headers.replace(boundary, &format!("__BOUNDARY_{index}__"));
+        normalized_body = normalized_body
+            .replace(boundary, &format!("__BOUNDARY_{index}__"));
+    }
+    format!("{kept_headers}\r\n{normalized_body}").into_bytes()
+}
+
+fn payload_digest(from: &str, recipients: &[Mailbox], raw_mime: &[u8]) -> String {
+    // Explicit separators: from cannot contain unit separators, recipients are
+    // validated addr-specs without them, and the MIME follows the last one.
     let mut sorted: Vec<&str> = recipients.iter().map(|r| r.address.as_str()).collect();
     sorted.sort_unstable();
-    let material = format!("{from}\x1f{}\x1f{mime_base64}", sorted.join("\x1f"));
-    sha256_hex(material.as_bytes())
+    let mut hasher = Sha256::new();
+    hasher.update(from.as_bytes());
+    for recipient in sorted {
+        hasher.update(b"\x1f");
+        hasher.update(recipient.as_bytes());
+    }
+    hasher.update(b"\x1f");
+    hasher.update(normalize_mime_for_digest(raw_mime));
+    crate::api::void_platform::hex(&hasher.finalize())
 }
 
 async fn stored_proxy_token(
@@ -1928,10 +2383,10 @@ async fn handle_send(state: &AppState, app: &App, body: &Map<String, Value>) -> 
     if let Some(key) = caller_key {
         if key.is_empty()
             || key.len() > 128
-            || !key.bytes().all(|b| (0x20..=0x7e).contains(&b))
+            || !key.bytes().all(|b| (0x21..=0x7e).contains(&b))
         {
             return body_error(
-                "INVALID_TO",
+                "MIME_ERROR",
                 "invalid idempotency key",
                 StatusCode::BAD_REQUEST,
             );
@@ -2039,7 +2494,7 @@ async fn handle_send(state: &AppState, app: &App, body: &Map<String, Value>) -> 
         return body_error("INVALID_FROM", detail, StatusCode::FORBIDDEN);
     }
 
-    let digest = payload_digest(&from_lower, &recipients, mime_base64);
+    let digest = payload_digest(&from_lower, &recipients, &raw);
     let operation_id = models::new_id();
     let now = Utc::now();
     let now_iso = now.to_rfc3339_opts(SecondsFormat::Millis, true);
@@ -2082,13 +2537,21 @@ async fn handle_send(state: &AppState, app: &App, body: &Map<String, Value>) -> 
             );
         }
     };
-    if let Some((stored_digest, body_json, status, _stored_operation)) = stored {
+    if let Some((stored_digest, body_json, status, stored_operation)) = stored {
         drop(tx);
         if stored_digest != digest {
             return body_error(
                 "IDEMPOTENCY_CONFLICT",
                 "idempotency key has different content",
                 StatusCode::CONFLICT,
+            );
+        }
+        if status == 202 {
+            return body_error_with_op(
+                "OUTCOME_UNKNOWN",
+                "email send outcome is unknown; inspect email logs before retrying",
+                StatusCode::BAD_GATEWAY,
+                Some(&stored_operation),
             );
         }
         let body_value: Value = serde_json::from_str(&body_json).unwrap_or(Value::Null);
@@ -2212,6 +2675,31 @@ async fn handle_send(state: &AppState, app: &App, body: &Map<String, Value>) -> 
             );
         }
     }
+    // Reserve the idempotency key while the admission write lock is held.
+    // A crash after this commit leaves a pending row, so a retry sees
+    // OUTCOME_UNKNOWN with the same operationId instead of sending again.
+    let pending_expires = iso_after(now, Duration::days(IDEMPOTENCY_TTL_DAYS));
+    if let Err(e) = sqlx::query(
+        "INSERT INTO email_idempotency \
+         (project_id, idem_key, digest, status, body_json, operation_id, created_at, expires_at) \
+         VALUES (?, ?, ?, 202, '', ?, ?, ?)",
+    )
+    .bind(&app.id)
+    .bind(&operation_key)
+    .bind(&digest)
+    .bind(&operation_id)
+    .bind(&now_iso)
+    .bind(&pending_expires)
+    .execute(&mut *tx)
+    .await
+    {
+        tracing::error!(error = %e, "email idempotency reserve failed");
+        return body_error(
+            "UPSTREAM_ERROR",
+            "email admission unavailable",
+            StatusCode::SERVICE_UNAVAILABLE,
+        );
+    }
     if let Err(e) = tx.commit().await {
         tracing::error!(error = %e, "email reservation commit failed");
         return body_error(
@@ -2269,11 +2757,35 @@ async fn handle_send(state: &AppState, app: &App, body: &Map<String, Value>) -> 
                 );
             }
         };
-        email::smtp_submit(&params, &from_lower, &admitted, &raw)
-            .await
-            .into_iter()
-            .map(|outcome| (outcome.recipient.clone(), outcome))
-            .collect()
+        match tokio::time::timeout(
+            email::SMTP_TOTAL_DEADLINE,
+            email::smtp_submit(&params, &from_lower, &admitted, &raw),
+        )
+        .await
+        {
+            Ok(outcomes) => outcomes
+                .into_iter()
+                .map(|outcome| (outcome.recipient.clone(), outcome))
+                .collect(),
+            Err(_) => admitted
+                .iter()
+                .map(|recipient| {
+                    (
+                        recipient.clone(),
+                        RecipientOutcome {
+                            recipient: recipient.clone(),
+                            ok: false,
+                            message_id: None,
+                            state: Some("outcome_unknown".to_string()),
+                            code: Some("OUTCOME_UNKNOWN".to_string()),
+                            message: Some(
+                                "email delivery deadline exceeded; outcome unknown".to_string(),
+                            ),
+                        },
+                    )
+                })
+                .collect(),
+        }
     };
 
     enum Delivery {
@@ -3468,7 +3980,7 @@ mod tests {
     }
 
     fn extract_token(message: &str) -> String {
-        let marker = "/email/verify/";
+        let marker = "/email/verify#";
         let start = message.find(marker).expect("verify link") + marker.len();
         message[start..]
             .chars()
@@ -3534,7 +4046,10 @@ mod tests {
         assert_eq!(added["verificationSent"], true);
         let message = sink.data.lock().unwrap()[0].clone();
         let token = extract_token(&message);
-        let (verify_status, _) = body_json(verify_email_handler(State(state.clone()), Path(token)).await).await;
+        let (verify_status, _) = body_json(
+            verify_email_post_handler(State(state.clone()), Json(json!({ "token": token }))).await,
+        )
+        .await;
         assert_eq!(verify_status, StatusCode::OK);
         let (_, listed) = body_json(
             destinations_list_handler(State(state.clone()), Extension(access_for("app_1")), Path("app_1".into())).await,
@@ -3665,12 +4180,18 @@ mod tests {
             Mailbox { address: "b@example.org".into(), local: "b".into(), domain: "example.org".into() },
             Mailbox { address: "a@example.org".into(), local: "a".into(), domain: "example.org".into() },
         ];
-        let digest = payload_digest("from@example.org", &recipients, "base64mime");
+        let digest = payload_digest("from@example.org", &recipients, b"base64mime");
         let expected = sha256_hex(
-            b"from@example.org\x1fa@example.org\x1fb@example.org\x1fbase64mime",
+            b"from@example.org\x1fa@example.org\x1fb@example.org\x1fbase64mime\r\n\r\n",
         );
         assert_eq!(digest, expected);
         assert_ne!(digest, sha256_hex(b"from@example.orga@example.orgb@example.orgbase64mime"));
+        let first = b"From: from@example.org\r\nMessage-ID: <one@example.org>\r\nDate: Mon, 1 Jan 2024 00:00:00 +0000\r\nContent-Type: multipart/mixed; boundary=\"bound-one\"\r\n\r\n--bound-one\r\nbody\r\n--bound-one--\r\n";
+        let second = b"From: from@example.org\r\nMessage-ID: <two@example.org>\r\nDate: Tue, 2 Jan 2024 00:00:00 +0000\r\nContent-Type: multipart/mixed; boundary=\"bound-two\"\r\n\r\n--bound-two\r\nbody\r\n--bound-two--\r\n";
+        assert_eq!(
+            payload_digest("from@example.org", &recipients, first),
+            payload_digest("from@example.org", &recipients, second)
+        );
     }
 
     #[tokio::test]
@@ -3815,6 +4336,157 @@ mod tests {
         ).await;
         assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
         assert_eq!(body["capability"], "email");
+    }
+
+    #[tokio::test]
+    async fn verification_mail_cooldown_and_fragment_confirm_page() {
+        let sink = start_sink().await;
+        let (state, _) = test_state(Some(sink.port), EmailRecipientsPolicy::Verified).await;
+        insert_app(&state, "app_1", "app-one").await;
+        let (status, added) = body_json(
+            destinations_add_handler(
+                State(state.clone()),
+                Extension(access_for("app_1")),
+                Path("app_1".into()),
+                Json(json!({ "address": "limit@example.org" })),
+            )
+            .await,
+        ).await;
+        assert_eq!(status, StatusCode::CREATED, "{added}");
+        let message = sink.data.lock().unwrap()[0].clone();
+        let token = extract_token(&message);
+        assert!(!message.contains("/email/verify/"), "token must not be in the GET path");
+        assert!(message.contains("/email/verify#"), "verification link uses fragment");
+        let (status, page) = body_json(verify_email_page_handler().await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.is_null(), "page is HTML");
+        let (status, resend) = body_json(
+            destinations_add_handler(
+                State(state.clone()),
+                Extension(access_for("app_1")),
+                Path("app_1".into()),
+                Json(json!({ "address": "limit@example.org" })),
+            )
+            .await,
+        ).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(resend["error"], "RATE_LIMITED");
+        assert_eq!(sink.data.lock().unwrap().len(), 1);
+        let (status, _) = body_json(
+            verify_email_post_handler(State(state.clone()), Json(json!({ "token": token }))).await,
+        ).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn idempotency_pending_replays_unknown_and_unsafe_mime_refused() {
+        let sink = start_sink().await;
+        let (state, _) = test_state(Some(sink.port), EmailRecipientsPolicy::Any).await;
+        insert_app(&state, "app_1", "app-one").await;
+        let app = db::get_app(&state.pool, "app_1").await.unwrap().unwrap();
+        let from = "app-one@mail.example.test";
+        let raw = email::build_text_mime(from, "a@example.org", "Pending", "Welcome body").unwrap();
+        let recipients = vec![email::parse_mailbox("a@example.org").unwrap()];
+        let digest = payload_digest(from, &recipients, &raw);
+        sqlx::query(
+            "INSERT INTO email_idempotency \
+             (project_id, idem_key, digest, status, body_json, operation_id, created_at, expires_at) \
+             VALUES ('app_1', 'pending-key', ?, 202, '', 'op_pending', ?, ?)",
+        )
+        .bind(&digest)
+        .bind(now_iso())
+        .bind(iso_after(Utc::now(), Duration::days(30)))
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let body = send_body(from, "a@example.org", Some("pending-key"), "Pending");
+        let (status, replay) = body_json(handle_send(&state, &app, &body).await).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{replay}");
+        assert_eq!(replay["error"]["code"], "OUTCOME_UNKNOWN");
+        assert_eq!(replay["operationId"], "op_pending");
+        assert!(sink.data.lock().unwrap().is_empty());
+
+        use base64::Engine as _;
+        for unsafe_raw in [
+            b"From: app-one@mail.example.test\r\nTo: a@example.org\r\n\r\nbare\nline".as_slice(),
+            b"From: app-one@mail.example.test\r\nX-Bad: a\x01b\r\n\r\nbody".as_slice(),
+        ] {
+            let mut map = send_body(from, "a@example.org", None, "Unsafe");
+            map.insert(
+                "mimeBase64".into(),
+                json!(base64::engine::general_purpose::STANDARD.encode(unsafe_raw)),
+            );
+            let (status, refused) = body_json(handle_send(&state, &app, &map).await).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(refused["error"]["code"], "MIME_ERROR");
+        }
+    }
+
+    #[tokio::test]
+    async fn reserved_names_sender_and_admin_managed_domains() {
+        let sink = start_sink().await;
+        let (state, _) = test_state(Some(sink.port), EmailRecipientsPolicy::Any).await;
+        insert_app(&state, "app_1", "app-one").await;
+        let app = db::get_app(&state.pool, "app_1").await.unwrap().unwrap();
+        assert!(!crate::api::void_platform::projects::valid_slug("noreply"));
+        let (status, reserved_alias) = body_json(
+            alias_handler(
+                State(state.clone()),
+                Extension(access_for("app_1")),
+                Path("app_1".into()),
+                Json(json!({ "alias": "noreply" })),
+            )
+            .await,
+        ).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{reserved_alias}");
+        let (_, reserved_from) = body_json(
+            handle_send(&state, &app, &send_body("noreply@mail.example.test", "a@example.org", None, "From")).await,
+        ).await;
+        assert_eq!(reserved_from["error"]["code"], "INVALID_FROM");
+
+        db::set_setting(&state.pool, DOMAINS_MANAGEMENT_SETTING_KEY, "admin")
+            .await
+            .unwrap();
+        let (status, refused) = body_json(
+            domains_add_handler(
+                State(state.clone()),
+                Extension(access_for("app_1")),
+                Path("app_1".into()),
+                Json(json!({ "domain": "brand.example" })),
+            )
+            .await,
+        ).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+        let (status, _) = body_json(
+            domain_sync_handler(
+                State(state.clone()),
+                Extension(access_for("app_1")),
+                Path(("app_1".into(), "brand.example".into())),
+            )
+            .await,
+        ).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let auth = OperatorAuth { access: access_for("app_1"), session_id: "s1".into(), login: "owner".into() };
+        let mut body = Map::new();
+        body.insert("domain".into(), json!("brand.example"));
+        body.insert("project".into(), json!("app_1"));
+        let (status, added) = body_json(
+            operator_domain_add(State(state.clone()), Extension(auth), Extension(OperatorBody(body))).await,
+        ).await;
+        assert_eq!(status, StatusCode::OK, "{added}");
+        assert_eq!(added["domain"], "brand.example");
+    }
+
+    #[test]
+    fn config_debug_redacts_smtp_password_and_ai_key() {
+        let mut cfg = crate::config::config_for_tests();
+        cfg.void_proxy.smtp_password = Some("super-secret-smtp".into());
+        cfg.void_proxy.ai_api_key = "super-secret-ai".into();
+        let rendered = format!("{:?}", cfg.void_proxy);
+        assert!(!rendered.contains("super-secret-smtp"), "{rendered}");
+        assert!(!rendered.contains("super-secret-ai"), "{rendered}");
+        assert!(rendered.contains("<redacted>"));
+        assert_eq!(escape_plain("<a>&\"'"), "&lt;a&gt;&amp;&quot;&#39;");
     }
 }
 

@@ -166,6 +166,11 @@ pub async fn create_with_identity(
     if name.is_empty() || !slug_ok(&state.config, &slug) {
         return Err(ApiError::bad("invalid name/slug"));
     }
+    match crate::email::alias_taken(&state.pool, &slug, None).await {
+        Ok(true) => return Err(ApiError::conflict("slug already taken as an email alias")),
+        Ok(false) => {}
+        Err(e) => return Err(ApiError::internal(format!("check email alias: {e}"))),
+    }
     if let Some(state) = initial_state {
         if !db::PROJECT_STATES.contains(&state) {
             return Err(ApiError::bad(format!(
@@ -612,6 +617,15 @@ async fn rename_inner(
     if let Some(s) = &slug {
         if !slug_ok(&state.config, s) {
             return Err(ApiError::bad("invalid slug"));
+        }
+        match crate::email::alias_taken(&state.pool, s, Some(id)).await {
+            Ok(true) => {
+                return Err(ApiError::conflict("slug already taken as an email alias"))
+            }
+            Ok(false) => {}
+            Err(e) => {
+                return Err(ApiError::internal(format!("check email alias: {e}")));
+            }
         }
         match db::get_app_by_slug(&state.pool, s).await {
             Ok(Some(other)) if other.id != id => {

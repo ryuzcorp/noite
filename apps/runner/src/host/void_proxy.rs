@@ -143,6 +143,7 @@ pub struct ProxyRenderCtx<'a> {
     pub api_origin: &'a str,
     pub environment_id: Option<&'a str>,
     pub operator: &'a VoidProxyConfig,
+    #[allow(dead_code)]
     pub settings: &'a ProxySettings,
 }
 

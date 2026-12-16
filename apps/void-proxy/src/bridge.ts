@@ -1,6 +1,3 @@
-import { handleAiToMarkdown } from "./ai-markdown.ts";
-import { handleAiModels } from "./ai-models.ts";
-import { aiGate } from "./ai-utils.ts";
 /**
  * Local HTTP bridge for `void dev` on a linked project (`runner-side
  * /ai/*`). The runner launches this file with Bun, bound to loopback with a
@@ -11,6 +8,9 @@ import { aiGate } from "./ai-utils.ts";
  */
 /* oxlint-disable anti-slop/no-runtime-typeof, anti-slop/no-unsafe-dictionary-type, anti-slop/no-unknown-parameters, anti-slop/no-unknown-returns, anti-slop/no-known-value-widening -- untyped-JSON I/O boundary: request bodies are untrusted JSON */
 import { handleAiProvider, handleAiRun } from "./ai.ts";
+import { handleAiToMarkdown } from "./ai-markdown.ts";
+import { handleAiModels } from "./ai-models.ts";
+import { aiGate } from "./ai-utils.ts";
 import { isRecord, json, timingSafeEqual } from "./auth.ts";
 import { readProxyConfig } from "./config.ts";
 import type { Env } from "./env.ts";

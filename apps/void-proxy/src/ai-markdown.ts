@@ -50,41 +50,37 @@ const ENTITY_NAMES: Readonly<Record<string, string>> = {
 };
 
 const decodeEntities = (value: string): string =>
-  value.replaceAll(
-    /&(#x[\da-f]+|#\d+|[a-z][a-z\d]+);/giu,
-    (match, entity: string) => {
-      if (entity[0] === "#") {
-        const hex = entity[1]?.toLowerCase() === "x";
+  value.replace(/&(#x[\da-f]+|#\d+|[a-z][a-z\d]+);/giu, (match, entity: string) => {
+    if (entity[0] === "#") {
+      const hex = entity[1]?.toLowerCase() === "x";
+      const codePoint = Number.parseInt(
+        hex ? entity.slice(2) : entity.slice(1),
+        hex ? 16 : 10
+      );
 
-        const codePoint = Number.parseInt(
-          hex ? entity.slice(2) : entity.slice(1),
-          hex ? 16 : 10
-        );
-
-        if (
-          Number.isFinite(codePoint) &&
-          codePoint > 0 &&
-          codePoint <= 0x10_ff_ff
-        ) {
-          try {
-            return String.fromCodePoint(codePoint);
-          } catch {
-            return match;
-          }
+      if (
+        Number.isFinite(codePoint) &&
+        codePoint > 0 &&
+        codePoint <= 0x10_ffff
+      ) {
+        try {
+          return String.fromCodePoint(codePoint);
+        } catch {
+          return match;
         }
-
-        return match;
       }
 
-      return ENTITY_NAMES[entity.toLowerCase()] ?? match;
+      return match;
     }
-  );
+
+    return ENTITY_NAMES[entity.toLowerCase()] ?? match;
+  });
 
 const mimeFromExtension = (name: string): string | null => {
   const lower = name.toLowerCase();
   const dot = lower.lastIndexOf(".");
 
-  if (dot === -1) {
+  if (dot < 0) {
     return null;
   }
 
@@ -199,9 +195,7 @@ const bytesFromUnknown = (value: unknown): Uint8Array | null => {
   return bytes;
 };
 
-const decodeDataUrl = (
-  value: string
-): { mimeType: string | null; text: string } => {
+const decodeDataUrl = (value: string): { mimeType: string | null; text: string } => {
   const match = /^data:([^;,]*)(;base64)?,(.*)$/su.exec(value);
 
   if (!match) {
@@ -218,10 +212,7 @@ const decodeDataUrl = (
     try {
       binary = atob(payload);
     } catch {
-      throw new UnsupportedDocumentError(
-        "toMarkdown received invalid data URL base64",
-        400
-      );
+      throw new UnsupportedDocumentError("toMarkdown received invalid data URL base64", 400);
     }
 
     const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
@@ -238,11 +229,7 @@ const decodeDataUrl = (
 
 const extractDocument = (raw: unknown, index: number): DocumentInput => {
   if (typeof raw === "string") {
-    return {
-      mimeType: "text/plain",
-      name: `document-${index + 1}.txt`,
-      text: raw,
-    };
+    return { mimeType: "text/plain", name: `document-${index + 1}.txt`, text: raw };
   }
 
   if (!isRecord(raw)) {
@@ -253,12 +240,10 @@ const extractDocument = (raw: unknown, index: number): DocumentInput => {
   }
 
   const name = asString(raw.name) ?? `document-${index + 1}`;
-
   const declaredMime =
     normalizeMimeType(asString(raw.mimeType)) ??
     normalizeMimeType(asString(raw.contentType)) ??
     normalizeMimeType(asString(raw.type));
-
   let dataUrlMime: string | null = null;
   let extracted: string | null = null;
 
@@ -284,14 +269,16 @@ const extractDocument = (raw: unknown, index: number): DocumentInput => {
   } else if (typeof raw.data === "string") {
     if (!assignDataUrl(raw.data)) {
       extracted =
-        raw.encoding === "base64" ? decodeBase64Text(raw.data, name) : raw.data;
+        raw.encoding === "base64"
+          ? decodeBase64Text(raw.data, name)
+          : raw.data;
     }
   } else if (typeof raw.base64 === "string") {
     extracted = decodeBase64Text(raw.base64, name);
   } else if (typeof raw.blobBase64 === "string") {
     extracted = decodeBase64Text(raw.blobBase64, name);
   } else if (raw.blob !== undefined) {
-    const { blob } = raw;
+    const blob = raw.blob;
 
     if (typeof blob === "string") {
       if (!assignDataUrl(blob)) {
@@ -309,7 +296,6 @@ const extractDocument = (raw: unknown, index: number): DocumentInput => {
       }
 
       const fileMime = normalizeMimeType(asString(blob.type));
-
       const text =
         fileMime && !isSupportedMimeType(fileMime)
           ? (() => {
@@ -385,7 +371,6 @@ const VOID_TAGS = new Set([
 
 const parseAttributes = (raw: string): Record<string, string> => {
   const attrs: Record<string, string> = {};
-
   const pattern =
     /([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*(?:=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/gu;
 
@@ -407,8 +392,8 @@ const parseAttributes = (raw: string): Record<string, string> => {
 const parseHtml = (html: string): HtmlNode => {
   const root: HtmlNode = { attrs: {}, children: [], tag: "#root" };
   const stack: HtmlNode[] = [root];
-
-  const tokenPattern = /<!--[\s\S]*?-->|<\/?[a-zA-Z][^>]*>|[^<]+|</gu;
+  const tokenPattern =
+    /<!--[\s\S]*?-->|<\/?[a-zA-Z][^>]*>|[^<]+|</gu;
 
   for (const match of html.matchAll(tokenPattern)) {
     const token = match[0];
@@ -439,23 +424,22 @@ const parseHtml = (html: string): HtmlNode => {
       const open = /^<\s*([a-zA-Z][\w:-]*)([\s\S]*?)\/?>$/u.exec(token);
 
       if (!open) {
-        stack.at(-1)?.children.push(token);
+        stack[stack.length - 1]?.children.push(token);
 
         continue;
       }
 
       const tag = (open[1] ?? "").toLowerCase();
       const rawAttrs = open[2] ?? "";
-
-      const selfClosing = token.endsWith("/>") || VOID_TAGS.has(tag);
-
+      const selfClosing =
+        token.endsWith("/>") || VOID_TAGS.has(tag);
       const node: HtmlNode = {
         attrs: parseAttributes(rawAttrs),
         children: [],
         tag,
       };
 
-      stack.at(-1)?.children.push(node);
+      stack[stack.length - 1]?.children.push(node);
 
       if (!selfClosing) {
         stack.push(node);
@@ -464,17 +448,22 @@ const parseHtml = (html: string): HtmlNode => {
       continue;
     }
 
-    stack.at(-1)?.children.push(token);
+    stack[stack.length - 1]?.children.push(token);
   }
 
   return root;
 };
 
 const escapeTableCell = (value: string): string =>
-  value.replaceAll("|", "\\|").replaceAll(/\r?\n/gu, "<br>").trim();
+  value
+    .replaceAll("|", "\\|")
+    .replaceAll(/\r?\n/gu, "<br>")
+    .trim();
 
 const inlineText = (children: readonly HtmlNodeChild[]): string =>
-  renderHtmlChildren(children).replaceAll(/\s+/gu, " ").trim();
+  renderHtmlChildren(children)
+    .replaceAll(/\s+/gu, " ")
+    .trim();
 
 const textContent = (children: readonly HtmlNodeChild[]): string => {
   let out = "";
@@ -517,10 +506,7 @@ const renderList = (node: HtmlNode, depth: number): string => {
     const contentChildren: HtmlNodeChild[] = [];
 
     for (const part of child.children) {
-      if (
-        typeof part !== "string" &&
-        (part.tag === "ul" || part.tag === "ol")
-      ) {
+      if (typeof part !== "string" && (part.tag === "ul" || part.tag === "ol")) {
         nested.push(part);
       } else {
         contentChildren.push(part);
@@ -531,7 +517,6 @@ const renderList = (node: HtmlNode, depth: number): string => {
       .split(/\r?\n/u)
       .map((line) => line.trim())
       .filter((line) => line.length > 0);
-
     const indent = "  ".repeat(depth);
     const marker = ordered ? `${itemNumber}. ` : "- ";
     const first = content[0] ?? "";
@@ -600,14 +585,11 @@ const renderTable = (node: HtmlNode): string => {
   }
 
   const columns = Math.max(...rows.map((row) => row.length));
-
   const pad = (row: string[]): string[] => [
     ...row,
     ...Array.from({ length: columns - row.length }, () => ""),
   ];
-
   const formatRow = (row: string[]): string => `| ${pad(row).join(" | ")} |`;
-
   const lines = [
     formatRow(rows[0] ?? []),
     `| ${Array.from({ length: columns }, () => "---").join(" | ")} |`,
@@ -618,7 +600,7 @@ const renderTable = (node: HtmlNode): string => {
 };
 
 const renderHtmlNode = (node: HtmlNode): string => {
-  const { tag } = node;
+  const tag = node.tag;
 
   if (
     tag === "script" ||
@@ -652,20 +634,9 @@ const renderHtmlNode = (node: HtmlNode): string => {
     return text ? `${"#".repeat(level)} ${text}\n\n` : "";
   }
 
-  if (
-    tag === "p" ||
-    tag === "div" ||
-    tag === "section" ||
-    tag === "article" ||
-    tag === "header" ||
-    tag === "footer" ||
-    tag === "main" ||
-    tag === "aside" ||
-    tag === "nav" ||
-    tag === "figure" ||
-    tag === "figcaption" ||
-    tag === "address"
-  ) {
+  if (tag === "p" || tag === "div" || tag === "section" || tag === "article" ||
+      tag === "header" || tag === "footer" || tag === "main" || tag === "aside" ||
+      tag === "nav" || tag === "figure" || tag === "figcaption" || tag === "address") {
     const body = renderHtmlChildren(node.children).trim();
 
     return body ? `${body}\n\n` : "";
@@ -673,15 +644,11 @@ const renderHtmlNode = (node: HtmlNode): string => {
 
   if (tag === "pre") {
     const code = textContent(node.children).replace(/^\n/u, "").trimEnd();
-
     const firstChild = node.children.find(
-      (child): child is HtmlNode =>
-        typeof child !== "string" && child.tag === "code"
+      (child): child is HtmlNode => typeof child !== "string" && child.tag === "code"
     );
-
     const className = firstChild?.attrs.class ?? "";
-    const language =
-      /(?:^|\s)(?:language|lang)-([\w-]+)/u.exec(className)?.[1] ?? "";
+    const language = /(?:^|\s)(?:language|lang)-([\w-]+)/u.exec(className)?.[1] ?? "";
     const fence = code.includes("```") ? "~~~~" : "```";
 
     return `${fence}${language}\n${code}\n${fence}\n\n`;
@@ -736,7 +703,6 @@ const renderHtmlNode = (node: HtmlNode): string => {
 
   if (tag === "blockquote") {
     const body = renderHtmlChildren(node.children).trim();
-
     const quoted = body
       .split(/\r?\n/u)
       .map((line) => (line.length > 0 ? `> ${line}` : ">"))
@@ -827,10 +793,7 @@ const parseCsv = (text: string): string[][] => {
   }
 
   if (inQuotes) {
-    throw new UnsupportedDocumentError(
-      "toMarkdown received an unterminated CSV quote",
-      400
-    );
+    throw new UnsupportedDocumentError("toMarkdown received an unterminated CSV quote", 400);
   }
 
   if (cell.length > 0 || row.length > 0) {
@@ -840,8 +803,8 @@ const parseCsv = (text: string): string[][] => {
 
   while (
     rows.length > 0 &&
-    rows.at(-1)?.length === 1 &&
-    rows.at(-1)?.[0] === ""
+    rows[rows.length - 1]?.length === 1 &&
+    rows[rows.length - 1]?.[0] === ""
   ) {
     rows.pop();
   }
@@ -857,10 +820,8 @@ const csvToMarkdown = (text: string): string => {
   }
 
   const columns = Math.max(...rows.map((row) => row.length));
-
   const escape = (value: string): string =>
     escapeTableCell(value).replaceAll("\\|", "\\|");
-
   const format = (row: string[]): string => {
     const padded = [
       ...row.map(escape),
@@ -869,7 +830,6 @@ const csvToMarkdown = (text: string): string => {
 
     return `| ${padded.join(" | ")} |`;
   };
-
   const lines = [
     format(rows[0] ?? []),
     `| ${Array.from({ length: columns }, () => "---").join(" | ")} |`,
@@ -895,7 +855,7 @@ const jsonToMarkdown = (text: string, name: string): string => {
 };
 
 const convertDocument = (document: DocumentInput): string => {
-  const { mimeType } = document;
+  const mimeType = document.mimeType;
 
   if (mimeType === "text/markdown" || mimeType === "text/x-markdown") {
     return document.text;
@@ -933,9 +893,7 @@ const conversionFor = (document: DocumentInput) => {
   };
 };
 
-const parseItems = (
-  body: Record<string, unknown>
-): {
+const parseItems = (body: Record<string, unknown>): {
   readonly single: boolean;
   readonly items: unknown[];
 } => {
@@ -982,9 +940,7 @@ export const handleAiToMarkdown = (body: Record<string, unknown>): Response => {
     return json(
       {
         error:
-          error.status === 415
-            ? "unsupported file type"
-            : "invalid toMarkdown input",
+          error.status === 415 ? "unsupported file type" : "invalid toMarkdown input",
         message: error.message,
       },
       error.status

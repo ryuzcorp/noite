@@ -913,8 +913,9 @@ impl EmailRecipientsPolicy {
 /// enabled by `NOITE_AI_BASE_URL`. SMTP credentials stay in the runner
 /// process; the AI base URL/key/alias map render into the proxy's own vars
 /// only, never into app Worker vars.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct VoidProxyConfig {
+     // Debug below redacts the SMTP password and AI upstream key.
     /// Sender domain every shared-domain `from` address is pinned to
     /// (`NOITE_EMAIL_DOMAIN` → `__VOID_EMAIL_DOMAIN`, proxy and app).
     pub email_domain: String,
@@ -946,6 +947,29 @@ pub struct VoidProxyConfig {
     /// Optional JSON alias map (`NOITE_AI_MODELS`): Void model name ->
     /// upstream model. Unmapped names pass through unchanged.
     pub ai_models: String,
+}
+
+impl std::fmt::Debug for VoidProxyConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("VoidProxyConfig")
+            .field("email_domain", &self.email_domain)
+            .field("smtp_host", &self.smtp_host)
+            .field("smtp_port", &self.smtp_port)
+            .field("smtp_security", &self.smtp_security)
+            .field("smtp_username", &self.smtp_username)
+            .field(
+                "smtp_password",
+                &self.smtp_password.as_ref().map(|_| "<redacted>"),
+            )
+            .field("email_recipients", &self.email_recipients)
+            .field("email_monthly_limit", &self.email_monthly_limit)
+            .field("email_minute_limit", &self.email_minute_limit)
+            .field("ai_base_url", &self.ai_base_url)
+            .field("ai_api_key", &(!self.ai_api_key.is_empty()).then_some("<redacted>"))
+            .field("ai_models", &self.ai_models)
+            .finish()
+    }
 }
 
 impl Default for VoidProxyConfig {
