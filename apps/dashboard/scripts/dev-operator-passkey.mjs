@@ -68,9 +68,7 @@ const storeCookies = (url, res) => {
     const name = pair.slice(0, eq).trim();
     const value = pair.slice(eq + 1);
     const expired = attributes.some(
-      (attribute) =>
-        /^max-age=0$/i.test(attribute) ||
-        /^expires=thu, 01 jan 1970/i.test(attribute)
+      (attribute) => /^max-age=0$/i.test(attribute) || /^expires=thu, 01 jan 1970/i.test(attribute),
     );
     if (expired) jar.delete(name);
     else jar.set(name, value);
@@ -138,7 +136,7 @@ try {
   ]);
   const clientData = Buffer.from(
     JSON.stringify({ type: "webauthn.create", challenge, origin: idOrigin }),
-    "utf8"
+    "utf8",
   );
   const attestation = cmap([
     [ctext("fmt"), ctext("none")],
