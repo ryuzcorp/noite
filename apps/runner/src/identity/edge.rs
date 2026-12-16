@@ -9,6 +9,8 @@
 //! digests are stored. `host` is the lowercase project hostname without port
 //! (both sides normalize defensively with [`normalize_binding_host`]).
 
+#![allow(dead_code)] // consumed by the IdentityEdge slice; used in tests here
+
 use sqlx::SqlitePool;
 
 use crate::models::now_iso;
@@ -24,6 +26,7 @@ pub struct EdgeIdentity {
     pub user_id: String,
     pub sub: String,
     pub email: String,
+    pub email_verified: bool,
     pub name: String,
     pub groups: Vec<String>,
 }
@@ -84,12 +87,13 @@ pub async fn redeem_code(
         tx.commit().await?;
         return Ok(None);
     };
-    let user: Option<(String, String, String, Option<String>)> =
-        sqlx::query_as("SELECT email, name, username, disabled_at FROM identity_user WHERE id = ?")
-            .bind(&user_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    let Some((email, name, username, disabled_at)) = user else {
+    let user: Option<(String, i64, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT email, email_verified, name, username, disabled_at FROM identity_user WHERE id = ?",
+    )
+    .bind(&user_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((email, email_verified, name, username, disabled_at)) = user else {
         tx.commit().await?;
         return Ok(None);
     };
@@ -107,10 +111,12 @@ pub async fn redeem_code(
     tx.commit().await?;
     let groups: Vec<String> = rows.into_iter().map(|r| r.0).collect();
     let name = if name.is_empty() { username } else { name };
+    let verified = email_verified != 0;
     Ok(Some(EdgeIdentity {
         sub: user_id.clone(),
         user_id,
-        email,
+        email: if verified { email } else { String::new() },
+        email_verified: verified,
         name,
         groups,
     }))
@@ -156,12 +162,13 @@ pub async fn resolve_session(
         String,
         Option<String>,
         String,
+        i64,
         String,
         Option<String>,
     );
     let row: Option<Row> = sqlx::query_as(
         "SELECT s.id, s.user_id, s.project_id, s.host, s.last_seen_at, s.idle_expires_at, \
-                s.revoked_at, u.email, u.name, u.disabled_at \
+                s.revoked_at, u.email, u.email_verified, u.name, u.disabled_at \
          FROM identity_edge_session s JOIN identity_user u ON u.id = s.user_id \
          WHERE s.token_digest = ?",
     )
@@ -177,6 +184,7 @@ pub async fn resolve_session(
         idle_expires_at,
         revoked_at,
         email,
+        email_verified,
         name,
         disabled_at,
     )) = row
@@ -220,10 +228,12 @@ pub async fn resolve_session(
     .execute(pool)
     .await?;
     let groups = user_group_names(pool, &user_id).await?;
+    let verified = email_verified != 0;
     Ok(Some(EdgeIdentity {
         sub: user_id.clone(),
         user_id,
-        email,
+        email: if verified { email } else { String::new() },
+        email_verified: verified,
         name,
         groups,
     }))

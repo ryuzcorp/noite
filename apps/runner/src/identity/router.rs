@@ -37,6 +37,51 @@ async fn require_identity_host(
     next.run(req).await
 }
 
+fn is_operator_path(path: &str) -> bool {
+    path.starts_with("/api/")
+        || path == "/api"
+        || path == "/oauth"
+        || path.starts_with("/oauth/")
+        || path == "/auth"
+        || path.starts_with("/auth/")
+        || path == "/.well-known/oauth-authorization-server"
+        || path == "/.well-known/oauth-protected-resource"
+}
+
+/// Operator routes (`/api/v1`, `/oauth`, `/auth`, operator well-knowns) answer
+/// only on `api.<base>`. A request with no Host/authority (in-process tests or
+/// HTTP/1.0 tooling) is left to the existing auth gates; any present host
+/// must be one of the configured API hosts, so `id.<base>` and tenant hosts
+/// can never reach them.
+pub async fn guard_operator_host(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !is_operator_path(req.uri().path()) {
+        return next.run(req).await;
+    }
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .or_else(|| req.uri().host().map(str::to_string));
+    let Some(host) = host.filter(|h| !h.is_empty()) else {
+        return next.run(req).await;
+    };
+    let host = super::normalize_binding_host(&host);
+    if state
+        .config
+        .api_hosts()
+        .iter()
+        .any(|allowed| allowed == &host)
+    {
+        return next.run(req).await;
+    }
+    (StatusCode::NOT_FOUND, "not found").into_response()
+}
+
 /// Public identity-host routes. Mounted outside the runner bearer/grant
 /// middlewares (browsers navigate here with only their host cookie); every
 /// response carries the host guard so an arbitrary Host header on the API
@@ -60,6 +105,7 @@ pub fn router(state: &AppState) -> Router<AppState> {
         )
         .route("/identity/email/request", post(pages::email_request))
         .route("/identity/email/complete", post(pages::email_complete))
+        .route("/identity/email/verify", post(pages::email_verify))
         .route("/identity/me", get(pages::me))
         .route("/identity/passkeys", get(pages::list_own_passkeys))
         .route("/identity/passkeys/options", post(pages::passkeys_options))
@@ -73,7 +119,12 @@ pub fn router(state: &AppState) -> Router<AppState> {
             "/identity/apps/{id}/disconnect",
             post(pages::disconnect_app),
         )
+        .route(
+            "/identity/projects/{id}/disconnect",
+            post(pages::disconnect_project),
+        )
         .route("/edge/authorize", get(pages::edge_authorize))
+        .route("/edge/consent", post(pages::edge_consent))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_identity_host,

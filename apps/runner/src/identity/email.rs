@@ -19,6 +19,17 @@ pub enum SmtpSecurity {
     None,
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_SMTP: std::cell::RefCell<Option<SmtpSettings>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_smtp(settings: Option<SmtpSettings>) {
+    TEST_SMTP.with(|slot| *slot.borrow_mut() = settings);
+}
+
 #[derive(Debug, Clone)]
 pub struct SmtpSettings {
     pub host: String,
@@ -56,6 +67,10 @@ fn is_loopback_host(host: &str) -> bool {
 /// SMTP is not enabled (host empty) or configuration is incomplete/invalid
 /// (callers show email login unavailable rather than failing sign-in).
 pub fn settings_from_env() -> Result<SmtpSettings, EmailError> {
+    #[cfg(test)]
+    if let Some(settings) = TEST_SMTP.with(|slot| slot.borrow().clone()) {
+        return Ok(settings);
+    }
     let host = std::env::var("NOITE_SMTP_HOST")
         .unwrap_or_default()
         .trim()

@@ -55,6 +55,7 @@ async fn edge_code_is_single_use_expiring_and_bound() {
     assert_eq!(identity.user_id, user_id);
     assert_eq!(identity.sub, user_id);
     assert_eq!(identity.email, "ada@example.com");
+    assert!(identity.email_verified);
     assert_eq!(identity.name, "Ada Lovelace");
     assert_eq!(identity.groups, vec!["engineering".to_string()]);
     // Single use: the second redemption is refused.
@@ -106,6 +107,8 @@ async fn edge_session_rejects_wrong_binding_expiry_revocation_and_disabled_user(
             .unwrap()
             .expect("session resolves");
     assert_eq!(resolved.user_id, user_id);
+    assert_eq!(resolved.email, "grace@example.com");
+    assert!(resolved.email_verified);
 
     // Sliding idle expiry.
     sqlx::query("UPDATE identity_edge_session SET idle_expires_at = '2000-01-01T00:00:00.000Z'")
@@ -175,6 +178,11 @@ async fn edge_authorize_redirects_to_callback_with_bound_code() {
     let app = h.seed_app("myapp").await;
     let user_id = seed_user(&h, "linus@example.com", "Linus").await;
     let session = seed_session(&h, &user_id).await;
+    let mut conn = h.state.pool.acquire().await.unwrap();
+    store::save_edge_consent(&mut conn, &user_id, &app.id, "myapp.localhost")
+        .await
+        .unwrap();
+    drop(conn);
 
     let return_to = "http://myapp.localhost:9080/privacy?tab=1";
     let path = format!(
@@ -1105,10 +1113,11 @@ async fn closed_signup_and_invitation_signup_with_passkey() {
     assert_eq!(opts.status, StatusCode::OK, "{}", opts.text());
     let opts = opts.json();
     let challenge_id = opts["challenge_id"].as_str().unwrap().to_string();
+    assert_eq!(opts["publicKey"]["rp"]["id"], "id.localhost");
     let challenge_b64 = opts["publicKey"]["challenge"].as_str().unwrap();
     let challenge = URL_SAFE_NO_PAD.decode(challenge_b64).unwrap();
     let auth = SoftAuth::p256();
-    let (client_data, attestation) = auth.register("localhost", ID_ORIGIN, &challenge, None);
+    let (client_data, attestation) = auth.register("id.localhost", ID_ORIGIN, &challenge, None);
     let reg_cred = json!({
         "id": crate::authority::encode_cred_id(&auth.cred_id),
         "type": "public-key",
@@ -1133,6 +1142,7 @@ async fn closed_signup_and_invitation_signup_with_passkey() {
     let user = &complete.json()["user"];
     assert_eq!(user["email"], "invitee@example.com");
     assert_eq!(user["name"], "Invitee");
+    assert_eq!(user["email_verified"], true);
     assert_eq!(user["groups"], json!(["staff"]));
     let cookie = complete
         .set_cookie()
@@ -1158,11 +1168,12 @@ async fn closed_signup_and_invitation_signup_with_passkey() {
     let opts = id_post_json(&h, "/identity/login/options", None, json!({})).await;
     assert_eq!(opts.status, StatusCode::OK);
     let opts = opts.json();
+    assert_eq!(opts["publicKey"]["rpId"], "id.localhost");
     let challenge_id = opts["challenge_id"].as_str().unwrap().to_string();
     let challenge = URL_SAFE_NO_PAD
         .decode(opts["publicKey"]["challenge"].as_str().unwrap())
         .unwrap();
-    let (client_data, auth_data, sig) = auth.authenticate("localhost", ID_ORIGIN, &challenge, 1);
+    let (client_data, auth_data, sig) = auth.authenticate("id.localhost", ID_ORIGIN, &challenge, 1);
     let login = id_post_json(
         &h,
         "/identity/login/complete",
@@ -1389,27 +1400,23 @@ async fn admin_api_manages_directory_clients_setting_and_signing_keys() {
 #[tokio::test]
 async fn email_login_code_round_trips_through_configured_smtp() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let _lock = crate::config::ENV_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let keys = [
-        "NOITE_SMTP_HOST",
-        "NOITE_SMTP_PORT",
-        "NOITE_SMTP_SECURITY",
-        "NOITE_SMTP_USERNAME",
-        "NOITE_SMTP_PASSWORD",
-        "NOITE_EMAIL_DOMAIN",
-    ];
-    let saved: Vec<(String, Option<String>)> = keys
-        .iter()
-        .map(|k| ((*k).to_string(), std::env::var(k).ok()))
-        .collect();
+    struct SmtpGuard;
+    impl Drop for SmtpGuard {
+        fn drop(&mut self) {
+            super::email::set_test_smtp(None);
+        }
+    }
+    let _guard = SmtpGuard;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel::<()>();
+    let (proceed_tx, proceed_rx) = tokio::sync::oneshot::channel::<()>();
     let (tx, rx) = tokio::sync::oneshot::channel::<String>();
     tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
+        let _ = accepted_tx.send(());
+        let _ = proceed_rx.await;
         let (rd, mut wr) = stream.into_split();
         let mut lines = BufReader::new(rd).lines();
         wr.write_all(b"220 test ESMTP\r\n").await.unwrap();
@@ -1445,24 +1452,37 @@ async fn email_login_code_round_trips_through_configured_smtp() {
             wr.flush().await.unwrap();
         }
     });
-    std::env::set_var("NOITE_SMTP_HOST", "127.0.0.1");
-    std::env::set_var("NOITE_SMTP_PORT", port.to_string());
-    std::env::set_var("NOITE_SMTP_SECURITY", "none");
-    std::env::remove_var("NOITE_SMTP_USERNAME");
-    std::env::remove_var("NOITE_SMTP_PASSWORD");
-    std::env::set_var("NOITE_EMAIL_DOMAIN", "mail.example.com");
+    super::email::set_test_smtp(Some(super::email::SmtpSettings {
+        host: "127.0.0.1".to_string(),
+        port,
+        security: super::email::SmtpSecurity::None,
+        username: None,
+        password: None,
+        from: "noreply@mail.example.com".to_string(),
+    }));
 
     let h = Harness::new().await;
     let user_id = seed_user(&h, "code@example.com", "Code User").await;
-    let request = id_post_json(
-        &h,
-        "/identity/email/request",
-        None,
-        json!({ "email": "code@example.com" }),
+    // The request must answer before SMTP delivers: its socket has not even
+    // been greeted yet.
+    let request = tokio::time::timeout(
+        std::time::Duration::from_millis(400),
+        id_post_json(
+            &h,
+            "/identity/email/request",
+            None,
+            json!({ "email": "code@example.com" }),
+        ),
     )
-    .await;
+    .await
+    .expect("email request waited for SMTP");
     assert_eq!(request.status, StatusCode::OK, "{}", request.text());
     assert_eq!(request.json()["ok"], true);
+    tokio::time::timeout(std::time::Duration::from_secs(2), accepted_rx)
+        .await
+        .expect("smtp connection")
+        .expect("smtp accept signal");
+    let _ = proceed_tx.send(());
     let message = tokio::time::timeout(std::time::Duration::from_secs(5), rx)
         .await
         .expect("smtp delivery timed out")
@@ -1488,6 +1508,7 @@ async fn email_login_code_round_trips_through_configured_smtp() {
     .await;
     assert_eq!(finished.status, StatusCode::OK, "{}", finished.text());
     assert_eq!(finished.json()["user"]["id"], user_id);
+    assert_eq!(finished.json()["user"]["email_verified"], true);
     let cookie = finished
         .set_cookie()
         .split(';')
@@ -1509,10 +1530,851 @@ async fn email_login_code_round_trips_through_configured_smtp() {
     .await;
     assert_eq!(replay.status, StatusCode::UNAUTHORIZED);
     h.finish().await;
-    for (k, v) in saved {
-        match v {
-            Some(v) => std::env::set_var(k, v),
-            None => std::env::remove_var(k),
+}
+
+async fn id_post_json_as(
+    h: &Harness,
+    path: &str,
+    cookie: Option<&str>,
+    ip: &str,
+    body: Value,
+) -> Resp {
+    let mut headers: Vec<(&str, &str)> = vec![
+        ("content-type", "application/json"),
+        ("origin", ID_ORIGIN),
+        ("x-noite-client-ip", ip),
+    ];
+    let cookie_header = cookie.map(|c| format!("{}={}", store::SESSION_COOKIE, c));
+    if let Some(c) = cookie_header.as_deref() {
+        headers.push(("cookie", c));
+    }
+    let payload = body.to_string();
+    req(h, "POST", path, Some(ID_HOST), &headers, Some(&payload)).await
+}
+
+async fn mint_test_id_token(h: &Harness, user_id: &str, client_id: &str) -> String {
+    let master = h.state.config.require_master_key().unwrap();
+    let key = super::jwt::ensure_signing_key(&h.state.pool, master)
+        .await
+        .unwrap();
+    let now = chrono::Utc::now().timestamp();
+    super::jwt::sign_jwt(
+        &key,
+        &json!({
+            "iss": ID_ORIGIN,
+            "sub": user_id,
+            "aud": client_id,
+            "iat": now,
+            "exp": now + 3600,
+        }),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn redirect_candidates_refuse_backslash_userinfo_encoded_separators() {
+    let h = Harness::new().await;
+    let user_id = seed_user(&h, "redir@example.com", "Redir").await;
+    let session = seed_session(&h, &user_id).await;
+    let (exact_id, _) = create_test_client(
+        &h,
+        "Photos",
+        true,
+        vec!["https://photos.example.com/callback"],
+        vec![],
+        true,
+    )
+    .await;
+    let (wild_id, _) = create_test_client(
+        &h,
+        "Wild",
+        true,
+        vec!["https://*.example.com/cb"],
+        vec![],
+        true,
+    )
+    .await;
+
+    // Userinfo trick: `evil.example\@photos.example.com` parses as host
+    // `photos.example.com` with username `evil.example\` in WHATWG URL, but
+    // our strict matcher refuses candidates carrying a backslash/userinfo.
+    for (client, candidate) in [
+        (
+            &exact_id,
+            "https://evil.example\\@photos.example.com/callback",
+        ),
+        (
+            &exact_id,
+            "https://evil.example%5c@photos.example.com/callback",
+        ),
+        (&wild_id, "https://evil.example\\.example.com/cb"),
+    ] {
+        let q = authorize_query(client, candidate, "openid", &[]);
+        let res = id_get(&h, &format!("/authorize?{q}"), Some(&session)).await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.text());
+        assert!(
+            res.text().contains("Sign-in failed"),
+            "{} {:?}",
+            candidate,
+            res.text()
+        );
+        assert!(res.location().is_empty(), "{candidate} redirected");
+    }
+
+    // The legitimate exact redirect still reaches consent.
+    let q = authorize_query(
+        &exact_id,
+        "https://photos.example.com/callback",
+        "openid",
+        &[],
+    );
+    let ok = id_get(&h, &format!("/authorize?{q}"), Some(&session)).await;
+    assert_eq!(ok.status, StatusCode::OK);
+    assert!(ok.text().contains("Authorize"), "{}", ok.text());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn edge_authorize_first_use_consents_and_account_can_disconnect() {
+    let h = Harness::new().await;
+    let app = h.seed_app("consentapp").await;
+    let user_id = seed_user(&h, "consent@example.com", "Consent User").await;
+    let session = seed_session(&h, &user_id).await;
+    let return_to = "http://consentapp.localhost:9080/after";
+    let path = format!(
+        "/edge/authorize?project={}&return_to={}&state=s1",
+        app.id,
+        urlencode(return_to)
+    );
+
+    let first = id_get(&h, &path, Some(&session)).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    assert!(first.location().is_empty());
+    assert!(first.text().contains("consentapp"), "{}", first.text());
+    assert!(first.text().contains("/edge/consent"), "{}", first.text());
+
+    let form = format!(
+        "project={}&return_to={}&state=s1&decision=allow",
+        urlencode(&app.id),
+        urlencode(return_to)
+    );
+    let cookie_header = format!("{}={session}", store::SESSION_COOKIE);
+    let allow = req(
+        &h,
+        "POST",
+        "/edge/consent",
+        Some(ID_HOST),
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("origin", ID_ORIGIN),
+            ("cookie", &cookie_header),
+        ],
+        Some(&form),
+    )
+    .await;
+    assert_eq!(allow.status, StatusCode::FOUND, "{}", allow.text());
+    let callback = reqwest::Url::parse(&allow.location()).unwrap();
+    assert_eq!(callback.path(), "/__noite/auth/callback");
+    let mut code = String::new();
+    for (k, v) in callback.query_pairs() {
+        if k == "code" {
+            code = v.to_string();
         }
     }
+    let redeemed = super::edge::redeem_code(&h.state.pool, &code, &app.id, "consentapp.localhost")
+        .await
+        .unwrap()
+        .expect("consent callback code redeems");
+    assert_eq!(redeemed.user_id, user_id);
+
+    // A second authorize skips consent and redirects directly.
+    let second = id_get(&h, &path, Some(&session)).await;
+    assert_eq!(second.status, StatusCode::FOUND, "{}", second.text());
+
+    // Account page exposes the connected project and can revoke it.
+    let me = id_get(&h, "/identity/me", Some(&session)).await;
+    assert_eq!(me.status, StatusCode::OK);
+    let projects = me.json()["projects"].as_array().unwrap().clone();
+    assert_eq!(projects.len(), 1, "{projects:?}");
+    assert_eq!(projects[0]["project_id"], app.id);
+    assert_eq!(projects[0]["host"], "consentapp.localhost");
+
+    let disconnect = req(
+        &h,
+        "POST",
+        &format!("/identity/projects/{}/disconnect", app.id),
+        Some(ID_HOST),
+        &[("origin", ID_ORIGIN), ("cookie", &cookie_header)],
+        None,
+    )
+    .await;
+    assert_eq!(disconnect.status, StatusCode::OK, "{}", disconnect.text());
+    assert_eq!(disconnect.json()["ok"], true);
+
+    // Consent is required again after disconnect.
+    let third = id_get(&h, &path, Some(&session)).await;
+    assert_eq!(third.status, StatusCode::OK, "{}", third.text());
+    assert!(third.text().contains("/edge/consent"), "{}", third.text());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn identity_and_operator_hosts_are_separated() {
+    let h = Harness::new().await;
+    seed_admin(&h).await;
+    let token = crate::api::tests::TOKEN;
+
+    // Identity surfaces answer on id.<base> and 404 on api.<base>.
+    let ok = id_get(&h, "/.well-known/openid-configuration", None).await;
+    assert_eq!(ok.status, StatusCode::OK);
+    let wrong = req(
+        &h,
+        "GET",
+        "/.well-known/openid-configuration",
+        Some("api.localhost:9080"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(wrong.status, StatusCode::NOT_FOUND);
+    let ok = id_get(&h, "/signin", None).await;
+    assert_eq!(ok.status, StatusCode::OK);
+    let wrong = req(&h, "GET", "/signin", Some("api.localhost:9080"), &[], None).await;
+    assert_eq!(wrong.status, StatusCode::NOT_FOUND);
+
+    // Operator surfaces answer on api.<base> and 404 on id.<base>.
+    let ok = req(
+        &h,
+        "GET",
+        "/api/v1/openapi.json",
+        Some("api.localhost:9080"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(ok.status, StatusCode::OK);
+    let wrong = req(&h, "GET", "/api/v1/openapi.json", Some(ID_HOST), &[], None).await;
+    assert_eq!(wrong.status, StatusCode::NOT_FOUND);
+    let auth = format!("Bearer {token}");
+    let wrong = req(
+        &h,
+        "GET",
+        "/api/v1/identity/users",
+        Some(ID_HOST),
+        &[("authorization", &auth)],
+        None,
+    )
+    .await;
+    assert_eq!(wrong.status, StatusCode::NOT_FOUND);
+    let ok = req(
+        &h,
+        "GET",
+        "/api/v1/identity/users",
+        Some("api.localhost:9080"),
+        &[("authorization", &auth)],
+        None,
+    )
+    .await;
+    assert_eq!(ok.status, StatusCode::OK);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn logout_requires_confirmation_or_matching_id_token_hint() {
+    let h = Harness::new().await;
+    let user_id = seed_user(&h, "logout@example.com", "Logout User").await;
+    let other_id = seed_user(&h, "other@example.com", "Other User").await;
+    let (client_id, _) = create_test_client(
+        &h,
+        "Logout App",
+        true,
+        vec!["https://app.example/cb"],
+        vec![],
+        true,
+    )
+    .await;
+    let cookie_header = |session: &str| format!("{}={session}", store::SESSION_COOKIE);
+
+    // Plain GET renders a confirmation and leaves the session live.
+    let session = seed_session(&h, &user_id).await;
+    let res = id_get(
+        &h,
+        &format!("/logout?client_id={client_id}"),
+        Some(&session),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::OK);
+    assert!(
+        res.text().contains("Sign out of Noite ID?"),
+        "{}",
+        res.text()
+    );
+    assert!(res.location().is_empty());
+    let me = id_get(&h, "/identity/me", Some(&session)).await;
+    assert_eq!(me.status, StatusCode::OK);
+
+    // A hint for another user does not authorize sign-out.
+    let other_hint = mint_test_id_token(&h, &other_id, &client_id).await;
+    let res = id_get(
+        &h,
+        &format!("/logout?id_token_hint={}", urlencode(&other_hint)),
+        Some(&session),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::OK);
+    let me = id_get(&h, "/identity/me", Some(&session)).await;
+    assert_eq!(me.status, StatusCode::OK);
+
+    // A matching hint signs out.
+    let hint = mint_test_id_token(&h, &user_id, &client_id).await;
+    let res = id_get(
+        &h,
+        &format!("/logout?id_token_hint={}", urlencode(&hint)),
+        Some(&session),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::FOUND);
+    assert!(res.location().ends_with("/signin"));
+    assert!(res.set_cookie().contains("Max-Age=0"));
+    let me = id_get(&h, "/identity/me", Some(&session)).await;
+    assert_eq!(me.status, StatusCode::UNAUTHORIZED);
+
+    // POST without Origin/Sec-Fetch-Site is refused.
+    let session = seed_session(&h, &user_id).await;
+    let res = req(
+        &h,
+        "POST",
+        "/identity/logout",
+        Some(ID_HOST),
+        &[("cookie", &cookie_header(&session))],
+        None,
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+    let me = id_get(&h, "/identity/me", Some(&session)).await;
+    assert_eq!(me.status, StatusCode::OK);
+
+    // Same-origin POST signs out; Sec-Fetch-Site works when Origin is absent.
+    let res = req(
+        &h,
+        "POST",
+        "/identity/logout",
+        Some(ID_HOST),
+        &[
+            ("cookie", &cookie_header(&session)),
+            ("sec-fetch-site", "same-origin"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text());
+    assert_eq!(res.json()["ok"], true);
+    let me = id_get(&h, "/identity/me", Some(&session)).await;
+    assert_eq!(me.status, StatusCode::UNAUTHORIZED);
+
+    let session = seed_session(&h, &user_id).await;
+    let res = req(
+        &h,
+        "POST",
+        "/identity/logout",
+        Some(ID_HOST),
+        &[("cookie", &cookie_header(&session)), ("origin", ID_ORIGIN)],
+        None,
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn end_session_requires_confirmation_and_validates_logout_redirect() {
+    let h = Harness::new().await;
+    let user_id = seed_user(&h, "end@example.com", "End User").await;
+    seed_admin(&h).await;
+    let (status, client) = admin_post(
+        &h,
+        "/identity/clients",
+        json!({
+            "name": "End App",
+            "public": true,
+            "redirectUris": ["https://app.example/cb"],
+            "postLogoutRedirectUris": ["https://app.example/done"],
+            "allowedGroups": [],
+            "openToAll": true,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{client}");
+    let client_id = client["id"].as_str().unwrap().to_string();
+
+    let session = seed_session(&h, &user_id).await;
+    // Without a hint, logout requires confirmation and keeps the session.
+    let res = id_get(
+        &h,
+        &format!(
+            "/end_session?client_id={client_id}&post_logout_redirect_uri={}&state=s",
+            urlencode("https://app.example/done")
+        ),
+        Some(&session),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text());
+    assert!(res.location().is_empty());
+    let me = id_get(&h, "/identity/me", Some(&session)).await;
+    assert_eq!(me.status, StatusCode::OK);
+
+    // A matching hint signs out, but an unregistered backslash redirect never
+    // becomes the Location; it falls back to the identity origin.
+    let hint = mint_test_id_token(&h, &user_id, &client_id).await;
+    let evil = "https://evil.example\\@app.example/done";
+    let res = id_get(
+        &h,
+        &format!(
+            "/end_session?id_token_hint={}&client_id={client_id}&post_logout_redirect_uri={}&state=s",
+            urlencode(&hint),
+            urlencode(evil)
+        ),
+        Some(&session),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::FOUND, "{}", res.text());
+    assert_eq!(res.location(), format!("{ID_ORIGIN}/?logged_out=1"));
+    let me = id_get(&h, "/identity/me", Some(&session)).await;
+    assert_eq!(me.status, StatusCode::UNAUTHORIZED);
+
+    // Registered logout redirect works and carries state.
+    let session = seed_session(&h, &user_id).await;
+    let res = id_get(
+        &h,
+        &format!(
+            "/end_session?id_token_hint={}&client_id={client_id}&post_logout_redirect_uri={}&state=s",
+            urlencode(&hint),
+            urlencode("https://app.example/done")
+        ),
+        Some(&session),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::FOUND, "{}", res.text());
+    assert_eq!(res.location(), "https://app.example/done?state=s");
+    let me = id_get(&h, "/identity/me", Some(&session)).await;
+    assert_eq!(me.status, StatusCode::UNAUTHORIZED);
+
+    // Confirmation form: cross-origin is refused, same-origin signs out.
+    let session = seed_session(&h, &user_id).await;
+    let cookie_header = format!("{}={session}", store::SESSION_COOKIE);
+    let form = format!(
+        "confirm=1&client_id={client_id}&post_logout_redirect_uri={}&state=s",
+        urlencode("https://app.example/done")
+    );
+    let res = req(
+        &h,
+        "POST",
+        "/end_session",
+        Some(ID_HOST),
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("cookie", &cookie_header),
+        ],
+        Some(&form),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN, "{}", res.text());
+    let me = id_get(&h, "/identity/me", Some(&session)).await;
+    assert_eq!(me.status, StatusCode::OK);
+
+    let res = req(
+        &h,
+        "POST",
+        "/end_session",
+        Some(ID_HOST),
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("origin", ID_ORIGIN),
+            ("cookie", &cookie_header),
+        ],
+        Some(&form),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::FOUND, "{}", res.text());
+    assert_eq!(res.location(), "https://app.example/done?state=s");
+    let me = id_get(&h, "/identity/me", Some(&session)).await;
+    assert_eq!(me.status, StatusCode::UNAUTHORIZED);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn email_code_attempts_burn_codes_and_rate_limits_apply() {
+    let h = Harness::new().await;
+
+    // Per-target budget: 3 requests / 15 min for the same email.
+    for attempt in 1..=4 {
+        let res = id_post_json_as(
+            &h,
+            "/identity/email/request",
+            None,
+            "203.0.113.30",
+            json!({ "email": "limit@example.com" }),
+        )
+        .await;
+        if attempt == 4 {
+            assert_eq!(res.status, StatusCode::TOO_MANY_REQUESTS, "{}", res.text());
+            assert!(!res.header("retry-after").is_empty());
+        } else {
+            assert_ne!(res.status, StatusCode::TOO_MANY_REQUESTS);
+        }
+    }
+
+    // Per-IP budget on requests: 10 / min across different targets.
+    for attempt in 1..=11 {
+        let res = id_post_json_as(
+            &h,
+            "/identity/email/request",
+            None,
+            "203.0.113.31",
+            json!({ "email": format!("ip-{attempt}@example.com") }),
+        )
+        .await;
+        if attempt == 11 {
+            assert_eq!(res.status, StatusCode::TOO_MANY_REQUESTS, "{}", res.text());
+        } else {
+            assert_ne!(res.status, StatusCode::TOO_MANY_REQUESTS);
+        }
+    }
+
+    // Per-IP budget on verification attempts: 10 / min.
+    for attempt in 1..=11 {
+        let res = id_post_json_as(
+            &h,
+            "/identity/email/complete",
+            None,
+            "203.0.113.32",
+            json!({ "email": "nobody@example.com", "code": "000000" }),
+        )
+        .await;
+        if attempt == 11 {
+            assert_eq!(res.status, StatusCode::TOO_MANY_REQUESTS, "{}", res.text());
+        } else {
+            assert_eq!(res.status, StatusCode::UNAUTHORIZED, "attempt {attempt}");
+        }
+    }
+
+    // Five wrong guesses burn the live code and lock further guesses per user.
+    let burn_id = seed_user(&h, "burn@example.com", "Burn User").await;
+    let live = store::issue_email_code(&h.state.pool, &burn_id)
+        .await
+        .unwrap();
+    for _ in 0..5 {
+        let res = id_post_json_as(
+            &h,
+            "/identity/email/complete",
+            None,
+            "203.0.113.33",
+            json!({ "email": "burn@example.com", "code": "999999" }),
+        )
+        .await;
+        assert_eq!(res.status, StatusCode::UNAUTHORIZED, "{}", res.text());
+    }
+    let consumed: Option<(Option<String>,)> = sqlx::query_as(
+        "SELECT consumed_at FROM identity_email_code WHERE user_id = ? ORDER BY rowid DESC LIMIT 1",
+    )
+    .bind(&burn_id)
+    .fetch_optional(&h.state.pool)
+    .await
+    .unwrap();
+    assert!(
+        consumed.and_then(|r| r.0).is_some(),
+        "five misses must burn the live code"
+    );
+    // Even a fresh code is refused while the per-user window is locked.
+    let _ = live;
+    let fresh = store::issue_email_code(&h.state.pool, &burn_id)
+        .await
+        .unwrap();
+    let locked = id_post_json_as(
+        &h,
+        "/identity/email/complete",
+        None,
+        "203.0.113.34",
+        json!({ "email": "burn@example.com", "code": fresh }),
+    )
+    .await;
+    assert_eq!(locked.status, StatusCode::UNAUTHORIZED, "{}", locked.text());
+
+    // Only the newest code is accepted; an earlier code does not consume it.
+    let old_id = seed_user(&h, "old@example.com", "Old User").await;
+    let old_code = store::issue_email_code(&h.state.pool, &old_id)
+        .await
+        .unwrap();
+    let new_code = store::issue_email_code(&h.state.pool, &old_id)
+        .await
+        .unwrap();
+    let stale = id_post_json_as(
+        &h,
+        "/identity/email/complete",
+        None,
+        "203.0.113.35",
+        json!({ "email": "old@example.com", "code": old_code }),
+    )
+    .await;
+    assert_eq!(stale.status, StatusCode::UNAUTHORIZED, "{}", stale.text());
+    let ok = id_post_json_as(
+        &h,
+        "/identity/email/complete",
+        None,
+        "203.0.113.35",
+        json!({ "email": "old@example.com", "code": new_code }),
+    )
+    .await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn unverified_email_is_hidden_from_edge_identity_until_verified() {
+    let h = Harness::new().await;
+    let user = store::create_user(&h.state.pool, "typed@example.com", false, "", "Typed User")
+        .await
+        .unwrap();
+    let user_id = user.id.clone();
+    let session = seed_session(&h, &user_id).await;
+    let app = h.seed_app("typedapp").await;
+
+    let code = super::edge::mint_edge_code(&h.state.pool, &user_id, &app.id, "typedapp.localhost")
+        .await
+        .unwrap();
+    let identity = super::edge::redeem_code(&h.state.pool, &code, &app.id, "typedapp.localhost")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!identity.email_verified);
+    assert_eq!(identity.email, "");
+
+    // OIDC marks the claim unverified rather than claiming a verified email.
+    let (client_id, secret) = create_test_client(
+        &h,
+        "Typed App",
+        false,
+        vec!["https://app.example/cb"],
+        vec![],
+        true,
+    )
+    .await;
+    let secret = secret.expect("secret");
+    let query = authorize_query(
+        &client_id,
+        "https://app.example/cb",
+        "openid profile email groups",
+        &[],
+    );
+    let consent = authorize_for_code(&h, &session, &query).await;
+    assert_eq!(consent.status, StatusCode::FOUND, "{}", consent.text());
+    let (code, _) = code_from_location(&consent.location());
+    let basic = basic_header(&client_id, &secret);
+    let token = token_form(
+        &h,
+        &[("authorization", &basic)],
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", "https://app.example/cb"),
+            ("code_verifier", PKCE_VERIFIER),
+        ],
+    )
+    .await;
+    assert_eq!(token.status, StatusCode::OK, "{}", token.text());
+    let access = token.json()["access_token"].as_str().unwrap().to_string();
+    let userinfo = req(
+        &h,
+        "GET",
+        "/userinfo",
+        Some(ID_HOST),
+        &[("authorization", &format!("Bearer {access}"))],
+        None,
+    )
+    .await;
+    assert_eq!(userinfo.status, StatusCode::OK, "{}", userinfo.text());
+    assert_eq!(userinfo.json()["email"], "typed@example.com");
+    assert_eq!(userinfo.json()["email_verified"], false);
+
+    // Verifying through the signed-in account flips edge and userinfo.
+    let verify_code = store::issue_email_code(&h.state.pool, &user_id)
+        .await
+        .unwrap();
+    let verify = id_post_json(
+        &h,
+        "/identity/email/verify",
+        Some(&session),
+        json!({ "code": verify_code }),
+    )
+    .await;
+    assert_eq!(verify.status, StatusCode::OK, "{}", verify.text());
+    assert_eq!(verify.json()["user"]["email_verified"], true);
+
+    let code2 = super::edge::mint_edge_code(&h.state.pool, &user_id, &app.id, "typedapp.localhost")
+        .await
+        .unwrap();
+    let verified = super::edge::redeem_code(&h.state.pool, &code2, &app.id, "typedapp.localhost")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(verified.email_verified);
+    assert_eq!(verified.email, "typed@example.com");
+
+    let userinfo = req(
+        &h,
+        "GET",
+        "/userinfo",
+        Some(ID_HOST),
+        &[("authorization", &format!("Bearer {access}"))],
+        None,
+    )
+    .await;
+    assert_eq!(userinfo.status, StatusCode::OK);
+    assert_eq!(userinfo.json()["email_verified"], true);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn open_signup_with_smtp_sends_verification_code_for_typed_email() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    struct SmtpGuard;
+    impl Drop for SmtpGuard {
+        fn drop(&mut self) {
+            super::email::set_test_smtp(None);
+        }
+    }
+    let _guard = SmtpGuard;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let (rd, mut wr) = stream.into_split();
+            let mut lines = BufReader::new(rd).lines();
+            wr.write_all(b"220 test ESMTP\r\n").await.unwrap();
+            let mut data = String::new();
+            let mut in_data = false;
+            while let Some(line) = lines.next_line().await.expect("smtp line") {
+                if in_data {
+                    if line == "." {
+                        wr.write_all(b"250 queued\r\n").await.unwrap();
+                        let _ = tx.send(data.clone());
+                        data.clear();
+                        in_data = false;
+                        continue;
+                    }
+                    data.push_str(&line);
+                    data.push('\n');
+                    continue;
+                }
+                let upper = line.to_ascii_uppercase();
+                if upper.starts_with("EHLO") {
+                    wr.write_all(b"250-test\r\n250 AUTH PLAIN\r\n")
+                        .await
+                        .unwrap();
+                } else if upper.starts_with("AUTH") {
+                    wr.write_all(b"235 2.7.0 ok\r\n").await.unwrap();
+                } else if upper == "DATA" {
+                    wr.write_all(b"354 go ahead\r\n").await.unwrap();
+                    in_data = true;
+                } else if upper.starts_with("QUIT") {
+                    wr.write_all(b"221 bye\r\n").await.unwrap();
+                    break;
+                } else {
+                    wr.write_all(b"250 ok\r\n").await.unwrap();
+                }
+                wr.flush().await.unwrap();
+            }
+        }
+    });
+    super::email::set_test_smtp(Some(super::email::SmtpSettings {
+        host: "127.0.0.1".to_string(),
+        port,
+        security: super::email::SmtpSecurity::None,
+        username: None,
+        password: None,
+        from: "noreply@mail.example.com".to_string(),
+    }));
+
+    let h = Harness::new().await;
+    seed_admin(&h).await;
+    let (status, _) = h
+        .rest(
+            "PUT",
+            "/api/v1/identity/settings/signup",
+            Some(json!({ "open": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let opts = id_post_json(
+        &h,
+        "/identity/register/options",
+        None,
+        json!({ "email": "signup@example.com", "name": "Signup" }),
+    )
+    .await;
+    assert_eq!(opts.status, StatusCode::OK, "{}", opts.text());
+    let opts = opts.json();
+    let challenge_id = opts["challenge_id"].as_str().unwrap().to_string();
+    let challenge = URL_SAFE_NO_PAD
+        .decode(opts["publicKey"]["challenge"].as_str().unwrap())
+        .unwrap();
+    let auth = SoftAuth::p256();
+    let (client_data, attestation) = auth.register("id.localhost", ID_ORIGIN, &challenge, None);
+    let complete = id_post_json(
+        &h,
+        "/identity/register/complete",
+        None,
+        json!({
+            "challenge_id": challenge_id,
+            "email": "signup@example.com",
+            "name": "Signup",
+            "username": "",
+            "credential": {
+                "id": crate::authority::encode_cred_id(&auth.cred_id),
+                "type": "public-key",
+                "response": {
+                    "clientDataJSON": URL_SAFE_NO_PAD.encode(&client_data),
+                    "attestationObject": URL_SAFE_NO_PAD.encode(&attestation),
+                    "transports": ["internal"],
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(complete.status, StatusCode::OK, "{}", complete.text());
+    assert_eq!(complete.json()["email_verification_sent"], true);
+    assert_eq!(complete.json()["user"]["email_verified"], false);
+    let cookie = complete
+        .set_cookie()
+        .split(';')
+        .next()
+        .unwrap()
+        .strip_prefix("__Host-noite_id_session=")
+        .unwrap()
+        .to_string();
+    let message = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .expect("verification smtp timed out")
+        .expect("verification email captured");
+    assert!(message.contains("To: signup@example.com"), "{message}");
+    let code = message
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|digits| digits.len() == 6)
+        .next()
+        .expect("six-digit verification code")
+        .to_string();
+    let verify = id_post_json(
+        &h,
+        "/identity/email/verify",
+        Some(&cookie),
+        json!({ "code": code }),
+    )
+    .await;
+    assert_eq!(verify.status, StatusCode::OK, "{}", verify.text());
+    assert_eq!(verify.json()["user"]["email_verified"], true);
+    h.finish().await;
 }

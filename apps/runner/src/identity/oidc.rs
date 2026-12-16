@@ -22,7 +22,9 @@ use crate::config::Config;
 use crate::AppState;
 
 use super::jwt;
-use super::pages::{identity_cookie, identity_origin};
+use super::pages::{
+    id_token_hint_matches, identity_cookie, identity_origin, same_origin_or_fetch_site,
+};
 use super::redirect;
 use super::store::{
     self, Client, KNOWN_SCOPES, SCOPE_EMAIL, SCOPE_GROUPS, SCOPE_OPENID, SCOPE_PROFILE,
@@ -1552,7 +1554,47 @@ async fn end_session_common(
     state: &AppState,
     headers: HeaderMap,
     params: &HashMap<String, String>,
+    is_post: bool,
 ) -> Response {
+    let hint_matches = id_token_hint_matches(
+        state,
+        &headers,
+        params.get("id_token_hint").map(String::as_str),
+    )
+    .await;
+    let confirmed = is_post && params.get("confirm").map(String::as_str) == Some("1");
+    if confirmed && !same_origin_or_fetch_site(state, &headers) {
+        return oauth_error(
+            StatusCode::FORBIDDEN,
+            "invalid_request",
+            "Logout confirmation requires a same-origin request",
+        );
+    }
+    if !hint_matches && !confirmed {
+        // Without a matching id_token_hint, logout needs explicit
+        // confirmation first: a cross-site link cannot sign the user out.
+        let mut fields = String::new();
+        for (key, value) in params {
+            if matches!(
+                key.as_str(),
+                "id_token_hint" | "post_logout_redirect_uri" | "state" | "client_id"
+            ) {
+                fields.push_str(&format!(
+                    "<input type=\"hidden\" name=\"{}\" value=\"{}\">",
+                    escape_html(key),
+                    escape_html(value)
+                ));
+            }
+        }
+        let body = format!(
+            "<h1>Sign out of Noite ID?</h1>\
+             <p>This will end your Noite ID session on this browser.</p>\
+             <form method=\"post\" action=\"/end_session\">\
+             <input type=\"hidden\" name=\"confirm\" value=\"1\">{fields}\
+             <button type=\"submit\">Sign out</button></form>"
+        );
+        return html_page("Sign out", &body);
+    }
     let mut clear_cookie = None;
     if let Some(token) = identity_cookie(&headers) {
         if let Ok(Some(session)) = store::load_session(&state.pool, &token).await {
@@ -1621,7 +1663,7 @@ async fn end_session_get(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    end_session_common(&state, headers, &params).await
+    end_session_common(&state, headers, &params, false).await
 }
 
 async fn end_session_post(
@@ -1629,7 +1671,7 @@ async fn end_session_post(
     headers: HeaderMap,
     Form(params): Form<HashMap<String, String>>,
 ) -> Response {
-    end_session_common(&state, headers, &params).await
+    end_session_common(&state, headers, &params, true).await
 }
 
 #[allow(dead_code)]
