@@ -49,9 +49,9 @@ use serde::{Deserialize, Serialize};
 use crate::api_error::ApiError;
 use crate::authority::{Access, Resource, Scope};
 use crate::db::labels as project_labels;
-use crate::protection::{self, ProjectProtection};
 use crate::deployment_target::TargetDeployStatus;
 use crate::models::{AppStatus, DesiredState};
+use crate::protection::{self, ProjectProtection};
 use crate::AppState;
 
 use super::farol_ops::PutLimitsBody;
@@ -2507,8 +2507,11 @@ pub(crate) async fn get_protection_handler(
     Extension(access): Extension<Access>,
     Path(project_id): Path<String>,
 ) -> Result<Json<ProjectProtection>, ApiError> {
-    let app = resolve_scoped_project(&state.pool, &access, &project_id, require_project_read).await?;
-    protection::apply_schema(&state.pool).await.map_err(internal)?;
+    let app =
+        resolve_scoped_project(&state.pool, &access, &project_id, require_project_read).await?;
+    protection::apply_schema(&state.pool)
+        .await
+        .map_err(internal)?;
     protection::get(&state.pool, &app.id)
         .await
         .map(Json)
@@ -2533,8 +2536,11 @@ pub(crate) async fn put_protection_handler(
     Path(project_id): Path<String>,
     Json(body): Json<PutProtectionBody>,
 ) -> Result<Json<ProjectProtection>, ApiError> {
-    let app = resolve_scoped_project(&state.pool, &access, &project_id, require_project_deploy).await?;
-    protection::apply_schema(&state.pool).await.map_err(internal)?;
+    let app =
+        resolve_scoped_project(&state.pool, &access, &project_id, require_project_deploy).await?;
+    protection::apply_schema(&state.pool)
+        .await
+        .map_err(internal)?;
     let mut current = protection::get(&state.pool, &app.id)
         .await
         .map_err(internal)?;
@@ -6868,10 +6874,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["protected"], serde_json::json!(true));
-        assert_eq!(
-            body["allowedGroups"],
-            serde_json::json!(["staff", "ops"])
-        );
+        assert_eq!(body["allowedGroups"], serde_json::json!(["staff", "ops"]));
         assert_eq!(
             protection::get(pool, &app.id).await.unwrap().protected,
             true
@@ -6888,10 +6891,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["protected"], serde_json::json!(false));
-        assert_eq!(
-            body["allowedGroups"],
-            serde_json::json!(["staff", "ops"])
-        );
+        assert_eq!(body["allowedGroups"], serde_json::json!(["staff", "ops"]));
 
         // A read-only grant cannot change protection; an invalid group id
         // is refused before writing.

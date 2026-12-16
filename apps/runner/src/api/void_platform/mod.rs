@@ -45,6 +45,7 @@ mod route_tests;
 mod schema;
 mod secrets;
 mod stubs;
+mod zero_trust;
 use axum::{
     extract::DefaultBodyLimit,
     routing::{delete, get, patch, post, put},
@@ -284,15 +285,15 @@ pub fn router(state: &AppState) -> Router<AppState> {
         )
         .route(
             "/projects/{id}/zero-trust",
-            get(stubs::zero_trust_handler).put(stubs::zero_trust_put_handler),
+            get(zero_trust::project_status_handler).put(zero_trust::project_put_handler),
         )
         .route(
             "/projects/{id}/zero-trust/reconcile",
-            post(stubs::zero_trust_reconcile_handler),
+            post(zero_trust::project_reconcile_handler),
         )
         .route(
             "/projects/{id}/zero-trust/public-request/bypass",
-            post(stubs::zero_trust_bypass_handler),
+            post(zero_trust::project_bypass_handler),
         )
         .route(
             "/projects/{id}/database-url",

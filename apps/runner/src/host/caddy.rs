@@ -795,6 +795,35 @@ mod tests {
     }
 
     #[test]
+    fn void_access_hop_runs_before_gate_wake_and_proxy() {
+        let out = static_caddyfile(&prod_config());
+        assert!(out.contains("@void_access {"), "{out}");
+        assert!(
+            out.contains("expression {http.vars.edge_void_access} == '1'"),
+            "{out}"
+        );
+        assert!(out.contains("forward_auth @void_access"), "{out}");
+        assert!(out.contains("uri /v1/edge/void-access"), "{out}");
+        assert!(
+            out.contains(
+                "copy_headers Void-Access-Project Void-Access-Email Void-Access-Name Void-Access-Sub Void-Access-Audience"
+            ),
+            "{out}"
+        );
+        let edge_routes = out.find("edge_routes {").expect("edge_routes");
+        let void_access = out
+            .find("forward_auth @void_access")
+            .expect("void access hop");
+        let gate = out.find("forward_auth @is_gated").expect("gate hop");
+        let wake = out.find("forward_auth @is_asleep").expect("wake hop");
+        let hold = out.find("\tedge_hold").expect("hold");
+        assert!(edge_routes < void_access, "{out}");
+        assert!(void_access < gate, "{out}");
+        assert!(gate < wake, "{out}");
+        assert!(wake < hold, "{out}");
+    }
+
+    #[test]
     fn deny_runs_before_the_auth_path() {
         let cfg = prod_config();
         let out = static_caddyfile(&cfg);

@@ -89,19 +89,13 @@ pub async fn get(pool: &SqlitePool, app_id: &str) -> sqlx::Result<ProjectProtect
     })
 }
 
-/// Whether access protection is on for this project.
-pub async fn is_protected(pool: &SqlitePool, app_id: &str) -> sqlx::Result<bool> {
-    let row: Option<(i64,)> =
-        sqlx::query_as("SELECT protected FROM project_protection WHERE app_id = ?")
-            .bind(app_id)
-            .fetch_optional(pool)
-            .await?;
-    Ok(row.is_some_and(|(protected,)| protected != 0))
-}
-
 /// Store a project's protection settings (upsert). `groups` must already be
 /// normalized by [`normalize_groups`].
-pub async fn set(pool: &SqlitePool, app_id: &str, settings: &ProjectProtection) -> sqlx::Result<()> {
+pub async fn set(
+    pool: &SqlitePool,
+    app_id: &str,
+    settings: &ProjectProtection,
+) -> sqlx::Result<()> {
     let now = crate::models::now_iso();
     sqlx::query(
         "INSERT INTO project_protection (app_id, protected, allowed_groups_json, updated_at) \
@@ -130,6 +124,67 @@ pub async fn protected_ids(pool: &SqlitePool) -> sqlx::Result<Vec<String>> {
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
+/// Store one pending login state for the edge callback (digest of the
+/// opaque state token). Expired states are pruned on insert.
+pub async fn put_access_state(
+    pool: &SqlitePool,
+    state_digest: &str,
+    project_id: &str,
+    host: &str,
+    return_to: &str,
+    expires_at: &str,
+) -> sqlx::Result<()> {
+    let now = crate::models::now_iso();
+    sqlx::query("DELETE FROM project_access_state WHERE expires_at <= ?")
+        .bind(&now)
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "INSERT OR REPLACE INTO project_access_state \
+         (state_digest, project_id, host, return_to, expires_at) \
+         VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(state_digest)
+    .bind(project_id)
+    .bind(host)
+    .bind(return_to)
+    .bind(expires_at)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Consume a pending login state atomically: it must match the exact
+/// digest, project and host and not be expired. Any mismatch or replay
+/// reads as `None`; a matched row is deleted so it can never be reused.
+pub async fn take_access_state(
+    pool: &SqlitePool,
+    state_digest: &str,
+    project_id: &str,
+    host: &str,
+) -> sqlx::Result<Option<String>> {
+    let now = crate::models::now_iso();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let row: Option<(String,)> = sqlx::query_as(
+        "SELECT return_to FROM project_access_state \
+         WHERE state_digest = ? AND project_id = ? AND host = ? AND expires_at > ?",
+    )
+    .bind(state_digest)
+    .bind(project_id)
+    .bind(host)
+    .bind(&now)
+    .fetch_optional(&mut *tx)
+    .await?;
+    // Delete whether or not it matched (an expired row for this digest is
+    // dead too; a mismatched binding must not stay usable).
+    sqlx::query("DELETE FROM project_access_state WHERE state_digest = ?")
+        .bind(state_digest)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(row.map(|(return_to,)| return_to))
+}
+
 /// Idempotent schema for request paths and tests that do not apply
 /// `schema.sql` first.
 pub async fn apply_schema(pool: &SqlitePool) -> sqlx::Result<()> {
@@ -139,6 +194,17 @@ pub async fn apply_schema(pool: &SqlitePool) -> sqlx::Result<()> {
             protected INTEGER NOT NULL DEFAULT 0,
             allowed_groups_json TEXT NOT NULL DEFAULT '[]',
             updated_at TEXT NOT NULL
+        )",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS project_access_state (
+            state_digest TEXT PRIMARY KEY NOT NULL,
+            project_id TEXT NOT NULL,
+            host TEXT NOT NULL,
+            return_to TEXT NOT NULL,
+            expires_at TEXT NOT NULL
         )",
     )
     .execute(pool)
@@ -171,8 +237,11 @@ mod tests {
             .await
             .expect("pool");
         apply_schema(&pool).await.expect("schema");
-        assert_eq!(get(&pool, "app_1").await.unwrap(), ProjectProtection::default());
-        assert!(!is_protected(&pool, "app_1").await.unwrap());
+        assert_eq!(
+            get(&pool, "app_1").await.unwrap(),
+            ProjectProtection::default()
+        );
+        assert!(!get(&pool, "app_1").await.unwrap().protected);
         set(
             &pool,
             "app_1",
@@ -190,7 +259,10 @@ mod tests {
                 allowed_groups: vec!["staff".into()]
             }
         );
-        assert_eq!(protected_ids(&pool).await.unwrap(), vec!["app_1".to_string()]);
+        assert_eq!(
+            protected_ids(&pool).await.unwrap(),
+            vec!["app_1".to_string()]
+        );
         set(
             &pool,
             "app_1",
@@ -201,7 +273,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(!is_protected(&pool, "app_1").await.unwrap());
+        assert!(!get(&pool, "app_1").await.unwrap().protected);
         assert!(protected_ids(&pool).await.unwrap().is_empty());
     }
 }

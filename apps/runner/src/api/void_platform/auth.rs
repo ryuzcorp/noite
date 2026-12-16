@@ -3885,11 +3885,7 @@ mod tests {
             assert_eq!(json["error"], "platform capability unavailable", "{uri}");
             assert_eq!(json["capability"], capability, "{uri}");
         }
-        for uri in [
-            "/projects/app_1/members",
-            "/projects/app_1/zero-trust",
-            "/projects/app_1/database-url",
-        ] {
+        for uri in ["/projects/app_1/members", "/projects/app_1/database-url"] {
             let (status, json, _) = roundtrip(
                 app(),
                 get(uri.to_string(), Some(&reader), Some("10.240.2.3")),
@@ -3899,6 +3895,18 @@ mod tests {
             assert_eq!(json["error"], "unsupported", "{uri}");
             assert!(json.get("capability").is_none(), "{uri}");
         }
+        // Zero Trust status is implemented: a read grant reads it.
+        let (status, json, _) = roundtrip(
+            app(),
+            get(
+                "/projects/app_1/zero-trust".to_string(),
+                Some(&reader),
+                Some("10.240.2.3"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["project"]["effective_protected"], false);
     }
 
     /// B2: a read-only token cannot take the mutating verbs — the split
@@ -4248,7 +4256,8 @@ mod tests {
             ),
         )
         .await;
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{json}");
+        assert_eq!(status, StatusCode::CONFLICT, "{json}");
+        assert_eq!(json["error"], "no public request", "{json}");
         assert!(json.get("capability").is_none(), "{json}");
     }
 

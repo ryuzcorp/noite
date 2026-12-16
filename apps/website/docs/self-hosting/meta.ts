@@ -10,6 +10,7 @@ export default defineMeta({
     "telemetry",
     "platforms",
     "protection",
+    "void-access",
     "ci-oidc",
     "operations",
     "transfer-export",

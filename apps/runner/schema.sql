@@ -903,6 +903,19 @@ CREATE TABLE IF NOT EXISTS project_protection (
   updated_at TEXT NOT NULL
 );
 
+-- Short-lived login state for the Void access edge callback. The state cookie
+-- carries the opaque token; only its SHA-256 digest is stored, bound to the
+-- project and host, with the same-host return_to target. Single use.
+CREATE TABLE IF NOT EXISTS project_access_state (
+  state_digest TEXT PRIMARY KEY NOT NULL,
+  project_id TEXT NOT NULL,
+  host TEXT NOT NULL,
+  return_to TEXT NOT NULL,
+  expires_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_project_access_state_expires
+  ON project_access_state(expires_at);
+
 -- Uploaded-deployment metadata the target row cannot carry: the
 -- client-reported SHA (null when the tree was dirty), the canonical
 -- manifest, its digest, and the asset manifest for preflight dedupe.

@@ -99,6 +99,17 @@ pub async fn apply_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     )
     .execute(pool)
     .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS project_access_state (
+            state_digest TEXT PRIMARY KEY NOT NULL,
+            project_id TEXT NOT NULL,
+            host TEXT NOT NULL,
+            return_to TEXT NOT NULL,
+            expires_at TEXT NOT NULL
+        )",
+    )
+    .execute(pool)
+    .await?;
     // Uploaded-deployment metadata the target row cannot carry: the
     // client-reported SHA (null when the tree was dirty), the canonical
     // manifest, its digest, and the asset manifest for preflight dedupe.

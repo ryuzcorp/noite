@@ -324,60 +324,6 @@ pub async fn team_account_handler() -> impl IntoResponse {
     plain(TEAM_MESSAGE.into())
 }
 
-// --- Zero Trust (no capability name; plain sentence) ---
-
-const ZERO_TRUST_MESSAGE: &str =
-    "Noite does not implement Cloudflare Zero Trust protection on Void projects.";
-
-pub async fn zero_trust_handler(
-    State(state): State<AppState>,
-    Extension(access): Extension<Access>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    if let Some(res) = scoped_read(&state, &access, &id).await {
-        return res;
-    }
-    plain(ZERO_TRUST_MESSAGE.into())
-}
-
-pub async fn zero_trust_reconcile_handler(
-    State(state): State<AppState>,
-    Extension(access): Extension<Access>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    if let Some(res) = scoped_write(&state, &access, &id).await {
-        return res;
-    }
-    plain(ZERO_TRUST_MESSAGE.into())
-}
-
-/// `PUT /projects/{id}/zero-trust`: replacing policy mutates, so the
-/// deploy scope gates it; status stays on the read check.
-pub async fn zero_trust_put_handler(
-    State(state): State<AppState>,
-    Extension(access): Extension<Access>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    if let Some(res) = scoped_write(&state, &access, &id).await {
-        return res;
-    }
-    plain(ZERO_TRUST_MESSAGE.into())
-}
-
-/// `POST /projects/{id}/zero-trust/public-request/bypass`: a public
-/// security-scan bypass request; there is no scanner plane, so answer the
-/// same loud plain refusal as the rest of Zero Trust.
-pub async fn zero_trust_bypass_handler(
-    State(state): State<AppState>,
-    Extension(access): Extension<Access>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    if let Some(res) = scoped_write(&state, &access, &id).await {
-        return res;
-    }
-    plain(ZERO_TRUST_MESSAGE.into())
-}
-
 // --- External database URL (Hyperdrive-only; match the `/database` refusal) ---
 
 const DATABASE_URL_MESSAGE: &str =
