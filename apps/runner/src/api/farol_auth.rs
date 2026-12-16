@@ -852,7 +852,7 @@ async fn create_invite(
         &label
     };
     let invitation = match authority::operator::create_invitation(
-        &mut *tx,
+        &mut tx,
         NewInvitation {
             principal_id: None,
             display,
@@ -932,7 +932,7 @@ async fn list_invites(
             None,
         );
     }
-    let rows: Vec<(
+    type InviteListRow = (
         String,
         String,
         String,
@@ -942,7 +942,8 @@ async fn list_invites(
         String,
         String,
         Option<String>,
-    )> = match sqlx::query_as(
+    );
+    let rows: Vec<InviteListRow> = match sqlx::query_as(
         "SELECT oi.id, oi.label, COALESCE((
                  SELECT e.scopes FROM entitlement e WHERE e.principal_id = oi.principal_id
                  ORDER BY e.created_at ASC, e.id ASC LIMIT 1
@@ -1043,7 +1044,7 @@ async fn revoke_invite(
             return db_unavailable();
         }
     };
-    let principal_id = match authority::operator::revoke_invitation(&mut *tx, &id).await {
+    let principal_id = match authority::operator::revoke_invitation(&mut tx, &id).await {
         Ok(Some(principal_id)) => principal_id,
         Ok(None) => {
             return deny(StatusCode::NOT_FOUND, "not_found", "Unknown invite", None);

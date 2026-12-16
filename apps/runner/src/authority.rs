@@ -39,9 +39,11 @@ pub use grants::{
 };
 // Session types stay path-addressable through `authority::session`; only
 // names used outside `authority` today are re-exported here.
+#[cfg(test)]
+pub use session::create_session;
 pub use session::{
-    create_session, disable_principal, enable_principal, load_session, principal_info,
-    revoke_principal_sessions, revoke_session, SESSION_ABSOLUTE_SECS, SESSION_COOKIE,
+    disable_principal, enable_principal, load_session, principal_info, revoke_principal_sessions,
+    revoke_session, SESSION_ABSOLUTE_SECS, SESSION_COOKIE,
 };
 
 use sha2::{Digest, Sha256};

@@ -8295,7 +8295,7 @@
             "grant": []
           }
         ],
-        "summary": "`GET /api/v1/invites`: every invite this runner minted, newest first — digests\nand token values never leave the database.",
+        "summary": "`GET /api/v1/invites`: every operator invite this runner minted, newest\nfirst — digests and token values never leave the database.",
         "tags": []
       },
       "post": {
@@ -8367,7 +8367,7 @@
             "grant": []
           }
         ],
-        "summary": "`POST /api/v1/invites`: mint an operator invite (`instance:admin` only). The\ninvite grants exactly the stored scopes/resource — never more than the\ninviting admin holds (enforced per scope below; an `instance:admin`\ntrivially holds everything, which is why only it may invite).",
+        "summary": "`POST /api/v1/invites`: mint an operator invite (`instance:admin` only).\nCreates a Noite ID invitation linked to a new operator principal and its\nexact entitlement grant set. Redeeming the Noite ID link creates the\nidentity user and links it to that principal.",
         "tags": []
       }
     },

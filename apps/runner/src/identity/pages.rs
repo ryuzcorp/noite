@@ -1182,7 +1182,7 @@ pub(super) async fn register_complete(
                     invite_groups = inv.groups;
                 }
                 Ok(None) => {
-                    match crate::authority::operator::consume_invitation(&mut *tx, token).await {
+                    match crate::authority::operator::consume_invitation(&mut tx, token).await {
                         Ok(Some(inv)) => {
                             if !inv.email.is_empty() {
                                 email = inv.email;
@@ -1339,8 +1339,7 @@ pub(super) async fn register_complete(
     }
     if let Some(principal_id) = &linked_principal {
         if let Err(e) =
-            crate::authority::operator::link_identity(&mut *tx, principal_id, &pending_user_id)
-                .await
+            crate::authority::operator::link_identity(&mut tx, principal_id, &pending_user_id).await
         {
             tracing::warn!(error = format!("{e:?}"), "operator invitation link failed");
             return json_error(

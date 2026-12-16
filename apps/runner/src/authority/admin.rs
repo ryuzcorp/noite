@@ -1136,10 +1136,10 @@ async fn mutate_in(
             // The bearer keeps headless use working; the Noite ID link
             // creates or claims the operator's identity account.
             let invitation = operator::create_invitation(
-                &mut **conn,
+                conn,
                 NewInvitation {
                     principal_id: Some(&principal_id),
-                    display: display,
+                    display,
                     scopes: &[],
                     resource: &Resource::Instance,
                     label: "bootstrap",
@@ -1365,7 +1365,7 @@ async fn mutate_in(
                 "invited-operator"
             };
             let invitation = operator::create_invitation(
-                &mut **conn,
+                conn,
                 NewInvitation {
                     principal_id: None,
                     display,
@@ -1453,7 +1453,7 @@ async fn mutate_in(
                 None => bail!("linked Noite ID user no longer exists"),
             }
             let (recovery_id, recovery_token, expires_at) =
-                operator::create_recovery(&mut **conn, &principal_id, &identity_user_id).await?;
+                operator::create_recovery(conn, &principal_id, &identity_user_id).await?;
             write_audit(
                 &mut **conn,
                 &AuditEntry {

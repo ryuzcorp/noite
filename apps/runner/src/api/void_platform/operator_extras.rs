@@ -671,7 +671,7 @@ async fn send_invitations(
         let mut warnings = Vec::with_capacity(emails.len());
         for email in &emails {
             let invitation = authority::operator::create_invitation(
-                &mut *tx,
+                &mut tx,
                 authority::operator::NewInvitation {
                     principal_id: None,
                     display: email,
@@ -780,7 +780,7 @@ async fn revoke_invitation(
                 json!({ "removesSignupEntries": 0 }),
             )));
         }
-        if authority::operator::revoke_invitation(&mut *tx, &id)
+        if authority::operator::revoke_invitation(&mut tx, &id)
             .await?
             .is_none()
         {

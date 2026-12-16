@@ -197,7 +197,7 @@ pub(super) async fn claim(
             );
         }
     };
-    let invitation = match links::consume_invitation(&mut *tx, &token).await {
+    let invitation = match links::consume_invitation(&mut tx, &token).await {
         Ok(Some(invitation)) => invitation,
         Ok(None) => {
             return json_error(
@@ -225,7 +225,7 @@ pub(super) async fn claim(
             "This invitation is for a different email address",
         );
     }
-    match links::link_identity(&mut *tx, &invitation.principal_id, &session.user.id).await {
+    match links::link_identity(&mut tx, &invitation.principal_id, &session.user.id).await {
         Ok(()) => {}
         Err(LinkError::AlreadyLinked) => {
             return json_error(
@@ -490,7 +490,7 @@ pub(super) async fn recover_complete(
             );
         }
     };
-    let recovery = match links::consume_recovery(&mut *tx, &token).await {
+    let recovery = match links::consume_recovery(&mut tx, &token).await {
         Ok(Some(recovery)) => recovery,
         Ok(None) => {
             return json_error(
@@ -557,7 +557,7 @@ pub(super) async fn recover_complete(
     // Noite ID takeover rules: old passkeys, consents and sessions die
     // before the replacement passkey and new session commit.
     if let Err(e) =
-        links::apply_recovery_takeover(&mut *tx, &recovery.identity_user_id, &recovery.principal_id)
+        links::apply_recovery_takeover(&mut tx, &recovery.identity_user_id, &recovery.principal_id)
             .await
     {
         tracing::error!(error = format!("{e:#}"), "recovery takeover failed");
@@ -572,7 +572,7 @@ pub(super) async fn recover_complete(
         aaguid_hex.push_str(&format!("{b:02x}"));
     }
     if let Err(e) = store::register_passkey(
-        &mut *tx,
+        &mut tx,
         &recovery.identity_user_id,
         &cred_id,
         verified.alg,
