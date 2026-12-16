@@ -501,6 +501,19 @@ pub fn platform_routes(cfg: &Config) -> Vec<(String, EdgeRoute)> {
                 )
             },
         ));
+        // Noite ID (`id.<base>`): the per-instance passkey IdP + OIDC
+        // provider. A plain API-shaped proxy to the runner; `slug_ok`
+        // derives its reservation from this same table.
+        out.push((
+            format!("id.{base}").to_lowercase(),
+            client_zoned(
+                cfg,
+                EdgeKind::Api,
+                cfg.caddy_api_upstream.clone(),
+                &platform_client_zone("id"),
+                cfg.edge.client_rpm,
+            ),
+        ));
     }
     out
 }
@@ -1458,6 +1471,10 @@ mod tests {
         assert_eq!(git.kind, EdgeKind::Git);
         assert_eq!(git.rewrite.as_deref(), Some("/v1/git{uri}"));
 
+        let id = t.exact.get("id.localhost").expect("id route");
+        assert_eq!(id.kind, EdgeKind::Api);
+        assert_eq!(id.client_zone, "platform:client:id");
+
         let fallback = t
             .wildcards
             .iter()
@@ -1596,6 +1613,8 @@ mod tests {
             "git.localhost",
             "api.noite.local",
             "git.noite.local",
+            "id.localhost",
+            "id.noite.local",
         ] {
             assert!(hosts.contains(&host.to_string()), "missing {host}");
         }

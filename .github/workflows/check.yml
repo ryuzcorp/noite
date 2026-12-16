@@ -186,6 +186,25 @@ jobs:
           environment_env
           fleet_operator_token
           grant
+          identity_access_token
+          identity_auth_code
+          identity_challenge
+          identity_client
+          identity_consent
+          identity_edge_code
+          identity_edge_consent
+          identity_edge_session
+          identity_email_attempt
+          identity_email_code
+          identity_group
+          identity_group_member
+          identity_invitation
+          identity_passkey
+          identity_refresh_token
+          identity_session
+          identity_setting
+          identity_signing_key
+          identity_user
           instance_setting
           look_tokens
           oauth_cimd_cache

@@ -3807,6 +3807,40 @@ impl Config {
         }
     }
 
+    /// The origin Noite ID is served on (`https://id.<base>`, or plain http
+    /// for a localhost base with the dev port): OIDC issuer, passkey origin,
+    /// and the identity host routed by the edge table.
+    pub fn public_identity_origin(&self) -> String {
+        let base = self
+            .tenant_bases()
+            .into_iter()
+            .next()
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| self.base_domain.clone());
+        let host = format!("id.{base}").to_lowercase();
+        if is_localhost_domain(&self.base_domain) {
+            if self.http_port == 80 {
+                format!("http://{host}")
+            } else {
+                format!("http://{host}:{}", self.http_port)
+            }
+        } else if self.https_port == 443 {
+            format!("https://{host}")
+        } else {
+            format!("https://{host}:{}", self.https_port)
+        }
+    }
+
+    /// Every hostname Noite ID is served on (one `id.<base>` per tenant
+    /// base, lowercase, no port).
+    pub fn identity_hosts(&self) -> Vec<String> {
+        self.tenant_bases()
+            .into_iter()
+            .filter(|b| !b.is_empty())
+            .map(|b| format!("id.{b}").to_lowercase())
+            .collect()
+    }
+
     /// Whether the runner's public API origin is loopback: the local dev
     /// stack on the `localhost` family. Dev-only credentials (the pre-known
     /// `http://localhost` OAuth client's refresh tokens) gate on this.

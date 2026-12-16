@@ -1347,3 +1347,262 @@ CREATE TABLE IF NOT EXISTS project_browser_telemetry (
   updated_at TEXT NOT NULL,
   updated_by TEXT NOT NULL DEFAULT ''
 );
+
+-- Noite ID (beta.9): the per-instance end-user identity provider served on
+-- `id.<base>` (Pocket ID model). End users, their passkeys, groups and
+-- memberships are a directory entirely separate from operator `principal`
+-- rows; only the credentials are host-bound to `id.<base>`. Every table is
+-- CREATE-only and idempotent so an existing install gains the directory at
+-- boot. Secrets (session/access/refresh/code/invite values) are stored only
+-- as SHA-256 digests; OIDC signing keys are sealed with the instance master
+-- key.
+CREATE TABLE IF NOT EXISTS identity_user (
+  id TEXT PRIMARY KEY NOT NULL,
+  email TEXT NOT NULL DEFAULT '',
+  email_verified INTEGER NOT NULL DEFAULT 0,
+  username TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL DEFAULT '',
+  disabled_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_identity_user_email
+  ON identity_user(lower(email)) WHERE email <> '';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_identity_user_username
+  ON identity_user(lower(username)) WHERE username <> '';
+
+-- One row per end-user passkey: same COSE shape the operator passkeys store
+-- (`webauthn::{verify_registration, verify_assertion}` verifies both).
+CREATE TABLE IF NOT EXISTS identity_passkey (
+  cred_id TEXT PRIMARY KEY NOT NULL,
+  user_id TEXT NOT NULL REFERENCES identity_user(id) ON DELETE CASCADE,
+  alg INTEGER NOT NULL,
+  cose_key BLOB NOT NULL,
+  sign_count INTEGER NOT NULL DEFAULT 0,
+  transports TEXT NOT NULL DEFAULT '[]',
+  aaguid TEXT NOT NULL DEFAULT '',
+  label TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  last_used_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_identity_passkey_user ON identity_passkey(user_id);
+
+CREATE TABLE IF NOT EXISTS identity_group (
+  id TEXT PRIMARY KEY NOT NULL,
+  name TEXT NOT NULL UNIQUE,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS identity_group_member (
+  group_id TEXT NOT NULL REFERENCES identity_group(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES identity_user(id) ON DELETE CASCADE,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (group_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_identity_group_member_user ON identity_group_member(user_id);
+
+-- End-user sessions on `id.<base>`: the `__Host-noite_id_session` cookie
+-- carries the bearer; only its digest is stored. Sliding idle + absolute
+-- expiry (checked against `last_seen_at` / `created_at`).
+CREATE TABLE IF NOT EXISTS identity_session (
+  id TEXT PRIMARY KEY NOT NULL,
+  user_id TEXT NOT NULL REFERENCES identity_user(id) ON DELETE CASCADE,
+  token_digest TEXT NOT NULL UNIQUE,
+  created_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  revoked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_identity_session_user ON identity_session(user_id);
+CREATE INDEX IF NOT EXISTS idx_identity_session_digest ON identity_session(token_digest);
+
+-- WebAuthn ceremonies on id.<base>: single use, 5-minute TTL, bound to the
+-- exact RP ID + origin. `user_id` may name a not-yet-created user for open
+-- sign-up (the id the browser sees as user.id); `token_digest` binds an
+-- invitation or an open-registration ceremony.
+CREATE TABLE IF NOT EXISTS identity_challenge (
+  id TEXT PRIMARY KEY NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('register', 'login', 'add_passkey')),
+  user_id TEXT,
+  token_digest TEXT,
+  challenge TEXT NOT NULL,
+  rp_id TEXT NOT NULL,
+  origin TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  consumed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_identity_challenge_user ON identity_challenge(user_id);
+
+-- Admin invitation links: one-time bearer in the URL fragment, digest only.
+-- Optional email pre-fills the account; `groups` is a JSON array of group
+-- ids granted on acceptance. 7-day TTL.
+CREATE TABLE IF NOT EXISTS identity_invitation (
+  id TEXT PRIMARY KEY NOT NULL,
+  token_digest TEXT NOT NULL UNIQUE,
+  email TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL DEFAULT '',
+  groups TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  consumed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_identity_invitation_digest ON identity_invitation(token_digest);
+
+-- Instance settings owned by Noite ID (`signup_open`).
+CREATE TABLE IF NOT EXISTS identity_setting (
+  key TEXT PRIMARY KEY NOT NULL,
+  value TEXT NOT NULL
+);
+
+-- Registered OIDC clients. A confidential client carries only the SHA-256
+-- digest of its high-entropy secret (shown once at creation/rotation);
+-- public clients authenticate with PKCE alone. `redirect_uris` carries the
+-- Pocket ID patterns (`*` / `**`); `allowed_groups` names group ids and an
+-- empty list is deny-all unless `open_to_all` is set.
+CREATE TABLE IF NOT EXISTS identity_client (
+  id TEXT PRIMARY KEY NOT NULL,
+  name TEXT NOT NULL,
+  secret_hash TEXT,
+  public INTEGER NOT NULL DEFAULT 0 CHECK (public IN (0, 1)),
+  redirect_uris TEXT NOT NULL DEFAULT '[]',
+  post_logout_redirect_uris TEXT NOT NULL DEFAULT '[]',
+  allowed_groups TEXT NOT NULL DEFAULT '[]',
+  open_to_all INTEGER NOT NULL DEFAULT 0 CHECK (open_to_all IN (0, 1)),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS identity_consent (
+  client_id TEXT NOT NULL REFERENCES identity_client(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES identity_user(id) ON DELETE CASCADE,
+  scopes TEXT NOT NULL DEFAULT '[]',
+  granted_at TEXT NOT NULL,
+  PRIMARY KEY (client_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_identity_consent_user ON identity_consent(user_id);
+
+-- One-time OIDC authorization codes: bound to client + exact redirect_uri +
+-- PKCE challenge + nonce; 10-minute TTL; consumed atomically.
+CREATE TABLE IF NOT EXISTS identity_auth_code (
+  id TEXT PRIMARY KEY NOT NULL,
+  code_digest TEXT NOT NULL UNIQUE,
+  client_id TEXT NOT NULL REFERENCES identity_client(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES identity_user(id) ON DELETE CASCADE,
+  redirect_uri TEXT NOT NULL,
+  scopes TEXT NOT NULL DEFAULT '[]',
+  nonce TEXT,
+  code_challenge TEXT,
+  code_challenge_method TEXT,
+  auth_time INTEGER NOT NULL,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  consumed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_identity_auth_code_client ON identity_auth_code(client_id);
+
+-- Refresh tokens rotate per family; reuse of a consumed token revokes the
+-- whole family. Digests only, 30-day absolute expiry.
+CREATE TABLE IF NOT EXISTS identity_refresh_token (
+  id TEXT PRIMARY KEY NOT NULL,
+  family_id TEXT NOT NULL,
+  token_digest TEXT NOT NULL UNIQUE,
+  client_id TEXT NOT NULL REFERENCES identity_client(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES identity_user(id) ON DELETE CASCADE,
+  scopes TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  consumed_at TEXT,
+  revoked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_identity_refresh_family ON identity_refresh_token(family_id);
+CREATE INDEX IF NOT EXISTS idx_identity_refresh_digest ON identity_refresh_token(token_digest);
+
+CREATE TABLE IF NOT EXISTS identity_access_token (
+  id TEXT PRIMARY KEY NOT NULL,
+  token_digest TEXT NOT NULL UNIQUE,
+  client_id TEXT NOT NULL REFERENCES identity_client(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES identity_user(id) ON DELETE CASCADE,
+  scopes TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  revoked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_identity_access_digest ON identity_access_token(token_digest);
+CREATE INDEX IF NOT EXISTS idx_identity_access_user ON identity_access_token(user_id);
+
+-- OIDC signing keys: active key signs, rotated keys stay published in the
+-- JWKS until deleted. Private material is AES-GCM sealed with the instance
+-- master key (`identity-oidc-signing` context, AAD = kid).
+CREATE TABLE IF NOT EXISTS identity_signing_key (
+  kid TEXT PRIMARY KEY NOT NULL,
+  alg TEXT NOT NULL DEFAULT 'ES256',
+  nonce BLOB NOT NULL,
+  sealed_private BLOB NOT NULL,
+  public_jwk TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  retired_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_identity_signing_created ON identity_signing_key(created_at DESC);
+
+-- Email sign-in/recovery codes: short-lived, single use, digest only.
+CREATE TABLE IF NOT EXISTS identity_email_code (
+  id TEXT PRIMARY KEY NOT NULL,
+  user_id TEXT NOT NULL REFERENCES identity_user(id) ON DELETE CASCADE,
+  code_digest TEXT NOT NULL,
+  failed_attempts INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  consumed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_identity_email_code_user ON identity_email_code(user_id);
+
+-- Per-user email-code failure window: five misses in 15 minutes locks email
+-- sign-in/verification and burns every live code; a correct code resets it.
+CREATE TABLE IF NOT EXISTS identity_email_attempt (
+  user_id TEXT PRIMARY KEY NOT NULL REFERENCES identity_user(id) ON DELETE CASCADE,
+  failed_attempts INTEGER NOT NULL DEFAULT 0,
+  window_started_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+-- Edge authorization hand-off (IdentityEdge contract): one-time code bound
+-- to (project_id, host), 60 s TTL, single use.
+CREATE TABLE IF NOT EXISTS identity_edge_code (
+  id TEXT PRIMARY KEY NOT NULL,
+  code_digest TEXT NOT NULL UNIQUE,
+  user_id TEXT NOT NULL REFERENCES identity_user(id) ON DELETE CASCADE,
+  project_id TEXT NOT NULL,
+  host TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  consumed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_identity_edge_code_digest ON identity_edge_code(code_digest);
+
+-- Edge visitor sessions on protected project hosts: `__Host-noite_access`
+-- carries the bearer, only its digest is stored. Bound to (project, host),
+-- sliding 24 h idle and 30 d absolute, re-checks the user on every resolve.
+CREATE TABLE IF NOT EXISTS identity_edge_session (
+  id TEXT PRIMARY KEY NOT NULL,
+  token_digest TEXT NOT NULL UNIQUE,
+  user_id TEXT NOT NULL REFERENCES identity_user(id) ON DELETE CASCADE,
+  project_id TEXT NOT NULL,
+  host TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  idle_expires_at TEXT NOT NULL,
+  absolute_expires_at TEXT NOT NULL,
+  revoked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_identity_edge_session_digest ON identity_edge_session(token_digest);
+CREATE INDEX IF NOT EXISTS idx_identity_edge_session_user ON identity_edge_session(user_id);
+
+-- First-use consent for `/edge/authorize` per (user, project): the visitor
+-- approves handing their identity (email only when verified, name, groups)
+-- to the project's host. Revocable from the account page.
+CREATE TABLE IF NOT EXISTS identity_edge_consent (
+  user_id TEXT NOT NULL REFERENCES identity_user(id) ON DELETE CASCADE,
+  project_id TEXT NOT NULL,
+  host TEXT NOT NULL,
+  granted_at TEXT NOT NULL,
+  PRIMARY KEY (user_id, project_id)
+);

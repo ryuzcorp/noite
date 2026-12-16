@@ -345,5 +345,15 @@ pub fn router_with_github(
                     api::farol_hosted::loopback_only,
                 )),
         )
+        // Operator surfaces answer only on `api.<base>`; identity surfaces
+        // only on `id.<base>`.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::identity::router::guard_operator_host,
+        ))
+        // Noite ID (`id.<base>`): hosted pages, passkey ceremonies and the
+        // OIDC provider. Public navigations; the module's own host guard
+        // refuses any request whose Host is not the configured identity host.
+        .merge(crate::identity::router::router(&state))
         .with_state(state)
 }

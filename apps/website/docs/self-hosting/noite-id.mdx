@@ -1,0 +1,125 @@
+---
+title: Noite ID
+description: The per-instance passkey identity provider and OIDC provider at id.<base>, how to connect any app, and zero-config protection for Void projects.
+---
+
+**Noite ID** is a per-instance identity provider modeled on [Pocket ID](https://pocket-id.org), always served at `https://id.<base>` (for a localhost base: `http://id.<base>:<http-port>`). There is nothing to enable: every install runs it, and no environment variable is required. End users live in their own directory — they are never operator `principal` accounts.
+
+Its two jobs are the same identity across the install:
+
+1. **Sign visitors in** at `id.<base>` with passkeys (and email recovery codes when SMTP is configured), optionally protecting hosted projects with no app configuration.
+2. **Act as an OIDC provider** so any app — a Void app using Better Auth `genericOAuth`, a Pocket ID client, or any standards OIDC relying party — can sign users in with Noite ID.
+
+## Host and DNS
+
+Route `id` like the other platform hosts. On a self-hosted install add a DNS record (or proxied Cloudflare record) for `id.<base>` alongside `app`, `api` and `git`. Noite's edge routes `id.<base>` to the runner and reserves the `id` slug, so no project can take it.
+
+The issuer and user-facing origin is `https://id.<base>` (plain `http` only for a localhost base). Passkey ceremonies use the base domain as the WebAuthn RP ID and the exact `id.<base>` origin.
+
+## Sign-in, sign-up and accounts
+
+- **Passkeys only** for normal sign-in: no passwords. Users manage their passkeys and see (and disconnect) connected apps at `/account`.
+- **Sign-up is closed by default.** Administrators create one-time invitation links (`https://id.<base>/signup#<token>`, 7-day expiry) from `/api/v1/identity/invitations`; open sign-up is an instance setting. An invitation can pre-bind an email, display name and groups.
+- **Email login codes** work as account recovery when SMTP is configured. They use the shared email settings from the contract: `NOITE_SMTP_HOST`, `NOITE_SMTP_PORT`, `NOITE_SMTP_SECURITY` (`starttls` | `tls` | `none`), `NOITE_SMTP_USERNAME`, `NOITE_SMTP_PASSWORD` and `NOITE_EMAIL_DOMAIN` (sender `noreply@<domain>`). `NOITE_SMTP_SECURITY=none` is accepted only for loopback relays. Without SMTP, the email option is hidden.
+- A session is an `HttpOnly`, `Secure`, `SameSite=Lax`, host-only cookie scoped to `id.<base>` — separate from operator sessions on `api.<base>`.
+
+## Connect an OIDC app
+
+Create a client first. The admin API requires an `instance:admin` bearer on `https://api.<base>`:
+
+```bash
+curl -sS -X POST "https://api.example.com/api/v1/identity/clients" \
+  -H "Authorization: Bearer $NOITE_ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "My app",
+    "redirectUris": ["https://app.example.com/api/auth/callback/noite-id"],
+    "postLogoutRedirectUris": ["https://app.example.com/"],
+    "allowedGroups": ["<group-id>"]
+  }'
+```
+
+The response carries the `id` and, for a confidential client, the `secret` **once** (only its SHA-256 hash is stored; rotate with `POST /api/v1/identity/clients/{id}/rotate-secret`). A new client lets nobody in until `allowedGroups` contains at least one group the user belongs to, or `openToAll: true` is set. Set `public: true` for a PKCE-only client with no secret.
+
+Give the app the issuer `https://id.<base>` (or its discovery URL `https://id.<base>/.well-known/openid-configuration`) plus the client id and, for confidential clients, the secret. Endpoints:
+
+| Endpoint | URL | Notes |
+| --- | --- | --- |
+| Discovery | `/.well-known/openid-configuration` | Issuer, endpoints, scopes, ES256, PKCE S256, client auth methods |
+| Authorization | `/authorize` | Code flow, PKCE S256, `nonce`, `state`, `prompt` (`none`, `login`, `consent`, `select_account`) |
+| Token | `/token` | `authorization_code` and rotating `refresh_token`; `client_secret_basic`, `client_secret_post`, or public PKCE |
+| Userinfo | `/userinfo` | Bearer access token; re-checks the user and client group access |
+| JWKS | `/jwks` (also `/.well-known/jwks.json`) | ES256 (P-256) keys; private halves sealed with the instance master key, rotation keeps old public keys |
+| End session | `/end_session` | RP-initiated logout with registered `postLogoutRedirectUris` |
+
+Scopes and claims:
+
+| Scope | Claims |
+| --- | --- |
+| `openid` | `sub` (stable user id), `iss`, `aud`, `exp`, `iat`, `auth_time`, `nonce` |
+| `profile` | `name`, `preferred_username` (username, else email local part, else `sub`) |
+| `email` | `email`, `email_verified` (omitted when the user has no email) |
+| `groups` | `groups` (group names) |
+
+Redirect URIs follow Pocket ID's wildcard rules: exact URLs compare case-insensitively on host with default ports normalized; `*` matches any characters in scheme/authority, one path segment (or part of one) in the path, and anything except `/` in a query value; `**` matches any number of path segments and is refused in authority/query; `:*` matches a port or no port. Plain `http` callbacks are refused except for `localhost`, `127.0.0.1` and `[::1]`. A first sign-in for a client shows a consent screen listing the requested scopes.
+
+### Better Auth `genericOAuth` in a Void app
+
+Void apps opt into Noite ID in their own `auth.ts` with Better Auth's `genericOAuth` plugin (the built-in `auth.providers` list is closed to fixed socials). Better Auth discovers the endpoints, verifies the ID token against Noite ID's JWKS and binds its generated `nonce`:
+
+```ts
+// auth.ts
+import { defineAuth } from "void";
+import { genericOAuth } from "better-auth/plugins";
+
+export default defineAuth(({ defaults, env }) => ({
+  ...defaults,
+  plugins: [
+    genericOAuth({
+      config: [
+        {
+          providerId: "noite-id",
+          clientId: env.NOITE_ID_CLIENT_ID,
+          clientSecret: env.NOITE_ID_CLIENT_SECRET,
+          discoveryUrl: `${env.NOITE_ID_URL}/.well-known/openid-configuration`,
+          redirectURI: `${env.APP_URL}/api/auth/callback/noite-id`,
+          scopes: ["openid", "profile", "email", "groups"],
+          pkce: true,
+          mapProfileToUser: (profile) => ({
+            name: profile.name,
+            email: profile.email,
+            username: profile.preferred_username,
+            // Add `groups: profile.groups` only if your app's user schema
+            // has a matching field.
+          }),
+        },
+      ],
+    }),
+  ],
+}));
+```
+
+Set `NOITE_ID_URL=https://id.<base>`, `NOITE_ID_CLIENT_ID`, `NOITE_ID_CLIENT_SECRET` (omit the secret for a public client) and your app's `APP_URL`, and register `${APP_URL}/api/auth/callback/noite-id` as the client's redirect URI. Start the flow from the app:
+
+```ts
+await authClient.signIn.social({ provider: "noite-id", callbackURL: "/" });
+```
+
+The account's `sub` is Noite ID's stable user id; Better Auth uses the verified ID token `sub`, so changing a user's email never splits the account. `authClient.signOut()` also redirects through Noite ID's `end_session` when `postLogoutRedirectURI` is registered.
+
+## Zero-config project protection
+
+For Void projects you do not have to write `auth.ts` at all. Project protection is an edge feature: when an administrator protects a project, the project host redirects visitors to `id.<base>/edge/authorize`, Noite ID authenticates them and sends back a one-time code bound to that project and host, and the edge injects the platform-verified `Void-Access-*` headers (`Void-Access-Project`, `Void-Access-Email`, `Void-Access-Name`, `Void-Access-Sub`, `Void-Access-Audience`) from `void/auth`'s `getAccessIdentity()`. No Cloudflare Zero Trust or Cloudflare Access configuration is involved — the identity provider is this instance's own `id.<base>`. Group checks, session cookies (`__Host-noite_access`), and logout live on the edge side; see [project protection](/self-hosting/protection#project-protection) for the operator flow.
+
+## Admin API
+
+All routes live under `/api/v1/identity/` and require `instance:admin` (included in the runner OpenAPI snapshot at `GET /api/v1/openapi.json`):
+
+| Area | Routes |
+| --- | --- |
+| Users | `GET, POST /users`, `GET, PATCH, DELETE /users/{id}`, `POST /users/{id}/disable`, `POST /users/{id}/enable` |
+| Groups | `GET, POST /groups`, `PATCH, DELETE /groups/{id}`, `GET, POST /groups/{id}/members`, `DELETE /groups/{id}/members/{user_id}` |
+| Clients | `GET, POST /clients`, `GET, PATCH, DELETE /clients/{id}`, `POST /clients/{id}/rotate-secret` |
+| Sign-up | `GET, PUT /settings/signup` (`{"open": true}`) |
+| Invitations | `GET, POST /invitations`, `DELETE /invitations/{id}` |
+| Signing keys | `GET /signing-keys`, `POST /signing-keys/rotate` |
