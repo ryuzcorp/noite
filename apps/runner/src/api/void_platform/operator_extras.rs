@@ -66,9 +66,12 @@ use crate::AppState;
 
 use super::auth::HUMAN_SCOPES;
 use super::email as platform_email;
-use super::operator_core::{
-    dry_run, err_json, err_json_details, internal_error, ok_json, page_fields, pagination, preview,
-    OperatorAuth, OperatorBody,
+use super::{
+    operator_core::{
+        dry_run, err_json, err_json_details, internal_error, ok_json, page_fields, pagination,
+        preview, OperatorAuth, OperatorBody,
+    },
+    zero_trust,
 };
 
 /// Standard upstream capability refusal (`capabilityUnavailable`): 501 with
@@ -128,13 +131,6 @@ capability_refusal!(
     project_browser_rate,
     "browserRun",
     "This Void platform does not enable Browser Run request limits."
-);
-
-// --- Zero Trust (Cloudflare Access) -----------------------------------------
-
-unsupported_refusal!(
-    zero_trust,
-    "Noite does not use Cloudflare Zero Trust or Access; protection is managed by Noite's own authentication and preview access."
 );
 
 // --- Security audits --------------------------------------------------------
@@ -221,18 +217,31 @@ pub(super) fn router() -> Router<AppState> {
             "/operator/v1/projects/{id}/browser-rate",
             post(project_browser_rate),
         )
-        // Zero Trust (Cloudflare Access is absent).
-        .route("/operator/v1/zero-trust", get(zero_trust))
-        .route("/operator/v1/zero-trust/configure", post(zero_trust))
-        .route("/operator/v1/zero-trust/reconcile", post(zero_trust))
-        .route("/operator/v1/zero-trust/disable", post(zero_trust))
+        // Zero Trust / project protection (Noite ID mapping).
+        .route("/operator/v1/zero-trust", get(zero_trust::operator_status))
+        .route(
+            "/operator/v1/zero-trust/public-requests",
+            get(zero_trust::operator_public_requests),
+        )
+        .route(
+            "/operator/v1/zero-trust/configure",
+            post(zero_trust::operator_configure),
+        )
+        .route(
+            "/operator/v1/zero-trust/reconcile",
+            post(zero_trust::operator_reconcile),
+        )
+        .route(
+            "/operator/v1/zero-trust/disable",
+            post(zero_trust::operator_disable),
+        )
         .route(
             "/operator/v1/zero-trust/projects/{id}",
-            get(zero_trust).post(zero_trust),
+            get(zero_trust::operator_project_status).post(zero_trust::operator_project_set),
         )
         .route(
             "/operator/v1/zero-trust/projects/{id}/reconcile",
-            post(zero_trust),
+            post(zero_trust::operator_project_reconcile),
         )
         // Security audits (capability `securityAudits`).
         .route("/operator/v1/security/status", get(security))
@@ -1015,18 +1024,6 @@ mod tests {
                 "/operator/v1/projects/p1/browser-rate",
                 Some("browserRun"),
             ),
-            // zero trust
-            ("GET", "/operator/v1/zero-trust", None),
-            ("POST", "/operator/v1/zero-trust/configure", None),
-            ("POST", "/operator/v1/zero-trust/reconcile", None),
-            ("POST", "/operator/v1/zero-trust/disable", None),
-            ("GET", "/operator/v1/zero-trust/projects/p1", None),
-            ("POST", "/operator/v1/zero-trust/projects/p1", None),
-            (
-                "POST",
-                "/operator/v1/zero-trust/projects/p1/reconcile",
-                None,
-            ),
             // security audits
             (
                 "GET",
@@ -1310,6 +1307,129 @@ mod tests {
                 "{method} {path}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn zero_trust_operator_routes_map_project_protection() {
+        let state = test_state().await;
+        let token = admin_session(&state).await;
+        sqlx::query(
+            "INSERT INTO app (id, slug, name, subdomain, git_prefix, fleet_bucket, created_at, updated_at) \
+             VALUES ('p1', 'proj-one', 'Proj One', 'proj-one', 'g', 'b', ?, ?)",
+        )
+        .bind(now_iso())
+        .bind(now_iso())
+        .execute(&state.pool)
+        .await
+        .expect("app row");
+
+        let (status, body, headers) = call(
+            app(&state),
+            get_req("/operator/v1/zero-trust", Some(&token)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(headers.get("cache-control").unwrap(), "no-store");
+        assert_eq!(headers.get("x-void-operator-api-version").unwrap(), "1");
+        assert_eq!(body["configuration"]["status"], "ready");
+        assert_eq!(body["configuration"]["provider"], "noite-id");
+        assert_eq!(body["counts"]["protected"], 0);
+        assert_eq!(body["counts"]["public"], 1);
+
+        let (status, body, _) = call(
+            app(&state),
+            get_req("/operator/v1/zero-trust/public-requests", Some(&token)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["requests"], json!([]));
+        assert_eq!(body["total"], 0);
+
+        // Cloudflare Access configuration is honestly refused (not a stub).
+        let (status, body, _) = call(
+            app(&state),
+            post_req(
+                "/operator/v1/zero-trust/configure",
+                Some(&token),
+                json!({"dryRun": true, "apiToken": "x", "identityProviderIds": [], "policyIds": []}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], "invalid_zero_trust_configuration");
+        let (status, body, _) = call(
+            app(&state),
+            post_req("/operator/v1/zero-trust/disable", Some(&token), json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+        // Project overrides work through the CLI's preview/apply shape.
+        let (status, body, _) = call(
+            app(&state),
+            get_req("/operator/v1/zero-trust/projects/p1", Some(&token)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["project"]["effective_protected"], false);
+        assert_eq!(body["project"]["state"], "public");
+
+        let (status, body, _) = call(
+            app(&state),
+            post_req(
+                "/operator/v1/zero-trust/projects/p1",
+                Some(&token),
+                json!({"protected": true, "dryRun": true}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["dryRun"], true);
+        assert_eq!(body["action"], "zeroTrust.project.set");
+        assert_eq!(body["target"]["protected"], true);
+        // A dry run changed nothing.
+        let (_, after_dry, _) = call(
+            app(&state),
+            get_req("/operator/v1/zero-trust/projects/p1", Some(&token)),
+        )
+        .await;
+        assert_eq!(after_dry["project"]["effective_protected"], false);
+
+        let (status, body, _) = call(
+            app(&state),
+            post_req(
+                "/operator/v1/zero-trust/projects/p1",
+                Some(&token),
+                json!({"protected": true}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["project"]["effective_protected"], true);
+        assert_eq!(body["project"]["state"], "protected");
+        assert_eq!(body["project"]["audience"], "p1");
+
+        let (status, body, _) = call(
+            app(&state),
+            post_req(
+                "/operator/v1/zero-trust/projects/p1/reconcile",
+                Some(&token),
+                json!({"dryRun": true}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["dryRun"], true);
+        assert_eq!(body["action"], "zeroTrust.project.reconcile");
+
+        let (status, body, _) = call(
+            app(&state),
+            post_req("/operator/v1/zero-trust/reconcile", Some(&token), json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["configuration"]["status"], "ready");
     }
 
     #[tokio::test]

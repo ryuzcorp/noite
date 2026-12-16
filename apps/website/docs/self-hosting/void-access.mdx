@@ -1,0 +1,98 @@
+---
+title: Void access protection
+description: Protect a Void app behind Noite ID, and the identity headers the Worker receives.
+---
+
+Void's project Zero Trust (`void project zero-trust`) is backed by **Noite ID**, the per-instance passkey identity provider at `https://id.<base>`. No Cloudflare account, Access organization, reusable policies, or API token is required: Noite ID is always enabled, and each project decides whether its hosts require sign-in.
+
+## Protect a project
+
+A project is public until you switch protection on. The stock `void` CLI works against the runner:
+
+```sh
+void project zero-trust status
+void project zero-trust protect
+void project zero-trust public
+```
+
+Or call the runner API directly with a project read/deploy grant:
+
+```sh
+# Read the current settings
+curl -fsS -H "Authorization: Bearer $TOKEN" \
+  https://api.<domain>/api/v1/projects/<id>/protection
+
+# Require Noite ID sign-in; allowedGroups is optional
+curl -fsS -X PUT -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"protected":true,"allowedGroups":["group-id"]}' \
+  https://api.<domain>/api/v1/projects/<id>/protection
+```
+
+`allowedGroups` lists Noite ID group ids (trimmed, at most 64 entries of at most 128 characters). An empty list admits every active Noite ID user. A user outside every allowed group gets a `403` HTML page.
+
+Protection is decided per request from runner SQLite, so changing it takes effect on the next request without redeploying the Worker. `void project zero-trust reconcile` rechecks the state, and `void project zero-trust status` reports the project's desired and effective protection.
+
+## What happens on a protected host
+
+Every hostname of the project — `<slug>.<domain>` and verified custom domains — requires a Noite ID session before the Worker runs.
+
+- A browser navigation (an `Accept` header with `text/html`, not fetch/XHR) without a valid session is sent to `https://id.<base>/edge/authorize` with a short-lived host-only state cookie. After passkey sign-in, Noite ID returns to the project's `/__noite/auth/callback`, which sets the session cookie and redirects to the original same-host URL.
+- API, asset, fetch and XHR requests without a session receive `401` JSON (`{"error":"authentication_required"}`) instead of a redirect.
+- The session cookie is host-only: `__Host-noite_access=<token>; Path=/; HttpOnly; Secure; SameSite=Lax` (never `Domain=`). It slides for 24 hours of inactivity and expires absolutely after 30 days. The session is bound to the project id and hostname.
+- `/__noite/auth/logout` and `/cdn-cgi/access/logout` revoke the session, clear the cookie, and redirect to `https://id.<base>/logout`.
+- WebSocket upgrades use the same host-only cookie and session check.
+- Responses to authenticated protected requests carry `Cache-Control: private, no-store` and `Vary: Cookie`, so shared caches never serve one visitor's page to another.
+
+A public project gets none of this: visitors reach the Worker directly.
+
+## What the app receives
+
+Noite acts as Void's platform dispatch. Every Void Worker is deployed with:
+
+| Worker var | Value |
+| --- | --- |
+| `__PROJECT_ID` | The Noite project id |
+| `__VOID_ACCESS_IDENTITY` | Fixed marker (`noite`); its presence tells `@void/edge` and `void/auth` that dispatch owns the identity headers |
+
+On a protected request with a valid session, the Worker receives:
+
+| Header | Value |
+| --- | --- |
+| `Void-Access-Project` | The project id the identity was verified for |
+| `Void-Access-Email` | The Noite ID user's email, only when Noite ID has verified it |
+| `Void-Access-Sub` | The Noite ID user's id |
+| `Void-Access-Name` | The user's display name, percent-encoded; absent when empty |
+| `Void-Access-Audience` | The project id (Noite has no Cloudflare AUD tag) |
+
+The edge deletes every client-sent `void-access-*` header on every project request, public or protected, before anything reaches the Worker. `Cf-Access-Jwt-Assertion` from a client is replaced with `void-stripped`, `Cf-Access-Token` is removed, and a `CF_Authorization` cookie is dropped. Noite ID invitation sign-ups and verified recovery addresses carry a verified email; an unverified account has no `Void-Access-Email` header.
+
+Apps using `void/auth` with no `auth.ts` sign the visitor in automatically; `requireAuth` and `getAccessIdentity` read the dispatch identity:
+
+```ts
+// pages/index.server.ts
+import { defineHandler } from "void";
+import { requireAuth } from "void/auth";
+
+export const loader = defineHandler((c) => {
+  const user = requireAuth(c);
+  return { email: user.email, name: user.name };
+});
+```
+
+Framework apps that do not use Void auth can read the same dispatch identity directly with `getAccessIdentity(c.req.raw)` from `void`; it returns `null` on a public project or on a request whose `Void-Access-Project` does not match the deployed project. `cloudflareAccess()` also uses the platform-verified identity on Void ≥ 1.17; it does not contact Cloudflare.
+
+## Differences from Cloudflare Access
+
+- The identity provider is Noite ID on `id.<base>`; Cloudflare Access organizations, identity providers, reusable policies, API tokens and Access applications do not exist here. `void platform zero-trust configure` and `disable` therefore return a clear refusal; use per-project protection instead.
+- `Void-Access-Audience` is the project id, not a Cloudflare Access application AUD tag.
+- Noite has no scan-before-public gate or public-approval queue: the platform `public-request*` routes are empty, and `void project zero-trust public` applies immediately.
+- Noite answers unauthenticated non-browser calls with `401` JSON rather than Cloudflare's `403` plain-text page, and sends browser navigations to Noite ID's sign-in page instead of Cloudflare Access.
+- Protection covers the project's hostnames, including preview hosts (public previews and hosted installs); Noite's own state and platform pages keep their existing behavior.
+
+## Known limitations
+
+- Single-tenant installs have no outbound policy, so an SSRF in one app can reach another fleet directly.
+- Logout is a GET request, as with Cloudflare Access.
+- Do not cache identity-bearing pages with ISR; the in-Worker ISR cache does not treat identity headers as per-user.
+- `project:deploy` (including CI tokens) can unprotect a project.

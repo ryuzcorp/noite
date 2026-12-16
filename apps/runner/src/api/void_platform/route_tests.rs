@@ -336,7 +336,7 @@ async fn project_scope_before_existence_everywhere() {
         ("DELETE", "/projects/{id}/invitations/i-1", false),
         ("POST", "/projects/{id}/leave", false),
         ("GET", "/projects/{id}/zero-trust", false),
-        ("PUT", "/projects/{id}/zero-trust", false),
+        ("PUT", "/projects/{id}/zero-trust", true),
         ("POST", "/projects/{id}/zero-trust/reconcile", false),
         (
             "POST",
@@ -453,7 +453,6 @@ async fn read_grant_on_own_stubs_reads_501() {
         ("GET", "/projects/app_2/github", Some("githubActions")),
         ("GET", "/projects/app_2/members", None),
         ("GET", "/projects/app_2/invitations", None),
-        ("GET", "/projects/app_2/zero-trust", None),
         ("GET", "/projects/app_2/database-url", None),
     ] {
         let (status, body) = roundtrip(
@@ -517,13 +516,6 @@ async fn read_grant_on_own_stubs_reads_501() {
         ("PUT", "/projects/app_2/flags/FEATURE", Some("flagship")),
         ("POST", "/projects/app_2/invitations", None),
         ("POST", "/projects/app_2/leave", None),
-        ("PUT", "/projects/app_2/zero-trust", None),
-        ("POST", "/projects/app_2/zero-trust/reconcile", None),
-        (
-            "POST",
-            "/projects/app_2/zero-trust/public-request/bypass",
-            None,
-        ),
         ("PUT", "/projects/app_2/database-url", None),
     ] {
         let expects_json = path.contains("/email/") && (method == "POST" || method == "PUT");
@@ -545,6 +537,65 @@ async fn read_grant_on_own_stubs_reads_501() {
             ),
         }
     }
+    // Zero Trust project routes are backed by the per-project protection
+    // row: readers see the status, deployers flip it, reconcile returns it,
+    // and the scan-gated bypass honestly reports there is no public request.
+    let (_, reader) = mint(
+        &state,
+        "zt-reader",
+        vec![Scope::ProjectRead],
+        Resource::Project {
+            project_id: "app_2".to_string(),
+        },
+    )
+    .await;
+    let (status, body) = roundtrip(
+        router_app(&state),
+        get("/projects/app_2/zero-trust".to_string(), Some(&reader)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["project"]["effective_protected"], false);
+    assert_eq!(body["project"]["state"], "public");
+    let (status, body) = roundtrip(
+        router_app(&state),
+        Request::builder()
+            .method("PUT")
+            .uri("/projects/app_2/zero-trust")
+            .header("authorization", format!("Bearer {deployer}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({"protected": true}).to_string(),
+            ))
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["project"]["effective_protected"], true);
+    assert_eq!(body["project"]["state"], "protected");
+    assert_eq!(body["project"]["audience"], "app_2");
+    let (status, body) = roundtrip(
+        router_app(&state),
+        post(
+            "/projects/app_2/zero-trust/reconcile".to_string(),
+            Some(&deployer),
+            serde_json::json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["project"]["effective_protected"], true);
+    let (status, body) = roundtrip(
+        router_app(&state),
+        post(
+            "/projects/app_2/zero-trust/public-request/bypass".to_string(),
+            Some(&deployer),
+            serde_json::json!({"reason": "test"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "no public request");
 }
 
 /// A target-scoped grant cannot use the project-level data plane, even on
