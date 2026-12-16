@@ -23,7 +23,7 @@ import { colors } from "coatx/tokens.stylex";
 import { atom, watch } from "ilha";
 
 import { CodeBlock, PanelPad } from "./_instance-kit.tsx";
-import { Blank, Muted, Panel, Section } from "./_kit.tsx";
+import { Blank, Muted, Panel, Section, TableActionsHead } from "./_kit.tsx";
 import {
   inviteConsoleAccount,
   listConsoleAccounts,
@@ -377,7 +377,7 @@ export function ConsoleAccountsSection() {
                     <th class={tableHead()}>Pending invitation</th>
                     <th class={tableHead()}>Role</th>
                     <th class={tableHead()}>Expires</th>
-                    <th class={`${tableHead()} ${stylex.attrs(styles.actions).class}`}>Actions</th>
+                    <TableActionsHead />
                   </tr>
                 </thead>
                 <tbody class={tableBody()}>

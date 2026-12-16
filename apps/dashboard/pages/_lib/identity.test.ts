@@ -8,6 +8,7 @@ import {
   groupNames,
   groupNamesById,
   NOITE_ID_AUTH_SNIPPET,
+  NOITE_ID_CALLBACK_PATH,
   parseRedirectUris,
   type IdentityGroup,
 } from "./identity.ts";
@@ -41,11 +42,13 @@ test("env snippet replaces the issuer and includes the secret only for confident
 });
 
 test("auth snippet is the Noite ID genericOAuth config", () => {
-  expect(NOITE_ID_AUTH_SNIPPET).toContain('import { defineAuth } from "void";');
+  expect(NOITE_ID_CALLBACK_PATH).toBe("/api/auth/oauth2/callback/noite-id");
+  expect(NOITE_ID_AUTH_SNIPPET).toContain('import { defineAuth } from "void/auth";');
   expect(NOITE_ID_AUTH_SNIPPET).toContain('import { genericOAuth } from "better-auth/plugins";');
   expect(NOITE_ID_AUTH_SNIPPET).toContain('providerId: "noite-id"');
   expect(NOITE_ID_AUTH_SNIPPET).toContain("env.NOITE_ID_ISSUER");
-  expect(NOITE_ID_AUTH_SNIPPET).toContain("/api/auth/callback/noite-id");
+  expect(NOITE_ID_AUTH_SNIPPET).not.toContain("redirectURI");
+  expect(NOITE_ID_AUTH_SNIPPET).not.toContain("APP_URL");
   expect(NOITE_ID_AUTH_SNIPPET).toContain('scopes: ["openid", "profile", "email", "groups"]');
 });
 

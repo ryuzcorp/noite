@@ -35,15 +35,15 @@ import {
   useInstanceInfo,
   type FailureInfo,
 } from "../../../../_instance-kit.tsx";
-import { Blank, Mono, Muted, Panel, Section, Status } from "../../../../_kit.tsx";
+import { Blank, Mono, Muted, Panel, Section, Status, TableActionsHead } from "../../../../_kit.tsx";
 import { hasScope } from "../../../../_lib/console.ts";
 import {
   addEmailDestination,
   addEmailDomain,
   defaultSender,
-  emailDestinationAddedAt,
   emailDomainAddedAt,
   emailDomainTxtRecord,
+  emailLogStateLabel,
   emailStatusLabel,
   getEmailSettings,
   getEmailUsage,
@@ -596,14 +596,16 @@ export default function ProjectEmailPage() {
           <Section
             title="Recipients"
             aside={
-              <button
-                type="button"
-                class={button()}
-                disabled={!canDeploy}
-                onclick={openAddRecipient}
-              >
-                Add recipient
-              </button>
+              destinationRows !== null && destinationRows.length > 0 ? (
+                <button
+                  type="button"
+                  class={button()}
+                  disabled={!canDeploy}
+                  onclick={openAddRecipient}
+                >
+                  Add recipient
+                </button>
+              ) : undefined
             }
           >
             <Panel>
@@ -627,15 +629,11 @@ export default function ProjectEmailPage() {
                       <tr class={tableRow()}>
                         <th class={tableHead()}>Address</th>
                         <th class={tableHead()}>Status</th>
-                        <th class={tableHead()}>Added</th>
-                        <th class={`${tableHead()} ${stylex.attrs(styles.actions).class}`}>
-                          Actions
-                        </th>
+                        <TableActionsHead />
                       </tr>
                     </thead>
                     <tbody class={tableBody()}>
                       {destinationRows.map((destination) => {
-                        const addedAt = emailDestinationAddedAt(destination.address, logRows);
                         return (
                           <tr key={destination.id} class={tableRow()}>
                             <td class={tableCell()}>
@@ -646,13 +644,6 @@ export default function ProjectEmailPage() {
                                 status={destination.status}
                                 label={emailStatusLabel(destination.status)}
                               />
-                            </td>
-                            <td class={tableCell()}>
-                              {addedAt === null ? (
-                                <Muted>Not recorded</Muted>
-                              ) : (
-                                <Muted title={absoluteTime(addedAt)}>{timeAgo(addedAt)}</Muted>
-                              )}
                             </td>
                             <td class={tableCell()}>
                               <div class={stylex.attrs(styles.actions).class}>
@@ -689,9 +680,16 @@ export default function ProjectEmailPage() {
           <Section
             title="Domains"
             aside={
-              <button type="button" class={button()} disabled={!canDeploy} onclick={openAddDomain}>
-                Add domain
-              </button>
+              domainRows !== null && domainRows.length > 0 ? (
+                <button
+                  type="button"
+                  class={button()}
+                  disabled={!canDeploy}
+                  onclick={openAddDomain}
+                >
+                  Add domain
+                </button>
+              ) : undefined
             }
           >
             <Panel>
@@ -716,9 +714,7 @@ export default function ProjectEmailPage() {
                         <th class={tableHead()}>Domain</th>
                         <th class={tableHead()}>Status</th>
                         <th class={tableHead()}>Added</th>
-                        <th class={`${tableHead()} ${stylex.attrs(styles.actions).class}`}>
-                          Actions
-                        </th>
+                        <TableActionsHead />
                       </tr>
                     </thead>
                     <tbody class={tableBody()}>
@@ -809,11 +805,9 @@ export default function ProjectEmailPage() {
                             </Muted>
                           </td>
                           <td class={tableCell()}>{log.recipient}</td>
-                          <td class={tableCell()}>{log.status}</td>
+                          <td class={tableCell()}>{emailLogStateLabel(log.status)}</td>
                           <td class={tableCell()}>
-                            {log.errorCode === null || log.errorCode === "" ? (
-                              <Muted>None</Muted>
-                            ) : (
+                            {log.errorCode === null || log.errorCode === "" ? null : (
                               <Mono>{log.errorCode}</Mono>
                             )}
                           </td>

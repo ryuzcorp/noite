@@ -82,7 +82,7 @@ import {
   type Failure,
   failureOf,
 } from "../../../../../_data-kit.tsx";
-import { Blank, Muted, Panel, Section } from "../../../../../_kit.tsx";
+import { Blank, Muted, Panel, Section, TableActionsHead } from "../../../../../_kit.tsx";
 import { useConsoleRoute } from "../../../../../_lib/route.ts";
 import { LoadingRows, Note } from "../../../../../_ui.tsx";
 
@@ -595,7 +595,7 @@ export default function R2Page() {
                           <th class={tableHead()}>Name</th>
                           <th class={tableHead()}>Size</th>
                           <th class={tableHead()}>Modified</th>
-                          <th class={tableHead()}>Actions</th>
+                          <TableActionsHead />
                         </tr>
                       </thead>
                       <tbody class={tableBody()}>

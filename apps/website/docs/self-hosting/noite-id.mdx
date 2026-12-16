@@ -33,7 +33,7 @@ curl -sS -X POST "https://api.example.com/api/v1/identity/clients" \
   -H "Content-Type: application/json" \
   -d '{
     "name": "My app",
-    "redirectUris": ["https://app.example.com/api/auth/callback/noite-id"],
+    "redirectUris": ["https://app.example.com/api/auth/oauth2/callback/noite-id"],
     "postLogoutRedirectUris": ["https://app.example.com/"],
     "allowedGroups": ["<group-id>"]
   }'
@@ -69,7 +69,7 @@ Void apps opt into Noite ID in their own `auth.ts` with Better Auth's `genericOA
 
 ```ts
 // auth.ts
-import { defineAuth } from "void";
+import { defineAuth } from "void/auth";
 import { genericOAuth } from "better-auth/plugins";
 
 export default defineAuth(({ defaults, env }) => ({
@@ -81,8 +81,7 @@ export default defineAuth(({ defaults, env }) => ({
           providerId: "noite-id",
           clientId: env.NOITE_ID_CLIENT_ID,
           clientSecret: env.NOITE_ID_CLIENT_SECRET,
-          discoveryUrl: `${env.NOITE_ID_URL}/.well-known/openid-configuration`,
-          redirectURI: `${env.APP_URL}/api/auth/callback/noite-id`,
+          discoveryUrl: `${env.NOITE_ID_ISSUER}/.well-known/openid-configuration`,
           scopes: ["openid", "profile", "email", "groups"],
           pkce: true,
           mapProfileToUser: (profile) => ({
@@ -99,7 +98,7 @@ export default defineAuth(({ defaults, env }) => ({
 }));
 ```
 
-Set `NOITE_ID_URL=https://id.<base>`, `NOITE_ID_CLIENT_ID`, `NOITE_ID_CLIENT_SECRET` (omit the secret for a public client) and your app's `APP_URL`, and register `${APP_URL}/api/auth/callback/noite-id` as the client's redirect URI. Start the flow from the app:
+Set `NOITE_ID_ISSUER=https://id.<base>`, `NOITE_ID_CLIENT_ID`, `NOITE_ID_CLIENT_SECRET` (omit the secret for a public client), and register `https://<app host>/api/auth/oauth2/callback/noite-id` as the client's redirect URI (Better Auth derives the callback from the app's base URL). Start the flow from the app:
 
 ```ts
 await authClient.signIn.social({ provider: "noite-id", callbackURL: "/" });

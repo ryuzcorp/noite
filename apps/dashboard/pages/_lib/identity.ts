@@ -296,10 +296,13 @@ export function buildNoiteIdEnvSnippet(input: NoiteIdSnippetInput): string {
   return lines.join("\n");
 }
 
-/** Better Auth `genericOAuth` config from the Noite ID docs, with the app's
- * `APP_URL` callback path. */
+/** Callback path Better Auth derives from the app's base URL for the
+ * `noite-id` genericOAuth provider. */
+export const NOITE_ID_CALLBACK_PATH = "/api/auth/oauth2/callback/noite-id";
+
+/** Better Auth `genericOAuth` config from the Noite ID docs. */
 export const NOITE_ID_AUTH_SNIPPET = `// auth.ts
-import { defineAuth } from "void";
+import { defineAuth } from "void/auth";
 import { genericOAuth } from "better-auth/plugins";
 
 export default defineAuth(({ defaults, env }) => ({
@@ -312,7 +315,6 @@ export default defineAuth(({ defaults, env }) => ({
           clientId: env.NOITE_ID_CLIENT_ID,
           clientSecret: env.NOITE_ID_CLIENT_SECRET,
           discoveryUrl: \`\${env.NOITE_ID_ISSUER}/.well-known/openid-configuration\`,
-          redirectURI: \`\${env.APP_URL}/api/auth/callback/noite-id\`,
           scopes: ["openid", "profile", "email", "groups"],
           pkce: true,
           mapProfileToUser: (profile) => ({

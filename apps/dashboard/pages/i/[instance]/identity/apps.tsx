@@ -39,7 +39,7 @@ import {
   useInstanceInfo,
   type FailureInfo,
 } from "../../../_instance-kit.tsx";
-import { Blank, Mono, Muted, Panel, Section } from "../../../_kit.tsx";
+import { Blank, Mono, Muted, Panel, Section, TableActionsHead } from "../../../_kit.tsx";
 import { readConsoleState, type InstanceSummary } from "../../../_lib/console.ts";
 import { absoluteTime, timeAgo } from "../../../_lib/format.ts";
 import {
@@ -53,6 +53,7 @@ import {
   listIdentityClients,
   listIdentityGroups,
   NOITE_ID_AUTH_SNIPPET,
+  NOITE_ID_CALLBACK_PATH,
   parseRedirectUris,
   rotateIdentityClientSecret,
   updateIdentityClient,
@@ -274,7 +275,6 @@ function AppsBody({ instance, runnerUrl }: { instance: InstanceSummary; runnerUr
           public: created.public,
           secret: created.secret ?? null,
         });
-        notice.set(`Created ${created.name}.`);
       } else {
         const updated = await updateIdentityClient(runnerUrl, editing, {
           name: trimmedName,
@@ -307,7 +307,6 @@ function AppsBody({ instance, runnerUrl }: { instance: InstanceSummary; runnerUr
         public: client.public,
         secret: result.secret,
       });
-      notice.set(`Rotated the secret for ${client.name}.`);
     } catch (error) {
       actionError.set(failureOf(error));
     } finally {
@@ -425,9 +424,11 @@ function AppsBody({ instance, runnerUrl }: { instance: InstanceSummary; runnerUr
       <Section
         title="Apps"
         aside={
-          <button type="button" class={button()} onclick={openCreate}>
-            New app
-          </button>
+          clientRows !== null && clientRows.length > 0 ? (
+            <button type="button" class={button()} onclick={openCreate}>
+              New app
+            </button>
+          ) : undefined
         }
       >
         {loading() && clientRows === null ? (
@@ -454,7 +455,7 @@ function AppsBody({ instance, runnerUrl }: { instance: InstanceSummary; runnerUr
                     <th class={tableHead()}>Type</th>
                     <th class={tableHead()}>Allowed</th>
                     <th class={tableHead()}>Created</th>
-                    <th class={`${tableHead()} ${stylex.attrs(styles.actions).class}`}>Actions</th>
+                    <TableActionsHead />
                   </tr>
                 </thead>
                 <tbody class={tableBody()}>
@@ -549,7 +550,7 @@ function AppsBody({ instance, runnerUrl }: { instance: InstanceSummary; runnerUr
               rows={3}
               autocomplete="off"
               spellcheck={false}
-              placeholder="https://app.example.com/api/auth/callback/noite-id"
+              placeholder={`https://app.example.com${NOITE_ID_CALLBACK_PATH}`}
               value={redirectText()}
               oninput={(event) => redirectText.set((event.target as HTMLTextAreaElement).value)}
             />
@@ -558,7 +559,11 @@ function AppsBody({ instance, runnerUrl }: { instance: InstanceSummary; runnerUr
               <span class={stylex.attrs(styles.inlineCode).class}>
                 https://*.example.com/callback
               </span>{" "}
-              are allowed.
+              are allowed. Void apps use{" "}
+              <span class={stylex.attrs(styles.inlineCode).class}>
+                {`https://<app host>${NOITE_ID_CALLBACK_PATH}`}
+              </span>
+              .
             </MutedText>
           </div>
           <Field label="Type">

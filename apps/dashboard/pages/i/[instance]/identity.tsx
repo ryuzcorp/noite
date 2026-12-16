@@ -26,7 +26,7 @@ import {
 import { RowMenu } from "../../_deploys-kit.tsx";
 import { GroupPicker, IdentityShell, SecretOnceField } from "../../_identity-kit.tsx";
 import { ensureConsole, failureInfo, FailureNote, type FailureInfo } from "../../_instance-kit.tsx";
-import { Blank, Muted, Panel, Section } from "../../_kit.tsx";
+import { Blank, Muted, Panel, Section, TableActionsHead } from "../../_kit.tsx";
 import { readConsoleState, type InstanceSummary } from "../../_lib/console.ts";
 import { absoluteTime, timeAgo } from "../../_lib/format.ts";
 import {
@@ -191,7 +191,6 @@ function UsersBody({ instance, runnerUrl }: { instance: InstanceSummary; runnerU
       inviteResult.set(created);
       inviteOpen.set(false);
       await loadInvitations();
-      notice.set("Invitation created.");
     } catch (error) {
       inviteError.set(failureOf(error));
     } finally {
@@ -301,9 +300,11 @@ function UsersBody({ instance, runnerUrl }: { instance: InstanceSummary; runnerU
       <Section
         title="Users"
         aside={
-          <button type="button" class={button()} onclick={openInvite}>
-            Invite user
-          </button>
+          userRows !== null && userRows.length > 0 ? (
+            <button type="button" class={button()} onclick={openInvite}>
+              Invite user
+            </button>
+          ) : undefined
         }
       >
         {loading() && userRows === null ? (
@@ -330,7 +331,7 @@ function UsersBody({ instance, runnerUrl }: { instance: InstanceSummary; runnerU
                     <th class={tableHead()}>Groups</th>
                     <th class={tableHead()}>Passkeys</th>
                     <th class={tableHead()}>Created</th>
-                    <th class={`${tableHead()} ${stylex.attrs(styles.actions).class}`}>Actions</th>
+                    <TableActionsHead />
                   </tr>
                 </thead>
                 <tbody class={tableBody()}>
@@ -416,7 +417,7 @@ function UsersBody({ instance, runnerUrl }: { instance: InstanceSummary; runnerU
                     <th class={tableHead()}>Name</th>
                     <th class={tableHead()}>Groups</th>
                     <th class={tableHead()}>Expires</th>
-                    <th class={`${tableHead()} ${stylex.attrs(styles.actions).class}`}>Actions</th>
+                    <TableActionsHead />
                   </tr>
                 </thead>
                 <tbody class={tableBody()}>

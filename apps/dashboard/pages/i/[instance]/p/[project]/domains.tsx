@@ -25,7 +25,7 @@ import {
   Stack,
   TightStack,
 } from "../../../../_config-kit.tsx";
-import { Blank, Mono, Panel, Section, Status } from "../../../../_kit.tsx";
+import { Blank, Mono, Panel, Section, Status, TableActionsHead } from "../../../../_kit.tsx";
 import type { SettingsDomain } from "../../../../_lib/api.ts";
 import { hasScope, readSession } from "../../../../_lib/console.ts";
 import { absoluteTime, timeAgo } from "../../../../_lib/format.ts";
@@ -366,7 +366,7 @@ export default function DomainsPage() {
                       <th class={tableHead()}>Hostname</th>
                       <th class={tableHead()}>Status</th>
                       <th class={tableHead()}>Added</th>
-                      {canAdmin ? <th class={tableHead()}>Actions</th> : null}
+                      {canAdmin ? <TableActionsHead /> : null}
                     </tr>
                   </thead>
                   <tbody class={tableBody()}>

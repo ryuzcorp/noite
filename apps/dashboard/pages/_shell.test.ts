@@ -99,6 +99,10 @@ test("formatting helpers render compact operator copy", () => {
   expect(timeAgo("2026-12-16T11:59:30Z", now)).toBe("just now");
   expect(timeAgo("2026-12-16T11:55:00Z", now)).toBe("5m ago");
   expect(timeAgo("2026-12-16T09:00:00Z", now)).toBe("3h ago");
+  expect(timeAgo("2026-12-23T12:00:00Z", now)).toBe("in 7 days");
+  expect(timeAgo("2026-12-16T13:00:00Z", now)).toBe("in 1 hour");
+  expect(timeAgo("2026-12-16T12:05:00Z", now)).toBe("in 5 minutes");
+  expect(timeAgo("2026-12-17T12:00:00Z", now)).toBe("in 1 day");
   expect(timeAgo(null, now)).toBe("never");
   expect(duration(850)).toBe("850ms");
   expect(duration(184_000)).toBe("3m 04s");

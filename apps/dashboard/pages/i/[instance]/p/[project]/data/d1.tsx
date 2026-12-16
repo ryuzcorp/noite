@@ -95,7 +95,7 @@ import {
   type Failure,
   failureOf,
 } from "../../../../../_data-kit.tsx";
-import { Blank, Muted, Panel, Section } from "../../../../../_kit.tsx";
+import { Blank, Muted, Panel, Section, TableActionsHead } from "../../../../../_kit.tsx";
 import { LoadingRows, Note } from "../../../../../_ui.tsx";
 
 const styles = stylex.create({
@@ -1242,7 +1242,7 @@ export default function D1Page() {
                               <th class={tableHead()}>Created</th>
                               <th class={tableHead()}>Note</th>
                               <th class={tableHead()}>Size</th>
-                              <th class={tableHead()}>Actions</th>
+                              <TableActionsHead />
                             </tr>
                           </thead>
                           <tbody class={tableBody()}>
@@ -1543,7 +1543,7 @@ export default function D1Page() {
                                   </button>
                                 </th>
                               ))}
-                              {!canWrite ? null : <th class={tableHead()}>Actions</th>}
+                              {!canWrite ? null : <TableActionsHead />}
                             </tr>
                           </thead>
                           <tbody class={tableBody()}>

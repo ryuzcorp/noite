@@ -4,6 +4,7 @@
 
 import { Link } from "@ilha/void";
 import * as stylex from "@stylexjs/stylex";
+import { tableHead } from "coatx/table";
 import { colors } from "coatx/tokens.stylex";
 import type { View } from "ilha";
 
@@ -144,6 +145,17 @@ const styles = stylex.create({
     minWidth: 0,
     backgroundColor: { default: "transparent", ":hover": colors.muted },
   },
+  srOnly: {
+    position: "absolute",
+    width: 1,
+    height: 1,
+    padding: 0,
+    margin: -1,
+    overflow: "hidden",
+    clip: "rect(0, 0, 0, 0)",
+    whiteSpace: "nowrap",
+    borderWidth: 0,
+  },
   mono: {
     fontFamily: "var(--font-mono)",
     fontSize: "0.8125rem",
@@ -267,6 +279,15 @@ export function Status({ status, label }: { status: string | null | undefined; l
       <Dot status={status} />
       {label ?? statusLabel(status)}
     </span>
+  );
+}
+
+/** Screen-reader-only header for a table's row-actions column. */
+export function TableActionsHead() {
+  return (
+    <th class={tableHead()}>
+      <span class={stylex.attrs(styles.srOnly).class}>Actions</span>
+    </th>
   );
 }
 

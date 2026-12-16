@@ -2,9 +2,9 @@ import { expect, test } from "vite-plus/test";
 
 import {
   defaultSender,
-  emailDestinationAddedAt,
   emailDomainAddedAt,
   emailDomainTxtRecord,
+  emailLogStateLabel,
   emailStatusLabel,
   instanceRecipientPolicyText,
   recipientPolicyLabel,
@@ -60,30 +60,16 @@ test("usagePercent clamps the monthly allowance bar to 0..100", () => {
   expect(usagePercent(3, 0)).toBe(0);
 });
 
-test("emailDestinationAddedAt picks the earliest retained log for the address", () => {
-  const logs = [
-    {
-      timestamp: "2026-12-16T10:05:00Z",
-      direction: "sent",
-      operationId: "op-2",
-      recipient: "Alice@Example.com",
-      status: "verification_sent",
-      errorCode: null,
-      providerReference: null,
-    },
-    {
-      timestamp: "2026-12-16T10:00:00Z",
-      direction: "sent",
-      operationId: "op-1",
-      recipient: "alice@example.com",
-      status: "verification_sent",
-      errorCode: null,
-      providerReference: null,
-    },
-  ];
-  expect(emailDestinationAddedAt("alice@example.com", logs)).toBe("2026-12-16T10:00:00Z");
-  expect(emailDestinationAddedAt("bob@example.com", logs)).toBeNull();
-  expect(emailDestinationAddedAt("alice@example.com", null)).toBeNull();
+test("email log state labels cover every runner status", () => {
+  expect(emailLogStateLabel("verification_pending")).toBe("Verification pending");
+  expect(emailLogStateLabel("verification_sent")).toBe("Verification sent");
+  expect(emailLogStateLabel("verification_failed")).toBe("Verification failed");
+  expect(emailLogStateLabel("attempt_started")).toBe("Sending");
+  expect(emailLogStateLabel("provider_accepted")).toBe("Accepted");
+  expect(emailLogStateLabel("rejected")).toBe("Rejected");
+  expect(emailLogStateLabel("failed")).toBe("Failed");
+  expect(emailLogStateLabel("outcome_unknown")).toBe("Unknown");
+  expect(emailLogStateLabel("")).toBe("Unknown");
 });
 
 test("emailDomainAddedAt prefers the outbound readiness timestamp", () => {

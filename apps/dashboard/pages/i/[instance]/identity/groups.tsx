@@ -323,17 +323,19 @@ function GroupsBody({ instance, runnerUrl }: { instance: InstanceSummary; runner
       <Section
         title="Groups"
         aside={
-          <button
-            type="button"
-            class={button()}
-            onclick={() => {
-              newName.set("");
-              newError.set(null);
-              newOpen.set(true);
-            }}
-          >
-            New group
-          </button>
+          groupRows !== null && groupRows.length > 0 ? (
+            <button
+              type="button"
+              class={button()}
+              onclick={() => {
+                newName.set("");
+                newError.set(null);
+                newOpen.set(true);
+              }}
+            >
+              New group
+            </button>
+          ) : undefined
         }
       >
         {loading() && groupRows === null ? (

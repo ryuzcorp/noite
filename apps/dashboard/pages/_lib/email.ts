@@ -254,26 +254,20 @@ export function usagePercent(attempts: number, limit: number): number {
   return Math.min(100, Math.max(0, Math.round((attempts / limit) * 100)));
 }
 
-/** Earliest retained log timestamp for a recipient ("Added"); the platform
- * destinations route does not return a creation time. */
-export function emailDestinationAddedAt(
-  address: string,
-  logs: readonly EmailLog[] | null | undefined,
-): string | null {
-  const needle = address.trim().toLowerCase();
-  let earliest: string | null = null;
-  let earliestMs = Number.POSITIVE_INFINITY;
-  for (const log of logs ?? []) {
-    if (log.recipient.trim().toLowerCase() !== needle) {
-      continue;
-    }
-    const at = Date.parse(log.timestamp);
-    if (Number.isFinite(at) && at < earliestMs) {
-      earliestMs = at;
-      earliest = log.timestamp;
-    }
-  }
-  return earliest;
+const EMAIL_LOG_STATE_LABELS: Readonly<Record<string, string>> = {
+  verification_pending: "Verification pending",
+  verification_sent: "Verification sent",
+  verification_failed: "Verification failed",
+  attempt_started: "Sending",
+  provider_accepted: "Accepted",
+  rejected: "Rejected",
+  failed: "Failed",
+  outcome_unknown: "Unknown",
+};
+
+/** Human-readable email log state for each status the runner writes. */
+export function emailLogStateLabel(status: string): string {
+  return EMAIL_LOG_STATE_LABELS[status.trim().toLowerCase()] ?? "Unknown";
 }
 
 /** Earliest retained timestamp we can report for a custom domain ("Added"). */

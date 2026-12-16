@@ -5,7 +5,7 @@ const MINUTE = 60 * SECOND;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 
-/** "just now", "4m ago", "3h ago", "2d ago", then a short date. */
+/** "just now", "4m ago", "3h ago", "2d ago", "in 7 days", then a short date. */
 export function timeAgo(iso: string | number | null | undefined, now = Date.now()): string {
   if (iso === null || iso === undefined || iso === "") {
     return "never";
@@ -14,7 +14,26 @@ export function timeAgo(iso: string | number | null | undefined, now = Date.now(
   if (!Number.isFinite(at)) {
     return "unknown";
   }
-  const delta = Math.max(0, now - at);
+  if (at > now) {
+    const future = at - now;
+    if (future < 45 * SECOND) {
+      return "just now";
+    }
+    if (future < HOUR) {
+      const minutes = Math.max(1, Math.round(future / MINUTE));
+      return `in ${minutes} minute${minutes === 1 ? "" : "s"}`;
+    }
+    if (future < DAY) {
+      const hours = Math.max(1, Math.round(future / HOUR));
+      return `in ${hours} hour${hours === 1 ? "" : "s"}`;
+    }
+    if (future < 14 * DAY) {
+      const days = Math.max(1, Math.round(future / DAY));
+      return `in ${days} day${days === 1 ? "" : "s"}`;
+    }
+    return new Date(at).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  }
+  const delta = now - at;
   if (delta < 45 * SECOND) {
     return "just now";
   }

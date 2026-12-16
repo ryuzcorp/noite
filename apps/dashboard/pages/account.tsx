@@ -17,7 +17,7 @@ import {
 import { atom, watch } from "ilha";
 
 import { ConfirmDialog, DetailGrid, FormField, PlainInput } from "./_instance-kit.tsx";
-import { Blank, Muted, Panel, Section } from "./_kit.tsx";
+import { Blank, Muted, Panel, Section, TableActionsHead } from "./_kit.tsx";
 import {
   authClient,
   deletePasskey,
@@ -287,7 +287,7 @@ export default function Account() {
                   <tr class={tableRow()}>
                     <th class={tableHead()}>Passkey</th>
                     <th class={tableHead()}>Added</th>
-                    <th class={`${tableHead()} ${stylex.attrs(styles.actions).class}`}>Actions</th>
+                    <TableActionsHead />
                   </tr>
                 </thead>
                 <tbody class={tableBody()}>

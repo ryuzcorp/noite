@@ -33,7 +33,7 @@ import {
   TightStack,
   TokenBox,
 } from "../../../../_config-kit.tsx";
-import { Blank, Mono, Panel, Section, Status } from "../../../../_kit.tsx";
+import { Blank, Mono, Panel, Section, Status, TableActionsHead } from "../../../../_kit.tsx";
 import type { ProjectSettings, SettingsLimits } from "../../../../_lib/api.ts";
 import {
   createProjectToken,
@@ -657,7 +657,7 @@ export default function SettingsPage() {
                           <tr class={tableRow()}>
                             <th class={tableHead()}>Key</th>
                             <th class={tableHead()}>Value</th>
-                            {canManageProjects ? <th class={tableHead()}>Actions</th> : null}
+                            {canManageProjects ? <TableActionsHead /> : null}
                           </tr>
                         </thead>
                         <tbody class={tableBody()}>
@@ -920,7 +920,7 @@ export default function SettingsPage() {
                       <th class={tableHead()}>Created</th>
                       <th class={tableHead()}>Expires</th>
                       <th class={tableHead()}>Last used</th>
-                      {canTokens ? <th class={tableHead()}>Actions</th> : null}
+                      {canTokens ? <TableActionsHead /> : null}
                     </tr>
                   </thead>
                   <tbody class={tableBody()}>
