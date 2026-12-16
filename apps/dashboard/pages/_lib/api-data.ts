@@ -4,40 +4,9 @@
 // lives here per the console build contract.
 
 import { consoleFetch } from "./console.ts";
-import { API_TIMEOUT_MS, proxyUrl, RunnerError, retryAfterMs } from "./runner.ts";
-import type { OAuthError, RunnerErrorBody } from "./api.ts";
+import { API_TIMEOUT_MS, callRunner, proxyUrl, readError, RunnerError } from "./runner.ts";
 
 // --- HTTP plumbing ------------------------------------------------------------
-
-async function readError(res: Response): Promise<RunnerError> {
-  const text = await res.text().catch(() => "");
-  const retryMs = retryAfterMs(res.headers.get("retry-after"));
-  try {
-    const body = JSON.parse(text) as Partial<RunnerErrorBody & OAuthError>;
-    if (typeof body.error === "string") {
-      return new RunnerError(
-        res.status,
-        body.error,
-        typeof body.error_description === "string" ? body.error_description : body.error,
-        retryMs,
-      );
-    }
-    if (typeof body.code === "string" && typeof body.message === "string") {
-      return new RunnerError(res.status, body.code, body.message, retryMs);
-    }
-  } catch {
-    // Falls through to the generic mapping below.
-  }
-  if (res.status === 404 && text.trim() === "") {
-    return new RunnerError(
-      res.status,
-      "not_found",
-      "Not found — a preview target with no deploy yet reads as not found.",
-      retryMs,
-    );
-  }
-  return new RunnerError(res.status, "http_error", `Runner answered ${res.status}.`, retryMs);
-}
 
 async function request(runnerUrl: string, path: string, init: RequestInit = {}): Promise<Response> {
   try {
@@ -54,34 +23,6 @@ async function request(runnerUrl: string, path: string, init: RequestInit = {}):
         : "Cannot reach the runner.",
     );
   }
-}
-
-interface CallOptions {
-  method?: string;
-  body?: unknown;
-}
-
-async function callJson<T>(runnerUrl: string, path: string, options: CallOptions = {}): Promise<T> {
-  const headers: Record<string, string> = {};
-  if (options.body !== undefined) {
-    headers["content-type"] = "application/json";
-  }
-  const res = await request(runnerUrl, path, {
-    method: options.method ?? "GET",
-    headers,
-    body: options.body === undefined ? undefined : JSON.stringify(options.body),
-  });
-  if (!res.ok) {
-    throw await readError(res);
-  }
-  if (res.status === 204) {
-    return undefined as T;
-  }
-  const text = await res.text();
-  if (text.trim() === "") {
-    return undefined as T;
-  }
-  return JSON.parse(text) as T;
 }
 
 function withTarget(path: string, targetId?: string): string {
@@ -136,7 +77,7 @@ export function listKvNamespaces(
   projectId: string,
   targetId?: string,
 ): Promise<KvNamespace[]> {
-  return callJson<KvNamespace[]>(
+  return callRunner<KvNamespace[]>(
     runnerUrl,
     withTarget(projectDataPath(projectId, "/kv"), targetId),
   );
@@ -163,7 +104,7 @@ export function listKvKeys(
     params.set("target", targetId);
   }
   const query = params.size > 0 ? `?${params.toString()}` : "";
-  return callJson<KvListPage>(
+  return callRunner<KvListPage>(
     runnerUrl,
     `${projectDataPath(projectId, `/kv/${encodeURIComponent(binding)}`)}${query}`,
   );
@@ -286,7 +227,7 @@ export function listSnapshots(
     params.set("limit", String(input.limit));
   }
   const query = params.size > 0 ? `?${params.toString()}` : "";
-  return callJson<SnapshotPage>(runnerUrl, `${snapshotPath(projectId, database)}${query}`);
+  return callRunner<SnapshotPage>(runnerUrl, `${snapshotPath(projectId, database)}${query}`);
 }
 
 export function createSnapshot(
@@ -296,7 +237,7 @@ export function createSnapshot(
   note?: string,
 ): Promise<SnapshotView> {
   const trimmed = note?.trim() ?? "";
-  return callJson<SnapshotView>(runnerUrl, snapshotPath(projectId, database), {
+  return callRunner<SnapshotView>(runnerUrl, snapshotPath(projectId, database), {
     method: "POST",
     body: trimmed === "" ? {} : { note: trimmed },
   });
@@ -308,7 +249,7 @@ export function getSnapshotDownload(
   database: string,
   snapshotId: string,
 ): Promise<SnapshotDownload> {
-  return callJson<SnapshotDownload>(
+  return callRunner<SnapshotDownload>(
     runnerUrl,
     snapshotPath(projectId, database, `/${encodeURIComponent(snapshotId)}`),
   );
@@ -320,7 +261,7 @@ export async function deleteSnapshot(
   database: string,
   snapshotId: string,
 ): Promise<void> {
-  await callJson<void>(
+  await callRunner<void>(
     runnerUrl,
     snapshotPath(projectId, database, `/${encodeURIComponent(snapshotId)}`),
     { method: "DELETE" },
@@ -333,7 +274,7 @@ export function restoreSnapshot(
   database: string,
   snapshotId: string,
 ): Promise<RestoreResult> {
-  return callJson<RestoreResult>(
+  return callRunner<RestoreResult>(
     runnerUrl,
     snapshotPath(projectId, database, `/${encodeURIComponent(snapshotId)}/restore`),
     { method: "POST", body: {} },

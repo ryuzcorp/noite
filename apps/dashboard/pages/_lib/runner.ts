@@ -114,7 +114,8 @@ export function retryAfterMs(header: string | null): number | null {
   return null;
 }
 
-async function readError(res: Response): Promise<RunnerError> {
+/** Map a failed runner response to a RunnerError (`{code,message}` or OAuth shape). */
+export async function readError(res: Response): Promise<RunnerError> {
   const text = await res.text().catch(() => "");
   const retryMs = retryAfterMs(res.headers.get("retry-after"));
   try {
