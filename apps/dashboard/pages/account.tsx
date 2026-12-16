@@ -69,7 +69,7 @@ export default function Account() {
     <div class={stylex.attrs(styles.stack).class}>
       <PageHeader
         title="Account"
-        description="Your console identity, connected instances, and session."
+        description="Who you are signed in as, and the instances you can sign in with."
       />
 
       {problem() === null ? null : (
