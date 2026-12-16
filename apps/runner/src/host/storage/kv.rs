@@ -102,8 +102,10 @@ pub async fn kv_list(
     cursor: &str,
     limit: usize,
 ) -> anyhow::Result<KvPage> {
-    let want = limit.clamp(1, MAX_LIST_LIMIT);
-    let fetch = (want + 1).min(MAX_LIST_LIMIT);
+    // Leave room for the look-ahead row: a full page at the Cello ceiling
+    // must still answer a cursor instead of silently stopping.
+    let want = limit.clamp(1, MAX_LIST_LIMIT - 1);
+    let fetch = want + 1;
     let mut rest = vec![namespace_id.to_string(), "--json".to_string()];
     if !prefix.is_empty() {
         rest.push("--prefix".into());
@@ -238,10 +240,16 @@ pub async fn kv_delete(
     Ok(())
 }
 
-/// Guard a key before it reaches Cello: non-empty, bounded, no NUL bytes.
+/// Guard a key before it reaches Cello: non-empty, bounded, no NUL bytes,
+/// and never starting with `-`. Cello's hand-written kv parser has no `--`
+/// end-of-options marker: a dash-prefixed key would be read as a flag (or
+/// `--help`, which exits 0 without doing the operation).
 pub fn valid_key(key: &str) -> Result<(), &'static str> {
     if key.is_empty() {
         return Err("key is required");
+    }
+    if key.starts_with('-') {
+        return Err("key must not start with '-'");
     }
     if key.len() > MAX_KEY_BYTES {
         return Err("key exceeds the 512 byte cap");
@@ -260,6 +268,8 @@ mod tests {
     fn keys_are_bounded() {
         assert!(valid_key("greet").is_ok());
         assert!(valid_key("").is_err());
+        assert!(valid_key("-flag").is_err());
+        assert!(valid_key("--help").is_err());
         assert!(valid_key(&"k".repeat(MAX_KEY_BYTES + 1)).is_err());
         assert!(valid_key("a\0b").is_err());
     }

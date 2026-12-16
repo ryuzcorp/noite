@@ -179,12 +179,14 @@ pub struct ResolveQuery {
     slug: Option<String>,
 }
 /// Creation slug rules (Void slugs are DNS-ish; the app layer re-checks).
+/// UUID-shaped slugs are refused so a slug can never shadow a project id.
 pub fn valid_slug(slug: &str) -> bool {
     !slug.is_empty()
         && slug.len() <= 63
         && slug
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && uuid::Uuid::parse_str(slug).is_err()
 }
 
 pub async fn resolve_handler(
@@ -456,6 +458,9 @@ mod tests {
         assert!(!valid_slug("UPPER"));
         assert!(!valid_slug("has space"));
         assert!(!valid_slug(&"a".repeat(64)));
+        assert!(!valid_slug("550e8400-e29b-41d4-a716-446655440000"));
+        assert!(!valid_slug("550e8400e29b41d4a716446655440000"));
+        assert!(valid_slug("my-app-550e8400-e29b-41d4-a716-446655440000"));
     }
     /// Every void route addresses its project through `app_or_404`: the
     /// canonical id and the slug resolve to the same row, so the CLI's

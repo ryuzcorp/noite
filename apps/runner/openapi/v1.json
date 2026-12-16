@@ -8744,7 +8744,7 @@
         "operationId": "list_kv_handler",
         "parameters": [
           {
-            "description": "Project id",
+            "description": "Project id or slug",
             "in": "path",
             "name": "project_id",
             "required": true,
@@ -8792,7 +8792,7 @@
         "operationId": "list_keys_handler",
         "parameters": [
           {
-            "description": "Project id",
+            "description": "Project id or slug",
             "in": "path",
             "name": "project_id",
             "required": true,
@@ -8872,7 +8872,7 @@
         "operationId": "delete_value_handler",
         "parameters": [
           {
-            "description": "Project id",
+            "description": "Project id or slug",
             "in": "path",
             "name": "project_id",
             "required": true,
@@ -8918,6 +8918,9 @@
             },
             "description": "KV delete outcome"
           },
+          "400": {
+            "description": "Invalid key"
+          },
           "403": {
             "description": "Denied: missing data write scope, target-scoped grant, or preview target"
           }
@@ -8933,7 +8936,7 @@
         "operationId": "get_value_handler",
         "parameters": [
           {
-            "description": "Project id",
+            "description": "Project id or slug",
             "in": "path",
             "name": "project_id",
             "required": true,
@@ -8970,7 +8973,10 @@
         ],
         "responses": {
           "200": {
-            "description": "Raw KV value bytes, capped at 1 MiB (x-noite-truncated: 1 when capped)"
+            "description": "Raw KV value bytes, capped at 1 MiB (x-noite-truncated: 1 when capped); sent as an attachment with nosniff and a sandbox CSP"
+          },
+          "400": {
+            "description": "Invalid key"
           },
           "403": {
             "description": "Denied: missing data scope, target-scoped grant, or preview target"
@@ -8990,7 +8996,7 @@
         "operationId": "put_value_handler",
         "parameters": [
           {
-            "description": "Project id",
+            "description": "Project id or slug",
             "in": "path",
             "name": "project_id",
             "required": true,
@@ -9035,6 +9041,9 @@
               }
             },
             "description": "KV write outcome"
+          },
+          "400": {
+            "description": "Invalid key"
           },
           "403": {
             "description": "Denied: missing data write scope, target-scoped grant, or preview target"
