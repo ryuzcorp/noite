@@ -211,6 +211,7 @@ jobs:
           project_label
           project_retention
           project_state
+          project_token
           project_write_embargo
           scoped_credential
           telemetry_replay

@@ -10,6 +10,30 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 <!-- Pending release notes live in ## [Unreleased] directly; new notes go in changelog.d/<topic>.md and the release PR assembles both with `bun docker/changelog-release.ts`. -->
 
+## [0.3.0-beta.8] - 2026-12-16
+
+### Operator action required
+
+- Set the new required `NOITE_ADMIN_EMAIL` secret (the console admin identity) before deploying; `CONSOLE_SETUP_TOKEN` is now optional and remains supported as an extra setup gate. The new migration adds `user.role` (default `member`, backfilling existing rows) and `console_invitation`; the first `/setup` registration uses `NOITE_ADMIN_EMAIL` and gets the `admin` role.
+
+### Added
+
+- Console account workflow: passkey accounts carry an `admin` or `member` role; the first `/setup` account is fixed to `NOITE_ADMIN_EMAIL` and becomes admin; admins create one-time `/signup?invite=<token>` invitations (SHA-256 hashed tokens, 7-day expiry), revoke pending invitations, and toggle open registration (off by default) from the Members page through admin-only `/api/console/*` routes. Invitation sign-up accepts once, uses the invitation's role, and is refused after acceptance or expiry.
+- Console API on `/api/v1`: `GET /instance` (version, Cello and platform versions, base domain, uptime, project count, tenancy); instance members (`GET /members`, `DELETE /members/{principalId}` with self and last-admin guards); project deploy tokens (`GET|POST /projects/{id}/tokens`, `DELETE /projects/{id}/tokens/{tokenId}`, the token shown once); `POST /projects/{id}/deployments/{deploymentId}/cancel`; per-project analytics and its recording toggle, the request feed, trigger inventory (cron and queues) and KV browsing and editing (`/projects/{id}/data/kv/...`).
+- Project and deployment reads now carry the console's display fields: `Project.url` (primary production URL), `Project.domains`, `Project.lastDeployment`, and per-attempt `commitMessage`, `commitAuthor`, `actor` and `finishedAt`.
+- The pre-known first-party console client (`https://app.noite.now`, shown as "Noite Console") can request `offline_access` and receive a rotating 30-day refresh token family; each rotation renews the 30-day expiry and replaying a rotated-out token burns the family. The `http://localhost` dev client gets the same only when the runner's public origin is loopback, with its redirect path pinned to `/oauth/callback`.
+- Authorization requests from those first-party clients are narrowed to the principal's held grants instead of failing `invalid_scope`; the consent page and token response carry the narrowed set, an empty intersection still refuses, and other clients (DCR, CIMD) keep the exact-grant requirement.
+
+### Changed
+
+- Every `/api/v1/projects/{project_id}/...` route accepts a project id or slug; ids win on a collision, and slugs shaped like ids (UUIDs) are refused.
+- Revoking an entitlement, disabling a principal or demoting an admin now also revokes that principal's OAuth refresh token families, so a refresh can no longer outlive the access it was minted from.
+
+### Fixed
+
+- Declining `offline_access` is recorded in consent, so a later silent (`prompt=none`) or first-party auto-approval request cannot mint a refresh token without renewed approval.
+- Revoking an entitlement or disabling a principal now revokes that principal's OAuth refresh families; refresh-family minting and rotation require standing holdings (entitlements plus non-expiring bearers), so a temporary access bearer cannot justify or sustain a refresh family.
+
 ## [0.3.0-beta.7] - 2026-12-15
 
 ### Operator action required
