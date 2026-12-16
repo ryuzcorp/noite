@@ -15,13 +15,13 @@ use serde_json::{json, Value};
 
 use crate::AppState;
 
-/// The stock `void` CLI this platform tracks. Discovery's `platformVersion`
-/// must clear every supported CLI's `MIN_PLATFORM_VERSION` (1.15.0 for
-/// `void@1.15.0`); older CLIs (1.13.x, 1.14.x) accept a newer platform and
-/// keep using the legacy per-module upload path. `workerModuleStore` advertises
-/// the 1.15 content-addressed module store used for unchanged-module reuse and
+/// The stock `void` CLI contract this platform tracks. Discovery's
+/// `platformVersion` must clear every supported CLI's `MIN_PLATFORM_VERSION`
+/// (1.17.0 for `void@1.17.1`); older CLIs (1.13.x–1.15.x) accept a newer
+/// platform and keep their own wire paths. `workerModuleStore` advertises the
+/// 1.15 content-addressed module store used for unchanged-module reuse and
 /// original sources.
-pub const PLATFORM_VERSION: &str = "1.15.0";
+pub const PLATFORM_VERSION: &str = "1.17.0";
 
 /// `customDomains` is on: the domain routes are backed by Noite's
 /// `app_domain`/`domain_cf` service. Every capability Cello-backed Noite
@@ -149,11 +149,13 @@ pub async fn discovery_handler(
 }
 
 /// Deploy-gate probes (`--skip-migrations`, read replication, Browser Run,
-/// feature flags, Cloudflare Images). Only `originalSources` is on: the
-/// runner accepts and retains the deployment's original sources separately
-/// from the Worker bundle (`void_original_sources` + CAS). The rest stay
-/// off so the CLI refuses those features client-side with its own upgrade
-/// message before any byte is uploaded.
+/// feature flags, Cloudflare Images, Workers AI, worker settings). Only
+/// `originalSources` is on: the runner accepts and retains the deployment's
+/// original sources separately from the Worker bundle in the
+/// `void_original_sources` CAS store. The rest stay off so the CLI refuses
+/// those features client-side with its own upgrade message before any byte is
+/// uploaded. The 1.17 probes `workersAi` and `workerSettings` cover
+/// `bindings.workersAi` and manifest v10 worker settings.
 pub async fn capabilities_handler() -> impl IntoResponse {
     Json(deploy_capabilities_json())
 }
@@ -167,6 +169,8 @@ fn deploy_capabilities_json() -> Value {
         "originalSources": true,
         "flagship": false,
         "images": false,
+        "workersAi": false,
+        "workerSettings": false,
         "migrationProtocolVersion": 2,
         "supportedClassifierVersions": [1],
     })
@@ -229,7 +233,7 @@ mod tests {
             .split('.')
             .map(|p| p.parse().expect("semver"))
             .collect();
-        assert_eq!(parts, vec![1, 15, 0]);
+        assert_eq!(parts, vec![1, 17, 0]);
     }
 
     #[test]
@@ -242,6 +246,8 @@ mod tests {
             ("originalSources", true),
             ("flagship", false),
             ("images", false),
+            ("workersAi", false),
+            ("workerSettings", false),
         ] {
             assert_eq!(caps.get(name), Some(&Value::Bool(want)), "{name}");
         }

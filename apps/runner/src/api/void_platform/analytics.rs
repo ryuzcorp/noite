@@ -1,6 +1,6 @@
 //! Visit analytics routes for the stock `void` CLI (`void project analytics`).
 //!
-//! Wire (stock `void` 1.15, `V:cli/analytics.ts`,
+//! Wire (stock `void` 1.17.1, `V:cli/analytics.ts`,
 //! `V:cli/analytics-api-types.ts`):
 //! - `GET /projects/:id/analytics?range&traffic&host&path` ->
 //!   `ProjectAnalyticsBody`

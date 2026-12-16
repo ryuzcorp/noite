@@ -2,7 +2,7 @@
 //! entries. Tenant logs are lines, not requests, so each line becomes one
 //! entry on `/` — an honest approximation the CLI renders as a tail.
 //!
-//! Wire (stock `void` 1.15.0): `GET
+//! Wire (stock `void` 1.17.1): `GET
 //! /projects/:id/logs?since&limit&deploymentId&level` → `{data:
 //! [{timestamp, outcome, logs: [{level, message[], timestamp}],
 //! exceptions[], url, method, status}], runtimeLogs?}` (`--filter` is
