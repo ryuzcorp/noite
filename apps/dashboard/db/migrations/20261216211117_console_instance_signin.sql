@@ -1,3 +1,4 @@
+-- void:allow-destructive
 CREATE TABLE `console_session` (
 	`id` text PRIMARY KEY NOT NULL,
 	`token_hash` text NOT NULL,
