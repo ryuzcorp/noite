@@ -140,6 +140,7 @@ fn forward_auth_void_access(cfg: &Config) -> Vec<String> {
         format!("forward_auth @void_access {} {{", cfg.caddy_api_upstream),
         "\turi /v1/edge/void-access".into(),
         "\theader_up X-Noite-Project {http.vars.edge_project}".into(),
+        CLIENT_IP_HEADER_UP.to_string(),
         "\tcopy_headers Void-Access-Project Void-Access-Email Void-Access-Name Void-Access-Sub Void-Access-Audience".into(),
     ];
     lines.extend(forward_auth_tail(cfg));
@@ -253,7 +254,10 @@ fn matchers() -> Vec<String> {
         "\texpression {http.vars.edge_route} == 'deny'".into(),
         "}".into(),
         "@auth {".into(),
-        format!("\tpath {}*", env_gate::AUTH_PATH),
+        // Exact env-auth hand-back only: the Void access callback/logout
+        // (`/__noite/auth/callback`, `/__noite/auth/logout`) share the prefix
+        // and must reach `@void_access` on a protected members-only preview.
+        format!("\tpath {}", env_gate::AUTH_PATH),
         "\texpression {http.vars.edge_gate} == '1'".into(),
         "}".into(),
         "@preview_auth {".into(),
@@ -824,6 +828,7 @@ mod tests {
             out.contains("header_up X-Noite-Project {http.vars.edge_project}"),
             "{out}"
         );
+        assert!(out.contains(CLIENT_IP_HEADER_UP), "{out}");
         assert!(
             out.contains(
                 "copy_headers Void-Access-Project Void-Access-Email Void-Access-Name Void-Access-Sub Void-Access-Audience"
@@ -841,6 +846,29 @@ mod tests {
         assert!(void_access < gate, "{out}");
         assert!(gate < wake, "{out}");
         assert!(wake < hold, "{out}");
+    }
+
+    #[test]
+    fn void_access_callback_and_logout_are_not_routed_to_env_auth() {
+        let out = static_caddyfile(&prod_config());
+        assert!(
+            out.contains(
+                "\t@auth {\n\t\tpath /__noite/auth\n\t\texpression {http.vars.edge_gate} == '1'\n\t}"
+            ),
+            "{out}"
+        );
+        assert!(
+            !out.contains("path /__noite/auth*"),
+            "env-auth must match only the exact hand-back path: {out}"
+        );
+        let auth = out.find("handle @auth {").expect("auth handle");
+        let void_access = out
+            .find("forward_auth @void_access")
+            .expect("void access hop");
+        assert!(auth < void_access, "{out}");
+        // `/__noite/auth/callback` and `/__noite/auth/logout` do not match
+        // the exact `@auth` path, so they reach the Void access handler on a
+        // protected members-only preview.
     }
 
     #[test]
@@ -1120,7 +1148,8 @@ mod tests {
         tunnel.tunnel_ingress = true;
         for cfg in [config_for_tests(), prod_config(), behind_proxy, tunnel] {
             let out = static_caddyfile(&cfg);
-            let proxies = out.matches("reverse_proxy ").count();
+            let proxies = out.matches("reverse_proxy ").count()
+                + out.matches("forward_auth @void_access ").count();
             let overwrites = out
                 .matches("header_up X-Noite-Client-Ip {client_ip}")
                 .count();

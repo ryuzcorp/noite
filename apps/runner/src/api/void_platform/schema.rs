@@ -104,6 +104,7 @@ pub async fn apply_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             state_digest TEXT PRIMARY KEY NOT NULL,
             project_id TEXT NOT NULL,
             host TEXT NOT NULL,
+            client_ip TEXT NOT NULL DEFAULT '',
             return_to TEXT NOT NULL,
             expires_at TEXT NOT NULL
         )",

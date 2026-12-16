@@ -55,7 +55,9 @@ pub const GRANT_TTL_S: i64 = 60;
 /// How long a browser stays admitted to one environment.
 pub const COOKIE_TTL_S: i64 = 12 * 3600;
 
-/// The path Caddy routes to [`env_auth`] (`handle /__noite/auth*`).
+/// The exact path Caddy routes to [`env_auth`] (`handle @auth` for
+/// `/__noite/auth` only; the Void access callback/logout live under the same
+/// prefix and are handled by the Void access gate).
 pub const AUTH_PATH: &str = "/__noite/auth";
 
 type HmacSha256 = Hmac<Sha256>;
