@@ -360,6 +360,10 @@ pub(super) fn router(state: &AppState, origins: DashboardOrigins) -> Router<AppS
         .route_layer(middleware::from_fn_with_state(state.clone(), grant))
         .merge(farol_pairing::router().route_layer(refuse()))
         .merge(farol_replay::public_router().route_layer(refuse()))
+        // `/api/v1/me` accepts either a grant bearer or a runner session
+        // cookie, so it authenticates inside the handler rather than behind
+        // the single-bearer grant layer.
+        .route("/api/v1/me", get(farol_console::me_handler))
         // The OpenAPI document is static — the same bytes as the committed
         // snapshot — so third-party clients fetch it before pairing. Still
         // behind the origin allowlist and CORS below, just not the grant.
