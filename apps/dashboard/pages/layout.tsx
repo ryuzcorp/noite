@@ -11,6 +11,7 @@ import {
   loadConsole,
   onConsoleChange,
   readConsoleState,
+  getSession,
   readSession,
   seedConsole,
   type InstanceSummary,
@@ -177,7 +178,7 @@ export default function Layout({ children }: { children?: View }) {
     const unbind = bindPaletteShortcut(() => palette.set(true));
     let loadedFor: string | null = null;
     const syncProjects = (): void => {
-      const current = readSession();
+      const current = getSession();
       if (current === null || loadedFor === current.instanceId) {
         return;
       }
@@ -187,7 +188,7 @@ export default function Layout({ children }: { children?: View }) {
       }
       void listProjects(current.runnerUrl, undefined, 100)
         .then((page) => {
-          if (readSession()?.instanceId === current.instanceId) {
+          if (getSession()?.instanceId === current.instanceId) {
             setSidebarProjects(page.projects, current.instanceId);
           }
         })

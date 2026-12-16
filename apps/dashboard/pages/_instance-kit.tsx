@@ -41,7 +41,7 @@ import {
   type ProjectView,
 } from "./_lib/api-instance.ts";
 import { stepUpWithPasskey } from "./_lib/auth-client.ts";
-import { consoleFetch, loadConsole, readConsoleState } from "./_lib/console.ts";
+import { consoleFetch, getConsoleState, loadConsole } from "./_lib/console.ts";
 import { duration as durationFromMs, shortSha, timeAgo } from "./_lib/format.ts";
 import { projectHref } from "./_lib/route.ts";
 import { listDeployments, readStream, RunnerError } from "./_lib/runner.ts";
@@ -315,7 +315,7 @@ export function openDeployEventStreams(
 
 export function ensureConsole(): void {
   watch.once(() => {
-    if (readConsoleState().status === "idle") {
+    if (getConsoleState().status === "idle") {
       void loadConsole();
     }
   });

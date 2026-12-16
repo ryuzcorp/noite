@@ -216,8 +216,15 @@ export function onConsoleChange(listener: () => void): () => void {
   };
 }
 
+/** Reactive read: subscribes the calling component. Call only while a
+ * component renders (top level, same order every render). */
 export function readConsoleState(): ConsoleState {
   subscribe();
+  return state;
+}
+
+/** Non-reactive read for listeners, effects and async callbacks. */
+export function getConsoleState(): ConsoleState {
   return state;
 }
 
@@ -249,6 +256,11 @@ function sessionFor(current: ConsoleState): ConsoleSession | null {
  * no instance is selected). */
 export function readSession(): ConsoleSession | null {
   return sessionFor(readConsoleState());
+}
+
+/** Non-reactive current session for listeners, effects and async callbacks. */
+export function getSession(): ConsoleSession | null {
+  return sessionFor(state);
 }
 
 export function hasScope(scope: string): boolean {

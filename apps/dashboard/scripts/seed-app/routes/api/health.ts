@@ -8,7 +8,12 @@ interface SeedEnv {
 
 export const GET = defineHandler(async (c) => {
   const env = c.env as SeedEnv;
-  console.log("request", c.req.method, new URL(c.req.url).pathname, env.SERVICE_NAME ?? "__APP_SLUG__");
+  console.log(
+    "request",
+    c.req.method,
+    new URL(c.req.url).pathname,
+    env.SERVICE_NAME ?? "__APP_SLUG__",
+  );
   let orders = 0;
   if (env.DB !== undefined) {
     const row = await env.DB.prepare("SELECT COUNT(*) AS n FROM orders").first<{ n: number }>();
