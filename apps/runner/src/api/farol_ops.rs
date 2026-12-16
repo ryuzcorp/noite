@@ -709,6 +709,10 @@ impl DeploymentHistoryRow {
             error: self.error.clone(),
             created_at: self.created_at.clone(),
             updated_at: self.updated_at.clone(),
+            commit_message: None,
+            commit_author: None,
+            actor: None,
+            finished_at: None,
         }
     }
 }
@@ -754,8 +758,14 @@ pub async fn list_deployments(
     project: &str,
     query: DeploymentListQuery,
 ) -> Result<DeploymentPage, ApiError> {
-    require_project_read(access, project)?;
-    let project = project.trim();
+    let app = super::farol_projects::resolve_scoped_project(
+        &state.pool,
+        access,
+        project,
+        require_project_read,
+    )
+    .await?;
+    let project = app.id.as_str();
     if let Some(status) = &query.status {
         if !valid_status(status) {
             return Err(ApiError::bad("status must be a deployment lifecycle name"));
@@ -799,11 +809,12 @@ pub async fn list_deployments(
     } else {
         None
     };
-    let deployments = rows
+    let mut deployments: Vec<TargetAttempt> = rows
         .into_iter()
         .take(limit as usize)
         .map(|row| row.attempt(project))
         .collect();
+    super::farol_projects::enrich_attempts(state, &app, &mut deployments).await?;
     Ok(DeploymentPage {
         deployments,
         next_cursor,
@@ -1611,7 +1622,12 @@ async fn get_settings_inner(
     project: &str,
 ) -> Result<ProjectSettings, ApiError> {
     let can_manage = can_manage_domains(access, project);
-    let app = service::apps::get(state, project).await.map_err(scrub)?;
+    let resolved = super::farol_projects::resolve_project(&state.pool, project)
+        .await
+        .map_err(scrub)?;
+    let app = service::apps::get(state, &resolved.id)
+        .await
+        .map_err(scrub)?;
     let labels = crate::db::labels::list_labels(&state.pool, &app.id)
         .await
         .map_err(|e| scrub(ApiError::internal(format!("labels read failed: {e}"))))?;
@@ -1625,19 +1641,24 @@ async fn get_settings_inner(
     let browser_telemetry = service::browser_telemetry::get(state, &app.id)
         .await
         .map_err(scrub)?;
+    let mut projects = [Project {
+        id: app.id,
+        slug: app.slug,
+        name: app.name,
+        status: app.status.as_str().to_string(),
+        desired_state: app.desired_state.as_str().to_string(),
+        serving_sha: app.last_deploy_sha,
+        url: String::new(),
+        domains: Vec::new(),
+        last_deployment: None,
+        created_at: app.created_at,
+        updated_at: app.updated_at,
+        last_request_at,
+        labels,
+    }];
+    super::farol_projects::attach_project_extras(state, &mut projects).await?;
     Ok(ProjectSettings {
-        project: Project {
-            id: app.id,
-            slug: app.slug,
-            name: app.name,
-            status: app.status.as_str().to_string(),
-            desired_state: app.desired_state.as_str().to_string(),
-            serving_sha: app.last_deploy_sha,
-            created_at: app.created_at,
-            updated_at: app.updated_at,
-            last_request_at,
-            labels,
-        },
+        project: projects.into_iter().next().expect("single project"),
         domains: domains
             .iter()
             .map(|row| settings_domain(row, can_manage, state.config.cf_fallback_host.as_deref()))

@@ -21,6 +21,7 @@ pub(crate) mod farol_audit;
 pub(crate) mod farol_auth;
 pub(crate) mod farol_builds;
 pub(crate) mod farol_commits;
+pub(crate) mod farol_console;
 mod farol_data;
 pub(crate) mod farol_fence;
 pub(crate) use farol_data::auditable_id;

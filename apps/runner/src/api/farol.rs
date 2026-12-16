@@ -21,9 +21,10 @@ use utoipa::{
 use crate::{authority, AppState};
 
 use super::{
-    farol_audit, farol_builds, farol_commits, farol_data, farol_fence, farol_grants, farol_hosted,
-    farol_mcp, farol_ops, farol_pairing, farol_previews, farol_projects, farol_replay,
-    farol_sandbox, farol_snapshots, farol_streams, farol_transfer, farol_usage, farol_workflows,
+    farol_audit, farol_builds, farol_commits, farol_console, farol_data, farol_fence, farol_grants,
+    farol_hosted, farol_mcp, farol_ops, farol_pairing, farol_previews, farol_projects,
+    farol_replay, farol_sandbox, farol_snapshots, farol_streams, farol_transfer, farol_usage,
+    farol_workflows,
 };
 
 #[derive(Serialize, ToSchema)]
@@ -250,6 +251,7 @@ static OPENAPI_JSON: std::sync::LazyLock<bytes::Bytes> = std::sync::LazyLock::ne
 fn build_openapi() -> utoipa::openapi::OpenApi {
     let mut api = RunnerApi::openapi();
     api.merge(farol_projects::ProjectApi::openapi());
+    api.merge(farol_console::ConsoleApi::openapi());
     api.merge(farol_audit::AuditApi::openapi());
     api.merge(farol_grants::GrantsApi::openapi());
     api.merge(farol_ops::OpsApi::openapi());
@@ -321,6 +323,7 @@ pub(super) fn router(state: &AppState, origins: DashboardOrigins) -> Router<AppS
     let refuse = || middleware::from_fn_with_state(state.clone(), farol_hosted::refuse_hosted);
     Router::new()
         .merge(farol_projects::router())
+        .merge(farol_console::router())
         .merge(farol_audit::router())
         .merge(farol_builds::router())
         .merge(farol_commits::router())
@@ -359,6 +362,10 @@ pub(super) fn router(state: &AppState, origins: DashboardOrigins) -> Router<AppS
         .layer(middleware::from_fn(response_policy))
         .layer(dashboard_cors(&origins))
         .layer(middleware::from_fn_with_state(origins, check_origin))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            farol_projects::resolve_project_path,
+        ))
 }
 
 #[cfg(test)]

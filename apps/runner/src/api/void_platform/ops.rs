@@ -278,6 +278,90 @@ async fn audit_cancel(
     .ok();
 }
 
+/// Shared outcome of one cancel attempt over a target deployment row.
+pub(crate) enum CancelAttemptOutcome {
+    Cancelled,
+    Refused { word: &'static str, message: String },
+}
+
+/// The shared cancel implementation behind both the stock Void route and the
+/// `/api/v1` route. Trips the run's cancel token up to and including staging,
+/// then closes the attempt row through the guarded transition; past the point
+/// of no return the attempt owns its outcome and the stop is refused.
+pub(crate) async fn cancel_attempt(
+    state: &AppState,
+    access: &Access,
+    app: &crate::models::App,
+    target_id: &str,
+    row: &crate::deployment_target::TargetDeployment,
+) -> Result<CancelAttemptOutcome, sqlx::Error> {
+    if let Some((word, message)) = cancel_refusal(row.status) {
+        audit_cancel(&state.pool, access, &app.id, target_id, &row.sha, "refused").await;
+        return Ok(CancelAttemptOutcome::Refused { word, message });
+    }
+    let trip = crate::host::cancel::CANCELS.cancel(&row.id);
+    if matches!(trip, crate::host::cancel::CancelOutcome::Committed) {
+        audit_cancel(&state.pool, access, &app.id, target_id, &row.sha, "refused").await;
+        return Ok(CancelAttemptOutcome::Refused {
+            word: status_word(row.status),
+            message: "the deployment is already activating; wait for it to finish".to_string(),
+        });
+    }
+    let tripped = matches!(trip, crate::host::cancel::CancelOutcome::Signalled);
+    match transition(
+        &state.pool,
+        target_id,
+        &row.id,
+        row.generation,
+        TargetDeployStatus::Cancelled,
+        Some("Deployment was canceled"),
+    )
+    .await?
+    {
+        TransitionOutcome::Applied => {
+            audit_cancel(&state.pool, access, &app.id, target_id, &row.sha, "ok").await;
+            Ok(CancelAttemptOutcome::Cancelled)
+        }
+        TransitionOutcome::RefusedStale { .. } if tripped => {
+            if crate::deployment_target::force_cancel_attempt(
+                &state.pool,
+                &row.id,
+                "Deployment was canceled",
+            )
+            .await?
+            {
+                audit_cancel(&state.pool, access, &app.id, target_id, &row.sha, "ok").await;
+                Ok(CancelAttemptOutcome::Cancelled)
+            } else {
+                audit_cancel(&state.pool, access, &app.id, target_id, &row.sha, "refused").await;
+                let word = get_deployment(&state.pool, &row.id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|row| status_word(row.status))
+                    .unwrap_or("canceled");
+                Ok(CancelAttemptOutcome::Refused {
+                    word,
+                    message: "the deployment already finished".to_string(),
+                })
+            }
+        }
+        _ => {
+            audit_cancel(&state.pool, access, &app.id, target_id, &row.sha, "refused").await;
+            let word = get_deployment(&state.pool, &row.id)
+                .await
+                .ok()
+                .flatten()
+                .map(|row| status_word(row.status))
+                .unwrap_or("canceled");
+            Ok(CancelAttemptOutcome::Refused {
+                word,
+                message: "the deployment already finished".to_string(),
+            })
+        }
+    }
+}
+
 /// Cancel an in-flight deployment. Up to and including staging the stop trips
 /// the pipeline's token (the run aborts before it activates) and closes the
 /// row as cancelled; past that the attempt owns its outcome and the stop is
@@ -315,124 +399,17 @@ pub async fn cancel_handler(
             )
         }
     };
-    if let Some((word, message)) = cancel_refusal(row.status) {
-        audit_cancel(
-            &state.pool,
-            &access,
-            &app.id,
-            &target.id,
-            &row.sha,
-            "refused",
+    match cancel_attempt(&state, &access, &app, &target.id, &row).await {
+        Ok(CancelAttemptOutcome::Cancelled) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "deploymentId": row.id, "status": "canceled", "error": "Deployment was canceled" })),
         )
-        .await;
-        return (
+            .into_response(),
+        Ok(CancelAttemptOutcome::Refused { word, message }) => (
             StatusCode::CONFLICT,
-            Json(
-                json!({ "error": "deployment already completed", "status": word, "message": message }),
-            ),
+            Json(json!({ "error": "deployment already completed", "status": word, "message": message })),
         )
-            .into_response();
-    }
-    // Past the point of no return the run owns the row: a committed
-    // activation is already routing, so the stop loses like the states
-    // above. A missing token means the run has not registered yet (a queued
-    // row the driver has not claimed) or already ended: the guarded row
-    // write below decides, not the registry.
-    let trip = crate::host::cancel::CANCELS.cancel(&row.id);
-    if matches!(trip, crate::host::cancel::CancelOutcome::Committed) {
-        audit_cancel(
-            &state.pool,
-            &access,
-            &app.id,
-            &target.id,
-            &row.sha,
-            "refused",
-        )
-        .await;
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({ "error": "deployment already completed", "status": status_word(row.status), "message": "the deployment is already activating; wait for it to finish" })),
-        )
-            .into_response();
-    }
-    let tripped = matches!(trip, crate::host::cancel::CancelOutcome::Signalled);
-    match transition(
-        &state.pool,
-        &target.id,
-        &row.id,
-        row.generation,
-        TargetDeployStatus::Cancelled,
-        Some("Deployment was canceled"),
-    )
-    .await
-    {
-        Ok(TransitionOutcome::Applied) => {
-            audit_cancel(&state.pool, &access, &app.id, &target.id, &row.sha, "ok").await;
-            (
-                StatusCode::OK,
-                Json(json!({ "ok": true, "deploymentId": row.id, "status": "canceled", "error": "Deployment was canceled" })),
-            )
-                .into_response()
-        }
-        // The stop tripped the run's token but a newer generation won the
-        // target between the trip and the write: the trip still took effect
-        // (the run cannot activate past its commit point), so the stop
-        // answers 200 and the row is force-closed as cancelled — answering
-        // 409 "already completed" would lie about a stop that landed.
-        Ok(TransitionOutcome::RefusedStale { .. }) if tripped => {
-            match crate::deployment_target::force_cancel_attempt(
-                &state.pool,
-                &row.id,
-                "Deployment was canceled",
-            )
-            .await
-            {
-                Ok(true) => {
-                    audit_cancel(&state.pool, &access, &app.id, &target.id, &row.sha, "ok").await;
-                    (
-                        StatusCode::OK,
-                        Json(json!({ "ok": true, "deploymentId": row.id, "status": "canceled", "error": "Deployment was canceled" })),
-                    )
-                        .into_response()
-                }
-                _ => {
-                    audit_cancel(
-                        &state.pool,
-                        &access,
-                        &app.id,
-                        &target.id,
-                        &row.sha,
-                        "refused",
-                    )
-                    .await;
-                    stale_cancel_refusal(&state.pool, &row.id).await
-                }
-            }
-        }
-        // Lost the race with the pipeline (or a second stop): answer from
-        // the row, which is the newer truth.
-        Ok(_) => {
-            audit_cancel(
-                &state.pool,
-                &access,
-                &app.id,
-                &target.id,
-                &row.sha,
-                "refused",
-            )
-            .await;
-            let current = get_deployment(&state.pool, &row.id)
-                .await
-                .ok()
-                .flatten()
-                .map(|row| status_word(row.status))
-                .unwrap_or("canceled");
-            (
-                StatusCode::CONFLICT,
-                Json(json!({ "error": "deployment already completed", "status": current })),
-            )
-                .into_response()
-        }
+            .into_response(),
         Err(e) => {
             tracing::error!(error = %e, "void cancel failed");
             err(
@@ -442,25 +419,6 @@ pub async fn cancel_handler(
             )
         }
     }
-}
-
-/// The row moved underneath a stop whose token trip had already landed (or
-/// the force-close lost to it): answer 409 from the row, the newer truth.
-async fn stale_cancel_refusal(
-    pool: &sqlx::SqlitePool,
-    deployment_id: &str,
-) -> axum::response::Response {
-    let current = get_deployment(pool, deployment_id)
-        .await
-        .ok()
-        .flatten()
-        .map(|row| status_word(row.status))
-        .unwrap_or("canceled");
-    (
-        StatusCode::CONFLICT,
-        Json(json!({ "error": "deployment already completed", "status": current })),
-    )
-        .into_response()
 }
 #[derive(Deserialize)]
 pub(crate) struct RollbackBody {

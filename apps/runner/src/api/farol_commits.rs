@@ -530,6 +530,10 @@ pub fn commit_router(state: &AppState) -> Router<AppState> {
         .layer(middleware::from_fn(response_policy))
         .layer(crate::api::farol::dashboard_cors(&origins))
         .layer(middleware::from_fn_with_state(origins, check_origin))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::api::farol_projects::resolve_project_path,
+        ))
 }
 
 /// OpenAPI surface of this module: REST paths plus the schemas they serve.
