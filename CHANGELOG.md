@@ -10,6 +10,31 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 <!-- Pending release notes live in ## [Unreleased] directly; new notes go in changelog.d/<topic>.md and the release PR assembles both with `bun docker/changelog-release.ts`. -->
 
+## [0.3.0-beta.10] - 2026-12-16
+
+### Operator action required
+
+- Remove the old console secrets `NOITE_ADMIN_EMAIL`, `CONSOLE_SETUP_TOKEN` and `BETTER_AUTH_SECRET`; only `CONSOLE_VAULT_KEY` (and `CONSOLE_ORIGIN` in production) is needed.
+
+### Added
+
+- `GET /api/v1/me` reports the authenticated principal, linked Noite ID identity (`sub`, `email`, `name`) and scopes for any instance-scoped grant bearer or live runner session, with `Cache-Control: no-store`; project tokens and project-scoped grants get `403`. Session-scoped scopes list only instance-resource holdings, and a disabled Noite ID user is reported as unlinked.
+- `/oauth/token` returns `auth_time` (Unix seconds of the passkey assertion behind the operator session) on authorization-code and refresh-token grants; refresh-family rotations preserve the original assertion time.
+
+### Changed
+
+- Noite Console has no accounts of its own anymore: you sign in with the Noite instance you run through that instance's OAuth + Noite ID passkey operator flow. The same flow connects the instance, reads `GET /api/v1/me` for the operator principal, and maps `(instance origin, principal id)` to a console user. `/setup`, `/signup`, console invitations, console roles, Better Auth passkey management and the `/api/console/*` routes are removed; `/login` now asks for an instance address.
+- Console sessions are host-only `__Host-noite_console` cookies (7-day sliding, hourly write, 30-day absolute cap). Fresh verification is tracked per instance (`prompt=login&max_age=0`); destructive actions step up on their target instance and changing a sign-in toggle requires fresh auth from an enabled sign-in instance. Disconnecting your last instance deletes the console account and signs you out.
+- Only instances you enable as sign-in keys can sign in. The first sign-in instance is enabled automatically; connected instances start disabled and are toggled on the Account page. The last sign-in instance cannot be disabled or disconnected while other instances remain, and a user-initiated disconnect now deletes the instance connection row.
+- The console D1 migration drops the Better Auth/console account tables and adds `console_user`, `console_session` (including `fresh_auth_instance_id`), `instance.principal_id` and `instance.signin_enabled` (unique per `api_origin`), and `oauth_pending.mode`/`return_to`.
+- OAuth round-trips use the `__Host-noite_oauth_nonce` cookie on https (plain name only on loopback dev), and console sign-in requires the runner token response `auth_time`.
+
+### Fixed
+
+- `apps/dashboard/void.config.ts` carries Void's `"local"` placeholder `database_id` and `migrations_dir` on its D1 binding, so `void deploy --platform void` gets past deploy-time prerender instead of failing Miniflare schema validation before upload.
+- Void CLI deploy asset uploads (`PUT /void-upload/*`) on the API host now draw from their own per-client edge zone, configured by `NOITE_EDGE_UPLOAD_RPM` (default `12000`, `0` falls back to the API limit), so a deploy's burst of assets no longer exhausts the API's `NOITE_EDGE_RPM` budget; every other API path keeps its existing budget.
+- OAuth `/oauth/authorize` honors OIDC `max_age` (invalid values return `invalid_request`): with `max_age` present it always routes through the signed Noite ID operator hand-off instead of minting silently from a runner session or stored consent. Noite ID `/operator/authorize` and the OIDC provider require a passkey assertion no older than `max_age` seconds (email-code sessions never satisfy it; `max_age=0` always forces a fresh passkey assertion), the hand-off state carries a tamper-proof `max_age`, start time and hand-off `sid`, and runner sessions carry the actual passkey assertion time so `max_age` continuation, OAuth consent and OIDC consent share one freshness rule. OIDC ID tokens carry the actual session `auth_time`, refreshed ID tokens keep the original `auth_time`, and the runner schema moves to 310 with a guarded forward migration adding the freshness columns.
+
 ## [0.3.0-beta.9] - 2026-12-16
 
 ### Operator action required

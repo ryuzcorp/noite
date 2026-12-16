@@ -55,7 +55,7 @@
     },
     "packages/cli": {
       "name": "@noitenow/cli",
-      "version": "0.3.0-beta.9",
+      "version": "0.3.0-beta.10",
       "bin": {
         "noite": "dist/bin.js",
       },
