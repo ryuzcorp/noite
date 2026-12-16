@@ -31,10 +31,10 @@
 
 /* oxlint-disable anti-slop/no-runtime-typeof, anti-slop/no-unsafe-dictionary-type, anti-slop/no-unknown-parameters, anti-slop/no-unknown-returns, anti-slop/no-known-value-widening -- untyped-JSON I/O boundary: every handler validates untrusted bodies field-by-field, so typeof-narrowing and open dictionaries are the job, not slop */
 
-import { handleAiProvider, handleAiRun } from "./src/ai.ts";
 import { handleAiToMarkdown } from "./src/ai-markdown.ts";
 import { handleAiModels } from "./src/ai-models.ts";
 import { aiGate } from "./src/ai-utils.ts";
+import { handleAiProvider, handleAiRun } from "./src/ai.ts";
 import {
   asString,
   assertNever,
@@ -51,6 +51,7 @@ import { handleEmailSend } from "./src/email/send.ts";
 import type { Env, ProxyDeps } from "./src/env.ts";
 import { handleRevalidate } from "./src/revalidate.ts";
 import { matchRoute } from "./src/routes.ts";
+import type { ProxyRoute } from "./src/routes.ts";
 
 const handleHealth = (config: ProxyConfig): Response =>
   json({
@@ -104,6 +105,81 @@ const authenticateProxyRequest = (
   }
 
   return { projectId };
+};
+
+const handleRoute = (
+  route: ProxyRoute,
+  env: Env,
+  config: ProxyConfig,
+  body: Record<string, unknown>,
+  projectId: string,
+  deps: ProxyDeps
+): Response | Promise<Response> => {
+  switch (route._tag) {
+    case "Health": {
+      return handleHealth(config);
+    }
+
+    case "Removed": {
+      return json({ error: "not found" }, 404);
+    }
+
+    case "EmailSend": {
+      if (config.email._tag === "Off") {
+        return json({ error: "email not configured" }, 501);
+      }
+
+      return handleEmailSend(env, config, body, projectId, deps);
+    }
+
+    case "AiProvider": {
+      const refusal = aiGate(config.ai);
+
+      if (refusal) {
+        return refusal;
+      }
+
+      return handleAiProvider(body, deps);
+    }
+
+    case "AiRun": {
+      const refusal = aiGate(config.ai);
+
+      if (refusal || config.ai._tag !== "Ready") {
+        return refusal ?? json({ error: "ai misconfigured" }, 502);
+      }
+
+      return handleAiRun(config.ai.value, body, deps);
+    }
+
+    case "AiModels": {
+      const refusal = aiGate(config.ai);
+
+      if (refusal || config.ai._tag !== "Ready") {
+        return refusal ?? json({ error: "ai misconfigured" }, 502);
+      }
+
+      return handleAiModels(config.ai.value, body, deps);
+    }
+
+    case "AiToMarkdown": {
+      const refusal = aiGate(config.ai);
+
+      if (refusal) {
+        return refusal;
+      }
+
+      return handleAiToMarkdown(body);
+    }
+
+    case "Revalidate": {
+      return handleRevalidate(config.isr, body, deps);
+    }
+
+    default: {
+      return assertNever(route);
+    }
+  }
 };
 
 /**
@@ -165,63 +241,7 @@ export const handleFetch = async (
 
   const { projectId } = auth;
 
-  switch (route._tag) {
-    case "EmailSend": {
-      if (config.email._tag === "Off") {
-        return json({ error: "email not configured" }, 501);
-      }
-
-      return handleEmailSend(env, config, body, projectId, deps);
-    }
-
-    case "AiProvider": {
-      const refusal = aiGate(config.ai);
-
-      if (refusal) {
-        return refusal;
-      }
-
-      return handleAiProvider(body, deps);
-    }
-
-    case "AiRun": {
-      const refusal = aiGate(config.ai);
-
-      if (refusal || config.ai._tag !== "Ready") {
-        return refusal ?? json({ error: "ai misconfigured" }, 502);
-      }
-
-      return handleAiRun(config.ai.value, body, deps);
-    }
-
-    case "AiModels": {
-      const refusal = aiGate(config.ai);
-
-      if (refusal || config.ai._tag !== "Ready") {
-        return refusal ?? json({ error: "ai misconfigured" }, 502);
-      }
-
-      return handleAiModels(config.ai.value, body, deps);
-    }
-
-    case "AiToMarkdown": {
-      const refusal = aiGate(config.ai);
-
-      if (refusal) {
-        return refusal;
-      }
-
-      return handleAiToMarkdown(body);
-    }
-
-    case "Revalidate": {
-      return handleRevalidate(config.isr, body, deps);
-    }
-
-    default: {
-      return assertNever(route);
-    }
-  }
+  return handleRoute(route, env, config, body, projectId, deps);
 };
 
 export default {

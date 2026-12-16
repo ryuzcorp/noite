@@ -153,7 +153,9 @@ export const readSmtpConfig = (env: Env): EmailConfig => {
 
 const readAiAliases = (
   raw: string
-): { readonly aliases: Record<string, string> } | { readonly detail: string } => {
+):
+  | { readonly aliases: Record<string, string> }
+  | { readonly detail: string } => {
   if (!raw) {
     return { aliases: {} };
   }
