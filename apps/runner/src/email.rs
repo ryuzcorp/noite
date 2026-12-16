@@ -180,7 +180,9 @@ pub fn parse_mailbox(address: &str) -> Option<Mailbox> {
     let domain_ok = domain.split('.').all(|label| {
         !label.is_empty()
             && label.len() <= 63
-            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
             && !label.starts_with('-')
             && !label.ends_with('-')
     });
@@ -252,10 +254,8 @@ pub fn validate_mime_safety(raw: &[u8]) -> Result<(), MimeRefusal> {
         .position(|window| window == b"\r\n\r\n")
         .unwrap_or(raw.len());
     for &byte in &raw[..header_end] {
-        let allowed = byte == b'\r'
-            || byte == b'\n'
-            || byte == b'\t'
-            || (0x20..=0x7e).contains(&byte);
+        let allowed =
+            byte == b'\r' || byte == b'\n' || byte == b'\t' || (0x20..=0x7e).contains(&byte);
         if !allowed {
             return Err(MimeRefusal::HeaderControl);
         }
@@ -351,9 +351,15 @@ pub fn mime_from_mismatch(raw: &[u8], envelope_from: &str) -> Option<String> {
             let line = &raw[line_start..line_end];
             let colon = line.iter().position(|&b| b == b':');
             if let Some(colon) = colon {
-                let name = String::from_utf8_lossy(&line[..colon]).trim().to_ascii_lowercase();
+                let name = String::from_utf8_lossy(&line[..colon])
+                    .trim()
+                    .to_ascii_lowercase();
                 if name == "from" {
-                    current = Some(String::from_utf8_lossy(&line[colon + 1..]).trim().to_string());
+                    current = Some(
+                        String::from_utf8_lossy(&line[colon + 1..])
+                            .trim()
+                            .to_string(),
+                    );
                 }
             }
         }
@@ -495,11 +501,11 @@ pub async fn send_text(
     let outcomes = send_mime(cfg, from, &[to.to_string()], &raw).await?;
     match outcomes.into_iter().find(|o| !o.ok) {
         None => Ok(()),
-        Some(failed) => Err(EmailError::Smtp(
-            failed
-                .message
-                .unwrap_or_else(|| "email delivery was refused".to_string()),
-        )),
+        Some(failed) => {
+            Err(EmailError::Smtp(failed.message.unwrap_or_else(|| {
+                "email delivery was refused".to_string()
+            })))
+        }
     }
 }
 
@@ -515,7 +521,9 @@ pub fn build_text_mime(
         return Err(EmailError::Invalid("address contains a line break".into()));
     }
     if !from.contains('@') || !to.contains('@') {
-        return Err(EmailError::Invalid("from and to must be email addresses".into()));
+        return Err(EmailError::Invalid(
+            "from and to must be email addresses".into(),
+        ));
     }
     let subject_clean = subject.replace(['\r', '\n'], " ");
     let subject_header = if subject_clean.is_ascii() && !subject_clean.is_empty() {
@@ -531,7 +539,8 @@ pub fn build_text_mime(
     let (encoding, body) = if text.is_ascii() {
         ("7bit", text.replace("\r\n", "\n").replace('\n', "\r\n"))
     } else {
-        let wrapped = wrap_base64(&base64::engine::general_purpose::STANDARD.encode(text.as_bytes()));
+        let wrapped =
+            wrap_base64(&base64::engine::general_purpose::STANDARD.encode(text.as_bytes()));
         ("base64", wrapped)
     };
     let mut raw = String::new();
@@ -743,7 +752,10 @@ impl SmtpConn {
         .map_err(|_| SmtpFail::transport("smtp command timed out"))??;
         if !expect(reply.code) {
             return Err(SmtpFail {
-                message: format!("smtp command failed: {}", sanitize_for_log(&reply.text, 120)),
+                message: format!(
+                    "smtp command failed: {}",
+                    sanitize_for_log(&reply.text, 120)
+                ),
                 reply: Some(reply),
             });
         }
@@ -774,8 +786,8 @@ async fn tls_upgrade(
     host: &str,
 ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
     let config = tls_config().map_err(|e| e.to_string())?;
-    let server_name =
-        ServerName::try_from(host.to_string()).map_err(|e| format!("invalid TLS server name: {e}"))?;
+    let server_name = ServerName::try_from(host.to_string())
+        .map_err(|e| format!("invalid TLS server name: {e}"))?;
     let connector = TlsConnector::from(config);
     tokio::time::timeout(SMTP_TLS_TIMEOUT, connector.connect(server_name, tcp))
         .await
@@ -883,7 +895,11 @@ async fn authenticate(
         }
     }
     if auth_offered(extensions, "LOGIN") {
-        if conn.command(Some("AUTH LOGIN"), |c| c == 334).await.is_err() {
+        if conn
+            .command(Some("AUTH LOGIN"), |c| c == 334)
+            .await
+            .is_err()
+        {
             return false;
         }
         let user = base64::engine::general_purpose::STANDARD.encode(username.as_bytes());
@@ -967,9 +983,7 @@ pub async fn smtp_submit(
                 Stream::Plain(tcp) => tcp,
                 _ => return Err(("smtp connection closed".to_string(), None)),
             };
-            let tls = tls_upgrade(tcp, params.host)
-                .await
-                .map_err(|e| (e, None))?;
+            let tls = tls_upgrade(tcp, params.host).await.map_err(|e| (e, None))?;
             conn.stream = Stream::Tls(Box::new(tls));
             ehlo = conn
                 .command(Some(&format!("EHLO {}", params.ehlo_name)), |c| c == 250)
@@ -995,11 +1009,7 @@ pub async fn smtp_submit(
             {
                 Ok(_) => accepted.push(recipient.clone()),
                 Err(fail) => {
-                    let _permanent = fail
-                        .reply
-                        .as_ref()
-                        .map(|r| r.code >= 500)
-                        .unwrap_or(true);
+                    let _permanent = fail.reply.as_ref().map(|r| r.code >= 500).unwrap_or(true);
                     outcomes.insert(
                         recipient.clone(),
                         RecipientOutcome {
@@ -1111,11 +1121,7 @@ pub async fn smtp_submit(
     }
 
     // Best-effort QUIT before closing.
-    if conn
-        .command(Some("QUIT"), |c| c == 221)
-        .await
-        .is_err()
-    {
+    if conn.command(Some("QUIT"), |c| c == 221).await.is_err() {
         // ignored
     }
     conn.stream.shutdown().await;
@@ -1129,14 +1135,18 @@ fn ordered_outcomes(
     recipients
         .iter()
         .map(|recipient| {
-            outcomes.remove(recipient).unwrap_or_else(|| RecipientOutcome {
-                recipient: recipient.clone(),
-                ok: false,
-                message_id: None,
-                state: Some("outcome_unknown".to_string()),
-                code: Some("OUTCOME_UNKNOWN".to_string()),
-                message: Some("provider outcome unknown; inspect email logs before retrying".to_string()),
-            })
+            outcomes
+                .remove(recipient)
+                .unwrap_or_else(|| RecipientOutcome {
+                    recipient: recipient.clone(),
+                    ok: false,
+                    message_id: None,
+                    state: Some("outcome_unknown".to_string()),
+                    code: Some("OUTCOME_UNKNOWN".to_string()),
+                    message: Some(
+                        "provider outcome unknown; inspect email logs before retrying".to_string(),
+                    ),
+                })
         })
         .collect()
 }

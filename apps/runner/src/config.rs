@@ -915,7 +915,7 @@ impl EmailRecipientsPolicy {
 /// only, never into app Worker vars.
 #[derive(Clone, PartialEq, Eq)]
 pub struct VoidProxyConfig {
-     // Debug below redacts the SMTP password and AI upstream key.
+    // Debug below redacts the SMTP password and AI upstream key.
     /// Sender domain every shared-domain `from` address is pinned to
     /// (`NOITE_EMAIL_DOMAIN` → `__VOID_EMAIL_DOMAIN`, proxy and app).
     pub email_domain: String,
@@ -966,7 +966,10 @@ impl std::fmt::Debug for VoidProxyConfig {
             .field("email_monthly_limit", &self.email_monthly_limit)
             .field("email_minute_limit", &self.email_minute_limit)
             .field("ai_base_url", &self.ai_base_url)
-            .field("ai_api_key", &(!self.ai_api_key.is_empty()).then_some("<redacted>"))
+            .field(
+                "ai_api_key",
+                &(!self.ai_api_key.is_empty()).then_some("<redacted>"),
+            )
             .field("ai_models", &self.ai_models)
             .finish()
     }
@@ -1000,7 +1003,8 @@ impl VoidProxyConfig {
 
     /// The effective SMTP port: explicit override or the security default.
     pub fn effective_smtp_port(&self) -> u16 {
-        self.smtp_port.unwrap_or_else(|| self.smtp_security.default_port())
+        self.smtp_port
+            .unwrap_or_else(|| self.smtp_security.default_port())
     }
 
     fn from_env(problems: &mut Vec<String>) -> Self {
@@ -1065,7 +1069,13 @@ impl VoidProxyConfig {
         let optional = |var: &str| -> Option<String> {
             env::var(var)
                 .ok()
-                .map(|v| if var == "NOITE_SMTP_PASSWORD" { v } else { v.trim().to_string() })
+                .map(|v| {
+                    if var == "NOITE_SMTP_PASSWORD" {
+                        v
+                    } else {
+                        v.trim().to_string()
+                    }
+                })
                 .filter(|v| !v.is_empty())
         };
         Self {

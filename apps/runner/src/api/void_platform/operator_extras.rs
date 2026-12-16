@@ -275,13 +275,11 @@ pub(super) fn router() -> Router<AppState> {
         // Email (capability `email`; real adapter when SMTP is configured).
         .route(
             "/operator/v1/email/policy",
-            get(platform_email::operator_policy_get)
-                .post(platform_email::operator_policy_set),
+            get(platform_email::operator_policy_get).post(platform_email::operator_policy_set),
         )
         .route(
             "/operator/v1/email/settings",
-            get(platform_email::operator_settings_get)
-                .post(platform_email::operator_settings_set),
+            get(platform_email::operator_settings_get).post(platform_email::operator_settings_set),
         )
         .route(
             "/operator/v1/email/projects/{project}/limit",
@@ -313,8 +311,7 @@ pub(super) fn router() -> Router<AppState> {
         )
         .route(
             "/operator/v1/email/domains",
-            get(platform_email::operator_domains_list)
-                .post(platform_email::operator_domain_add),
+            get(platform_email::operator_domains_list).post(platform_email::operator_domain_add),
         )
         .route(
             "/operator/v1/email/domains/{domain}",

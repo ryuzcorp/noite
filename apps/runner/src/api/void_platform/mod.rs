@@ -92,8 +92,7 @@ pub fn public_router() -> Router<AppState> {
         )
         .route(
             "/void-proxy/email/send",
-            post(email::proxy_send_handler)
-                .layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+            post(email::proxy_send_handler).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
         )
         .route(
             "/void-upload/worker/{token}",
@@ -220,10 +219,7 @@ pub fn router(state: &AppState) -> Router<AppState> {
             "/projects/{id}/flags/{key}",
             put(project_admin::set_flag_handler),
         )
-        .route(
-            "/projects/{id}/email/usage",
-            get(email::usage_handler),
-        )
+        .route("/projects/{id}/email/usage", get(email::usage_handler))
         .route("/projects/{id}/email/logs", get(email::logs_handler))
         .route(
             "/projects/{id}/email/operations/{operation_id}",
@@ -241,10 +237,7 @@ pub fn router(state: &AppState) -> Router<AppState> {
             "/projects/{id}/email/settings",
             get(email::settings_handler),
         )
-        .route(
-            "/projects/{id}/email/alias",
-            put(email::alias_handler),
-        )
+        .route("/projects/{id}/email/alias", put(email::alias_handler))
         .route(
             "/projects/{id}/email/domains",
             get(email::domains_list_handler).post(email::domains_add_handler),

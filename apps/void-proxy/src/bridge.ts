@@ -1,3 +1,6 @@
+import { handleAiToMarkdown } from "./ai-markdown.ts";
+import { handleAiModels } from "./ai-models.ts";
+import { aiGate } from "./ai-utils.ts";
 /**
  * Local HTTP bridge for `void dev` on a linked project (`runner-side
  * /ai/*`). The runner launches this file with Bun, bound to loopback with a
@@ -8,16 +11,23 @@
  */
 /* oxlint-disable anti-slop/no-runtime-typeof, anti-slop/no-unsafe-dictionary-type, anti-slop/no-unknown-parameters, anti-slop/no-unknown-returns, anti-slop/no-known-value-widening -- untyped-JSON I/O boundary: request bodies are untrusted JSON */
 import { handleAiProvider, handleAiRun } from "./ai.ts";
-import { handleAiToMarkdown } from "./ai-markdown.ts";
-import { handleAiModels } from "./ai-models.ts";
-import { aiGate } from "./ai-utils.ts";
 import { isRecord, json, timingSafeEqual } from "./auth.ts";
 import { readProxyConfig } from "./config.ts";
 import type { Env } from "./env.ts";
 
 const bridgeToken = process.env.NOITE_AI_BRIDGE_TOKEN ?? "";
 const bridgePort = Number(process.env.NOITE_AI_BRIDGE_PORT ?? "0");
-const env = process.env as unknown as Env;
+
+const env: Env = {
+  __PROJECT_ID: process.env.__PROJECT_ID,
+  __VOID_PROXY_TOKEN: process.env.__VOID_PROXY_TOKEN,
+  __VOID_PROJECT_SLUG: process.env.__VOID_PROJECT_SLUG,
+  __VOID_EMAIL_DOMAIN: process.env.__VOID_EMAIL_DOMAIN,
+  NOITE_AI_BASE_URL: process.env.NOITE_AI_BASE_URL,
+  NOITE_AI_API_KEY: process.env.NOITE_AI_API_KEY,
+  NOITE_AI_MODELS: process.env.NOITE_AI_MODELS,
+};
+
 const config = readProxyConfig(env);
 
 const authorized = (request: Request): boolean => {

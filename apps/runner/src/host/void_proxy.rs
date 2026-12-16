@@ -388,7 +388,10 @@ mod tests {
             assert!(!a_text.contains(secret), "A's render leaks {}", secret);
         }
         assert!(b_text.contains("env-b"), "B's render lost its environment");
-        assert!(!a_text.contains("env-b"), "A's render leaked B's environment");
+        assert!(
+            !a_text.contains("env-b"),
+            "A's render leaked B's environment"
+        );
         // …while the operator section, including the proxy-only AI key,
         // is shared by every fleet.
         for shared in [

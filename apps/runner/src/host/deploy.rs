@@ -2948,11 +2948,7 @@ async fn deploy_inner_stages(
     worker_vars::check_required(
         &required_secrets,
         &worker_settings,
-        &worker_vars::provisioned_names(
-            void_app,
-            cfg.void_proxy.email_enabled(),
-            has_sandbox,
-        ),
+        &worker_vars::provisioned_names(void_app, cfg.void_proxy.email_enabled(), has_sandbox),
         settings_label,
     )?;
     // Proxy-only settings (Void apps): the three credential names split

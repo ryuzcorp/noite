@@ -619,9 +619,7 @@ async fn rename_inner(
             return Err(ApiError::bad("invalid slug"));
         }
         match crate::email::alias_taken(&state.pool, s, Some(id)).await {
-            Ok(true) => {
-                return Err(ApiError::conflict("slug already taken as an email alias"))
-            }
+            Ok(true) => return Err(ApiError::conflict("slug already taken as an email alias")),
             Ok(false) => {}
             Err(e) => {
                 return Err(ApiError::internal(format!("check email alias: {e}")));

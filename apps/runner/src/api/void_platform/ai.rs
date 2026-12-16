@@ -362,7 +362,6 @@ pub async fn provider_handler(
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
-    use std::time::Duration;
 
     use axum::body::Body;
     use bytes::Bytes;
@@ -392,22 +391,17 @@ mod tests {
     }
 
     async fn ai_wait_cleaned(dir: &Path, pid: u32) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-
-        loop {
+        for _ in 0..100_000 {
             let process_gone = !Path::new(&format!("/proc/{pid}")).exists();
 
             if !dir.exists() && process_gone {
                 return;
             }
 
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "bridge child {pid} or temp dir {} survived",
-                dir.display()
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::task::yield_now().await;
         }
+
+        panic!("bridge child {pid} or temp dir {} survived", dir.display());
     }
 
     #[tokio::test]
