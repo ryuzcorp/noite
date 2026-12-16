@@ -74,7 +74,7 @@ pub(crate) struct RequestsQuery {
 }
 
 /// Whether the instance's runtime-logs setting hides paths/user agents.
-pub(super) async fn runtime_logs_minimal(pool: &sqlx::SqlitePool) -> bool {
+pub(crate) async fn runtime_logs_minimal(pool: &sqlx::SqlitePool) -> bool {
     db::get_setting(pool, RUNTIME_LOGS_SETTING)
         .await
         .ok()
@@ -82,14 +82,14 @@ pub(super) async fn runtime_logs_minimal(pool: &sqlx::SqlitePool) -> bool {
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("minimal"))
 }
 
-struct StatusFilter {
+pub(crate) struct StatusFilter {
     /// `None` reads as unfiltered (`all` or absent); `Some(class)` matches
     /// the status class digit, `Some(exact)` the full code.
-    class: Option<char>,
-    exact: Option<String>,
+    pub(crate) class: Option<char>,
+    pub(crate) exact: Option<String>,
 }
 
-fn parse_status_filter(raw: Option<&str>) -> Result<StatusFilter, String> {
+pub(crate) fn parse_status_filter(raw: Option<&str>) -> Result<StatusFilter, String> {
     let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(StatusFilter {
             class: None,
@@ -122,7 +122,7 @@ fn parse_status_filter(raw: Option<&str>) -> Result<StatusFilter, String> {
 }
 
 /// One parsed Caddy access-log line, independent of attribution.
-pub(super) struct AccessRecord {
+pub(crate) struct AccessRecord {
     pub ts_ms: i64,
     pub host: String,
     pub path: Option<String>,
@@ -131,6 +131,13 @@ pub(super) struct AccessRecord {
     pub status: i64,
     pub bytes: i64,
     pub duration_ms: Option<i64>,
+    /// `Cf-Ipcountry` when the peer is the loopback forwarding path or a
+    /// trusted Cloudflare proxy (never an arbitrary public peer).
+    pub country: Option<String>,
+    /// Cloudflare colo code from `Cf-Ray`, same trust rule.
+    pub colo: Option<String>,
+    /// Whether the fleet's own reverse_proxy answered this request.
+    pub served: bool,
 }
 
 /// First value of a Caddy JSON header (arrays) or the plain string.
@@ -150,7 +157,17 @@ fn first_header<'a>(value: &'a serde_json::Value, name: &str) -> Option<&'a str>
 
 /// Parse the fields the Void request/log surfaces read. Missing a valid
 /// timestamp or status drops the line; malformed authorities drop it too.
-pub(super) fn parse_access_record(line: &str) -> Option<AccessRecord> {
+pub(crate) fn parse_access_record(line: &str) -> Option<AccessRecord> {
+    parse_access_record_with_cfg(line, None)
+}
+
+/// Parse one access-log line with the runner config available for edge
+/// attribution: whether the fleet answered (`served`) and, when the peer is
+/// the loopback path or a trusted Cloudflare proxy, the country and colo.
+pub(crate) fn parse_access_record_with_cfg(
+    line: &str,
+    cfg: Option<&crate::config::Config>,
+) -> Option<AccessRecord> {
     let value: serde_json::Value = serde_json::from_str(line).ok()?;
     let raw_host = value
         .pointer("/request/host")
@@ -200,6 +217,29 @@ pub(super) fn parse_access_record(line: &str) -> Option<AccessRecord> {
         });
     let user_agent =
         first_header(&value, "User-Agent").map(|ua| ua.chars().take(1024).collect::<String>());
+    let (country, colo, served) = match cfg {
+        Some(cfg) => {
+            let trusted = crate::host::accesslog::remote_ip_trusted(cfg, &value);
+            let country = trusted
+                .then(|| first_header(&value, "Cf-Ipcountry"))
+                .flatten()
+                .map(|code| code.chars().take(8).collect::<String>());
+            let colo = trusted
+                .then(|| first_header(&value, "Cf-Ray"))
+                .flatten()
+                .and_then(|ray| {
+                    ray.rsplit_once('-')
+                        .map(|(_, colo)| colo.trim().to_string())
+                })
+                .filter(|colo| {
+                    colo.len() == 3 && colo.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                })
+                .map(|colo| colo.to_ascii_uppercase());
+            let served = crate::host::accesslog::served_by_fleet(&value, cfg);
+            (country, colo, served)
+        }
+        None => (None, None, true),
+    };
     Some(AccessRecord {
         ts_ms,
         host,
@@ -209,13 +249,16 @@ pub(super) fn parse_access_record(line: &str) -> Option<AccessRecord> {
         status,
         bytes,
         duration_ms,
+        country,
+        colo,
+        served,
     })
 }
 
 /// Routed hosts owned by this app: tenant/legacy-env bases, canonical flat
 /// preview hosts (per environment too, for log scope isolation), and
 /// verified custom domains.
-pub(super) struct OwnedHosts {
+pub(crate) struct OwnedHosts {
     slug: String,
     bases: Vec<String>,
     custom: HashSet<String>,
@@ -228,7 +271,7 @@ impl OwnedHosts {
     /// verified custom domain, or a unique unshadowed flat preview host).
     /// Precedence matches the edge: tenant, legacy environment, custom,
     /// flat.
-    pub(super) fn owns(&self, raw_host: &str) -> bool {
+    pub(crate) fn owns(&self, raw_host: &str) -> bool {
         let Some(host) = normalize_edge_host(raw_host) else {
             return false;
         };
@@ -301,7 +344,7 @@ impl OwnedHosts {
 /// verified custom domain owns is excluded the same way the edge gives it
 /// precedence (`flat_host_shadowed`). One environment-route read plus one
 /// shadow check per owned host per read.
-pub(super) async fn owned_hosts(state: &AppState, app: &models::App) -> OwnedHosts {
+pub(crate) async fn owned_hosts(state: &AppState, app: &models::App) -> OwnedHosts {
     let bases = state.config.tenant_bases();
     let mut flat = HashSet::new();
     let mut flat_by_env: HashMap<String, HashSet<String>> = HashMap::new();
@@ -389,7 +432,7 @@ fn request_entry(
 
 /// Read the last bounded chunk of the Caddy access log off the async workers.
 /// A missing/unreadable log reads as empty, never a request failure.
-pub(super) async fn read_access_log(cfg: &crate::config::Config) -> Vec<u8> {
+pub(crate) async fn read_access_log(cfg: &crate::config::Config) -> Vec<u8> {
     let path = crate::host::accesslog::access_log_path(cfg);
     tokio::task::spawn_blocking(move || -> Vec<u8> {
         let meta = std::fs::metadata(&path).ok();
@@ -417,7 +460,7 @@ pub(super) async fn read_access_log(cfg: &crate::config::Config) -> Vec<u8> {
 
 /// Iterate the complete lines of a tail buffer, dropping a leading partial
 /// line when the read started mid-file.
-pub(super) fn tail_lines(bytes: &[u8]) -> impl Iterator<Item = &str> {
+pub(crate) fn tail_lines(bytes: &[u8]) -> impl Iterator<Item = &str> {
     let text = std::str::from_utf8(bytes).unwrap_or("");
     let mut lines = text.lines();
     if (bytes.len() as u64) >= TAIL_BYTES && !text.starts_with('{') {

@@ -89,7 +89,7 @@ impl Traffic {
     fn parse(raw: Option<&str>) -> Result<Self, Response> {
         match raw.filter(|v| !v.is_empty()).unwrap_or("human") {
             "human" => Ok(Self::Human),
-            "bots" => Ok(Self::Bots),
+            "bots" | "bot" => Ok(Self::Bots),
             "all" => Ok(Self::All),
             _ => Err(invalid_param("traffic", "Use one of human, bots or all.")),
         }
@@ -345,10 +345,10 @@ fn fold_bot_labels(
 
 #[derive(Deserialize)]
 pub struct AnalyticsQuery {
-    range: Option<String>,
-    traffic: Option<String>,
-    host: Option<String>,
-    path: Option<String>,
+    pub(crate) range: Option<String>,
+    pub(crate) traffic: Option<String>,
+    pub(crate) host: Option<String>,
+    pub(crate) path: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -529,31 +529,35 @@ async fn top_list(
         })
 }
 
-pub async fn analytics_handler(
-    State(state): State<AppState>,
-    Extension(access): Extension<Access>,
-    Path(id): Path<String>,
-    Query(query): Query<AnalyticsQuery>,
-) -> Response {
-    let app = match app_scoped(&state.pool, &access, Scope::ProjectRead, &id).await {
+/// The report behind both the stock-`void` handler and the Farol dashboard
+/// route: parses the range/traffic filters, resolves the project's host scope
+/// and builds the shared analytics JSON (cached like the CLI report).
+#[allow(clippy::result_large_err)]
+pub(crate) async fn report(
+    state: &AppState,
+    access: &Access,
+    id: &str,
+    query: AnalyticsQuery,
+) -> Result<Value, Response> {
+    let app = match app_scoped(&state.pool, access, Scope::ProjectRead, id).await {
         Ok(app) => app,
-        Err(res) => return res,
+        Err(res) => return Err(res),
     };
     let range = match parse_range(query.range.as_deref()) {
         Ok(range) => range,
-        Err(res) => return res,
+        Err(res) => return Err(res),
     };
     let traffic = match Traffic::parse(query.traffic.as_deref()) {
         Ok(traffic) => traffic,
-        Err(res) => return res,
+        Err(res) => return Err(res),
     };
     let path = match parse_path(query.path) {
         Ok(path) => path,
-        Err(res) => return res,
+        Err(res) => return Err(res),
     };
-    let scope = match read_scope(&state, &app, query.host).await {
+    let scope = match read_scope(state, &app, query.host).await {
         Ok(scope) => scope,
-        Err(res) => return res,
+        Err(res) => return Err(res),
     };
     let enabled = scope.enabled;
     let cache_key = report_cache_key(
@@ -567,8 +571,10 @@ pub async fn analytics_handler(
         &[],
         0,
     );
-    if let Some(body) = report_cache_get_fresh(&cache_key) {
-        return cached_response(body, enabled);
+    if let Some(mut body) = report_cache_get_fresh(&cache_key) {
+        body["enabled"] = json!(enabled);
+        body["settingPending"] = json!(false);
+        return Ok(body);
     }
     let now = Utc::now().timestamp();
     let window = visit_window(range, now);
@@ -590,7 +596,7 @@ pub async fn analytics_handler(
         Ok(rows) => rows,
         Err(e) => {
             tracing::error!(error = %e, "void analytics series query failed");
-            return report_error_response(&cache_key, enabled);
+            return Err(report_error_response(&cache_key, enabled));
         }
     };
 
@@ -727,7 +733,7 @@ pub async fn analytics_handler(
         traffic: traffic.sql(),
     };
     let top_pages = match top_list(
-        &state,
+        state,
         &app.id,
         &since_hour,
         &top_filters,
@@ -737,7 +743,7 @@ pub async fn analytics_handler(
     .await
     {
         Ok(rows) => rows,
-        Err(()) => return report_error_response(&cache_key, enabled),
+        Err(()) => return Err(report_error_response(&cache_key, enabled)),
     };
     let own_hosts: HashSet<String> = scope
         .hosts
@@ -746,7 +752,7 @@ pub async fn analytics_handler(
         .collect();
     let referrer_limit = 10 + scope.hosts.len() as i64;
     let referrers_raw = match top_list(
-        &state,
+        state,
         &app.id,
         &since_hour,
         &top_filters,
@@ -756,7 +762,7 @@ pub async fn analytics_handler(
     .await
     {
         Ok(rows) => rows,
-        Err(()) => return report_error_response(&cache_key, enabled),
+        Err(()) => return Err(report_error_response(&cache_key, enabled)),
     };
     let referrers: Vec<(String, i64)> = referrers_raw
         .into_iter()
@@ -764,7 +770,7 @@ pub async fn analytics_handler(
         .take(10)
         .collect();
     let countries = match top_list(
-        &state,
+        state,
         &app.id,
         &since_hour,
         &top_filters,
@@ -774,10 +780,10 @@ pub async fn analytics_handler(
     .await
     {
         Ok(rows) => rows,
-        Err(()) => return report_error_response(&cache_key, enabled),
+        Err(()) => return Err(report_error_response(&cache_key, enabled)),
     };
     let devices = match top_list(
-        &state,
+        state,
         &app.id,
         &since_hour,
         &top_filters,
@@ -787,10 +793,10 @@ pub async fn analytics_handler(
     .await
     {
         Ok(rows) => rows,
-        Err(()) => return report_error_response(&cache_key, enabled),
+        Err(()) => return Err(report_error_response(&cache_key, enabled)),
     };
     let browsers = match top_list(
-        &state,
+        state,
         &app.id,
         &since_hour,
         &top_filters,
@@ -800,10 +806,10 @@ pub async fn analytics_handler(
     .await
     {
         Ok(rows) => rows,
-        Err(()) => return report_error_response(&cache_key, enabled),
+        Err(()) => return Err(report_error_response(&cache_key, enabled)),
     };
 
-    let body = json!({
+    let mut body = json!({
         "projectId": app.id,
         "range": window.spec.id,
         "from": fmt_time(window.first),
@@ -853,7 +859,21 @@ pub async fn analytics_handler(
             .collect::<Vec<_>>(),
     });
     report_cache_put(cache_key, &body);
-    cached_response(body, enabled)
+    body["enabled"] = json!(enabled);
+    body["settingPending"] = json!(false);
+    Ok(body)
+}
+
+pub async fn analytics_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(id): Path<String>,
+    Query(query): Query<AnalyticsQuery>,
+) -> Response {
+    match report(&state, &access, &id, query).await {
+        Ok(body) => (StatusCode::OK, Json(body)).into_response(),
+        Err(res) => res,
+    }
 }
 
 pub async fn breakdown_handler(
