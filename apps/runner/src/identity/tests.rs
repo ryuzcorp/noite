@@ -6,6 +6,11 @@ use crate::api::tests::Harness;
 
 use super::store;
 
+fn encode_cred_id(raw: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
+}
+
 async fn seed_user(h: &Harness, email: &str, name: &str) -> String {
     store::create_user(&h.state.pool, email, true, "", name)
         .await
@@ -1119,7 +1124,7 @@ async fn closed_signup_and_invitation_signup_with_passkey() {
     let auth = SoftAuth::p256();
     let (client_data, attestation) = auth.register("id.localhost", ID_ORIGIN, &challenge, None);
     let reg_cred = json!({
-        "id": crate::authority::encode_cred_id(&auth.cred_id),
+        "id": encode_cred_id(&auth.cred_id),
         "type": "public-key",
         "response": {
             "clientDataJSON": URL_SAFE_NO_PAD.encode(&client_data),
@@ -1181,7 +1186,7 @@ async fn closed_signup_and_invitation_signup_with_passkey() {
         json!({
             "challenge_id": challenge_id,
             "credential": {
-                "id": crate::authority::encode_cred_id(&auth.cred_id),
+                "id": encode_cred_id(&auth.cred_id),
                 "type": "public-key",
                 "response": {
                     "clientDataJSON": URL_SAFE_NO_PAD.encode(&client_data),
@@ -2333,7 +2338,7 @@ async fn open_signup_with_smtp_sends_verification_code_for_typed_email() {
             "name": "Signup",
             "username": "",
             "credential": {
-                "id": crate::authority::encode_cred_id(&auth.cred_id),
+                "id": encode_cred_id(&auth.cred_id),
                 "type": "public-key",
                 "response": {
                     "clientDataJSON": URL_SAFE_NO_PAD.encode(&client_data),
@@ -2416,7 +2421,7 @@ async fn email_code_login_on_unverified_account_drops_squatter_passkey_and_sessi
             "name": "Squatter",
             "username": "",
             "credential": {
-                "id": crate::authority::encode_cred_id(&auth.cred_id),
+                "id": encode_cred_id(&auth.cred_id),
                 "type": "public-key",
                 "response": {
                     "clientDataJSON": URL_SAFE_NO_PAD.encode(&client_data),
@@ -2540,7 +2545,17 @@ async fn operator_routes_allow_loopback_hosts_and_refuse_identity_host() {
             projects.text()
         );
         let signin = req(&h, "GET", "/auth/signin", Some(host), &[], None).await;
-        assert_eq!(signin.status, StatusCode::OK, "{host}: {}", signin.text());
+        assert_eq!(
+            signin.status,
+            StatusCode::FOUND,
+            "{host}: {}",
+            signin.text()
+        );
+        let loc = signin.location();
+        assert!(
+            loc.starts_with("http://id.localhost:9080/operator/authorize?"),
+            "{host}: {loc}"
+        );
     }
     for path in ["/api/v1/projects", "/auth/signin"] {
         let res = req(&h, "GET", path, Some(ID_HOST), &[], None).await;
@@ -2734,7 +2749,7 @@ async fn open_signup_verification_mail_shares_per_target_budget() {
             "name": "Limited",
             "username": "",
             "credential": {
-                "id": crate::authority::encode_cred_id(&auth.cred_id),
+                "id": encode_cred_id(&auth.cred_id),
                 "type": "public-key",
                 "response": {
                     "clientDataJSON": URL_SAFE_NO_PAD.encode(&client_data),
@@ -2853,5 +2868,856 @@ async fn custom_scheme_redirect_adds_scheme_form_action_source() {
     ] {
         assert_eq!(super::validated_form_origin(bad), None, "{bad}");
     }
+    h.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// Operator sign-in hand-off, bootstrap, invitations and recovery
+// ---------------------------------------------------------------------------
+
+const API_HOST: &str = "api.localhost:9080";
+const API_ORIGIN: &str = "http://api.localhost:9080";
+const OPERATOR_COOKIE: &str = "__Host-noite_session";
+
+fn set_cookie_token(resp: &Resp, name: &str) -> String {
+    resp.header("set-cookie")
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .strip_prefix(&format!("{name}="))
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn query_param(url: &str, key: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    parsed
+        .query_pairs()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.to_string())
+}
+
+async fn api_get(h: &Harness, path: &str, cookie: Option<&str>) -> Resp {
+    let cookie_header = cookie.map(|c| format!("{OPERATOR_COOKIE}={c}"));
+    let mut headers: Vec<(&str, &str)> = Vec::new();
+    if let Some(c) = cookie_header.as_deref() {
+        headers.push(("cookie", c));
+    }
+    req(h, "GET", path, Some(API_HOST), &headers, None).await
+}
+
+async fn api_post_form(h: &Harness, path: &str, cookie: Option<&str>, form: &str) -> Resp {
+    let cookie_header = cookie.map(|c| format!("{OPERATOR_COOKIE}={c}"));
+    let mut headers: Vec<(&str, &str)> = vec![
+        ("content-type", "application/x-www-form-urlencoded"),
+        ("origin", API_ORIGIN),
+    ];
+    if let Some(c) = cookie_header.as_deref() {
+        headers.push(("cookie", c));
+    }
+    req(h, "POST", path, Some(API_HOST), &headers, Some(form)).await
+}
+
+async fn pending_signin_state(h: &Harness) -> String {
+    let resp = req(h, "GET", "/auth/signin", Some(API_HOST), &[], None).await;
+    assert_eq!(resp.status, StatusCode::FOUND, "{}", resp.text());
+    query_param(&resp.location(), "state").expect("state in authorize redirect")
+}
+
+async fn register_operator_invitee(
+    h: &Harness,
+    token: &str,
+    auth: &SoftAuth,
+    email: &str,
+    name: &str,
+) -> (Resp, String) {
+    let opts = id_post_json(
+        h,
+        "/identity/register/options",
+        None,
+        json!({"invite_token": token, "email": email, "name": name}),
+    )
+    .await;
+    assert_eq!(opts.status, StatusCode::OK, "{}", opts.text());
+    let opts = opts.json();
+    let challenge_id = opts["challenge_id"]
+        .as_str()
+        .expect("challenge")
+        .to_string();
+    let challenge = URL_SAFE_NO_PAD
+        .decode(opts["publicKey"]["challenge"].as_str().expect("challenge"))
+        .expect("challenge bytes");
+    let (client_data, attestation) = auth.register("id.localhost", ID_ORIGIN, &challenge, None);
+    let complete = id_post_json(
+        h,
+        "/identity/register/complete",
+        None,
+        json!({
+            "challenge_id": challenge_id,
+            "invite_token": token,
+            "email": email,
+            "name": name,
+            "username": "",
+            "credential": {
+                "id": encode_cred_id(&auth.cred_id),
+                "type": "public-key",
+                "response": {
+                    "clientDataJSON": URL_SAFE_NO_PAD.encode(&client_data),
+                    "attestationObject": URL_SAFE_NO_PAD.encode(&attestation),
+                    "transports": ["internal"],
+                }
+            }
+        }),
+    )
+    .await;
+    let user_id = complete.json()["user"]["id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    (complete, user_id)
+}
+
+/// Drive the real api `/auth/signin` → id `/operator/authorize` → api
+/// `/auth/callback` redirects. Returns the final callback response.
+async fn complete_operator_handoff(h: &Harness, id_cookie: &str, next: Option<&str>) -> Resp {
+    let signin_path = match next {
+        Some(next) => format!("/auth/signin?next={}", urlencode(next)),
+        None => "/auth/signin".to_string(),
+    };
+    let first = req(h, "GET", &signin_path, Some(API_HOST), &[], None).await;
+    assert_eq!(first.status, StatusCode::FOUND, "{}", first.text());
+    let authorize_url = first.location();
+    assert!(
+        authorize_url.starts_with(&format!("{ID_ORIGIN}/operator/authorize?")),
+        "{authorize_url}"
+    );
+    let return_to = query_param(&authorize_url, "return_to").expect("return_to");
+    let state = query_param(&authorize_url, "state").expect("state");
+    let authorize_path = format!(
+        "/operator/authorize?return_to={}&state={}",
+        urlencode(&return_to),
+        urlencode(&state)
+    );
+    let authorized = id_get(h, &authorize_path, Some(id_cookie)).await;
+    assert_eq!(
+        authorized.status,
+        StatusCode::FOUND,
+        "{}",
+        authorized.text()
+    );
+    let callback_url = authorized.location();
+    assert!(
+        callback_url.starts_with(&format!("{API_ORIGIN}/auth/callback?")),
+        "{callback_url}"
+    );
+    let code = query_param(&callback_url, "code").expect("code");
+    let callback_state = query_param(&callback_url, "state").expect("state");
+    let callback_path = format!(
+        "/auth/callback?code={}&state={}",
+        urlencode(&code),
+        urlencode(&callback_state)
+    );
+    req(h, "GET", &callback_path, Some(API_HOST), &[], None).await
+}
+
+async fn bootstrap_admin(
+    h: &Harness,
+    auth: &SoftAuth,
+    email: &str,
+    name: &str,
+) -> (String, String, String, String) {
+    let init = crate::authority::admin::exec_admin_for_test(
+        &h.state.pool,
+        &["init", "--display", name],
+        Some(API_ORIGIN),
+    )
+    .await
+    .expect("admin init");
+    let principal_id = init["principal_id"]
+        .as_str()
+        .expect("principal")
+        .to_string();
+    let invite_url = init["invite_url"].as_str().expect("invite url");
+    assert!(
+        invite_url.starts_with(&format!("{ID_ORIGIN}/signup#nio_")),
+        "{invite_url}"
+    );
+    let token = invite_url.rsplit('#').next().expect("token").to_string();
+    let (complete, user_id) = register_operator_invitee(h, &token, auth, email, name).await;
+    assert_eq!(complete.status, StatusCode::OK, "{}", complete.text());
+    let id_cookie = set_cookie_token(&complete, store::SESSION_COOKIE);
+    let landed = complete_operator_handoff(h, &id_cookie, None).await;
+    assert_eq!(landed.status, StatusCode::FOUND, "{}", landed.text());
+    assert_eq!(landed.location(), format!("{API_ORIGIN}/auth/account"));
+    let operator_cookie = set_cookie_token(&landed, OPERATOR_COOKIE);
+    assert!(!operator_cookie.is_empty());
+    (principal_id, user_id, id_cookie, operator_cookie)
+}
+
+#[tokio::test]
+async fn operator_handoff_is_single_use_expiring_origin_bound_and_state_checked() {
+    let h = Harness::new().await;
+    let principal_id = "op-handoff";
+    crate::authority::create_principal(&h.state.pool, principal_id, "operator", "Handoff")
+        .await
+        .unwrap();
+    let user_id = seed_user(&h, "handoff@example.com", "Handoff User").await;
+    let mut conn = h.state.pool.acquire().await.unwrap();
+    crate::authority::operator::link_identity(&mut conn, principal_id, &user_id)
+        .await
+        .unwrap();
+    drop(conn);
+    let session = seed_session(&h, &user_id).await;
+    let return_to = format!("{API_ORIGIN}/auth/account");
+
+    // Unlinked identity user is refused at the identity host.
+    let other_user = seed_user(&h, "other@example.com", "Other").await;
+    let other_session = seed_session(&h, &other_user).await;
+    let unlinked = id_get(
+        &h,
+        &format!(
+            "/operator/authorize?return_to={}&state=state-unlinked",
+            urlencode(&return_to)
+        ),
+        Some(&other_session),
+    )
+    .await;
+    assert_eq!(
+        unlinked.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        unlinked.text()
+    );
+    assert!(unlinked.text().contains("not linked"));
+
+    // Without an identity session, authorize bounces to sign-in preserving
+    // the full authorize request as `next`.
+    let anon = id_get(
+        &h,
+        &format!(
+            "/operator/authorize?return_to={}&state=state-anon",
+            urlencode(&return_to)
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(anon.status, StatusCode::FOUND);
+    assert!(anon
+        .location()
+        .starts_with(&format!("{ID_ORIGIN}/signin?next=")));
+
+    // Mint a code via the real authorize endpoint.
+    let authorized = id_get(
+        &h,
+        &format!(
+            "/operator/authorize?return_to={}&state=state-1",
+            urlencode(&return_to)
+        ),
+        Some(&session),
+    )
+    .await;
+    assert_eq!(
+        authorized.status,
+        StatusCode::FOUND,
+        "{}",
+        authorized.text()
+    );
+    let callback = authorized.location();
+    assert!(
+        callback.starts_with(&format!("{API_ORIGIN}/auth/callback?")),
+        "{callback}"
+    );
+    let code = query_param(&callback, "code").expect("code");
+
+    // State mismatch is refused without consuming anything.
+    let mismatch = api_get(
+        &h,
+        &format!("/auth/callback?code={}&state=wrong", urlencode(&code)),
+        None,
+    )
+    .await;
+    assert_eq!(mismatch.status, StatusCode::BAD_REQUEST);
+
+    // Correct state redeems the code, sets the operator cookie, and lands
+    // on the bound return_to.
+    let ok_state = pending_signin_state(&h).await;
+    let landed = api_get(
+        &h,
+        &format!(
+            "/auth/callback?code={}&state={}",
+            urlencode(&code),
+            urlencode(&ok_state)
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(landed.status, StatusCode::FOUND, "{}", landed.text());
+    assert_eq!(landed.location(), return_to);
+    let operator_token = set_cookie_token(&landed, OPERATOR_COOKIE);
+    let info = crate::authority::load_session(&h.state.pool, &operator_token)
+        .await
+        .unwrap()
+        .expect("operator session");
+    assert_eq!(info.principal_id, principal_id);
+
+    // Single use: the spent code fails even with a fresh valid state.
+    let fresh_state = pending_signin_state(&h).await;
+    let replay = api_get(
+        &h,
+        &format!(
+            "/auth/callback?code={}&state={}",
+            urlencode(&code),
+            urlencode(&fresh_state)
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(replay.status, StatusCode::BAD_REQUEST);
+
+    // Expiry.
+    let authorized = id_get(
+        &h,
+        &format!(
+            "/operator/authorize?return_to={}&state=state-2",
+            urlencode(&return_to)
+        ),
+        Some(&session),
+    )
+    .await;
+    let expired_code = query_param(&authorized.location(), "code").expect("code");
+    sqlx::query(
+        "UPDATE identity_operator_code SET expires_at = '2000-01-01T00:00:00.000Z' WHERE consumed_at IS NULL",
+    )
+    .execute(&h.state.pool)
+    .await
+    .unwrap();
+    let state = pending_signin_state(&h).await;
+    let expired = api_get(
+        &h,
+        &format!(
+            "/auth/callback?code={}&state={}",
+            urlencode(&expired_code),
+            urlencode(&state)
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(expired.status, StatusCode::BAD_REQUEST);
+
+    // API-origin binding: a code minted for another origin is refused.
+    let wrong_origin = crate::authority::operator::mint_code(
+        &h.state.pool,
+        &user_id,
+        "http://other-api.localhost:9080",
+    )
+    .await
+    .unwrap()
+    .expect("code");
+    let state = pending_signin_state(&h).await;
+    let refused = api_get(
+        &h,
+        &format!(
+            "/auth/callback?code={}&state={}",
+            urlencode(&wrong_origin),
+            urlencode(&state)
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+
+    // Disabled principal: authorize refuses, and a pre-minted code fails on
+    // redeem.
+    let code_before_disable =
+        crate::authority::operator::mint_code(&h.state.pool, &user_id, API_ORIGIN)
+            .await
+            .unwrap()
+            .expect("code");
+    sqlx::query("UPDATE principal SET disabled_at = ? WHERE id = ?")
+        .bind(crate::models::now_iso())
+        .bind(principal_id)
+        .execute(&h.state.pool)
+        .await
+        .unwrap();
+    let disabled = id_get(
+        &h,
+        &format!(
+            "/operator/authorize?return_to={}&state=state-disabled",
+            urlencode(&return_to)
+        ),
+        Some(&session),
+    )
+    .await;
+    assert_eq!(
+        disabled.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        disabled.text()
+    );
+    let state = pending_signin_state(&h).await;
+    let refused = api_get(
+        &h,
+        &format!(
+            "/auth/callback?code={}&state={}",
+            urlencode(&code_before_disable),
+            urlencode(&state)
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn bootstrap_link_creates_noite_id_user_and_signed_in_admin() {
+    let h = Harness::new().await;
+    let auth = SoftAuth::p256();
+    let (principal_id, user_id, _id_cookie, operator_cookie) =
+        bootstrap_admin(&h, &auth, "founder@example.com", "Founder").await;
+    let linked: Option<(String,)> =
+        sqlx::query_as("SELECT principal_id FROM principal_identity WHERE identity_user_id = ?")
+            .bind(&user_id)
+            .fetch_optional(&h.state.pool)
+            .await
+            .unwrap();
+    assert_eq!(linked.unwrap().0, principal_id);
+    let info = crate::authority::load_session(&h.state.pool, &operator_cookie)
+        .await
+        .unwrap()
+        .expect("session");
+    assert_eq!(info.principal_id, principal_id);
+    let held = crate::authority::held_access(&h.state.pool, &principal_id)
+        .await
+        .unwrap();
+    assert!(held
+        .iter()
+        .any(|a| a.allows(crate::authority::Scope::InstanceAdmin, None, None)));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn invite_links_new_or_existing_noite_id_user_to_principal_with_grants() {
+    let h = Harness::new().await;
+    let auth = SoftAuth::p256();
+    // Admin CLI invite: new Noite ID user signs up and links.
+    let invited = crate::authority::admin::exec_admin_for_test(
+        &h.state.pool,
+        &[
+            "invite",
+            "--scope",
+            "project:read",
+            "--scope",
+            "project:preview",
+            "--project",
+            "p1",
+            "--label",
+            "reviewer",
+            "--email",
+            "reviewer@example.com",
+        ],
+        Some(API_ORIGIN),
+    )
+    .await
+    .expect("admin invite");
+    let principal_id = invited["principal_id"].as_str().unwrap().to_string();
+    let invite_url = invited["invite_url"].as_str().unwrap();
+    assert!(invite_url.starts_with(&format!("{ID_ORIGIN}/signup#nio_")));
+    let token = invite_url.rsplit('#').next().unwrap().to_string();
+    let (complete, user_id) =
+        register_operator_invitee(&h, &token, &auth, "reviewer@example.com", "Reviewer").await;
+    assert_eq!(complete.status, StatusCode::OK, "{}", complete.text());
+    assert_eq!(
+        complete.json()["continue_url"],
+        json!(format!("{API_ORIGIN}/auth/signin?next=%2Fauth%2Faccount"))
+    );
+    let linked: Option<(String,)> =
+        sqlx::query_as("SELECT principal_id FROM principal_identity WHERE identity_user_id = ?")
+            .bind(&user_id)
+            .fetch_optional(&h.state.pool)
+            .await
+            .unwrap();
+    assert_eq!(linked.unwrap().0, principal_id);
+    let standing =
+        crate::authority::grants::entitlements_for_principal(&h.state.pool, &principal_id)
+            .await
+            .unwrap();
+    assert_eq!(standing.len(), 1);
+    assert_eq!(
+        standing[0].scopes,
+        vec![
+            crate::authority::Scope::ProjectRead,
+            crate::authority::Scope::ProjectPreview
+        ]
+    );
+    assert_eq!(
+        standing[0].resource,
+        crate::authority::Resource::Project {
+            project_id: "p1".to_string()
+        }
+    );
+    // The invitation is single-use.
+    let replay = id_post_json(
+        &h,
+        "/identity/register/options",
+        None,
+        json!({"invite_token": token}),
+    )
+    .await;
+    assert_eq!(replay.status, StatusCode::BAD_REQUEST);
+
+    // /api/v1/invites mints the same kind of Noite ID invitation, list and
+    // revoke work, and an existing Noite ID user can claim it.
+    seed_admin(&h).await;
+    let (status, created) = h
+        .rest(
+            "POST",
+            "/api/v1/invites",
+            Some(json!({
+                "scopes": ["project:read"],
+                "resource": {"type": "instance"},
+                "label": "api-invite",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let invite_id = created["id"].as_str().unwrap().to_string();
+    let api_url = created["invite_url"].as_str().unwrap();
+    assert!(
+        api_url.starts_with(&format!("{ID_ORIGIN}/signup#nio_")),
+        "{api_url}"
+    );
+    let api_token = api_url.rsplit('#').next().unwrap().to_string();
+    let (status, listed) = h.rest("GET", "/api/v1/invites", None).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let row = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == invite_id)
+        .expect("listed invite");
+    assert_eq!(row["label"], "api-invite");
+    assert_eq!(row["scopes"], json!(["project:read"]));
+    assert_eq!(row["resource"]["type"], "instance");
+
+    let existing_user = seed_user(&h, "existing@example.com", "Existing").await;
+    let existing_session = seed_session(&h, &existing_user).await;
+    let claimed = id_post_json(
+        &h,
+        "/identity/operator/claim",
+        Some(&existing_session),
+        json!({"token": api_token}),
+    )
+    .await;
+    assert_eq!(claimed.status, StatusCode::OK, "{}", claimed.text());
+    assert_eq!(claimed.json()["linked"], true);
+    let linked_principal =
+        crate::authority::operator::principal_for_identity(&h.state.pool, &existing_user)
+            .await
+            .unwrap()
+            .expect("linked");
+    assert_eq!(claimed.json()["principal_id"], json!(linked_principal));
+
+    // Revoke kills an unredeemed invitation.
+    let (status, created2) = h
+        .rest(
+            "POST",
+            "/api/v1/invites",
+            Some(json!({
+                "scopes": ["project:read"],
+                "resource": {"type": "instance"},
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{created2}");
+    let invite2 = created2["id"].as_str().unwrap().to_string();
+    let token2 = created2["invite_url"]
+        .as_str()
+        .unwrap()
+        .rsplit('#')
+        .next()
+        .unwrap()
+        .to_string();
+    let (status, _) = h
+        .rest("DELETE", &format!("/api/v1/invites/{invite2}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, listed) = h.rest("GET", "/api/v1/invites", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|i| i["id"] == invite2 && i["consumed_at"].is_string()));
+    let dead = id_post_json(
+        &h,
+        "/identity/register/options",
+        None,
+        json!({"invite_token": token2}),
+    )
+    .await;
+    assert_eq!(dead.status, StatusCode::BAD_REQUEST);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn recovery_adds_passkey_and_revokes_old_passkeys_and_sessions() {
+    let h = Harness::new().await;
+    let old_auth = SoftAuth::p256();
+    let (principal_id, user_id, old_id_session, _operator_cookie) =
+        bootstrap_admin(&h, &old_auth, "recover@example.com", "Recover").await;
+    // An extra old operator session, as if another browser were signed in.
+    let (_sid, old_operator_token) = crate::authority::create_session(&h.state.pool, &principal_id)
+        .await
+        .unwrap();
+    assert!(
+        crate::authority::load_session(&h.state.pool, &old_operator_token)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let old_passkeys = store::list_passkeys(&h.state.pool, &user_id).await.unwrap();
+    assert_eq!(old_passkeys.len(), 1);
+
+    let recovered = crate::authority::admin::exec_admin_for_test(
+        &h.state.pool,
+        &["recover", "--principal", &principal_id],
+        Some(API_ORIGIN),
+    )
+    .await
+    .expect("admin recover");
+    let link = recovered["link_url"].as_str().unwrap();
+    assert!(
+        link.starts_with(&format!("{ID_ORIGIN}/recover#nor_")),
+        "{link}"
+    );
+    let token = link.rsplit('#').next().unwrap().to_string();
+
+    let opts = id_post_json(
+        &h,
+        "/identity/recover/options",
+        None,
+        json!({"token": token}),
+    )
+    .await;
+    assert_eq!(opts.status, StatusCode::OK, "{}", opts.text());
+    let opts = opts.json();
+    let challenge_id = opts["challenge_id"].as_str().unwrap().to_string();
+    let challenge = URL_SAFE_NO_PAD
+        .decode(opts["publicKey"]["challenge"].as_str().unwrap())
+        .unwrap();
+    let new_auth = SoftAuth::p256();
+    let (client_data, attestation) = new_auth.register("id.localhost", ID_ORIGIN, &challenge, None);
+    let complete = id_post_json(
+        &h,
+        "/identity/recover/complete",
+        None,
+        json!({
+            "token": token,
+            "challenge_id": challenge_id,
+            "credential": {
+                "id": encode_cred_id(&new_auth.cred_id),
+                "type": "public-key",
+                "response": {
+                    "clientDataJSON": URL_SAFE_NO_PAD.encode(&client_data),
+                    "attestationObject": URL_SAFE_NO_PAD.encode(&attestation),
+                    "transports": ["internal"],
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(complete.status, StatusCode::OK, "{}", complete.text());
+    assert!(complete.json()["continue_url"].as_str().is_some());
+    let new_id_session = set_cookie_token(&complete, store::SESSION_COOKIE);
+    assert!(!new_id_session.is_empty());
+    // Old passkeys replaced by the new one; old sessions revoked.
+    let now_passkeys = store::list_passkeys(&h.state.pool, &user_id).await.unwrap();
+    assert_eq!(now_passkeys.len(), 1);
+    assert_eq!(now_passkeys[0].cred_id, encode_cred_id(&new_auth.cred_id));
+    assert!(store::load_session(&h.state.pool, &old_id_session)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(store::load_session(&h.state.pool, &new_id_session)
+        .await
+        .unwrap()
+        .is_some());
+    assert!(
+        crate::authority::load_session(&h.state.pool, &old_operator_token)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // The link is single-use.
+    let replay = id_post_json(
+        &h,
+        "/identity/recover/options",
+        None,
+        json!({"token": token}),
+    )
+    .await;
+    assert_eq!(replay.status, StatusCode::BAD_REQUEST);
+    // Standing survives recovery.
+    let standing =
+        crate::authority::grants::entitlements_for_principal(&h.state.pool, &principal_id)
+            .await
+            .unwrap();
+    assert_eq!(standing.len(), 1);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn oauth_consent_and_void_login_issue_grants_after_handoff() {
+    let h = Harness::new().await;
+    let auth = SoftAuth::p256();
+    let (principal_id, _user_id, _id_cookie, operator_cookie) =
+        bootstrap_admin(&h, &auth, "grants@example.com", "Grants").await;
+
+    // Register a public OAuth client with a loopback redirect.
+    let redirect = "http://localhost:9080/cb";
+    let register = req(
+        &h,
+        "POST",
+        "/oauth/register",
+        Some(API_HOST),
+        &[("content-type", "application/json")],
+        Some(
+            &json!({
+                "redirect_uris": [redirect],
+                "client_name": "handoff-test",
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(register.status, StatusCode::CREATED, "{}", register.text());
+    let client_id = register.json()["client_id"].as_str().unwrap().to_string();
+    let state = "oauth-state-1";
+    let authorize_path = format!(
+        "/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&scope=project:read&state={}&code_challenge={}&code_challenge_method=S256&resource=noite:instance",
+        urlencode(&client_id),
+        urlencode(redirect),
+        state,
+        PKCE_CHALLENGE,
+    );
+    let consent_page = api_get(&h, &authorize_path, Some(&operator_cookie)).await;
+    assert_eq!(
+        consent_page.status,
+        StatusCode::OK,
+        "{}",
+        consent_page.text()
+    );
+    assert!(consent_page.text().contains("action=\"/oauth/consent\""));
+
+    let form = format!(
+        "client_id={}&redirect_uri={}&state={}&code_challenge={}&code_challenge_method=S256&resource=noite:instance&scope=project:read&decision=allow",
+        urlencode(&client_id),
+        urlencode(redirect),
+        state,
+        PKCE_CHALLENGE,
+    );
+    let consent = api_post_form(&h, "/oauth/consent", Some(&operator_cookie), &form).await;
+    assert_eq!(consent.status, StatusCode::FOUND, "{}", consent.text());
+    let location = consent.location();
+    assert!(location.starts_with(redirect), "{location}");
+    let code = query_param(&location, "code").expect("oauth code");
+    let token_form = format!(
+        "grant_type=authorization_code&code={}&redirect_uri={}&client_id={}&code_verifier={}",
+        urlencode(&code),
+        urlencode(redirect),
+        urlencode(&client_id),
+        PKCE_VERIFIER,
+    );
+    let token_resp = req(
+        &h,
+        "POST",
+        "/oauth/token",
+        Some(API_HOST),
+        &[("content-type", "application/x-www-form-urlencoded")],
+        Some(&token_form),
+    )
+    .await;
+    assert_eq!(token_resp.status, StatusCode::OK, "{}", token_resp.text());
+    let access_token = token_resp.json()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let access = crate::authority::authenticate(&h.state.pool, &access_token)
+        .await
+        .unwrap()
+        .expect("oauth grant");
+    assert_eq!(access.principal_id, principal_id);
+
+    // Stock `void login` approval flow after the same handoff.
+    let cli_state = "cli-state-1";
+    let cli_redirect = format!("http://localhost:9/callback?state={cli_state}");
+    let login_path = format!(
+        "/auth/login?redirect={}&provider=noite&code_challenge={}&code_challenge_method=S256",
+        urlencode(&cli_redirect),
+        PKCE_CHALLENGE,
+    );
+    let cookie_header = format!("{OPERATOR_COOKIE}={operator_cookie}");
+    let page = req(
+        &h,
+        "GET",
+        &login_path,
+        Some(API_HOST),
+        &[
+            ("cookie", &cookie_header),
+            ("x-noite-client-ip", "203.0.113.9"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.text());
+    let text = page.text();
+    assert!(text.contains("Approve this terminal"), "{text}");
+    let marker = "Request <code>";
+    let start = text.find(marker).expect("request id") + marker.len();
+    let end = text[start..].find("</code>").expect("request id end") + start;
+    let request_id = text[start..end].to_string();
+    let decision = api_post_form(
+        &h,
+        "/auth/login/decision",
+        Some(&operator_cookie),
+        &format!("request_id={}&decision=allow", urlencode(&request_id)),
+    )
+    .await;
+    assert_eq!(decision.status, StatusCode::OK, "{}", decision.text());
+    let status = req(
+        &h,
+        "GET",
+        &format!("/auth/cli/status?request_id={}", urlencode(&request_id)),
+        Some(API_HOST),
+        &[("x-noite-client-ip", "203.0.113.9")],
+        None,
+    )
+    .await;
+    assert_eq!(status.status, StatusCode::OK, "{}", status.text());
+    let code = status.json()["code"].as_str().unwrap().to_string();
+    let exchange = req(
+        &h,
+        "POST",
+        "/auth/cli/token",
+        Some(API_HOST),
+        &[("content-type", "application/json")],
+        Some(
+            &json!({
+                "code": code,
+                "state": cli_state,
+                "code_verifier": PKCE_VERIFIER,
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(exchange.status, StatusCode::OK, "{}", exchange.text());
+    let login_token = exchange.json()["token"].as_str().unwrap().to_string();
+    let login_access = crate::authority::authenticate(&h.state.pool, &login_token)
+        .await
+        .unwrap()
+        .expect("void login grant");
+    assert_eq!(login_access.principal_id, principal_id);
     h.finish().await;
 }

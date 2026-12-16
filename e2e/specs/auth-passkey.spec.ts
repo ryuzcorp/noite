@@ -1,17 +1,12 @@
 import { expect, test } from "@playwright/test";
 
-// Human auth (SPEC-V2 §4.4): invite redeem, logout, and login in a real
-// browser against the lane runner. The lane grant carries `instance:admin`,
-// so the spec mints its own throwaway invite, enrolls a passkey on a CDP
-// virtual authenticator, and proves the session cookie lifecycle end to
-// end. Untagged on purpose: a new test joins the release suite, and joining
-// the `@fast` gate is a separate decision.
-//
-// The browser half of `admin init` shares this exact ceremony: `init` prints
-// an enrollment link for `/auth/enroll#…`, which runs the same
-// register/options+complete handlers the redeem page uses after its invite
-// check (covered at Rust level by `init_is_one_time_and_recover…` plus the
-// enroll handler tests).
+// Human auth (SPEC-V2 §4.4): operator invites link a principal to a Noite
+// ID account. The lane grant carries `instance:admin`, so the spec mints its
+// own throwaway invite, creates a passkey on a CDP virtual authenticator at
+// `id.<base>`, hands the browser back to `api.<base>` signed in, and proves
+// the operator session cookie and Noite ID sign-out lifecycle end to end.
+// Untagged on purpose: a new test joins the release suite, and joining the
+// `@fast` gate is a separate decision.
 
 const apiBase = process.env.E2E_API_BASE ?? "http://localhost:8080";
 
@@ -25,7 +20,7 @@ const grant = (): string => {
   return token;
 };
 
-test("invite redeem enrolls a passkey; logout and login cycle the session", async ({
+test("operator invite signs up on Noite ID; logout and login cycle the session", async ({
   browser,
   request,
 }) => {
@@ -49,10 +44,9 @@ test("invite redeem enrolls a passkey; logout and login cycle the session", asyn
     invite_url: string;
   };
 
-  // The invite URL carries the runner's public API origin (`api.<base>`);
-  // every browser step stays on it, since the session cookie and the
-  // WebAuthn ceremony are both bound to that exact origin.
-  const { origin } = new URL(invite.invite_url);
+  // The invite URL points at the identity host (`id.<base>`) where the
+  // passkey ceremony runs; the hand-off lands signed in on `api.<base>`.
+  const inviteOrigin = new URL(invite.invite_url).origin;
 
   const context = await browser.newContext();
   const page = await context.newPage();
@@ -78,13 +72,14 @@ test("invite redeem enrolls a passkey; logout and login cycle the session", asyn
   )) as { authenticatorId: string };
 
   try {
-    // Redeem: the page shows the granted scopes, then the virtual
-    // authenticator answers the creation ceremony (UV satisfied by the
-    // authenticator's isUserVerified).
+    // Sign up on Noite ID: the virtual authenticator answers the creation
+    // ceremony, then the operator hand-off lands signed in on the API.
     await page.goto(invite.invite_url);
-    await expect(page.locator("#invite")).toContainText("project:read");
-    await page.locator("#redeem").click();
+    await expect(page.locator("#invite")).toContainText("invitation");
+    await page.locator("#signup").click();
     await page.waitForURL("**/auth/account");
+
+    const apiOrigin = new URL(page.url()).origin;
 
     const jar = await context.cookies();
     const sessionCookie = jar.find((c) => c.name === "__Host-noite_session");
@@ -96,26 +91,28 @@ test("invite redeem enrolls a passkey; logout and login cycle the session", asyn
     // The session authorizes /auth/* only: the versioned API stays
     // bearer-only, so the cookie must not reach /api/v1/* on this origin.
     const projectsWithCookie = await page.request.get(
-      `${origin}/api/v1/projects`
+      `${apiOrigin}/api/v1/projects`
     );
 
     expect(projectsWithCookie.status()).toBe(401);
 
-    // The redeem page consumed the invite single-use: the same link is dead.
-    const reused = await request.post(`${origin}/auth/token/info`, {
-      data: { token: invite.invite_url.split("#")[1] },
-    });
-
-    // SAFETY: `/auth/token/info` answers a fixed shape (`kind` plus metadata);
-    // the spec only reads `kind` and tolerates its absence on spent links.
-    expect((await reused.json()) as { kind?: string }).not.toHaveProperty(
-      "kind",
-      "invite"
+    // The invitation is single-use: Noite ID refuses to start another
+    // registration with the same token.
+    const reused = await request.post(
+      `${inviteOrigin}/identity/register/options`,
+      {
+        data: { invite_token: invite.invite_url.split("#")[1] },
+        headers: { origin: inviteOrigin },
+      }
     );
 
-    // Logout clears the session and lands on sign-in.
+    expect(reused.status()).toBe(400);
+
+    // Logout clears the operator session on the API and offers signing out
+    // of Noite ID too.
     await page.locator("#logout").click();
-    await page.waitForURL("**/auth/signin**");
+    await expect(page.locator("#signed-out")).toBeVisible();
+    await expect(page.locator("#id-logout")).toBeVisible();
 
     const afterLogout = await context.cookies();
 
@@ -123,12 +120,15 @@ test("invite redeem enrolls a passkey; logout and login cycle the session", asyn
       afterLogout.find((c) => c.name === "__Host-noite_session")
     ).toBeUndefined();
 
-    // Signed out, the account page bounces to sign-in too.
-    await page.goto(`${origin}/auth/account`);
-    await page.waitForURL("**/auth/signin**");
+    // Sign out of Noite ID, then the account page bounces all the way to
+    // the identity sign-in page.
+    await page.goto(`${inviteOrigin}/logout`);
+    await page.getByRole("button", { name: "Sign out" }).click();
+    await page.waitForURL("**/signin**");
+    await page.goto(`${apiOrigin}/auth/account`);
+    await page.waitForURL("**/signin**");
 
-    // Login with the same virtual passkey restores the session.
-    await page.goto(`${origin}/auth/signin`);
+    // Login with the same virtual passkey hands the session back to the API.
     await page.locator("#login").click();
     await page.waitForURL("**/auth/account");
     const afterLogin = await context.cookies();

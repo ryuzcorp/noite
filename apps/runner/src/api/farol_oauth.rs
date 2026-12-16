@@ -752,7 +752,7 @@ async fn authorize_page(
             .path_and_query()
             .map(|p| p.as_str())
             .unwrap_or("/oauth/authorize");
-        return redirect_with_params("/auth/signin", &format!("next={}", enc(next)));
+        return crate::api::farol_auth::start_operator_handoff(&state, next).await;
     };
     let client_id = q.client_id.clone().unwrap_or_default();
     if client_id.is_empty() {
@@ -810,7 +810,7 @@ async fn authorize_page(
             .path_and_query()
             .map(|p| p.as_str())
             .unwrap_or("/oauth/authorize");
-        return redirect_with_params("/auth/signin", &format!("next={}", enc(next)));
+        return crate::api::farol_auth::start_operator_handoff(&state, next).await;
     }
     render_consent(&valid)
 }
@@ -3666,7 +3666,12 @@ mod tests {
         let (status, headers, _) = req(&h, "GET", &base, None, None, DASH_ORIGIN).await;
         assert_eq!(status, StatusCode::FOUND);
         let loc = location(&headers);
-        assert!(loc.starts_with("/auth/signin?next="), "{loc}");
+        assert!(
+            loc.starts_with("http://id.localhost:9080/operator/authorize?"),
+            "{loc}"
+        );
+        assert!(loc.contains("return_to="), "{loc}");
+        assert!(loc.contains("state=nos_"), "{loc}");
         let (status, _, _) = req(
             &h,
             "POST",

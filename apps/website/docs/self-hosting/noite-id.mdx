@@ -3,12 +3,13 @@ title: Noite ID
 description: The per-instance passkey identity provider and OIDC provider at id.<base>, how to connect any app, and zero-config protection for Void projects.
 ---
 
-**Noite ID** is a per-instance identity provider modeled on [Pocket ID](https://pocket-id.org), always served at `https://id.<base>` (for a localhost base: `http://id.<base>:<http-port>`). There is nothing to enable: every install runs it, and no environment variable is required. End users live in their own directory — they are never operator `principal` accounts.
+**Noite ID** is a per-instance identity provider modeled on [Pocket ID](https://pocket-id.org), always served at `https://id.<base>` (for a localhost base: `http://id.<base>:<http-port>`). There is nothing to enable: every install runs it, and no environment variable is required. End users live in their own directory, separate from operator `principal` rows. Human operator principals link one-to-one to a Noite ID user (`principal_identity`) and sign in through the operator hand-off below; service, CI and other non-human principals never link to Noite ID.
 
-Its two jobs are the same identity across the install:
+Its jobs span the install:
 
 1. **Sign visitors in** at `id.<base>` with passkeys (and email recovery codes when SMTP is configured), optionally protecting hosted projects with no app configuration.
 2. **Act as an OIDC provider** so any app — a Void app using Better Auth `genericOAuth`, a Pocket ID client, or any standards OIDC relying party — can sign users in with Noite ID.
+3. **Sign human operators in** to `api.<base>`: operator principals link to Noite ID users and authenticate with Noite ID passkeys.
 
 ## Host and DNS
 
@@ -22,6 +23,15 @@ The issuer and user-facing origin is `https://id.<base>` (plain `http` only for 
 - **Sign-up is closed by default.** Administrators create one-time invitation links (`https://id.<base>/signup#<token>`, 7-day expiry) from `/api/v1/identity/invitations`; open sign-up is an instance setting. An invitation can pre-bind an email, display name and groups.
 - **Email login codes** work as account recovery when SMTP is configured. They use the shared email settings from the contract: `NOITE_SMTP_HOST`, `NOITE_SMTP_PORT`, `NOITE_SMTP_SECURITY` (`starttls` | `tls` | `none`), `NOITE_SMTP_USERNAME`, `NOITE_SMTP_PASSWORD` and `NOITE_EMAIL_DOMAIN` (sender `noreply@<domain>`). `NOITE_SMTP_SECURITY=none` is accepted only for loopback relays. Without SMTP, the email option is hidden.
 - A session is an `HttpOnly`, `Secure`, `SameSite=Lax`, host-only cookie scoped to `id.<base>` — separate from operator sessions on `api.<base>`.
+
+## Operator sign-in
+
+Human operator principals have no passkeys of their own. Flows on `api.<base>` that need a signed-in human (`/auth/*`, OAuth consent at `/oauth/authorize` for the console and CLI login, device approval, and invitations) redirect the browser to `https://id.<base>/operator/authorize?return_to=<api url>&state=…`. Noite ID authenticates with a passkey, checks that the user is linked to an enabled operator principal, and redirects to `https://api.<base>/auth/callback?code=…&state=…` with a single-use 60-second code bound to the API origin. The runner redeems the code internally and issues the existing host-only `__Host-noite_session` session cookie for the linked principal. Session lifetimes and logout are unchanged; logout also offers signing out of Noite ID.
+
+- **Bootstrap:** `noite-runner admin init` on first run prints a one-time `https://id.<base>/signup#nio_…` link. It creates or claims a Noite ID user and links it to the new `instance:admin` operator principal.
+- **Invitations:** `noite-runner admin invite` and `POST /api/v1/invites` create a Noite ID invitation linked to a new operator principal and its grants. A signed-in Noite ID user can claim a pending invitation instead of creating a new account.
+- **Recovery:** `noite-runner admin recover --principal <id>` prints a one-time `https://id.<base>/recover#nor_…` link that adds a passkey to the linked Noite ID user. Noite ID's takeover rules apply: old passkeys and sessions are revoked, while grants and entitlements stay.
+- Hosted mode refuses human sign-in as before.
 
 ## Connect an OIDC app
 

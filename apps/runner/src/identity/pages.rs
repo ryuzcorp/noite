@@ -41,17 +41,21 @@ static EMAIL_VERIFY_IP: LazyLock<KeyRateLimiter> =
 // Small response helpers
 // ---------------------------------------------------------------------------
 
-fn no_store(mut res: Response) -> Response {
+pub(crate) fn no_store(mut res: Response) -> Response {
     res.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     res
 }
 
-fn text_error(status: StatusCode, message: &'static str) -> Response {
+pub(crate) fn text_error(status: StatusCode, message: &'static str) -> Response {
     no_store((status, message).into_response())
 }
 
-fn json_error(status: StatusCode, error: &'static str, description: &'static str) -> Response {
+pub(crate) fn json_error(
+    status: StatusCode,
+    error: &'static str,
+    description: &'static str,
+) -> Response {
     no_store(
         (
             status,
@@ -61,7 +65,7 @@ fn json_error(status: StatusCode, error: &'static str, description: &'static str
     )
 }
 
-fn rate_limited(retry_after: Duration) -> Response {
+pub(crate) fn rate_limited(retry_after: Duration) -> Response {
     let mut res = json_error(
         StatusCode::TOO_MANY_REQUESTS,
         "rate_limited",
@@ -74,14 +78,14 @@ fn rate_limited(retry_after: Duration) -> Response {
     res
 }
 
-fn limited(limiter: &KeyRateLimiter, key: &str) -> Option<Response> {
+pub(crate) fn limited(limiter: &KeyRateLimiter, key: &str) -> Option<Response> {
     match limiter.decision(key, Instant::now()) {
         Ok(_) => None,
         Err(retry_after) => Some(rate_limited(retry_after)),
     }
 }
 
-fn escape_html(raw: &str) -> String {
+pub(crate) fn escape_html(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for c in raw.chars() {
         match c {
@@ -120,7 +124,7 @@ fn percent_decode_simple(raw: &str) -> String {
 /// Server-side `next` sanitizer: only a same-origin path is kept. Backslashes,
 /// control characters, encoded tab/CR/LF, and any shape the browser URL parser
 /// can normalize to a protocol-relative `//` URL fall back to `/account`.
-fn sanitize_next_path(raw: Option<&str>) -> String {
+pub(crate) fn sanitize_next_path(raw: Option<&str>) -> String {
     const DEFAULT: &str = "/account";
     let Some(raw) = raw.filter(|s| !s.is_empty() && s.len() <= 2048) else {
         return DEFAULT.to_string();
@@ -169,7 +173,7 @@ fn sanitize_next_path(raw: Option<&str>) -> String {
     }
 }
 
-fn redirect(location: String) -> Response {
+pub(crate) fn redirect(location: String) -> Response {
     let mut res = (StatusCode::FOUND, "").into_response();
     match HeaderValue::from_str(&location) {
         Ok(value) => {
@@ -180,7 +184,7 @@ fn redirect(location: String) -> Response {
     }
 }
 
-fn set_cookie_value(token: &str) -> HeaderValue {
+pub(crate) fn set_cookie_value(token: &str) -> HeaderValue {
     HeaderValue::from_str(&format!(
         "{}={}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={}",
         store::SESSION_COOKIE,
@@ -190,13 +194,13 @@ fn set_cookie_value(token: &str) -> HeaderValue {
     .expect("session token is base64url")
 }
 
-fn clear_cookie_value() -> HeaderValue {
+pub(crate) fn clear_cookie_value() -> HeaderValue {
     HeaderValue::from_static(
         "__Host-noite_id_session=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
     )
 }
 
-fn with_cookie(mut res: Response, cookie: HeaderValue) -> Response {
+pub(crate) fn with_cookie(mut res: Response, cookie: HeaderValue) -> Response {
     res.headers_mut().append(header::SET_COOKIE, cookie);
     no_store(res)
 }
@@ -209,7 +213,7 @@ pub(crate) fn identity_origin(state: &AppState) -> String {
     state.config.public_identity_origin()
 }
 
-fn rp(state: &AppState) -> Rp {
+pub(crate) fn rp(state: &AppState) -> Rp {
     let origin = identity_origin(state);
     let rp_id = reqwest::Url::parse(&origin)
         .ok()
@@ -220,7 +224,7 @@ fn rp(state: &AppState) -> Rp {
 
 /// Mutating browser endpoints require proof the call came from our own page
 /// (exact Origin, or a Referer under the identity origin).
-fn same_origin_identity(state: &AppState, headers: &HeaderMap) -> bool {
+pub(crate) fn same_origin_identity(state: &AppState, headers: &HeaderMap) -> bool {
     let origin = identity_origin(state);
     if let Some(request_origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
         return request_origin == origin;
@@ -251,7 +255,7 @@ pub(crate) fn identity_cookie(headers: &HeaderMap) -> Option<String> {
 }
 
 #[allow(clippy::result_large_err)]
-async fn current_session(
+pub(crate) async fn current_session(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<Option<SessionUser>, Response> {
@@ -272,7 +276,10 @@ async fn current_session(
 }
 
 #[allow(clippy::result_large_err)]
-async fn require_session(state: &AppState, headers: &HeaderMap) -> Result<SessionUser, Response> {
+pub(crate) async fn require_session(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<SessionUser, Response> {
     match current_session(state, headers).await? {
         Some(session) => Ok(session),
         None => Err(json_error(
@@ -304,18 +311,18 @@ fn cred_id_ok(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'=')
 }
 
-fn user_id_b64(user_id: &str) -> String {
+pub(crate) fn user_id_b64(user_id: &str) -> String {
     URL_SAFE_NO_PAD.encode(user_id.as_bytes())
 }
 
-struct ParsedRegistration {
-    cred_id: String,
-    client_data: Vec<u8>,
-    attestation_object: Vec<u8>,
-    transports: String,
+pub(crate) struct ParsedRegistration {
+    pub(crate) cred_id: String,
+    pub(crate) client_data: Vec<u8>,
+    pub(crate) attestation_object: Vec<u8>,
+    pub(crate) transports: String,
 }
 
-fn parse_registration(value: &Value) -> Result<ParsedRegistration, ()> {
+pub(crate) fn parse_registration(value: &Value) -> Result<ParsedRegistration, ()> {
     let id = value.get("id").and_then(|v| v.as_str()).ok_or(())?;
     if !cred_id_ok(id) {
         return Err(());
@@ -400,7 +407,7 @@ fn pub_key_cred_params() -> Value {
     ])
 }
 
-fn register_public_key(
+pub(crate) fn register_public_key(
     rp: &Rp,
     challenge_b64: &str,
     user_id: &str,
@@ -441,13 +448,13 @@ fn user_json(user: &User, groups: &[String]) -> Value {
 const CSS: &str = "body{font-family:system-ui,sans-serif;max-width:34rem;margin:4rem auto;padding:0 1rem;line-height:1.5}button{font-size:1rem;padding:.5rem 1rem;cursor:pointer;margin:.25rem}input{font-size:1rem;padding:.4rem;width:100%;box-sizing:border-box;margin:.25rem 0}.err{color:#a00;white-space:pre-wrap}ul{padding-left:1.2rem}li{margin:.4rem 0}.meta{color:#555;font-size:.85rem}";
 const HELPERS: &str = r#"const $=id=>document.getElementById(id);const err=m=>{const e=$('err');if(e)e.textContent=m||''};const b64enc=b=>btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g,'-').split('/').join('_').replace(/=+$/,'');const b64dec=s=>{s=s.replace(/-/g,'+').replace(/_/g,'/');while(s.length%4)s+='=';const bin=atob(s);const b=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)b[i]=bin.charCodeAt(i);return b.buffer;};async function postJSON(path,body){const r=await fetch(path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});const j=await r.json();if(!r.ok)throw new Error(j.error_description||j.error||('HTTP '+r.status));return j;}function safeNext(){const h=$('next');const n=h?h.value:'/account';try{const u=new URL(n,location.origin);if(u.origin!==location.origin)return '/account';if(!u.pathname.startsWith('/')||u.pathname.startsWith('//'))return '/account';return u.pathname+u.search+u.hash;}catch(e){return '/account';}}function go(){location.href=safeNext();}"#;
 
-fn page(title: &str, heading: &str, body: &str, script: &str, next: &str) -> Response {
+pub(crate) fn page(title: &str, heading: &str, body: &str, script: &str, next: &str) -> Response {
     page_with_form_action(title, heading, body, script, next, "")
 }
 
 /// [`page`] with an extra `form-action` source for a validated redirect
 /// target (consent POSTs 302-bounce there, and Chromium checks the hop).
-fn page_with_form_action(
+pub(crate) fn page_with_form_action(
     title: &str,
     heading: &str,
     body: &str,
@@ -489,7 +496,7 @@ fn page_with_form_action(
 
 const SIGNIN_JS: &str = "const cfg=await (await fetch('/identity/config')).json();if(cfg.email_login)$('email-box').hidden=false;$('login').addEventListener('click',async()=>{err('');try{const o=await postJSON('/identity/login/options',{});const pk=o.publicKey;pk.challenge=b64dec(pk.challenge);pk.allowCredentials=(pk.allowCredentials||[]).map(c=>({...c,id:b64dec(c.id)}));const cred=await navigator.credentials.get({publicKey:pk});const r=cred.response;const body={challenge_id:o.challenge_id,credential:{id:cred.id,type:cred.type,response:{clientDataJSON:b64enc(r.clientDataJSON),authenticatorData:b64enc(r.authenticatorData),signature:b64enc(r.signature)}}};if(r.userHandle)body.credential.response.userHandle=b64enc(r.userHandle);await postJSON('/identity/login/complete',body);go();}catch(e){err(e.message)}});$('email-request').addEventListener('click',async()=>{err('');try{await postJSON('/identity/email/request',{email:$('email-input').value});err('If that account exists, a code is on its way.');}catch(e){err(e.message)}});$('email-complete').addEventListener('click',async()=>{err('');try{await postJSON('/identity/email/complete',{email:$('email-input').value,code:$('code-input').value});go();}catch(e){err(e.message)}});";
 
-const SIGNUP_JS: &str = r#"const invite=location.hash.slice(1)||new URLSearchParams(location.search).get('invite')||'';const cfg=await (await fetch('/identity/config')).json();if(!invite&&!cfg.signup_open){err('Sign-up is closed. Ask an administrator for an invitation link.');$('signup').disabled=true;}if(invite){$('invite').textContent='You are accepting an invitation.';}$('signup').addEventListener('click',async()=>{err('');try{const email=$('email').value,name=$('name').value,username=$('username').value;const o=await postJSON('/identity/register/options',{invite_token:invite,email,name,username});const pk=o.publicKey;pk.challenge=b64dec(pk.challenge);pk.user.id=b64dec(pk.user.id);pk.excludeCredentials=(pk.excludeCredentials||[]).map(c=>({...c,id:b64dec(c.id)}));const cred=await navigator.credentials.create({publicKey:pk});const r=cred.response;const done=await postJSON('/identity/register/complete',{challenge_id:o.challenge_id,invite_token:invite,email,name,username,credential:{id:cred.id,type:cred.type,response:{clientDataJSON:b64enc(r.clientDataJSON),attestationObject:b64enc(r.attestationObject),transports:r.getTransports?r.getTransports():[]}}});if(done.email_verification_sent&&done.user&&done.user.email_verified===false){$('verify-box').hidden=false;$('verify').addEventListener('click',async()=>{err('');try{await postJSON('/identity/email/verify',{code:$('verify-code').value});go();}catch(e){err(e.message)}});}else{go();}}catch(e){err(e.message)}});"#;
+const SIGNUP_JS: &str = r#"const invite=location.hash.slice(1)||new URLSearchParams(location.search).get('invite')||'';const cfg=await (await fetch('/identity/config')).json();if(!invite&&!cfg.signup_open){err('Sign-up is closed. Ask an administrator for an invitation link.');$('signup').disabled=true;}if(invite){$('invite').textContent='You are accepting an invitation.';try{const me=await (await fetch('/identity/me')).json();if(me.user){$('claim').hidden=false;$('claim').addEventListener('click',async()=>{err('');try{const done=await postJSON('/identity/operator/claim',{token:invite});location.href=done.continue_url||'/account';}catch(e){err(e.message)}});}}catch(e){}}$('signup').addEventListener('click',async()=>{err('');try{const email=$('email').value,name=$('name').value,username=$('username').value;const o=await postJSON('/identity/register/options',{invite_token:invite,email,name,username});const pk=o.publicKey;pk.challenge=b64dec(pk.challenge);pk.user.id=b64dec(pk.user.id);pk.excludeCredentials=(pk.excludeCredentials||[]).map(c=>({...c,id:b64dec(c.id)}));const cred=await navigator.credentials.create({publicKey:pk});const r=cred.response;const done=await postJSON('/identity/register/complete',{challenge_id:o.challenge_id,invite_token:invite,email,name,username,credential:{id:cred.id,type:cred.type,response:{clientDataJSON:b64enc(r.clientDataJSON),attestationObject:b64enc(r.attestationObject),transports:r.getTransports?r.getTransports():[]}}});if(done.continue_url){location.href=done.continue_url;}else if(done.email_verification_sent&&done.user&&done.user.email_verified===false){$('verify-box').hidden=false;$('verify').addEventListener('click',async()=>{err('');try{await postJSON('/identity/email/verify',{code:$('verify-code').value});go();}catch(e){err(e.message)}});}else{go();}}catch(e){err(e.message)}});"#;
 
 const ACCOUNT_JS: &str = r#"const me=await (await fetch('/identity/me')).json();if(!me.user){location.href='/signin?next='+encodeURIComponent('/account');}else{$('who').textContent=(me.user.name||me.user.preferred_username||me.user.email||me.user.id);$('meta').textContent=[me.user.email,me.user.preferred_username].filter(Boolean).join(' · ');$('groups').textContent=(me.user.groups||[]).join(', ')||'(none)';function renderApps(){const apps=$('apps');apps.textContent='';(me.apps||[]).forEach(a=>{const li=document.createElement('li');li.textContent=a.name+' — '+a.scopes.join(' ');const b=document.createElement('button');b.textContent='Disconnect';b.addEventListener('click',async()=>{b.disabled=true;try{await postJSON('/identity/apps/'+encodeURIComponent(a.client_id)+'/disconnect',{});me.apps=(me.apps||[]).filter(x=>x.client_id!==a.client_id);renderApps();}catch(e){err(e.message);b.disabled=false}});li.appendChild(b);apps.appendChild(li);});if(!(me.apps||[]).length)apps.appendChild(document.createElement('li')).textContent='No connected apps.';}renderApps();function renderProjects(){const ul=$('projects');ul.textContent='';(me.projects||[]).forEach(p=>{const li=document.createElement('li');li.textContent=(p.project_name||p.project_id)+' — '+p.host;const b=document.createElement('button');b.textContent='Revoke';b.addEventListener('click',async()=>{b.disabled=true;try{await postJSON('/identity/projects/'+encodeURIComponent(p.project_id)+'/disconnect',{});me.projects=(me.projects||[]).filter(x=>x.project_id!==p.project_id);renderProjects();}catch(e){err(e.message);b.disabled=false}});li.appendChild(b);ul.appendChild(li);});if(!(me.projects||[]).length)ul.appendChild(document.createElement('li')).textContent='No authorized projects.';}renderProjects();async function loadPasskeys(){const list=await (await fetch('/identity/passkeys')).json();const ul=$('passkeys');ul.textContent='';(list.passkeys||[]).forEach(k=>{const li=document.createElement('li');li.textContent=(k.label||'Passkey '+k.id.slice(0,10))+' — created '+k.created_at+(k.last_used_at?' — last used '+k.last_used_at:'');const b=document.createElement('button');b.textContent='Remove';b.addEventListener('click',async()=>{if(!confirm('Remove this passkey?'))return;const r=await fetch('/identity/passkeys/'+encodeURIComponent(k.id),{method:'DELETE'});if(!r.ok){err('Could not remove');return;}loadPasskeys();});li.appendChild(b);ul.appendChild(li);});if(!(list.passkeys||[]).length)ul.appendChild(document.createElement('li')).textContent='No passkeys yet.';}loadPasskeys();$('add-passkey').addEventListener('click',async()=>{err('');try{const o=await postJSON('/identity/passkeys/options',{});const pk=o.publicKey;pk.challenge=b64dec(pk.challenge);pk.user.id=b64dec(pk.user.id);pk.excludeCredentials=(pk.excludeCredentials||[]).map(c=>({...c,id:b64dec(c.id)}));const cred=await navigator.credentials.create({publicKey:pk});const r=cred.response;await postJSON('/identity/passkeys/complete',{challenge_id:o.challenge_id,credential:{id:cred.id,type:cred.type,response:{clientDataJSON:b64enc(r.clientDataJSON),attestationObject:b64enc(r.attestationObject),transports:r.getTransports?r.getTransports():[]}}});loadPasskeys();}catch(e){err(e.message)}});$('logout').addEventListener('click',async()=>{try{await postJSON('/identity/logout',{});}catch(e){}location.href='/signin';});}"#;
 
@@ -519,6 +526,7 @@ async fn signup_page(next: &str) -> Response {
          <input id=\"name\" autocomplete=\"name\" placeholder=\"Full name\">\
          <input id=\"username\" autocomplete=\"username\" placeholder=\"Username (optional)\">\
          <button id=\"signup\">Create passkey</button>\
+         <button id=\"claim\" hidden>Link this Noite ID account</button>\
          <div id=\"verify-box\" hidden><hr><p>Enter the code sent to your email to verify it.</p>\
          <input id=\"verify-code\" inputmode=\"numeric\" autocomplete=\"one-time-code\" placeholder=\"6-digit code\">\
          <button id=\"verify\">Verify email</button></div>\
@@ -914,13 +922,28 @@ pub(super) async fn register_options(
     let (email, name, token_digest) = match &invite_token {
         Some(token) => match store::peek_invitation(&state.pool, token).await {
             Ok(Some(inv)) => (inv.email, inv.name, Some(store::digest(token))),
-            Ok(None) => {
-                return json_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_token",
-                    "This invitation is invalid, expired, or already used",
-                );
-            }
+            Ok(None) => match crate::authority::operator::peek_invitation(&state.pool, token).await
+            {
+                Ok(Some(inv)) => (inv.email, inv.name, Some(store::digest(token))),
+                Ok(None) => {
+                    return json_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_token",
+                        "This invitation is invalid, expired, or already used",
+                    );
+                }
+                Err(e) => {
+                    tracing::error!(
+                        error = format!("{e:#}"),
+                        "operator invitation lookup failed"
+                    );
+                    return json_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "authority_unavailable",
+                        "Identity authority unavailable",
+                    );
+                }
+            },
             Err(e) => {
                 tracing::error!(
                     error = format!("{e:#}"),
@@ -1001,7 +1024,7 @@ pub(super) async fn register_options(
     )
 }
 
-fn validate_email(email: &str) -> bool {
+pub(crate) fn validate_email(email: &str) -> bool {
     email.is_empty()
         || (!email.contains([' ', '\r', '\n', '<', '>'])
             && email
@@ -1106,6 +1129,7 @@ pub(super) async fn register_complete(
         );
     };
     let mut invite_groups: Vec<String> = Vec::new();
+    let mut linked_principal: Option<String> = None;
     let mut email_verified = false;
     let mut email = body
         .get("email")
@@ -1145,14 +1169,45 @@ pub(super) async fn register_complete(
                     "This invitation is invalid, expired, or already used",
                 );
             }
-            let inv = match store::consume_invitation(&mut tx, token).await {
-                Ok(Some(inv)) => inv,
+            match store::consume_invitation(&mut tx, token).await {
+                Ok(Some(inv)) => {
+                    if !inv.email.is_empty() {
+                        email = inv.email;
+                        email_verified = true;
+                    }
+                    if name.is_empty() {
+                        name = inv.name;
+                    }
+                    invite_groups = inv.groups;
+                }
                 Ok(None) => {
-                    return json_error(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_token",
-                        "This invitation is invalid, expired, or already used",
-                    );
+                    match crate::authority::operator::consume_invitation(&mut *tx, token).await {
+                        Ok(Some(inv)) => {
+                            if !inv.email.is_empty() {
+                                email = inv.email;
+                                email_verified = true;
+                            }
+                            if name.is_empty() {
+                                name = inv.name;
+                            }
+                            invite_groups = inv.groups;
+                            linked_principal = Some(inv.principal_id);
+                        }
+                        Ok(None) => {
+                            return json_error(
+                                StatusCode::BAD_REQUEST,
+                                "invalid_token",
+                                "This invitation is invalid, expired, or already used",
+                            );
+                        }
+                        Err(_) => {
+                            return json_error(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "authority_unavailable",
+                                "Identity authority unavailable",
+                            );
+                        }
+                    }
                 }
                 Err(_) => {
                     return json_error(
@@ -1161,15 +1216,7 @@ pub(super) async fn register_complete(
                         "Identity authority unavailable",
                     );
                 }
-            };
-            if !inv.email.is_empty() {
-                email = inv.email;
-                email_verified = true;
             }
-            if name.is_empty() {
-                name = inv.name;
-            }
-            invite_groups = inv.groups;
         }
         None => {
             let open: Option<(String,)> =
@@ -1289,6 +1336,19 @@ pub(super) async fn register_complete(
         .execute(&mut *tx)
         .await;
     }
+    if let Some(principal_id) = &linked_principal {
+        if let Err(e) =
+            crate::authority::operator::link_identity(&mut *tx, principal_id, &pending_user_id)
+                .await
+        {
+            tracing::warn!(error = format!("{e:?}"), "operator invitation link failed");
+            return json_error(
+                StatusCode::CONFLICT,
+                "invite_unavailable",
+                "This invitation is no longer available",
+            );
+        }
+    }
     let (_, token) = match store::create_session(&mut tx, &pending_user_id).await {
         Ok(pair) => pair,
         Err(e) => {
@@ -1327,14 +1387,22 @@ pub(super) async fn register_complete(
             }
         }
     }
+    let continue_url = linked_principal.map(|_| {
+        format!(
+            "{}/auth/signin?next=%2Fauth%2Faccount",
+            state.config.public_api_origin()
+        )
+    });
     let body = match user {
         Some(user) => json!({
             "user": user_json(&user, &groups),
             "email_verification_sent": email_verification_sent,
+            "continue_url": continue_url,
         }),
         None => json!({
             "user": { "id": pending_user_id },
             "email_verification_sent": email_verification_sent,
+            "continue_url": continue_url,
         }),
     };
     with_cookie(

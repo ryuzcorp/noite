@@ -2,10 +2,10 @@
 //! entitlement ledger (`entitlement` rows), the other half of the split:
 //! bearer rows are capabilities (whoever holds the token may call);
 //! entitlement rows are standing (what the principal holds) and never
-//! authenticate on their own. Invite redeem and `admin init` mint
-//! entitlements; `recover --revoke-others`, last-passkey removal, and
-//! principal disable revoke every live *bearer* in the same transaction
-//! while entitlements stay, so the recovered human keeps working.
+//! authenticate on their own. Operator invitations and `admin init` mint
+//! entitlements; recovery takeover and principal disable revoke every live
+//! *bearer* in the same transaction while entitlements stay, so the
+//! recovered human keeps working.
 //!
 //! Minting generates an opaque bearer, stores only its SHA-256 digest, and
 //! hands the bearer to the caller exactly once. Revocation is a synchronous
@@ -492,12 +492,12 @@ pub async fn entitlements_for_principal(
 }
 
 /// Revoke every live bearer grant of one principal: one atomic UPDATE.
-/// `recover --revoke-others`, last-passkey removal, and principal disable
-/// call this in the same transaction as the session/passkey kill, so a
-/// leaked bearer dies with them. Also revokes the principal's OAuth refresh
-/// families: a disabled or credential-reset principal must not keep a
-/// durable refresh path. Returns the revoked bearer count for the audit
-/// row. Entitlements are standing, not capabilities: they stay.
+/// Recovery takeover and principal disable call this in the same
+/// transaction as the session revocation, so a leaked bearer dies with
+/// them. Also revokes the principal's OAuth refresh families: a disabled
+/// or credential-reset principal must not keep a durable refresh path.
+/// Returns the revoked bearer count for the audit row. Entitlements are
+/// standing, not capabilities: they stay.
 pub async fn revoke_principal_grants(
     conn: &mut SqliteConnection,
     principal_id: &str,

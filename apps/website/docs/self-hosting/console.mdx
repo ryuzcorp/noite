@@ -30,7 +30,7 @@ Setup is closed once the first account exists. If `CONSOLE_SETUP_TOKEN` is also 
 ## Connecting an instance
 
 1. Enter the instance's API origin (`https://api.example.com`) once.
-2. The instance shows its consent page; approve it with your passkey there.
+2. The instance shows its consent page; if you are not signed in there yet, Noite ID (`https://id.<instance>`) asks for your passkey and hands the session back to the API. Approve the consent page. Your console account stays a separate console passkey account.
 3. The console stores a refresh token and stays connected. It reconnects silently from then on, and you can disconnect or revoke it from either side (the instance's grant list, or the console's instance settings).
 
 If an instance revokes the grant, the console marks it "Reconnect required" instead of failing silently.

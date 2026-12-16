@@ -12,6 +12,7 @@ pub mod edge;
 pub mod email;
 pub mod jwt;
 pub mod oidc;
+pub mod operator;
 pub mod pages;
 pub mod redirect;
 pub mod router;

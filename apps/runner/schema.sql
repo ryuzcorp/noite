@@ -626,10 +626,10 @@ CREATE TABLE IF NOT EXISTS project_token (
 -- Entitlements (SPEC-V2 §4.4 review): what a principal *holds*, with no
 -- bearer attached. Bearer rows in `grant` are capabilities (whoever holds
 -- the token may call); entitlement rows are the principal's standing
--- (minted at `admin init`, invite redeem, OAuth consent) and never
--- authenticate on their own. `recover --revoke-others`, last-passkey
--- removal, and principal disable revoke every live *bearer* in the same
--- transaction; entitlements stay, so the recovered human keeps working.
+-- (minted at `admin init`, operator invitation acceptance, OAuth consent)
+-- and never authenticate on their own. Recovery takeover and principal
+-- disable revoke every live *bearer* in the same transaction; entitlements
+-- stay, so the recovered human keeps working.
 CREATE TABLE IF NOT EXISTS entitlement (
   id TEXT PRIMARY KEY NOT NULL,
   principal_id TEXT NOT NULL REFERENCES principal(id) ON DELETE CASCADE,
@@ -1025,53 +1025,14 @@ CREATE TABLE IF NOT EXISTS void_operator_user (
   updated_at TEXT NOT NULL
 );
 
--- Human authentication (SPEC-V2 §4.4): runner-hosted passkeys, runner
--- sessions, and enrollment/recovery/invite tokens. Owned by
--- `authority::{passkey,session,webauthn}`. Like every table here: complete
--- shape, idempotent CREATEs only, no ALTERs or DROPs.
--- One row per enrolled passkey, keyed by its credential id (base64url,
--- globally unique across principals — the PRIMARY KEY enforces it). The
--- public key stays in COSE bytes (`cose_key`) with its algorithm (`alg`:
--- -7 ES256, -8 EdDSA, -257 RS256); `sign_count` is the last verified
--- counter. Secrets never land here: digests of session/token bearers live
--- in their own tables below.
-CREATE TABLE IF NOT EXISTS passkey_credential (
-  cred_id TEXT PRIMARY KEY NOT NULL,
-  principal_id TEXT NOT NULL REFERENCES principal(id) ON DELETE CASCADE,
-  alg INTEGER NOT NULL,
-  cose_key BLOB NOT NULL,
-  sign_count INTEGER NOT NULL DEFAULT 0,
-  transports TEXT NOT NULL DEFAULT '[]',
-  aaguid TEXT NOT NULL DEFAULT '',
-  label TEXT NOT NULL DEFAULT '',
-  created_at TEXT NOT NULL,
-  last_used_at TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_passkey_principal ON passkey_credential(principal_id);
--- The `user.id` the registration options call sent for this credential
--- (challenge bytes for invite redeems, the principal id for enrollments).
--- A discoverable login echoes it as `userHandle`; the login check binds
--- the echo to the ceremony that created the credential. Rows predate the
--- table when absent: the check lets those legacy credentials through.
-CREATE TABLE IF NOT EXISTS passkey_user_handle (
-  cred_id TEXT PRIMARY KEY NOT NULL REFERENCES passkey_credential(cred_id) ON DELETE CASCADE,
-  user_handle BLOB NOT NULL
-);
--- One row per live WebAuthn ceremony: registration or login options the
--- server issued and the client has not completed yet. The `challenge` is
--- the exact base64url string placed in the options; `consumed_at` makes it
--- single use; `expires_at` bounds it to 5 minutes. `principal_id` names the
--- enrolling principal for registration (NULL for username-less login);
--- `token_digest` binds a registration ceremony to the enrollment/recovery/
--- invite token it was issued under.
-CREATE TABLE IF NOT EXISTS webauthn_challenge (
-  id TEXT PRIMARY KEY NOT NULL,
-  kind TEXT NOT NULL CHECK (kind IN ('register', 'login')),
-  principal_id TEXT REFERENCES principal(id) ON DELETE CASCADE,
-  token_digest TEXT,
-  challenge TEXT NOT NULL,
-  rp_id TEXT NOT NULL,
-  origin TEXT NOT NULL,
+-- Human operator authentication (SPEC-V2 §4.4): humans sign in through
+-- Noite ID (`id.<base>`) and receive a runner session here. The one-time
+-- sign-in handoff state binds each browser redirect; the code itself lives
+-- in `identity_operator_code` on the Noite ID side. Passkeys belong only to
+-- Noite ID users (`identity_passkey`).
+CREATE TABLE IF NOT EXISTS operator_auth_state (
+  state_digest TEXT PRIMARY KEY NOT NULL,
+  return_to TEXT NOT NULL,
   created_at TEXT NOT NULL,
   expires_at TEXT NOT NULL,
   consumed_at TEXT
@@ -1081,8 +1042,8 @@ CREATE TABLE IF NOT EXISTS webauthn_challenge (
 -- stored. A session authorizes the runner's own `/auth` (and later
 -- `/oauth`) endpoints only — never `/api/v1` API calls. `last_seen_at` drives
 -- the 12 h idle expiry, `created_at` the 7 d absolute expiry.
--- `revoked_at` is the synchronous kill on logout, passkey removal,
--- principal disable, or admin revocation.
+-- `revoked_at` is the synchronous kill on logout, principal disable, or
+-- admin revocation.
 CREATE TABLE IF NOT EXISTS auth_session (
   id TEXT PRIMARY KEY NOT NULL,
   principal_id TEXT NOT NULL REFERENCES principal(id) ON DELETE CASCADE,
@@ -1129,29 +1090,6 @@ CREATE TABLE IF NOT EXISTS preview_session (
   revoked_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_preview_session_digest ON preview_session(token_digest);
--- Fragment-borne one-time tokens (SPEC-V2 §4.4): enrollment (30 min),
--- recovery (30 min), and operator invites (7 d). The token travels in the
--- URL fragment, so it never reaches the server in a Referer or log; only
--- its SHA-256 digest is stored. `consumed_at` makes redemption atomic and
--- single use. Invites carry the exact grant to mint (`scopes`,
--- `resource_type`, `project_id`, `target_id`); redeeming one creates an
--- operator principal with exactly that grant set.
-CREATE TABLE IF NOT EXISTS auth_token (
-  id TEXT PRIMARY KEY NOT NULL,
-  token_digest TEXT NOT NULL UNIQUE,
-  kind TEXT NOT NULL CHECK (kind IN ('enroll', 'recover', 'invite')),
-  principal_id TEXT REFERENCES principal(id) ON DELETE CASCADE,
-  scopes TEXT NOT NULL DEFAULT '[]',
-  resource_type TEXT CHECK (resource_type IN ('instance', 'project', 'target')),
-  project_id TEXT,
-  target_id TEXT,
-  label TEXT NOT NULL DEFAULT '',
-  created_at TEXT NOT NULL,
-  expires_at TEXT NOT NULL,
-  consumed_at TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_auth_token_principal ON auth_token(principal_id);
-
 -- Project edge state (stack spec §4.5): one row per project whose edge
 -- behavior differs from `active`. No row means `active`. A table of its own
 -- rather than a column on `app`, so an existing install gains it at boot.
@@ -1446,6 +1384,68 @@ CREATE TABLE IF NOT EXISTS identity_invitation (
   consumed_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_identity_invitation_digest ON identity_invitation(token_digest);
+
+-- One human operator principal links to exactly one Noite ID user, and one
+-- Noite ID user links to at most one operator principal (both directions
+-- unique). Service, CI and agent principals never have a row. Deleting
+-- either side clears the link.
+CREATE TABLE IF NOT EXISTS principal_identity (
+  principal_id TEXT PRIMARY KEY NOT NULL REFERENCES principal(id) ON DELETE CASCADE,
+  identity_user_id TEXT NOT NULL UNIQUE REFERENCES identity_user(id) ON DELETE CASCADE,
+  created_at TEXT NOT NULL
+);
+
+-- One-time Noite ID sign-in handoff codes minted on id.<base> after the
+-- linked user authenticates: single use, 60 s TTL, bound to the exact API
+-- origin. The raw value travels only in the callback query; only its digest
+-- is stored here.
+CREATE TABLE IF NOT EXISTS identity_operator_code (
+  id TEXT PRIMARY KEY NOT NULL,
+  code_digest TEXT NOT NULL UNIQUE,
+  principal_id TEXT NOT NULL REFERENCES principal(id) ON DELETE CASCADE,
+  identity_user_id TEXT NOT NULL REFERENCES identity_user(id) ON DELETE CASCADE,
+  origin TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  consumed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_identity_operator_code_digest
+  ON identity_operator_code(code_digest);
+
+-- Operator invitations (bootstrap, admin invite and `/api/v1/invites`): a
+-- Noite ID invitation link in the URL fragment, bound to the operator
+-- principal and its entitlement grants. Accepting creates or claims a
+-- Noite ID user and links it to that principal. Digest only; single use.
+CREATE TABLE IF NOT EXISTS operator_invitation (
+  id TEXT PRIMARY KEY NOT NULL,
+  token_digest TEXT NOT NULL UNIQUE,
+  principal_id TEXT NOT NULL REFERENCES principal(id) ON DELETE CASCADE,
+  label TEXT NOT NULL DEFAULT '',
+  email TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL DEFAULT '',
+  groups TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  consumed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_operator_invitation_principal
+  ON operator_invitation(principal_id);
+
+-- Noite ID account recovery for a linked operator: one-time fragment token
+-- that adds a passkey to the linked identity user and applies Noite ID's
+-- takeover rules (old passkeys, identity sessions and operator sessions are
+-- revoked). Digest only; single use.
+CREATE TABLE IF NOT EXISTS identity_recovery (
+  id TEXT PRIMARY KEY NOT NULL,
+  token_digest TEXT NOT NULL UNIQUE,
+  principal_id TEXT NOT NULL REFERENCES principal(id) ON DELETE CASCADE,
+  identity_user_id TEXT NOT NULL REFERENCES identity_user(id) ON DELETE CASCADE,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  consumed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_identity_recovery_principal
+  ON identity_recovery(principal_id);
 
 -- Instance settings owned by Noite ID (`signup_open`).
 CREATE TABLE IF NOT EXISTS identity_setting (

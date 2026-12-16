@@ -412,30 +412,6 @@ process.stdout.write(encodeURIComponent(`${token}.${signature}`));
   chmod 600 "$COOKIE_FILE"
 }
 
-runner_session_insert() {
-  local principal="$1" token="$2"
-  compose_dev exec -T \
-    -e CONSOLE_DEV_PRINCIPAL="$principal" \
-    -e CONSOLE_DEV_SESSION="$token" \
-    noite bun -e '
-import { Database } from "bun:sqlite";
-import { createHash, randomUUID } from "node:crypto";
-const token = process.env.CONSOLE_DEV_SESSION;
-const principal = process.env.CONSOLE_DEV_PRINCIPAL;
-const db = new Database("/data/noite.sqlite");
-db.exec("PRAGMA busy_timeout = 5000");
-const now = new Date().toISOString();
-db.prepare("INSERT INTO auth_session (id, principal_id, token_digest, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?)").run(
-  randomUUID(),
-  principal,
-  createHash("sha256").update(token).digest("hex"),
-  now,
-  now,
-);
-db.close();
-'
-}
-
 extract_header() {
   local file="$1" name="$2"
   awk -v name="$name" '
@@ -470,7 +446,7 @@ process.stdout.write(p.toString());
 }
 
 connect_console_instance() {
-  local cookie principal runner_session_token headers body authorize_url nonce authorize_status consent_headers location callback_headers callback_location
+  local cookie runner_session_cookie headers body authorize_url nonce authorize_status consent_headers location callback_headers callback_location
   cookie="$(cat "$COOKIE_FILE")"
   local existing
   existing="$(curl -fsS "$CONSOLE_ORIGIN/api/instances" -H "Cookie: $cookie" -H "x-noite-console: 1")"
@@ -499,12 +475,10 @@ connect_console_instance() {
     | sed -E 's/^.*noite_oauth_nonce=([^;]*).*$/\1/' || true)"
   [ -n "$nonce" ] || die "console did not set the OAuth nonce cookie"
 
-  principal="$(cat "$STATE_DIR/runner-principal-id")"
-  runner_session_token="ns_$(openssl rand -hex 32)"
-  runner_session_insert "$principal" "$runner_session_token"
+  runner_session_cookie="$(cat "$STATE_DIR/runner-session-cookie")"
 
   authorize_status="$(curl -sS -o "$STATE_DIR/authorize.html" -D "$STATE_DIR/authorize.headers" \
-    -w '%{http_code}' -H "Cookie: __Host-noite_session=$runner_session_token" "$authorize_url")"
+    -w '%{http_code}' -H "Cookie: $runner_session_cookie" "$authorize_url")"
   if [ "$authorize_status" = "302" ]; then
     location="$(extract_header "$STATE_DIR/authorize.headers" "location")"
   elif [ "$authorize_status" = "200" ]; then
@@ -512,7 +486,7 @@ connect_console_instance() {
     local form
     form="$(consent_form_body "$authorize_url")"
     curl -sS -o /dev/null -D "$consent_headers" -X POST "$API_ORIGIN/oauth/consent" \
-      -H "Cookie: __Host-noite_session=$runner_session_token" \
+      -H "Cookie: $runner_session_cookie" \
       -H "Origin: $API_ORIGIN" \
       -H 'content-type: application/x-www-form-urlencoded' \
       --data "$form"
@@ -550,31 +524,32 @@ connect_console_instance() {
 }
 
 ensure_runner_identity() {
-  local principal_id grant_bearer pjson gjson
-  if [ -s "$STATE_DIR/runner-principal-id" ] && [ -s "$STATE_DIR/runner-grant" ]; then
+  local principal_id grant_bearer invite_url session_cookie pjson
+  if [ -s "$STATE_DIR/runner-principal-id" ] && [ -s "$STATE_DIR/runner-grant" ] \
+    && [ -s "$STATE_DIR/runner-session-cookie" ]; then
     return 0
   fi
-  pjson="$(runner_admin principal create --kind operator --display "Noite Console Dev")"
+  # First-run bootstrap through the admin CLI: creates the operator principal
+  # with `instance:admin`, a headless grant bearer, and a one-time Noite ID
+  # signup link. The soft authenticator creates the passkey at id.<base> and
+  # follows the operator hand-off to obtain the real __Host-noite_session.
+  pjson="$(runner_admin init --display "Noite Console Dev")"
   principal_id="$(printf '%s' "$pjson" | jq -r '.principal_id // empty')"
-  [ -n "$principal_id" ] || { printf '%s\n' "$pjson" >&2; die "could not create runner principal"; }
-  gjson="$(runner_admin grant create \
-    --principal "$principal_id" \
-    --scope project:read \
-    --scope project:preview \
-    --scope project:replay \
-    --scope project:deploy \
-    --scope project:data:read \
-    --scope project:data:write \
-    --scope project:sandbox \
-    --scope instance:admin \
-    --scope instance:domains \
-    --instance \
-    --label noite-console-dev)"
-  grant_bearer="$(printf '%s' "$gjson" | jq -r '.bearer // empty')"
-  [ -n "$grant_bearer" ] || { printf '%s\n' "$gjson" >&2; die "could not mint runner grant"; }
+  grant_bearer="$(printf '%s' "$pjson" | jq -r '.bearer // empty')"
+  invite_url="$(printf '%s' "$pjson" | jq -r '.invite_url // empty')"
+  [ -n "$principal_id" ] || { printf '%s\n' "$pjson" >&2; die "could not bootstrap runner principal"; }
+  [ -n "$grant_bearer" ] || { printf '%s\n' "$pjson" >&2; die "could not mint runner grant"; }
+  [ -n "$invite_url" ] || { printf '%s\n' "$pjson" >&2; die "admin init did not print a Noite ID invite URL"; }
+  session_cookie="$(node --dns-result-order=ipv4first "$DASH_DIR/scripts/dev-operator-passkey.mjs" \
+    "$invite_url" "$API_ORIGIN" "Noite Console Dev" "dev@console.local")"
+  case "$session_cookie" in
+    __Host-noite_session=*) ;;
+    *) die "Noite ID hand-off did not return an operator session cookie" ;;
+  esac
   printf '%s\n' "$principal_id" > "$STATE_DIR/runner-principal-id"
   printf '%s\n' "$grant_bearer" > "$STATE_DIR/runner-grant"
-  chmod 600 "$STATE_DIR/runner-principal-id" "$STATE_DIR/runner-grant"
+  printf '%s\n' "$session_cookie" > "$STATE_DIR/runner-session-cookie"
+  chmod 600 "$STATE_DIR/runner-principal-id" "$STATE_DIR/runner-grant" "$STATE_DIR/runner-session-cookie"
 }
 
 api_get() {
@@ -1024,6 +999,9 @@ cmd_status() {
   fi
   if [ -f "$STATE_DIR/runner-grant" ]; then
     printf 'Runner grant:      %s/runner-grant (mode 600, raw bearer; for API debugging)\n' "$STATE_DIR"
+  fi
+  if [ -f "$STATE_DIR/runner-session-cookie" ]; then
+    printf 'Runner session:    %s/runner-session-cookie (Noite ID hand-off)\n' "$STATE_DIR"
   fi
   if compose_dev ps --services --status running 2>/dev/null | grep -qx noite; then
     printf 'Runner status:     running\n'

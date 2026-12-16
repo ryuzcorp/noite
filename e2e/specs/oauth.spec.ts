@@ -56,7 +56,7 @@ test("oauth code flow, silent re-auth, and refresh rotation", async ({
     invite_url: string;
   };
 
-  const { origin } = new URL(invite.invite_url);
+  const inviteOrigin = new URL(invite.invite_url).origin;
 
   const apiPort = new URL(process.env.E2E_API_BASE ?? "http://localhost:8080")
     .port;
@@ -69,7 +69,7 @@ test("oauth code flow, silent re-auth, and refresh rotation", async ({
 
   // A public DCR client on that redirect: the non-browser shape the
   // MCP hosts and CLIs use.
-  const registerRes = await request.post(`${origin}/oauth/register`, {
+  const registerRes = await request.post(`${apiBase}/oauth/register`, {
     data: {
       redirect_uris: [redirectUri],
       client_name: "e2e-oauth-client",
@@ -125,14 +125,18 @@ test("oauth code flow, silent re-auth, and refresh rotation", async ({
   )) as { authenticatorId: string };
 
   try {
-    // Redeem the invite: the virtual authenticator answers the creation
-    // ceremony and the session cookie lands in this context.
+    // Sign up on Noite ID: the virtual authenticator answers the creation
+    // ceremony and the hand-off lands signed in on the API.
     await page.goto(invite.invite_url);
-    await page.locator("#redeem").click();
+    await expect(page.locator("#invite")).toContainText("invitation");
+    await page.locator("#signup").click();
     await page.waitForURL("**/auth/account");
 
+    const apiOrigin = new URL(page.url()).origin;
+    expect(apiOrigin).not.toBe(inviteOrigin);
+
     // First contact: the third-party client renders the consent page.
-    await page.goto(`${origin}/oauth/authorize?${authorizeParams}`);
+    await page.goto(`${apiOrigin}/oauth/authorize?${authorizeParams}`);
     await expect(page.locator("form[action='/oauth/consent']")).toBeVisible();
     await expect(page.locator("code")).toContainText(["project:read"]);
 
@@ -158,7 +162,7 @@ test("oauth code flow, silent re-auth, and refresh rotation", async ({
 
     // Exchange the code: the access bearer plus a refresh token, since the
     // client allows refresh and `offline_access` was approved.
-    const tokenRes = await page.request.post(`${origin}/oauth/token`, {
+    const tokenRes = await page.request.post(`${apiOrigin}/oauth/token`, {
       data: form([
         ["grant_type", "authorization_code"],
         ["code", code ?? ""],
@@ -184,7 +188,7 @@ test("oauth code flow, silent re-auth, and refresh rotation", async ({
     expect(tokens.scope).toBe("project:read");
 
     // The OAuth bearer authorizes the MCP endpoint.
-    const mcpRes = await page.request.post(`${origin}/api/v1/mcp`, {
+    const mcpRes = await page.request.post(`${apiOrigin}/api/v1/mcp`, {
       data: {
         jsonrpc: "2.0",
         id: 7,
@@ -203,7 +207,7 @@ test("oauth code flow, silent re-auth, and refresh rotation", async ({
     ).toBeDefined();
 
     // And the MCP 401 advertises the protected-resource discovery URL.
-    const anonRes = await request.post(`${origin}/api/v1/mcp`, { data: {} });
+    const anonRes = await request.post(`${apiOrigin}/api/v1/mcp`, { data: {} });
 
     expect(anonRes.status()).toBe(401);
     expect(anonRes.headers()["www-authenticate"] ?? "").toContain(
@@ -213,7 +217,7 @@ test("oauth code flow, silent re-auth, and refresh rotation", async ({
     // Silent re-auth: consent now covers the request, so `prompt=none`
     // returns a fresh code with no page.
     const silentRes = await page.request.get(
-      `${origin}/oauth/authorize?${authorizeParams}&prompt=none`,
+      `${apiOrigin}/oauth/authorize?${authorizeParams}&prompt=none`,
       { maxRedirects: 0 }
     );
 
@@ -229,7 +233,7 @@ test("oauth code flow, silent re-auth, and refresh rotation", async ({
     // use burns the whole family.
     const refresh = tokens.refresh_token ?? "";
 
-    const rotateRes = await page.request.post(`${origin}/oauth/token`, {
+    const rotateRes = await page.request.post(`${apiOrigin}/oauth/token`, {
       data: form([
         ["grant_type", "refresh_token"],
         ["refresh_token", refresh],
@@ -251,7 +255,7 @@ test("oauth code flow, silent re-auth, and refresh rotation", async ({
     expect(rotated.refresh_token.startsWith("rt_")).toBe(true);
     expect(rotated.refresh_token).not.toBe(refresh);
 
-    const replayRes = await page.request.post(`${origin}/oauth/token`, {
+    const replayRes = await page.request.post(`${apiOrigin}/oauth/token`, {
       data: form([
         ["grant_type", "refresh_token"],
         ["refresh_token", refresh],

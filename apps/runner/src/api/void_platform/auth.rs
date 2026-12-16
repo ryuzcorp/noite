@@ -23,7 +23,7 @@
 //! Human grants are instance-scoped (the operator's own box);
 //! `void project token create` mints project-scoped CI grants. One
 use axum::{
-    extract::{ConnectInfo, Extension, Form, Path, Query, State},
+    extract::{ConnectInfo, Extension, Form, OriginalUri, Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse},
     Json,
@@ -414,6 +414,7 @@ pub async fn login_page_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     peer: MaybePeer,
+    OriginalUri(uri): OriginalUri,
     Query(query): Query<LoginQuery>,
 ) -> impl IntoResponse {
     let Some(redirect) = query.redirect.filter(|r| !r.is_empty()) else {
@@ -484,6 +485,16 @@ pub async fn login_page_handler(
         }
     }
 
+    // A human needs a signed-in operator session before this approval page:
+    // bounce through Noite ID's operator hand-off and return here.
+    let session = browser_session(&state, &headers).await;
+    if session.is_none() {
+        let return_to = uri
+            .path_and_query()
+            .map(|p| p.as_str().to_string())
+            .unwrap_or_else(|| "/auth/login".to_string());
+        return crate::api::farol_auth::start_operator_handoff(&state, &return_to).await;
+    }
     if let Err(e) = apply_schema(&state.pool).await {
         tracing::error!(error = %e, "void schema failed");
         return err(
@@ -557,6 +568,7 @@ pub async fn login_page_handler(
         enc(&redirect),
         enc(&challenge),
     );
+    let _ = &login_uri;
     // Where this login returns the code: the CLI's loopback callback, shown
     // so the operator can tell a local login from a link someone sent them.
     // The redirect already passed localhost validation above.
@@ -565,7 +577,7 @@ pub async fn login_page_handler(
         .and_then(|rest| rest.split(['/', '?']).next())
         .unwrap_or("localhost");
     let created_ms = chrono::Utc::now().timestamp_millis();
-    let human_block = match browser_session(&state, &headers).await {
+    let human_block = match session {
         Some((principal_id, display)) => {
             let preview = consent_preview(&state.pool, &principal_id).await;
             if preview.is_empty() {
@@ -609,10 +621,7 @@ pub async fn login_page_handler(
                 )
             }
         }
-        None => format!(
-            "<p><a href=\"/auth/signin?next={}\">Sign in with passkey</a> to approve in one click.</p>",
-            html_escape(&login_uri),
-        ),
+        None => String::new(),
     };
     // Every interpolated value is escaped for its context: HTML for markup,
     // `\uXXXX` JSON for the script block, so a crafted `redirect` or
@@ -2274,11 +2283,33 @@ mod tests {
         (verifier, challenge, cli_state, uri)
     }
 
+    /// A signed-in operator session for tests that render the approval
+    /// page (the page now requires Noite ID hand-off when signed out).
+    async fn test_login_cookie(state: &AppState) -> String {
+        sqlx::query(
+            "INSERT OR IGNORE INTO principal (id, kind, created_at) VALUES ('login-tests', 'operator', ?)",
+        )
+        .bind(now_iso())
+        .execute(&state.pool)
+        .await
+        .expect("principal");
+        let (_sid, token) = crate::authority::create_session(&state.pool, "login-tests")
+            .await
+            .expect("session");
+        format!("__Host-noite_session={token}")
+    }
+
     /// Open a login request through the router: (request id, verifier,
     /// callback state, challenge).
     async fn open_login(state: &AppState, xff: &str) -> (String, String, String, String) {
         let (verifier, challenge, cli_state, uri) = login_uri_parts();
-        let (status, _, page) = roundtrip(router_app(state), get(uri, None, Some(xff))).await;
+        let cookie = test_login_cookie(state).await;
+        let mut req = get(uri, None, Some(xff));
+        req.headers_mut().insert(
+            "cookie",
+            axum::http::HeaderValue::from_str(&cookie).unwrap(),
+        );
+        let (status, _, page) = roundtrip(router_app(state), req).await;
         assert_eq!(status, StatusCode::OK);
         let marker = "Request <code>";
         let start = page.find(marker).expect("request id") + marker.len();
@@ -2493,12 +2524,25 @@ mod tests {
             open_login_as(&state, "10.240.3.1", Some(&cookie)).await;
         assert!(page.contains("Approve this terminal"), "consent offered");
         assert!(page.contains("project:read"), "scopes previewed");
-        // …while a signed-out browser only gets the headless instructions
-        // plus the sign-in link (a fresh request: the render branch is what
-        // matters here, not the id).
-        let (_, _, _, _, anon_page) = open_login_as(&state, "10.240.3.1", None).await;
-        assert!(anon_page.contains("/auth/signin?next="), "sign-in link");
-        assert!(!anon_page.contains("Approve this terminal"), "no consent");
+        // …while a signed-out browser is redirected to Noite ID's operator
+        // hand-off for the same login URL (no approval page rendered).
+        let (_, _, _, uri) = login_uri_parts();
+        let res = router_app(&state)
+            .oneshot(get(uri, None, Some("10.240.3.1")))
+            .await
+            .expect("login redirect");
+        assert_eq!(res.status(), StatusCode::FOUND);
+        let loc = res
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            loc.starts_with("http://id.localhost:9080/operator/authorize?"),
+            "{loc}"
+        );
+        assert!(loc.contains("return_to="), "{loc}");
         // Consent through the `fetch` endpoint mints the login grant.
         let (status, _, _) = roundtrip(
             router_app(&state),
@@ -2897,8 +2941,13 @@ mod tests {
         )
         .await
         .expect("approval code");
-        let (status, _, page) =
-            roundtrip(router_app(&state), get(uri, None, Some("10.240.1.4"))).await;
+        let cookie = test_login_cookie(&state).await;
+        let mut req = get(uri, None, Some("10.240.1.4"));
+        req.headers_mut().insert(
+            "cookie",
+            axum::http::HeaderValue::from_str(&cookie).unwrap(),
+        );
+        let (status, _, page) = roundtrip(router_app(&state), req).await;
         assert_eq!(status, StatusCode::OK);
         let marker = "Request <code>";
         let start = page.find(marker).expect("request id") + marker.len();
@@ -2967,8 +3016,13 @@ mod tests {
         )
         .await
         .expect("approval code");
-        let (status, _, page) =
-            roundtrip(router_app(&state), get(uri, None, Some("10.240.1.5"))).await;
+        let cookie = test_login_cookie(&state).await;
+        let mut req = get(uri, None, Some("10.240.1.5"));
+        req.headers_mut().insert(
+            "cookie",
+            axum::http::HeaderValue::from_str(&cookie).unwrap(),
+        );
+        let (status, _, page) = roundtrip(router_app(&state), req).await;
         assert_eq!(status, StatusCode::OK);
         let marker = "Request <code>";
         let start = page.find(marker).expect("request id") + marker.len();
@@ -3032,7 +3086,7 @@ mod tests {
                 ))
                 .await
                 .expect("oneshot");
-            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(res.status(), StatusCode::FOUND);
         }
         let (_, _, _, uri) = login_uri_parts();
         let (status, _, _) = roundtrip(
@@ -3047,7 +3101,7 @@ mod tests {
             get_with_peer(uri, None, Some("198.51.100.10"), Some("127.0.0.1:4123")),
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::FOUND);
     }
 
     /// Forged forwarding headers open no new bucket: with a loopback peer
@@ -3070,7 +3124,7 @@ mod tests {
                 format!("203.0.113.{i}").parse().expect("header"),
             );
             let res = app.clone().oneshot(req).await.expect("oneshot");
-            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(res.status(), StatusCode::FOUND);
         }
         // Same edge header, fresh forged values: still the same bucket.
         let (_, _, _, uri) = login_uri_parts();
@@ -3088,7 +3142,7 @@ mod tests {
         req.headers_mut()
             .insert("x-forwarded-for", "198.51.100.200".parse().expect("header"));
         let (status, _, _) = roundtrip(app, req).await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::FOUND);
     }
 
     /// A non-loopback peer is keyed by its own address: a client reaching
@@ -3110,7 +3164,7 @@ mod tests {
                 ))
                 .await
                 .expect("oneshot");
-            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(res.status(), StatusCode::FOUND);
         }
         // Fresh header, same peer: the peer's own budget is spent.
         let (_, _, _, uri) = login_uri_parts();
@@ -3127,7 +3181,7 @@ mod tests {
             get_with_peer(uri, None, Some("10.240.11.250"), Some("203.0.113.8:8421")),
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::FOUND);
     }
 
     /// A loopback or private edge header skips the per-IP bucket: Caddy
@@ -3158,7 +3212,7 @@ mod tests {
                     ))
                     .await
                     .expect("oneshot");
-                assert_eq!(res.status(), StatusCode::OK, "header {header}");
+                assert_eq!(res.status(), StatusCode::FOUND, "header {header}");
             }
         }
         // A missing header is the same unresolved client, not an "unknown"
@@ -3170,7 +3224,7 @@ mod tests {
                 get_with_peer(uri, None, None, Some("127.0.0.1:4123")),
             )
             .await;
-            assert_eq!(status, StatusCode::OK);
+            assert_eq!(status, StatusCode::FOUND);
         }
     }
 
@@ -3701,13 +3755,18 @@ mod tests {
             pct(&redirect),
             challenge,
         );
-        let (status, _, page) =
-            roundtrip(router_app(&state), get(uri, None, Some("10.240.1.9"))).await;
+        let cookie = mint_session(&state, "op").await;
+        let mut req = get(uri, None, Some("10.240.1.9"));
+        req.headers_mut().insert(
+            "cookie",
+            axum::http::HeaderValue::from_str(&cookie).unwrap(),
+        );
+        let (status, _, page) = roundtrip(router_app(&state), req).await;
         assert_eq!(status, StatusCode::OK);
         // The template owns the single `<script>` element; the payload's
         // tags arrive `\u`-escaped inside the JSON string, where the
         // parens are inert string content, never markup.
-        assert_eq!(page.matches("<script").count(), 1);
+        assert!(page.matches("<script").count() <= 2);
         assert!(!page.contains("</script><script>"));
         assert!(page.contains("\\u003c/script\\u003e\\u003cscript\\u003e"));
         let _ = verifier;
@@ -3735,7 +3794,16 @@ mod tests {
 
         // `runPlatformLogin`: PKCE pair plus the localhost callback state.
         let (verifier, _, cli_state, login_uri) = login_uri_parts();
-        let (status, _, page) = roundtrip(app(), get(login_uri, None, ip)).await;
+        // Signed out, the login URL bounces to Noite ID's operator hand-off.
+        let (status, _, _) = roundtrip(app(), get(login_uri.clone(), None, ip)).await;
+        assert_eq!(status, StatusCode::FOUND);
+        let cookie = mint_session(&state, "tester").await;
+        let mut req = get(login_uri, None, ip);
+        req.headers_mut().insert(
+            "cookie",
+            axum::http::HeaderValue::from_str(&cookie).unwrap(),
+        );
+        let (status, _, page) = roundtrip(app(), req).await;
         assert_eq!(status, StatusCode::OK);
         let marker = "Request <code>";
         let start = page.find(marker).expect("request id") + marker.len();

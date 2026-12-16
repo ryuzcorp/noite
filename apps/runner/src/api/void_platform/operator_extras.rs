@@ -12,18 +12,18 @@
 //! Families and why they are backed or refused:
 //!
 //! - **Invitations** (`/invitations`, `/invitations/send`,
-//!   `/invitations/:id/revoke`): real adapter over Noite's authority invite
-//!   tokens (`auth_token` rows with `kind = 'invite'`, the same rows
-//!   `POST /api/v1/invites` mints). Sending mints one seven-day instance invite
-//!   per email carrying the ordinary human scope set
-//!   (`void_platform::auth::HUMAN_SCOPES`) and labels the token with the
-//!   email; because Noite has no email sender, delivery status is
-//!   `unavailable` and the created invite link is returned once in
-//!   `inviteUrl` for the operator to deliver. Listing maps the token's
-//!   reservation/consumption lifecycle onto Void's invitation shape
-//!   (`consumed_at` plus an `operator.invitation.revoke` or
-//!   `invite.revoke` audit row targeting the token distinguishes accepted
-//!   from revoked). Revocation consumes the token exactly like
+//!   `/invitations/:id/revoke`): real adapter over Noite ID operator
+//!   invitations (`operator_invitation` rows, the same rows
+//!   `POST /api/v1/invites` and `admin invite` mint). Sending mints one
+//!   seven-day instance invitation per email carrying the ordinary human
+//!   scope set (`void_platform::auth::HUMAN_SCOPES`) linked to a new
+//!   operator principal and its entitlement grants; because Noite has no
+//!   email sender, delivery status is `unavailable` and the created Noite
+//!   ID signup link is returned once in `inviteUrl` for the operator to
+//!   deliver. Listing maps the invitation lifecycle onto Void's shape
+//!   (`consumed_at` plus an `operator.invitation.revoke` or `invite.revoke`
+//!   audit row targeting the invitation distinguishes accepted from
+//!   revoked). Revocation consumes the invitation exactly like
 //!   `DELETE /api/v1/invites/:id`.
 //! - **Cloudflare-runtime families with no Noite backing subsystem**:
 //!   Zero Trust/Access, security audits/scans/finding workflows, email
@@ -62,7 +62,6 @@ use serde_json::{json, Map, Value};
 use sqlx::SqlitePool;
 
 use crate::authority::{self, AuditEntry, Resource};
-use crate::models;
 use crate::AppState;
 
 use super::auth::HUMAN_SCOPES;
@@ -454,9 +453,8 @@ where
     }
     let placeholders = vec!["?"; emails.len()].join(",");
     let sql = format!(
-        "SELECT label, expires_at FROM auth_token \
-         WHERE kind = 'invite' AND consumed_at IS NULL \
-           AND lower(label) IN ({placeholders})"
+        "SELECT email, expires_at FROM operator_invitation \
+         WHERE consumed_at IS NULL AND lower(email) IN ({placeholders})"
     );
     let mut query = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(sql));
     for email in emails {
@@ -504,10 +502,9 @@ async fn list_invitations(
         Err(response) => return response,
     };
     let result: sqlx::Result<Response> = async {
-        let total: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM auth_token WHERE kind = 'invite'")
-                .fetch_one(&state.pool)
-                .await?;
+        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operator_invitation")
+            .fetch_one(&state.pool)
+            .await?;
         type InviteRow = (
             String,
             String,
@@ -518,7 +515,7 @@ async fn list_invitations(
             Option<String>,
         );
         let rows: Vec<InviteRow> = sqlx::query_as(
-            "SELECT t.id, t.label, t.created_at, t.expires_at, t.consumed_at, \
+            "SELECT t.id, t.email, t.created_at, t.expires_at, t.consumed_at, \
                (SELECT a.actor_id FROM audit_log a \
                 WHERE a.action IN ('operator.invitation.send', 'invite.create') \
                   AND a.target_id = t.id \
@@ -527,7 +524,7 @@ async fn list_invitations(
                 WHERE a.action IN ('operator.invitation.revoke', 'invite.revoke') \
                   AND a.outcome = 'ok' AND a.target_id = t.id \
                 ORDER BY a.id DESC LIMIT 1) \
-             FROM auth_token t WHERE t.kind = 'invite' \
+             FROM operator_invitation t \
              ORDER BY t.created_at DESC, t.id DESC LIMIT ? OFFSET ?",
         )
         .bind(page.limit as i64)
@@ -630,19 +627,24 @@ async fn send_invitations(
         if has_pending_invitation(&pending) {
             return Ok(pending_invitation_response());
         }
-        let origin = state.config.public_api_origin();
+        let origin = state.config.public_identity_origin();
         let mut created = Vec::with_capacity(emails.len());
         let mut email_delivery = Vec::with_capacity(emails.len());
         let mut warnings = Vec::with_capacity(emails.len());
         for email in &emails {
-            let (id, token) = authority::mint_token(
+            let invitation = authority::operator::create_invitation(
                 &mut *tx,
-                authority::TokenKind::Invite,
-                None,
-                &HUMAN_SCOPES,
-                Some(&Resource::Instance),
-                authority::INVITE_TTL_SECS,
-                email,
+                authority::operator::NewInvitation {
+                    principal_id: None,
+                    display: email,
+                    scopes: &HUMAN_SCOPES,
+                    resource: &Resource::Instance,
+                    label: email,
+                    email,
+                    name: email,
+                    groups: &[],
+                    ttl_secs: authority::operator::INVITATION_TTL_SECS,
+                },
             )
             .await?;
             authority::write_audit(
@@ -652,25 +654,15 @@ async fn send_invitations(
                     grant_id: auth.access.grant_id.clone(),
                     action: "operator.invitation.send".to_string(),
                     project_id: None,
-                    target_id: Some(id.clone()),
+                    target_id: Some(invitation.id.clone()),
                     sha: None,
                     scopes: auth.access.scopes.clone(),
                     outcome: "ok".to_string(),
                 },
             )
             .await?;
-            let expires_at: String =
-                sqlx::query_scalar("SELECT expires_at FROM auth_token WHERE id = ?")
-                    .bind(&id)
-                    .fetch_one(&mut *tx)
-                    .await?;
-            let created_at: String =
-                sqlx::query_scalar("SELECT created_at FROM auth_token WHERE id = ?")
-                    .bind(&id)
-                    .fetch_one(&mut *tx)
-                    .await?;
             created.push(json!({
-                "id": id,
+                "id": invitation.id,
                 "email": email,
                 "status": "pending",
                 "email_delivery_status": "unavailable",
@@ -681,9 +673,9 @@ async fn send_invitations(
                 "revoked_at": Value::Null,
                 "revoked_by": Value::Null,
                 "revoked_by_login": Value::Null,
-                "created_at": created_at,
-                "expires_at": expires_at,
-                "invite_url": format!("{origin}/auth/redeem#{token}"),
+                "created_at": invitation.created_at,
+                "expires_at": invitation.expires_at,
+                "invite_url": format!("{origin}/signup#{}", invitation.token),
             }));
             email_delivery.push(json!({ "email": email, "status": "unavailable" }));
             warnings.push(format!(
@@ -723,8 +715,7 @@ async fn revoke_invitation(
         }
         let mut tx = authority::begin_immediate(&state.pool).await?;
         let row: Option<(String, Option<String>, String)> = sqlx::query_as(
-            "SELECT label, consumed_at, expires_at FROM auth_token \
-             WHERE id = ? AND kind = 'invite'",
+            "SELECT email, consumed_at, expires_at FROM operator_invitation WHERE id = ?",
         )
         .bind(&id)
         .fetch_optional(&mut *tx)
@@ -751,16 +742,10 @@ async fn revoke_invitation(
                 json!({ "removesSignupEntries": 0 }),
             )));
         }
-        let now = models::now_iso();
-        let updated = sqlx::query(
-            "UPDATE auth_token SET consumed_at = ? \
-             WHERE id = ? AND kind = 'invite' AND consumed_at IS NULL",
-        )
-        .bind(&now)
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?;
-        if updated.rows_affected() == 0 {
+        if authority::operator::revoke_invitation(&mut *tx, &id)
+            .await?
+            .is_none()
+        {
             return Ok(err_json_details(
                 StatusCode::CONFLICT,
                 "conflict",
@@ -810,11 +795,31 @@ mod tests {
 
     use crate::api::void_platform::auth::{HUMAN_SCOPES, LOGIN_GRANT_LABEL};
     use crate::authority::{self, AuditEntry, NewEntitlement, NewGrant, Resource, Scope};
-    use crate::models;
     use crate::AppState;
 
     fn now_iso() -> String {
         chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    }
+
+    async fn seed_operator_invitation(state: &AppState, email: &str) -> String {
+        let mut conn = state.pool.acquire().await.unwrap();
+        let invitation = authority::operator::create_invitation(
+            &mut conn,
+            authority::operator::NewInvitation {
+                principal_id: None,
+                display: email,
+                scopes: &[Scope::ProjectRead],
+                resource: &Resource::Instance,
+                label: email,
+                email,
+                name: email,
+                groups: &[],
+                ttl_secs: authority::operator::INVITATION_TTL_SECS,
+            },
+        )
+        .await
+        .unwrap();
+        invitation.id
     }
 
     async fn test_state() -> AppState {
@@ -843,7 +848,10 @@ mod tests {
             .expect("metrics schema");
         let mut cfg = crate::config::config_for_tests();
         cfg.work_dir = std::env::temp_dir()
-            .join(format!("void-operator-extras-test-{}", models::new_id()))
+            .join(format!(
+                "void-operator-extras-test-{}",
+                crate::models::new_id()
+            ))
             .to_string_lossy()
             .into_owned();
         let (tip_tx, _tip_rx) = crate::host::tips::channel();
@@ -1429,11 +1437,10 @@ mod tests {
         );
         assert_eq!(body["emailDelivery"], "unavailable");
         assert_eq!(body["addsSignupAccess"], true);
-        let invite_count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM auth_token WHERE kind = 'invite'")
-                .fetch_one(&state.pool)
-                .await
-                .unwrap();
+        let invite_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operator_invitation")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
         assert_eq!(invite_count, 0);
 
         // Apply mints real authority invite tokens with the human scope set.
@@ -1460,7 +1467,10 @@ mod tests {
         assert_eq!(created[0]["invited_by"], "admin");
         assert_eq!(created[0]["invited_by_login"], "root");
         let invite_url = created[0]["invite_url"].as_str().expect("invite url");
-        assert!(invite_url.contains("/auth/redeem#ni_"), "{invite_url}");
+        assert!(
+            invite_url.starts_with("http://id.localhost:9080/signup#nio_"),
+            "{invite_url}"
+        );
         assert_eq!(
             body["emailDelivery"],
             json!([
@@ -1472,19 +1482,21 @@ mod tests {
             body["warnings"][0],
             "Email unavailable: alice@example.com. Signup access was granted."
         );
-        let stored: Vec<(String, String, String, String, Option<String>)> = sqlx::query_as(
-            "SELECT label, kind, resource_type, scopes, principal_id FROM auth_token \
-             WHERE kind = 'invite' ORDER BY label ASC",
+        let stored: Vec<(String, String, String, String)> = sqlx::query_as(
+            "SELECT oi.email, e.resource_type, e.scopes, oi.principal_id \
+             FROM operator_invitation oi \
+             JOIN entitlement e ON e.principal_id = oi.principal_id \
+             ORDER BY oi.email ASC",
         )
         .fetch_all(&state.pool)
         .await
         .unwrap();
         assert_eq!(stored.len(), 2);
         assert_eq!(stored[0].0, "alice@example.com");
-        assert_eq!(stored[0].2, "instance");
-        assert_eq!(authority::parse_scopes(&stored[0].3), HUMAN_SCOPES.to_vec());
-        assert!(!stored[0].3.contains("instance:admin"), "{}", stored[0].3);
-        assert!(stored[0].4.is_none());
+        assert_eq!(stored[0].1, "instance");
+        assert_eq!(authority::parse_scopes(&stored[0].2), HUMAN_SCOPES.to_vec());
+        assert!(!stored[0].2.contains("instance:admin"), "{}", stored[0].2);
+        assert!(!stored[0].3.is_empty());
         let send_target: String = sqlx::query_scalar(
             "SELECT target FROM void_operator_event \
              WHERE action = 'invitations/send' AND status = 'success' LIMIT 1",
@@ -1574,7 +1586,7 @@ mod tests {
         );
         assert_eq!(body["removesSignupEntries"], 0);
         let consumed: Option<String> =
-            sqlx::query_scalar("SELECT consumed_at FROM auth_token WHERE id = ?")
+            sqlx::query_scalar("SELECT consumed_at FROM operator_invitation WHERE id = ?")
                 .bind(&alice_id)
                 .fetch_one(&state.pool)
                 .await
@@ -1594,7 +1606,7 @@ mod tests {
         assert_eq!(body["action"], "invitation.revoke");
         assert_eq!(body["revoked"], true);
         let consumed: Option<String> =
-            sqlx::query_scalar("SELECT consumed_at FROM auth_token WHERE id = ?")
+            sqlx::query_scalar("SELECT consumed_at FROM operator_invitation WHERE id = ?")
                 .bind(&alice_id)
                 .fetch_one(&state.pool)
                 .await
@@ -1669,45 +1681,28 @@ mod tests {
         assert!(alice["revoked_at"].as_str().is_some());
 
         // Consumed without our revoke marker reads accepted; expired reads expired.
-        let bob_id: String =
-            sqlx::query_scalar("SELECT id FROM auth_token WHERE label = 'bob@example.com'")
-                .fetch_one(&state.pool)
-                .await
-                .unwrap();
-        sqlx::query("UPDATE auth_token SET consumed_at = ? WHERE id = ?")
+        let bob_id: String = sqlx::query_scalar(
+            "SELECT id FROM operator_invitation WHERE email = 'bob@example.com'",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE operator_invitation SET consumed_at = ? WHERE id = ?")
             .bind(now_iso())
             .bind(&bob_id)
             .execute(&state.pool)
             .await
             .unwrap();
-        let (carol_id, _) = authority::mint_token(
-            &state.pool,
-            authority::TokenKind::Invite,
-            None,
-            &[Scope::ProjectRead],
-            Some(&Resource::Instance),
-            authority::INVITE_TTL_SECS,
-            "carol@example.com",
+        let carol_id = seed_operator_invitation(&state, "carol@example.com").await;
+        sqlx::query(
+            "UPDATE operator_invitation SET expires_at = '2000-01-01T00:00:00+00:00' WHERE id = ?",
         )
+        .bind(&carol_id)
+        .execute(&state.pool)
         .await
         .unwrap();
-        sqlx::query("UPDATE auth_token SET expires_at = '2000-01-01T00:00:00+00:00' WHERE id = ?")
-            .bind(&carol_id)
-            .execute(&state.pool)
-            .await
-            .unwrap();
         seed_principal(&state, "v2admin", "operator", "v2root").await;
-        let (erin_id, _) = authority::mint_token(
-            &state.pool,
-            authority::TokenKind::Invite,
-            None,
-            &[Scope::ProjectRead],
-            Some(&Resource::Instance),
-            authority::INVITE_TTL_SECS,
-            "erin@example.com",
-        )
-        .await
-        .unwrap();
+        let erin_id = seed_operator_invitation(&state, "erin@example.com").await;
         authority::write_audit(
             &state.pool,
             &AuditEntry {
@@ -1723,18 +1718,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let (dave_id, _) = authority::mint_token(
-            &state.pool,
-            authority::TokenKind::Invite,
-            None,
-            &[Scope::ProjectRead],
-            Some(&Resource::Instance),
-            authority::INVITE_TTL_SECS,
-            "dave@example.com",
-        )
-        .await
-        .unwrap();
-        sqlx::query("UPDATE auth_token SET consumed_at = ? WHERE id = ?")
+        let dave_id = seed_operator_invitation(&state, "dave@example.com").await;
+        sqlx::query("UPDATE operator_invitation SET consumed_at = ? WHERE id = ?")
             .bind(now_iso())
             .bind(&dave_id)
             .execute(&state.pool)
@@ -1801,7 +1786,7 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body["message"], "Invitation is not pending.");
         let consumed: Option<String> =
-            sqlx::query_scalar("SELECT consumed_at FROM auth_token WHERE id = ?")
+            sqlx::query_scalar("SELECT consumed_at FROM operator_invitation WHERE id = ?")
                 .bind(&carol_id)
                 .fetch_one(&state.pool)
                 .await

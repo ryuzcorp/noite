@@ -118,6 +118,17 @@ pub fn router(state: &AppState) -> Router<AppState> {
         )
         .route("/edge/authorize", get(pages::edge_authorize))
         .route("/edge/consent", post(pages::edge_consent))
+        .route("/operator/authorize", get(super::operator::authorize))
+        .route("/recover", get(super::operator::recover_page))
+        .route("/identity/operator/claim", post(super::operator::claim))
+        .route(
+            "/identity/recover/options",
+            post(super::operator::recover_options),
+        )
+        .route(
+            "/identity/recover/complete",
+            post(super::operator::recover_complete),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_identity_host,

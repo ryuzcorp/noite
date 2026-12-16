@@ -170,7 +170,6 @@ jobs:
           approval_grant_ttl
           audit_log
           auth_session
-          auth_token
           build_idempotency
           commit_idempotency
           d1_snapshot
@@ -199,7 +198,9 @@ jobs:
           identity_group
           identity_group_member
           identity_invitation
+          identity_operator_code
           identity_passkey
+          identity_recovery
           identity_refresh_token
           identity_session
           identity_setting
@@ -215,11 +216,12 @@ jobs:
           oauth_refresh_family
           oidc_jwks_cache
           oidc_trust
-          passkey_credential
-          passkey_user_handle
+          operator_auth_state
+          operator_invitation
           preview_auth_code
           preview_session
           principal
+          principal_identity
           project_browser_telemetry
           project_build
           project_create_idempotency
@@ -253,7 +255,6 @@ jobs:
           void_project
           void_upload
           void_worker_store_staging
-          webauthn_challenge
           EOF
 
   # packages/cli ships to npm but no other lane builds it: guard the bundle,

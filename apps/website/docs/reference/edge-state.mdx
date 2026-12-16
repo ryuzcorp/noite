@@ -155,8 +155,8 @@ closed. Responses the hook owns and app responses it authorized are
 `private, no-store`. Reserved `__Host-` auth cookies never reach the app in
 either direction, custom domains included.
 
-The hook replaces Noite's passkey gate for previews when configured (those
-passkeys are unavailable over tenant ingress). A hook-owned challenge path
+The hook replaces Noite's Noite ID operator gate for previews when configured
+(operator sign-in is unavailable over tenant ingress). A hook-owned challenge path
 (`NOITE_EDGE_AUTH_CHALLENGE_PATH`, default `<state prefix>/auth`) is the one
 place a small form body is forwarded; it is exact-match on the escaped
 path, `GET`/`HEAD`/`POST` only, rate-budgeted before dispatch, and never

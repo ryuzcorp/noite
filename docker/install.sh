@@ -681,14 +681,15 @@ start_stack() {
   die "inspect with: cd $NOITE_DIR && docker compose $(compose_hint) logs -f noite"
 }
 
-# How an operator gets back in after losing their grant: mint a fresh one
-# over the local admin socket. The socket is root-only, so anyone able to run
-# this already owns the host — it grants nothing that access did not.
+# How an operator gets back in after losing their passkey: mint a one-time
+# Noite ID recovery link over the local admin socket. The socket is root-only,
+# so anyone able to run this already owns the host — it grants nothing that
+# access did not.
 recovery_note() {
   local files=""
   files=$(compose_hint)
   files=${files:+ $files}
-  printf '%s' "Lost your grant?   from this server: cd $NOITE_DIR && docker compose$files exec -T noite noite-runner admin recover"
+  printf '%s' "Lost your passkey? from this server: cd $NOITE_DIR && docker compose$files exec -T noite noite-runner admin recover --principal <id>"
 }
 
 summary() {
@@ -729,20 +730,20 @@ EOF
 
 # What the operator must do before any dashboard or CLI can talk to this
 # runner: mint the first operator grant on the server (`admin init` prints
-# the bearer once — keep it like a password — plus an enrollment link for
-# the operator's passkey), then pair the browser at
+# the bearer once — keep it like a password — plus a one-time Noite ID signup
+# link at https://id.<domain>), then pair the browser at
 # https://app.noite.now by approving its challenge from the same server.
 first_run_note() {
   local files=""
   files=$(compose_hint)
   files=${files:+ $files}
-  printf '%s\n' "${YELLOW}${BOLD}Pair the dashboard.${RESET} Noite has no login page: this runner trusts only grants it minted."
-  printf '%s\n' "On this server, create the first operator grant (open its enrollment link in your browser to sign in with a passkey from then on):"
+  printf '%s\n' "${YELLOW}${BOLD}Pair the dashboard.${RESET} Noite has no control UI: this runner trusts only grants it minted."
+  printf '%s\n' "On this server, mint the first operator grant (its bearer prints once — keep it like a password — plus a one-time Noite ID signup link at https://id.$DOMAIN; open it in your browser and create a passkey):"
   printf '%s\n' "  cd $NOITE_DIR && docker compose$files exec -T noite noite-runner admin init"
   printf '%s\n' "Then open https://app.noite.now, point it at https://api.$DOMAIN, and approve its pairing"
   printf '%s\n' "challenge (the dashboard shows the exact command — copy it, with its scopes and --instance):"
   printf '%s' "  cd $NOITE_DIR && docker compose$files exec -T noite noite-runner admin approve create --principal <id> --scope project:read --scope project:deploy --instance --challenge <challenge>"
-  printf '%s\n' "The dashboard then signs in with your passkey through OAuth on https://api.$DOMAIN (short-lived token it keeps in memory; MCP clients pair the same way - see self-hosting docs)."
+  printf '%s\n' "The dashboard then signs you in through Noite ID on https://id.$DOMAIN and OAuth on https://api.$DOMAIN (short-lived token it keeps in memory; MCP clients pair the same way - see self-hosting docs)."
 }
 
 # `run.sh` passes through whatever follows `install` (it consumes --pre

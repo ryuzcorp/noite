@@ -24,8 +24,9 @@ import {
 // purpose: a new test joins the release suite, and joining the `@fast` gate
 // is a separate decision.
 //
-// The browser only ever navigates the API origin (invite redeem with a CDP
-// virtual authenticator, exactly like the auth-passkey spec): preview hosts
+// The browser signs up on the identity origin with a CDP virtual
+// authenticator (invite link, exactly like the auth-passkey spec), lands on
+// the API origin, and authorizes from there: preview hosts
 // are reached with `Host`-header requests, the way the environments spec
 // proves serving, because wildcard preview DNS does not resolve in the
 // lane. Redirects are followed by hand (`maxRedirects: 0`), since the
@@ -202,8 +203,8 @@ test("private preview sign-in lands on the preview and dies with it", async ({
 
     try {
       await page.goto(invite.invite_url);
-      await expect(page.locator("#invite")).toContainText("project:preview");
-      await page.locator("#redeem").click();
+      await expect(page.locator("#invite")).toContainText("invitation");
+      await page.locator("#signup").click();
       await page.waitForURL("**/auth/account");
 
       const jar = await context.cookies();

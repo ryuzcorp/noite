@@ -31,13 +31,12 @@ use tokio::net::{UnixListener, UnixStream};
 use super::approve::{
     create_approval_in, ConsumeError, NewApproval, DEFAULT_PAIRING_GRANT_TTL_SECS,
 };
+use super::operator::{self, NewInvitation, BOOTSTRAP_TTL_SECS, INVITATION_TTL_SECS};
 use super::{
     begin_immediate, consume_approval, create_entitlement, create_grant, create_principal,
-    disable_principal, enable_principal, list_grants, revoke_grant_match, revoke_principal_grants,
-    revoke_principal_sessions, write_audit, AuditEntry, GrantMeta, NewEntitlement, NewGrant,
-    Resource, RevokeResolution, Scope, ADMIN_MUTATE,
+    disable_principal, enable_principal, list_grants, revoke_grant_match, write_audit, AuditEntry,
+    GrantMeta, NewEntitlement, NewGrant, Resource, RevokeResolution, Scope, ADMIN_MUTATE,
 };
-use super::{mint_token, remove_all_credentials, TokenKind, ENROLL_TTL_SECS, RECOVER_TTL_SECS};
 use crate::host::master_key::MasterKey;
 use crate::models::new_id;
 const USAGE: &str = "usage:
@@ -48,7 +47,8 @@ const USAGE: &str = "usage:
   admin grant create --principal <id> --scope <scope> [--scope …] (--instance | --project <id> [--target <id>]) [--ttl-secs <n>] [--label <text>]
   admin grant list [--principal <id>]
   admin grant revoke <grant-id>
-  admin recover [--principal <id>] [--display <name>] [--revoke-others]
+  admin invite --scope <scope> [--scope …] (--instance | --project <id> [--target <id>]) [--label <text>] [--display <name>] [--email <address>] [--ttl-secs <n>]
+  admin recover [--principal <id>] [--display <name>]
   admin oidc-trust add --repository <owner/repo> [--repository-id <n>] (--ref <pattern> | --job-workflow-ref <pattern>) [--environment <pattern>] --scope <scope> [--scope …] (--project <id> [--target <id>]) [--label <text>]
   admin oidc-trust list
   admin oidc-trust remove <policy-id>
@@ -150,7 +150,7 @@ fn bind_admin_socket(path: &Path) -> anyhow::Result<UnixListener> {
 /// a bad `work_dir` fails the boot — then spawn the accept loop.
 /// `on_mutation` fires after every successful state-changing op.
 /// `api_origin` is the public API origin (`https://api.<base>`): `init`
-/// and `recover` print enrollment links against it.
+/// and `recover` print Noite ID links against it.
 pub fn launch_admin_socket(
     pool: SqlitePool,
     work_dir: &Path,
@@ -318,10 +318,10 @@ enum Op {
     GrantRevoke {
         id: String,
     },
+    Invite(Box<NewInviteOp>),
     Recover {
         principal: Option<String>,
         display: String,
-        revoke_others: bool,
     },
     OidcTrustAdd(Box<NewTrustOp>),
     OidcTrustList,
@@ -338,6 +338,15 @@ struct NewGrantOp {
     resource: Resource,
     ttl_secs: Option<i64>,
     label: String,
+}
+
+struct NewInviteOp {
+    scopes: Vec<Scope>,
+    resource: Resource,
+    ttl_secs: i64,
+    label: String,
+    display: String,
+    email: String,
 }
 
 /// A parsed `oidc-trust add`: the repository binding plus the grant shape.
@@ -583,19 +592,33 @@ fn parse_op(args: &[String]) -> anyhow::Result<Op> {
                 _ => bail!("{USAGE}"),
             }
         }
-        "recover" => {
+        "invite" => {
             let parsed = split_args(
                 rest,
-                &["principal", "display"],
-                &["revoke-others"],
-                &[],
+                &[
+                    "scope", "project", "target", "ttl-secs", "label", "display", "email",
+                ],
+                &["instance"],
+                &["scope"],
                 false,
             )?;
+            let ttl_secs =
+                parse_ttl(&parsed, Some(INVITATION_TTL_SECS))?.unwrap_or(INVITATION_TTL_SECS);
+            Ok(Op::Invite(Box::new(NewInviteOp {
+                scopes: parse_scopes(&many(&parsed, "scope"))?,
+                resource: parse_resource(&parsed)?,
+                ttl_secs,
+                label: one(&parsed, "label").unwrap_or_default(),
+                display: one(&parsed, "display").unwrap_or_default(),
+                email: one(&parsed, "email").unwrap_or_default(),
+            })))
+        }
+        "recover" => {
+            let parsed = split_args(rest, &["principal", "display"], &[], &[], false)?;
             Ok(Op::Recover {
                 principal: one(&parsed, "principal"),
                 display: one(&parsed, "display")
                     .unwrap_or_else(|| "recovered-operator".to_string()),
-                revoke_others: parsed.present.contains("revoke-others"),
             })
         }
         "reissue" => {
@@ -754,6 +777,7 @@ impl Op {
             Self::GrantCreate(_) => "grant-create",
             Self::GrantList { .. } => "grant-list",
             Self::GrantRevoke { .. } => "grant-revoke",
+            Self::Invite(_) => "invite",
             Self::Recover { .. } => "recover",
             Self::OidcTrustAdd(_) => "oidc-trust-add",
             Self::OidcTrustList => "oidc-trust-list",
@@ -789,12 +813,17 @@ impl Op {
                 serde_json::json!({ "op": self.name(), "principal": principal })
             }
             Self::GrantRevoke { id } => serde_json::json!({ "op": self.name(), "id": id }),
-            Self::Recover {
-                principal,
-                display,
-                revoke_others,
-            } => {
-                serde_json::json!({ "op": self.name(), "principal": principal, "display": display, "revoke_others": revoke_others })
+            Self::Invite(i) => serde_json::json!({
+                "op": self.name(),
+                "scopes": scopes_wire(&i.scopes),
+                "resource": resource_wire(&i.resource),
+                "ttl_secs": i.ttl_secs,
+                "label": i.label,
+                "display": i.display,
+                "email": i.email,
+            }),
+            Self::Recover { principal, display } => {
+                serde_json::json!({ "op": self.name(), "principal": principal, "display": display })
             }
             Self::ApproveCreate(a) => serde_json::json!({
                 "op": self.name(),
@@ -861,13 +890,21 @@ impl Op {
             "grant-revoke" => Ok(Self::GrantRevoke {
                 id: str_field("id")?,
             }),
+            "invite" => Ok(Self::Invite(Box::new(NewInviteOp {
+                scopes: scopes_from_json(value.get("scopes").context(USAGE)?)?,
+                resource: resource_from_json(value.get("resource").context(USAGE)?)?,
+                ttl_secs: value
+                    .get("ttl_secs")
+                    .and_then(|v| v.as_i64())
+                    .filter(|n| *n > 0)
+                    .unwrap_or(INVITATION_TTL_SECS),
+                label: opt_str("label").unwrap_or_default(),
+                display: opt_str("display").unwrap_or_default(),
+                email: opt_str("email").unwrap_or_default(),
+            }))),
             "recover" => Ok(Self::Recover {
                 principal: opt_str("principal"),
                 display: opt_str("display").unwrap_or_else(|| "recovered-operator".to_string()),
-                revoke_others: value
-                    .get("revoke_others")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false),
             }),
             "approve-create" => Ok(Self::ApproveCreate(Box::new(NewApprovalOp {
                 principal: str_field("principal")?,
@@ -1037,9 +1074,20 @@ fn load_process_master_key() -> anyhow::Result<MasterKey> {
     Ok(load_or_init(&data_dir, prior)?.key)
 }
 
+/// Derive the Noite ID origin from the API origin (`api.<base>` →
+/// `id.<base>`), so admin links print against the identity host.
+fn identity_origin_from_api(api_origin: Option<&str>) -> Option<String> {
+    let url = reqwest::Url::parse(api_origin?).ok()?;
+    let host = url.host_str()?;
+    let rest = host.strip_prefix("api.")?;
+    let id_host = format!("id.{rest}");
+    let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
+    Some(format!("{}://{id_host}{port}", url.scheme()))
+}
+
 /// One mutating op inside the caller's `BEGIN IMMEDIATE` transaction:
 /// principal, grant, and audit rows commit together or not at all.
-/// `api_origin` feeds the enrollment links `init` and `recover` print.
+/// `api_origin` feeds the Noite ID links `init` and `recover` print.
 async fn mutate_in(
     conn: &mut sqlx::Transaction<'static, sqlx::Sqlite>,
     op: &Op,
@@ -1085,18 +1133,24 @@ async fn mutate_in(
                 },
             )
             .await?;
-            // The bearer keeps headless use working; the enrollment link
-            // enrolls the operator's first passkey (SPEC-V2 §4.4).
-            let (_, enroll_token) = mint_token(
+            // The bearer keeps headless use working; the Noite ID link
+            // creates or claims the operator's identity account.
+            let invitation = operator::create_invitation(
                 &mut **conn,
-                TokenKind::Enroll,
-                Some(&principal_id),
-                &[],
-                None,
-                ENROLL_TTL_SECS,
-                "bootstrap",
+                NewInvitation {
+                    principal_id: Some(&principal_id),
+                    display: display,
+                    scopes: &[],
+                    resource: &Resource::Instance,
+                    label: "bootstrap",
+                    email: "",
+                    name: display,
+                    groups: &[],
+                    ttl_secs: BOOTSTRAP_TTL_SECS,
+                },
             )
             .await?;
+            let invite_origin = identity_origin_from_api(api_origin);
             write_audit(
                 &mut **conn,
                 &AuditEntry {
@@ -1115,8 +1169,10 @@ async fn mutate_in(
                 "principal_id": principal_id,
                 "grant_id": meta.id,
                 "bearer": bearer,
-                "enrollment_path": format!("/auth/enroll#{enroll_token}"),
-                "enrollment_url": api_origin.map(|o| format!("{o}/auth/enroll#{enroll_token}")),
+                "invitation_id": invitation.id,
+                "invite_path": format!("/signup#{}", invitation.token),
+                "invite_url": invite_origin.map(|o| format!("{o}/signup#{}", invitation.token)),
+                "expires_at": invitation.expires_at,
             }))
         }
         Op::PrincipalCreate { kind, display } => {
@@ -1285,10 +1341,70 @@ async fn mutate_in(
             .await?;
             Ok(serde_json::json!({ "revoked": full }))
         }
+        Op::Invite(i) => {
+            let (_, project_id, _) = i.resource.parts();
+            if i.resource != Resource::Instance && i.scopes.iter().any(Scope::is_instance) {
+                bail!(
+                    "instance:* scopes require --instance; project/target grants never carry them"
+                );
+            }
+            if !(60..=30 * 86400).contains(&i.ttl_secs) {
+                bail!("--ttl-secs must be between 60 and 30 days");
+            }
+            if i.label.len() > 128 {
+                bail!("--label must be 128 characters or fewer");
+            }
+            if i.email.len() > 254 {
+                bail!("--email must be 254 characters or fewer");
+            }
+            let display = if !i.display.is_empty() {
+                i.display.as_str()
+            } else if !i.label.is_empty() {
+                i.label.as_str()
+            } else {
+                "invited-operator"
+            };
+            let invitation = operator::create_invitation(
+                &mut **conn,
+                NewInvitation {
+                    principal_id: None,
+                    display,
+                    scopes: &i.scopes,
+                    resource: &i.resource,
+                    label: &i.label,
+                    email: &i.email,
+                    name: display,
+                    groups: &[],
+                    ttl_secs: i.ttl_secs,
+                },
+            )
+            .await?;
+            write_audit(
+                &mut **conn,
+                &AuditEntry {
+                    actor_id: actor.to_string(),
+                    grant_id: String::new(),
+                    action: "invite.create".to_string(),
+                    project_id: project_id.map(str::to_owned),
+                    target_id: Some(invitation.id.clone()),
+                    sha: None,
+                    scopes: i.scopes.clone(),
+                    outcome: "ok".to_string(),
+                },
+            )
+            .await?;
+            let invite_origin = identity_origin_from_api(api_origin);
+            Ok(serde_json::json!({
+                "principal_id": invitation.principal_id,
+                "invitation_id": invitation.id,
+                "invite_path": format!("/signup#{}", invitation.token),
+                "invite_url": invite_origin.map(|o| format!("{o}/signup#{}", invitation.token)),
+                "expires_at": invitation.expires_at,
+            }))
+        }
         Op::Recover {
             principal,
-            display,
-            revoke_others,
+            display: _,
         } => {
             let principal_id = match principal {
                 Some(id) => {
@@ -1313,36 +1429,31 @@ async fn mutate_in(
                     .await?;
                     match oldest {
                         Some(id) => id,
-                        None => {
-                            let id = new_id();
-                            create_principal(&mut **conn, &id, "operator", display).await?;
-                            id
-                        }
+                        None => bail!("no operator principal exists; run `admin init` first"),
                     }
                 }
             };
-            // Break-glass for a lost authenticator: drop every enrolled
-            // passkey and kill every session and bearer, so the fresh link
-            // is the only way back in. Entitlements stay: the recovered
-            // human keeps working. The audit row carries the counts.
-            let mut revoked_passkeys = 0u64;
-            let mut revoked_sessions = 0u64;
-            let mut revoked_grants = 0u64;
-            if *revoke_others {
-                revoked_passkeys = remove_all_credentials(&mut **conn, &principal_id).await?;
-                revoked_sessions = revoke_principal_sessions(&mut **conn, &principal_id).await?;
-                revoked_grants = revoke_principal_grants(conn, &principal_id).await?;
-            }
-            let (_, recover_token) = mint_token(
-                &mut **conn,
-                TokenKind::Recover,
-                Some(&principal_id),
-                &[],
-                None,
-                RECOVER_TTL_SECS,
-                "recovery",
+            let linked: Option<(String,)> = sqlx::query_as(
+                "SELECT identity_user_id FROM principal_identity WHERE principal_id = ?",
             )
+            .bind(&principal_id)
+            .fetch_optional(&mut **conn)
             .await?;
+            let Some((identity_user_id,)) = linked else {
+                bail!("principal `{principal_id}` is not linked to a Noite ID user");
+            };
+            let identity_active: Option<(Option<String>,)> =
+                sqlx::query_as("SELECT disabled_at FROM identity_user WHERE id = ?")
+                    .bind(&identity_user_id)
+                    .fetch_optional(&mut **conn)
+                    .await?;
+            match identity_active {
+                Some((None,)) => {}
+                Some(_) => bail!("linked Noite ID user is disabled"),
+                None => bail!("linked Noite ID user no longer exists"),
+            }
+            let (recovery_id, recovery_token, expires_at) =
+                operator::create_recovery(&mut **conn, &principal_id, &identity_user_id).await?;
             write_audit(
                 &mut **conn,
                 &AuditEntry {
@@ -1350,23 +1461,21 @@ async fn mutate_in(
                     grant_id: String::new(),
                     action: "auth.recover".to_string(),
                     project_id: None,
-                    target_id: None,
+                    target_id: Some(principal_id.clone()),
                     sha: None,
                     scopes: Vec::new(),
-                    outcome: format!(
-                        "ok revoked_grants={revoked_grants} revoked_sessions={revoked_sessions} \
-                         revoked_passkeys={revoked_passkeys}"
-                    ),
+                    outcome: "ok".to_string(),
                 },
             )
             .await?;
+            let recovery_origin = identity_origin_from_api(api_origin);
             Ok(serde_json::json!({
                 "principal_id": principal_id,
-                "revoked_passkeys": revoked_passkeys,
-                "revoked_sessions": revoked_sessions,
-                "revoked_grants": revoked_grants,
-                "enrollment_path": format!("/auth/enroll#{recover_token}"),
-                "enrollment_url": api_origin.map(|o| format!("{o}/auth/enroll#{recover_token}")),
+                "identity_user_id": identity_user_id,
+                "recovery_id": recovery_id,
+                "link_path": format!("/recover#{recovery_token}"),
+                "link_url": recovery_origin.map(|o| format!("{o}/recover#{recovery_token}")),
+                "expires_at": expires_at,
             }))
         }
         Op::ApproveCreate(a) => {
@@ -1463,6 +1572,19 @@ async fn mutate_in(
     }
 }
 
+/// Test-only entry point: parse and execute one admin CLI word list.
+#[cfg(test)]
+pub(crate) async fn exec_admin_for_test(
+    pool: &SqlitePool,
+    argv: &[&str],
+    api_origin: Option<&str>,
+) -> anyhow::Result<serde_json::Value> {
+    let words: Vec<String> = argv.iter().map(|w| w.to_string()).collect();
+    let op = parse_op(&words)?;
+    let (value, _) = exec_op(pool, &op, "admin:test", None, api_origin).await?;
+    Ok(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1493,34 +1615,58 @@ mod tests {
             .expect("seed principal");
     }
 
+    async fn seed_identity_user(pool: &SqlitePool, id: &str) {
+        let now = crate::models::now_iso();
+        sqlx::query(
+            "INSERT INTO identity_user (id, email, email_verified, username, name, created_at, updated_at) \
+             VALUES (?, ?, 1, '', ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(format!("{id}@example.com"))
+        .bind(id)
+        .bind(&now)
+        .bind(&now)
+        .execute(pool)
+        .await
+        .expect("seed identity user");
+    }
+
+    async fn link_principal_to_identity(pool: &SqlitePool, principal_id: &str) {
+        let user_id = format!("id-{principal_id}");
+        seed_identity_user(pool, &user_id).await;
+        let mut conn = pool.acquire().await.expect("conn");
+        crate::authority::operator::link_identity(&mut conn, principal_id, &user_id)
+            .await
+            .expect("link");
+    }
+
     #[tokio::test]
-    async fn init_is_one_time_and_recover_mints_enrollment_link() {
+    async fn init_is_one_time_and_recover_mints_noite_id_links() {
         let (pool, _guard) = pool().await;
         let op = parse_op(&args(&["init"])).expect("parse");
         let (first, mutated) = exec_op(&pool, &op, "t", None, None).await.expect("init");
         assert!(mutated);
         assert!(first.get("bearer").and_then(|v| v.as_str()).is_some());
-        assert!(first
-            .get("enrollment_path")
+        let path = first
+            .get("invite_path")
             .and_then(|v| v.as_str())
-            .is_some());
-        assert!(first
-            .get("enrollment_url")
-            .and_then(|v| v.as_str())
-            .is_none());
+            .expect("invite path");
+        assert!(path.starts_with("/signup#nio_"), "{path}");
+        assert!(first.get("invite_url").and_then(|v| v.as_str()).is_none());
         assert!(exec_op(&pool, &op, "t", None, None).await.is_err());
-        // With an origin, init prints the full URL.
+        // With an origin, init prints the full Noite ID URL.
         let (pool2, _guard2) = fresh_pool("noite-authority-admin-url").await;
         let op = parse_op(&args(&["init"])).expect("parse");
         let (full, _) = exec_op(&pool2, &op, "t", None, Some("https://api.noite.now"))
             .await
             .expect("init");
         let url = full
-            .get("enrollment_url")
+            .get("invite_url")
             .and_then(|v| v.as_str())
             .expect("url");
-        assert!(url.starts_with("https://api.noite.now/auth/enroll#ne_"));
-        let (rec, _) = exec_op(
+        assert!(url.starts_with("https://id.noite.now/signup#nio_"), "{url}");
+        // Recovery needs a linked Noite ID user.
+        assert!(exec_op(
             &pool,
             &parse_op(&args(&["recover"])).expect("parse"),
             "t",
@@ -1528,28 +1674,94 @@ mod tests {
             None,
         )
         .await
+        .is_err());
+        let principal_id = first["principal_id"]
+            .as_str()
+            .expect("principal")
+            .to_string();
+        link_principal_to_identity(&pool, &principal_id).await;
+        let (rec, _) = exec_op(
+            &pool,
+            &parse_op(&args(&["recover"])).expect("parse"),
+            "t",
+            None,
+            Some("https://api.noite.now"),
+        )
+        .await
         .expect("recover");
-        let path = rec
-            .get("enrollment_path")
-            .and_then(|v| v.as_str())
-            .expect("link");
-        assert!(path.starts_with("/auth/enroll#nr_"));
+        let path = rec.get("link_path").and_then(|v| v.as_str()).expect("link");
+        assert!(path.starts_with("/recover#nor_"), "{path}");
+        assert_eq!(
+            rec.get("link_url").and_then(|v| v.as_str()),
+            Some(format!("https://id.noite.now{path}").as_str())
+        );
         assert!(
             rec.get("bearer").is_none(),
             "recover mints a link, not a bearer"
         );
         // The link redeems: consume the token straight from the store.
-        let token = path.strip_prefix("/auth/enroll#").expect("fragment");
+        let token = path.strip_prefix("/recover#").expect("fragment");
         let mut conn = pool.acquire().await.expect("conn");
-        let view =
-            crate::authority::consume_token(&mut conn, token, crate::authority::TokenKind::Recover)
-                .await
-                .expect("redeemable");
+        let view = crate::authority::operator::consume_recovery(&mut conn, token)
+            .await
+            .expect("redeemable")
+            .expect("present");
         assert_eq!(
-            view.principal_id.as_deref(),
+            Some(view.principal_id.as_str()),
             rec.get("principal_id").and_then(|v| v.as_str())
         );
     }
+
+    #[tokio::test]
+    async fn invite_creates_linked_noite_id_invitation() {
+        let (pool, _guard) = pool().await;
+        let op = parse_op(&args(&[
+            "invite",
+            "--scope",
+            "project:read",
+            "--scope",
+            "project:preview",
+            "--project",
+            "p",
+            "--label",
+            "reviewer",
+            "--email",
+            "rev@example.com",
+        ]))
+        .expect("parse");
+        let (created, mutated) = exec_op(&pool, &op, "t", None, Some("https://api.noite.now"))
+            .await
+            .expect("invite");
+        assert!(mutated);
+        let principal_id = created["principal_id"].as_str().expect("principal");
+        let invite_url = created["invite_url"].as_str().expect("url");
+        assert!(
+            invite_url.starts_with("https://id.noite.now/signup#nio_"),
+            "{invite_url}"
+        );
+        let token = invite_url.rsplit('#').next().expect("token");
+        let invitation = crate::authority::operator::peek_invitation(&pool, token)
+            .await
+            .expect("peek")
+            .expect("invitation");
+        assert_eq!(invitation.principal_id, principal_id);
+        assert_eq!(invitation.email, "rev@example.com");
+        let standing = crate::authority::grants::entitlements_for_principal(&pool, principal_id)
+            .await
+            .expect("db");
+        assert_eq!(standing.len(), 1);
+        assert_eq!(
+            standing[0].scopes,
+            vec![Scope::ProjectRead, Scope::ProjectPreview]
+        );
+        assert_eq!(
+            standing[0].resource,
+            Resource::Project {
+                project_id: "p".to_string()
+            }
+        );
+    }
+
     #[tokio::test]
     async fn init_mints_entitlement_plus_headless_bearer() {
         let (pool, _guard) = pool().await;
@@ -1586,7 +1798,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recover_revoke_others_kills_bearers_keeps_standing() {
+    async fn recover_keeps_standing_and_mints_replacement_link() {
         let (pool, _guard) = pool().await;
         let op = parse_op(&args(&["init"])).expect("parse");
         let (first, _) = exec_op(&pool, &op, "t", None, None).await.expect("init");
@@ -1595,37 +1807,14 @@ mod tests {
             .and_then(|v| v.as_str())
             .expect("principal")
             .to_string();
-        let bootstrap = first
-            .get("bearer")
-            .and_then(|v| v.as_str())
-            .expect("bearer")
-            .to_string();
-        // A second live bearer, as an exfiltrated token would be.
-        let op = parse_op(&args(&[
-            "grant",
-            "create",
-            "--principal",
-            &principal_id,
-            "--scope",
-            "project:read",
-            "--instance",
-        ]))
-        .expect("parse");
-        let (created, _) = exec_op(&pool, &op, "t", None, None).await.expect("grant");
-        let second = created
-            .get("bearer")
-            .and_then(|v| v.as_str())
-            .expect("bearer")
-            .to_string();
-        let op = parse_op(&args(&["recover", "--revoke-others"])).expect("parse");
+        link_principal_to_identity(&pool, &principal_id).await;
+        let op = parse_op(&args(&["recover", "--principal", &principal_id])).expect("parse");
         let (rec, _) = exec_op(&pool, &op, "t", None, None).await.expect("recover");
-        assert_eq!(rec.get("revoked_grants").and_then(|v| v.as_u64()), Some(2));
-        for dead in [bootstrap, second] {
-            assert!(crate::authority::authenticate(&pool, &dead)
-                .await
-                .expect("auth")
-                .is_none());
-        }
+        assert_eq!(
+            rec.get("principal_id").and_then(|v| v.as_str()),
+            Some(principal_id.as_str())
+        );
+        assert!(rec.get("link_path").and_then(|v| v.as_str()).is_some());
         // Standing survives: the recovered human keeps working.
         assert_eq!(
             crate::authority::grants::entitlements_for_principal(&pool, &principal_id)
@@ -1640,7 +1829,7 @@ mod tests {
         .fetch_one(&pool)
         .await
         .expect("audit");
-        assert!(outcome.contains("revoked_grants=2"), "{outcome}");
+        assert!(outcome.contains("ok"), "{outcome}");
     }
 
     #[tokio::test]

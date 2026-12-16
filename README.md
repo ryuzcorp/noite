@@ -49,7 +49,7 @@ On a fresh Ubuntu or Debian server with ports 80 and 443 free:
 curl -fsSL https://noite.now/run.sh | bash -s install
 ```
 
-The installer asks for a base domain (press Enter to use `<server-ip>.sslip.io`, which needs no DNS), installs Docker if missing, generates secrets into `/opt/noite/.env`, and waits until Noite is ready. Re-run it to upgrade. Then pair the dashboard at `https://app.noite.now` (point it at `https://api.<domain>`): mint the first operator grant on the server (`noite-runner admin init`, which also prints the operator passkey's enrollment link) and approve the pairing challenge — Noite has no login page.
+The installer asks for a base domain (press Enter to use `<server-ip>.sslip.io`, which needs no DNS), installs Docker if missing, generates secrets into `/opt/noite/.env`, and waits until Noite is ready. Re-run it to upgrade. Then pair the dashboard at `https://app.noite.now` (point it at `https://api.<domain>`): mint the first operator grant on the server (`noite-runner admin init`, which also prints a one-time Noite ID signup link at `https://id.<domain>/signup#…`) and approve the pairing challenge — Noite has no control UI, and human operators sign in through Noite ID.
 
 ### On your machine
 
@@ -91,7 +91,7 @@ The full walkthrough is in the [Quickstart](https://noite.now/quickstart/).
 | 🔐 **Accounts** | Passkey sign-in, invite-only registration, and per-app `view`, `push` and `admin` roles for teammates. |
 | 🛡️ **Tenant sandbox** | In multi-tenant mode, builds and apps run as unprivileged users behind an egress firewall, away from the platform's secrets and internal network ([Tenancy](https://noite.now/self-hosting/tenancy/)). |
 | 🧱 **Edge protection** | Per-client, Git and per-app rate limits, with your own overrides and Cloudflare in front if you want it ([Protection](https://noite.now/self-hosting/protection/)). |
-| 💾 **Operations** | Health checks (`/ready`, `make doctor`), backups and restore, release channels, and a recovery code for a lost passkey ([Operations](https://noite.now/self-hosting/operations/)). |
+| 💾 **Operations** | Health checks (`/ready`, `make doctor`), backups and restore, release channels, and a Noite ID recovery link for a lost passkey ([Operations](https://noite.now/self-hosting/operations/)). |
 
 ## Install it your way
 

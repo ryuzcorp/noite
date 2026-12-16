@@ -19,7 +19,7 @@ pub mod audit;
 pub mod grants;
 pub mod oauth;
 pub mod oidc;
-pub mod passkey;
+pub mod operator;
 pub mod session;
 pub mod webauthn;
 
@@ -37,20 +37,11 @@ pub use grants::{
     revoke_grant_by_digest, revoke_grant_match, revoke_principal_grants, GrantMeta, NewEntitlement,
     NewGrant, RevokeResolution,
 };
-pub use passkey::{
-    credential_for_auth, encode_cred_id, list_credentials, record_assertion, record_user_handle,
-    register_credential, remove_all_credentials, remove_credential, NewCredential, RegisterError,
-};
-// Slice-2 seam types (`ChallengeView`, `PrincipalInfo`, `SessionInfo`,
-// `TokenView`, `live_grants_for_principal`, …) stay path-addressable through
-// the `passkey`/`session` modules above; only names used outside `authority`
-// today are re-exported here.
+// Session types stay path-addressable through `authority::session`; only
+// names used outside `authority` today are re-exported here.
 pub use session::{
-    consume_challenge, consume_token, create_challenge, create_session, disable_principal,
-    enable_principal, load_session, mint_token, peek_challenge, peek_token, principal_info,
-    revoke_principal_sessions, revoke_session, ChallengeError, ChallengeKind, TokenError,
-    TokenKind, TokenView, ENROLL_TTL_SECS, INVITE_TTL_SECS, RECOVER_TTL_SECS,
-    SESSION_ABSOLUTE_SECS, SESSION_COOKIE,
+    create_session, disable_principal, enable_principal, load_session, principal_info,
+    revoke_principal_sessions, revoke_session, SESSION_ABSOLUTE_SECS, SESSION_COOKIE,
 };
 
 use sha2::{Digest, Sha256};
