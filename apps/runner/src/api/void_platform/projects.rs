@@ -313,7 +313,6 @@ pub async fn create_handler(
                 &state,
                 &app,
                 &access.principal_id,
-                None,
             )
             .await;
             (

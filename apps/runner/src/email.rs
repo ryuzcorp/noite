@@ -234,7 +234,7 @@ fn custom_headers_within_limit(raw: &[u8]) -> bool {
 pub fn mime_from_mismatch(raw: &[u8], envelope_from: &str) -> Option<String> {
     let mut from_values: Vec<String> = Vec::new();
     let mut current: Option<String> = None;
-    let mut in_headers = true;
+    let in_headers = true;
     let mut line_start = 0usize;
     while line_start < raw.len() && in_headers {
         let mut end = line_start;
@@ -587,7 +587,6 @@ impl SmtpConn {
 
     async fn read_reply(&mut self) -> Result<SmtpReply, SmtpFail> {
         let mut lines = Vec::new();
-        let mut code = 0u16;
         for _ in 0..SMTP_MAX_REPLY_LINES {
             let line = self.read_line().await?;
             lines.push(line.clone());
@@ -603,10 +602,10 @@ impl SmtpConn {
                     sanitize_for_log(&line, 80)
                 )));
             }
-            code = ((bytes[0] - b'0') as u16) * 100
-                + ((bytes[1] - b'0') as u16) * 10
-                + (bytes[2] - b'0') as u16;
             if bytes[3] == b' ' {
+                let code = ((bytes[0] - b'0') as u16) * 100
+                    + ((bytes[1] - b'0') as u16) * 10
+                    + (bytes[2] - b'0') as u16;
                 let extensions = lines
                     .iter()
                     .skip(1)

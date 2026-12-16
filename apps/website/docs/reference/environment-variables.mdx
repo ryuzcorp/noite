@@ -184,12 +184,14 @@ See [Edge protection](/self-hosting/protection) for how these fit together.
 
 | Var | Default | Effect | Owner |
 | --- | --- | --- | --- |
-| `NOITE_VOID_EMAIL_DOMAIN` | _(empty)_ | Sender domain every Void `from` is pinned to (`<slug>[+tag]@<domain>`); required for email | runner-owned |
-| `NOITE_VOID_SMTP_HOST` | _(empty)_ | SMTP relay host; email is enabled iff set | runner-owned |
-| `NOITE_VOID_SMTP_PORT` | _(empty)_ | Relay port; unset = `587`/`465`/`25` by mode | runner-owned |
-| `NOITE_VOID_SMTP_MODE` | `starttls` | `starttls`, `implicit` or `plain` | runner-owned |
-| `NOITE_VOID_SMTP_ALLOW_PLAINTEXT` | _(empty)_ | `1` allows `plain` (the proxy refuses it otherwise) | runner-owned |
-| `NOITE_VOID_EMAIL_ALLOWLIST` | _(empty)_ | Admission: comma/space-separated exact addresses or `@domain` exact domains (subdomains do not match); empty fails closed | runner-owned |
+| `NOITE_SMTP_HOST` | _(empty)_ | SMTP relay host; email is enabled iff set | runner-owned |
+| `NOITE_SMTP_PORT` | _(empty)_ | Relay port; unset = `587`/`465`/`25` by security mode | runner-owned |
+| `NOITE_SMTP_SECURITY` | `starttls` | `starttls`, `tls` or `none` (`none` only for loopback hosts) | runner-owned |
+| `NOITE_SMTP_USERNAME` / `NOITE_SMTP_PASSWORD` | _(empty)_ | Optional relay AUTH credentials; absent disables AUTH | runner-owned |
+| `NOITE_EMAIL_DOMAIN` | _(empty)_ | Shared mail domain (`<slug>[+tag]@<domain>` and `noreply@<domain>`); required when SMTP is set | runner-owned |
+| `NOITE_EMAIL_RECIPIENTS` | `verified` | `verified` (only verified destinations) or `any` | runner-owned |
+| `NOITE_EMAIL_MONTHLY_LIMIT` | `200` | Per-project recipient attempts per UTC calendar month | runner-owned |
+| `NOITE_EMAIL_MINUTE_LIMIT` | `10` | Per-project recipient attempts per rolling 60 seconds | runner-owned |
 | `NOITE_VOID_AI_ENABLED` | _(empty)_ | `1` turns `/ai/*` on, else every AI call answers `501` | runner-owned |
 | `NOITE_VOID_AI_MODELS` | _(empty)_ | Model-map JSON for `/ai/run`: `{ "<model>": { "endpoint", "model" } }` | runner-owned |
 | `NOITE_VOID_AI_ALLOW_PLAINTEXT` | _(empty)_ | `1` allows `http` model endpoints, loopback sidecars only (the runner refuses `http` otherwise; inert in multi tenancy, where loopback endpoints never boot) | runner-owned |

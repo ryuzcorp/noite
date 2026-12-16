@@ -32,13 +32,22 @@ use crate::{
     AppState,
 };
 
-use super::{err, projects::app_scoped};
+use super::{
+    err,
+    operator_core::{
+        dry_run, err_json, invalid_argument, ok_json, page_fields, pagination, preview,
+        OperatorAuth, OperatorBody,
+    },
+    projects::app_scoped,
+};
 
 const EMAIL_MESSAGE: &str = "This Void platform does not enable email.";
 const IDEMPOTENCY_TTL_DAYS: i64 = 30;
 const LOG_RETENTION_DAYS: i64 = 30;
 const DOMAIN_CHALLENGE_LABEL: &str = "_noite-email";
 const DOMAIN_VERIFY_PREFIX: &str = "noite-email-verify=";
+const POLICY_SETTING_KEY: &str = "email.recipients_policy";
+const DOMAINS_MANAGEMENT_SETTING_KEY: &str = "email.domains_management";
 
 fn capability_email() -> Response {
     (
@@ -54,6 +63,31 @@ fn capability_email() -> Response {
 
 fn email_enabled(state: &AppState) -> bool {
     state.config.void_proxy.email_enabled()
+}
+
+async fn effective_recipients_policy(state: &AppState) -> EmailRecipientsPolicy {
+    match db::get_setting(&state.pool, POLICY_SETTING_KEY)
+        .await
+        .ok()
+        .flatten()
+        .as_deref()
+    {
+        Some("any") => EmailRecipientsPolicy::Any,
+        Some("verified") => EmailRecipientsPolicy::Verified,
+        _ => state.config.void_proxy.email_recipients,
+    }
+}
+
+async fn effective_domains_management(state: &AppState) -> String {
+    match db::get_setting(&state.pool, DOMAINS_MANAGEMENT_SETTING_KEY)
+        .await
+        .ok()
+        .flatten()
+        .as_deref()
+    {
+        Some("admin") => "admin".to_string(),
+        _ => "self-serve".to_string(),
+    }
 }
 
 fn now_iso() -> String {
@@ -391,16 +425,6 @@ pub async fn destinations_add_handler(
             "address must be a valid email address".into(),
         );
     };
-    // If the project was not created through the Void contract (or its
-    // creator principal carries no email), register the acting operator's
-    // account email as the creator destination on the first `allow`.
-    ensure_creator_destination(
-        &state,
-        &app,
-        &access.principal_id,
-        Some(&address),
-    )
-    .await;
     let now = Utc::now();
     let existing: Option<(String, String)> = match sqlx::query_as(
         "SELECT id, status FROM email_destination WHERE project_id = ? AND address = ?",
@@ -422,6 +446,7 @@ pub async fn destinations_add_handler(
     };
     let (destination_id, status, created) = match existing {
         Some((id, status)) if status == "verified" => {
+            mark_first_allowed_as_creator(&state, &app.id, &address).await;
             return Json(json!({
                 "id": id,
                 "address": address,
@@ -463,6 +488,7 @@ pub async fn destinations_add_handler(
                     format!("verification email could not be sent: {error}"),
                 );
             }
+            mark_first_allowed_as_creator(&state, &app.id, &address).await;
             (id, "pending".to_string(), false)
         }
         None => {
@@ -501,6 +527,7 @@ pub async fn destinations_add_handler(
                     format!("verification email could not be sent: {error}"),
                 );
             }
+            mark_first_allowed_as_creator(&state, &app.id, &address).await;
             (id, "pending".to_string(), true)
         }
     };
@@ -597,12 +624,13 @@ pub async fn settings_handler(
     };
     let domain = state.config.void_proxy.email_domain.clone();
     let primary_name = alias.clone().unwrap_or_else(|| app.slug.clone());
+    let management = effective_domains_management(&state).await;
     Json(json!({
         "sharedDomain": domain,
         "emailAlias": alias,
         "domains": {
             "projectSlug": app.slug,
-            "management": "self-serve",
+            "management": management,
         },
         "sharedInbound": shared_inbound(&format!("{primary_name}@{domain}")),
     }))
@@ -757,6 +785,45 @@ fn domain_challenge_name(domain: &str) -> String {
 
 fn domain_challenge_value(token: &str) -> String {
     format!("{DOMAIN_VERIFY_PREFIX}{token}")
+}
+
+/// Resolve the ownership TXT record once and persist `ready` when it matches.
+/// Returns whether the current record proves ownership.
+async fn check_domain_dns(state: &AppState, row: &mut DomainRow) -> bool {
+    let challenge_name = domain_challenge_name(&row.domain);
+    let expected = domain_challenge_value(&row.verify_token);
+    let records = match state.dns.txt_records(&challenge_name).await {
+        Ok(records) => records,
+        Err(error) => {
+            tracing::info!(%error, domain = %row.domain, "email domain TXT lookup failed");
+            Vec::new()
+        }
+    };
+    let verified = records.iter().any(|value| {
+        value
+            .trim()
+            .trim_matches('"')
+            .eq_ignore_ascii_case(&expected)
+    });
+    if verified && row.status != "ready" {
+        let now = now_iso();
+        if let Err(e) = sqlx::query(
+            "UPDATE email_domain SET status = 'ready', verified_at = ?, updated_at = ? WHERE domain = ?",
+        )
+        .bind(&now)
+        .bind(&now)
+        .bind(&row.domain)
+        .execute(&state.pool)
+        .await
+        {
+            tracing::error!(error = %e, "email domain update failed");
+            return false;
+        }
+        row.status = "ready".into();
+        row.verified_at = Some(now.clone());
+        row.updated_at = now;
+    }
+    verified
 }
 
 struct DomainRow {
@@ -1155,45 +1222,9 @@ pub async fn domain_sync_handler(
             );
         }
     };
+    let verified = check_domain_dns(&state, &mut row).await;
     let challenge_name = domain_challenge_name(&row.domain);
     let expected = domain_challenge_value(&row.verify_token);
-    let records = match state.dns.txt_records(&challenge_name).await {
-        Ok(records) => records,
-        Err(error) => {
-            // A transient resolver failure leaves the domain pending and
-            // completes the reconciliation attempt with the readable reason.
-            tracing::info!(%error, domain = %row.domain, "email domain TXT lookup failed");
-            Vec::new()
-        }
-    };
-    let verified = records.iter().any(|value| {
-        value
-            .trim()
-            .trim_matches('"')
-            .eq_ignore_ascii_case(&expected)
-    });
-    let now = now_iso();
-    if verified && row.status != "ready" {
-        if let Err(e) = sqlx::query(
-            "UPDATE email_domain SET status = 'ready', verified_at = ?, updated_at = ? WHERE domain = ?",
-        )
-        .bind(&now)
-        .bind(&now)
-        .bind(&row.domain)
-        .execute(&state.pool)
-        .await
-        {
-            tracing::error!(error = %e, "email domain update failed");
-            return err(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "temporarily_unavailable",
-                "email store unavailable".into(),
-            );
-        }
-        row.status = "ready".into();
-        row.verified_at = Some(now.clone());
-        row.updated_at = now.clone();
-    }
     let operation_id = models::new_id();
     let readiness = row.readiness();
     if let Err(e) = save_operation(
@@ -1445,15 +1476,33 @@ async fn send_verification_mail(
     email::send_text(&state.config, &from, address, &subject, &text).await
 }
 
+/// When a project was created by a principal whose `display` is not an
+/// email (operator principals often carry a name or login), the first
+/// `void email allow` marks its address as the creator fallback destination.
+async fn mark_first_allowed_as_creator(state: &AppState, project_id: &str, address: &str) {
+    if let Err(error) = sqlx::query(
+        "UPDATE email_destination SET source = 'creator' \
+         WHERE project_id = ? AND address = ? AND NOT EXISTS ( \
+           SELECT 1 FROM email_destination existing \
+           WHERE existing.project_id = email_destination.project_id \
+             AND existing.source = 'creator')",
+    )
+    .bind(project_id)
+    .bind(address)
+    .execute(&state.pool)
+    .await
+    {
+        tracing::warn!(error = %error, "email creator fallback mark failed");
+    }
+}
+
 /// Register the project creator's account email (when the principal carries
 /// one in `display`, as console accounts do) as a pending destination and
-/// send its verification link best-effort. Safe to call on every project
-/// create and again from the first `allow`; an existing row is reused.
+/// send its verification link best-effort at project creation.
 pub(crate) async fn ensure_creator_destination(
     state: &AppState,
     app: &App,
     principal_id: &str,
-    only_if_absent: Option<&str>,
 ) {
     let display: Option<String> =
         match sqlx::query_scalar("SELECT display FROM principal WHERE id = ?")
@@ -1481,12 +1530,7 @@ pub(crate) async fn ensure_creator_destination(
         Ok(row) => row,
         Err(_) => None,
     };
-    if let Some((id, status)) = existing {
-        if let Some(address) = only_if_absent {
-            if address == creator_email && status == "pending" {
-                let _ = id;
-            }
-        }
+    if let Some((_id, _status)) = existing {
         // Mark an existing matching row as the creator's own destination.
         let _ = sqlx::query(
             "UPDATE email_destination SET source = 'creator' WHERE project_id = ? AND address = ?",
@@ -1497,9 +1541,6 @@ pub(crate) async fn ensure_creator_destination(
         .await;
         return;
     }
-    // If the project already has a creator-marked row under another address
-    // (creator changed their account email), leave it and add this one only
-    // when it is the address being allowed or the project has no creator row.
     let has_creator: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM email_destination WHERE project_id = ? AND source = 'creator'",
     )
@@ -1507,7 +1548,7 @@ pub(crate) async fn ensure_creator_destination(
     .fetch_one(&state.pool)
     .await
     .unwrap_or(0);
-    if has_creator > 0 && only_if_absent.is_none() {
+    if has_creator > 0 {
         return;
     }
     let id = format!("ed_{}", models::new_id());
@@ -1931,6 +1972,7 @@ async fn handle_send(state: &AppState, app: &App, body: &Map<String, Value>) -> 
             StatusCode::PAYLOAD_TOO_LARGE,
         );
     }
+    let policy = effective_recipients_policy(state).await;
     let shared_domain = state
         .config
         .void_proxy
@@ -2066,8 +2108,14 @@ async fn handle_send(state: &AppState, app: &App, body: &Map<String, Value>) -> 
         .to_rfc3339_opts(SecondsFormat::Millis, true);
     let minute_cutoff = (now - Duration::seconds(60))
         .to_rfc3339_opts(SecondsFormat::Millis, true);
-    let (monthly_limit, minute_limit) = match effective_limits(state, &app.id).await {
-        Ok(limits) => limits,
+    let limit_row: Result<Option<(Option<i64>, Option<i64>)>, _> = sqlx::query_as(
+        "SELECT monthly, burst FROM email_limit WHERE project_id = ?",
+    )
+    .bind(&app.id)
+    .fetch_optional(&mut *tx)
+    .await;
+    let limit_row = match limit_row {
+        Ok(row) => row,
         Err(e) => {
             tracing::error!(error = %e, "email limits read failed");
             return body_error(
@@ -2077,6 +2125,15 @@ async fn handle_send(state: &AppState, app: &App, body: &Map<String, Value>) -> 
             );
         }
     };
+    let monthly_limit = limit_row
+        .as_ref()
+        .and_then(|(monthly, _)| *monthly)
+        .map(|value| value.clamp(0, u32::MAX as i64) as u32)
+        .unwrap_or(state.config.void_proxy.email_monthly_limit);
+    let minute_limit = limit_row
+        .and_then(|(_, burst)| burst)
+        .map(|value| value.clamp(0, i64::from(u32::MAX)) as u32)
+        .unwrap_or(state.config.void_proxy.email_minute_limit);
     let month_attempts: i64 = match sqlx::query_scalar(
         "SELECT COUNT(*) FROM email_log WHERE project_id = ? AND direction = 'sent' AND timestamp >= ?",
     )
@@ -2165,9 +2222,7 @@ async fn handle_send(state: &AppState, app: &App, body: &Map<String, Value>) -> 
     }
 
     // Admission under the operator recipient policy.
-    let verified_destinations: HashSet<String> = if state.config.void_proxy.email_recipients
-        == EmailRecipientsPolicy::Verified
-    {
+    let verified_destinations: HashSet<String> = if policy == EmailRecipientsPolicy::Verified {
         match sqlx::query_scalar::<_, String>(
             "SELECT address FROM email_destination WHERE project_id = ? AND status = 'verified'",
         )
@@ -2191,7 +2246,7 @@ async fn handle_send(state: &AppState, app: &App, body: &Map<String, Value>) -> 
     let mut admitted = Vec::new();
     let mut rejected = HashSet::new();
     for recipient in &recipients {
-        let allowed = state.config.void_proxy.email_recipients == EmailRecipientsPolicy::Any
+        let allowed = policy == EmailRecipientsPolicy::Any
             || verified_destinations.contains(&recipient.address);
         if allowed {
             admitted.push(recipient.address.clone());
@@ -2373,5 +2428,1393 @@ async fn handle_send(state: &AppState, app: &App, body: &Map<String, Value>) -> 
         tracing::warn!(error = %e, "email idempotency store failed");
     }
     Json(body_value).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Operator routes (`/operator/v1/email/*`)
+// ---------------------------------------------------------------------------
+
+fn operator_store_unavailable() -> Response {
+    err_json(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "temporarily_unavailable",
+        "email store unavailable",
+    )
+}
+
+fn operator_project_not_found() -> Response {
+    err_json(StatusCode::NOT_FOUND, "not_found", "Email project not found.")
+}
+
+async fn operator_audit(
+    state: &AppState,
+    auth: &OperatorAuth,
+    action: &str,
+    project_id: Option<&str>,
+    target_id: Option<&str>,
+) {
+    super::operator_core::authority_audit(
+        &state.pool,
+        auth,
+        action,
+        project_id,
+        target_id,
+        None,
+        "ok",
+    )
+    .await;
+}
+
+async fn resolve_project_ref(
+    state: &AppState,
+    reference: &str,
+) -> sqlx::Result<Option<(String, String)>> {
+    let trimmed = reference.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    sqlx::query_as("SELECT id, slug FROM app WHERE id = ? OR slug = ? LIMIT 1")
+        .bind(trimmed)
+        .bind(trimmed)
+        .fetch_optional(&state.pool)
+        .await
+}
+
+fn paged_body(page: super::operator_core::Page, total: i64, key: &str, value: Value) -> Value {
+    let mut body = page_fields(page, total)
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    body.insert("allOk".to_string(), Value::Bool(true));
+    body.insert(key.to_string(), value);
+    Value::Object(body)
+}
+
+fn policy_from_body(body: &Map<String, Value>) -> Result<EmailRecipientsPolicy, Response> {
+    let raw = body
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(|mode| mode.trim().to_ascii_lowercase());
+    match raw.as_deref() {
+        Some("verified") => Ok(EmailRecipientsPolicy::Verified),
+        Some("any") => Ok(EmailRecipientsPolicy::Any),
+        Some("domains") => Err(invalid_argument(
+            "recipient policy `domains` is not supported on Noite; use verified or any.",
+        )),
+        _ => Err(invalid_argument("mode must be verified or any.")),
+    }
+}
+
+pub(super) async fn operator_policy_get(
+    State(state): State<AppState>,
+    Extension(_auth): Extension<OperatorAuth>,
+) -> Response {
+    if let Some(res) = ensure_enabled(&state) {
+        return res;
+    }
+    let policy = effective_recipients_policy(&state).await;
+    ok_json(json!({ "mode": policy.as_str(), "domains": [] }))
+}
+
+pub(super) async fn operator_policy_set(
+    State(state): State<AppState>,
+    Extension(auth): Extension<OperatorAuth>,
+    Extension(body): Extension<OperatorBody>,
+) -> Response {
+    if let Some(res) = ensure_enabled(&state) {
+        return res;
+    }
+    let policy = match policy_from_body(&body.0) {
+        Ok(policy) => policy,
+        Err(res) => return res,
+    };
+    let target = json!({ "mode": policy.as_str(), "domains": [] });
+    if dry_run(&body.0) {
+        return ok_json(preview("email.policy.set", target, json!({})));
+    }
+    if let Err(error) = db::set_setting(&state.pool, POLICY_SETTING_KEY, policy.as_str()).await {
+        tracing::error!(error = %error, "operator email policy write failed");
+        return operator_store_unavailable();
+    }
+    operator_audit(&state, &auth, "operator.email.policy.set", None, None).await;
+    ok_json(json!({
+        "action": "email.policy.set",
+        "target": target,
+        "mode": policy.as_str(),
+        "domains": [],
+    }))
+}
+
+pub(super) async fn operator_settings_get(
+    State(state): State<AppState>,
+    Extension(_auth): Extension<OperatorAuth>,
+) -> Response {
+    if let Some(res) = ensure_enabled(&state) {
+        return res;
+    }
+    let management = effective_domains_management(&state).await;
+    ok_json(json!({ "domains": { "management": management } }))
+}
+
+pub(super) async fn operator_settings_set(
+    State(state): State<AppState>,
+    Extension(auth): Extension<OperatorAuth>,
+    Extension(body): Extension<OperatorBody>,
+) -> Response {
+    if let Some(res) = ensure_enabled(&state) {
+        return res;
+    }
+    let management = body
+        .0
+        .get("domains")
+        .and_then(Value::as_str)
+        .map(|value| value.trim().to_ascii_lowercase());
+    let Some(management) = management.filter(|value| value == "self-serve" || value == "admin")
+    else {
+        return invalid_argument("domains must be `self-serve` or `admin`.");
+    };
+    let target = json!({ "domains": { "management": management } });
+    if dry_run(&body.0) {
+        return ok_json(preview("email.settings.set", target, json!({})));
+    }
+    if let Err(error) =
+        db::set_setting(&state.pool, DOMAINS_MANAGEMENT_SETTING_KEY, &management).await
+    {
+        tracing::error!(error = %error, "operator email settings write failed");
+        return operator_store_unavailable();
+    }
+    operator_audit(&state, &auth, "operator.email.settings.set", None, None).await;
+    ok_json(json!({
+        "action": "email.settings.set",
+        "target": target,
+        "domains": { "management": management },
+    }))
+}
+
+fn optional_limit(body: &Map<String, Value>, key: &str) -> Result<Option<i64>, Response> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .filter(|value| *value <= u64::from(u32::MAX))
+            .map(|value| Some(value as i64))
+            .ok_or_else(|| invalid_argument(format!("{key} must be a non-negative whole number."))),
+        Some(Value::String(raw)) => raw
+            .trim()
+            .parse::<u32>()
+            .map(|value| Some(i64::from(value)))
+            .map_err(|_| invalid_argument(format!("{key} must be a non-negative whole number."))),
+        Some(_) => Err(invalid_argument(format!(
+            "{key} must be a non-negative whole number."
+        ))),
+    }
+}
+
+pub(super) async fn operator_limit_set(
+    State(state): State<AppState>,
+    Extension(auth): Extension<OperatorAuth>,
+    Path(project): Path<String>,
+    Extension(body): Extension<OperatorBody>,
+) -> Response {
+    if let Some(res) = ensure_enabled(&state) {
+        return res;
+    }
+    let project = match resolve_project_ref(&state, &project).await {
+        Ok(Some(project)) => project,
+        Ok(None) => return operator_project_not_found(),
+        Err(error) => {
+            tracing::error!(error = %error, "operator email limit project read failed");
+            return operator_store_unavailable();
+        }
+    };
+    let monthly = match optional_limit(&body.0, "monthly") {
+        Ok(value) => value,
+        Err(res) => return res,
+    };
+    let burst = match optional_limit(&body.0, "burst") {
+        Ok(value) => value,
+        Err(res) => return res,
+    };
+    if monthly.is_none() && burst.is_none() {
+        return invalid_argument("provide monthly and/or burst.");
+    }
+    let target = json!({
+        "project": project.0,
+        "monthly": monthly,
+        "burst": burst,
+    });
+    if dry_run(&body.0) {
+        return ok_json(preview("email.limit.set", target, json!({})));
+    }
+    let existing: Result<Option<(Option<i64>, Option<i64>)>, _> = sqlx::query_as(
+        "SELECT monthly, burst FROM email_limit WHERE project_id = ?",
+    )
+    .bind(&project.0)
+    .fetch_optional(&state.pool)
+    .await;
+    let existing = match existing {
+        Ok(row) => row.unwrap_or((None, None)),
+        Err(error) => {
+            tracing::error!(error = %error, "operator email limit read failed");
+            return operator_store_unavailable();
+        }
+    };
+    let new_monthly = monthly.or(existing.0);
+    let new_burst = burst.or(existing.1);
+    if let Err(error) = sqlx::query(
+        "INSERT INTO email_limit (project_id, monthly, burst, updated_at) VALUES (?, ?, ?, ?) \
+         ON CONFLICT(project_id) DO UPDATE SET \
+           monthly = excluded.monthly, burst = excluded.burst, updated_at = excluded.updated_at",
+    )
+    .bind(&project.0)
+    .bind(new_monthly)
+    .bind(new_burst)
+    .bind(now_iso())
+    .execute(&state.pool)
+    .await
+    {
+        tracing::error!(error = %error, "operator email limit write failed");
+        return operator_store_unavailable();
+    }
+    operator_audit(
+        &state,
+        &auth,
+        "operator.email.limit.set",
+        Some(&project.0),
+        Some(&project.0),
+    )
+    .await;
+    let (effective_monthly, effective_burst) = match effective_limits(&state, &project.0).await {
+        Ok(limits) => limits,
+        Err(error) => {
+            tracing::error!(error = %error, "operator email limit reread failed");
+            return operator_store_unavailable();
+        }
+    };
+    ok_json(json!({
+        "action": "email.limit.set",
+        "target": target,
+        "project": project.0,
+        "monthly": effective_monthly,
+        "burst": effective_burst,
+    }))
+}
+
+pub(super) async fn operator_logs(
+    State(state): State<AppState>,
+    Extension(_auth): Extension<OperatorAuth>,
+    Path(project): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if let Some(res) = ensure_enabled(&state) {
+        return res;
+    }
+    let project = match resolve_project_ref(&state, &project).await {
+        Ok(Some(project)) => project,
+        Ok(None) => return operator_project_not_found(),
+        Err(error) => {
+            tracing::error!(error = %error, "operator email logs project read failed");
+            return operator_store_unavailable();
+        }
+    };
+    let page = match pagination(&query) {
+        Ok(page) => page,
+        Err(res) => return res,
+    };
+    let cutoff = (Utc::now() - Duration::days(LOG_RETENTION_DAYS))
+        .to_rfc3339_opts(SecondsFormat::Millis, true);
+    let total: i64 = match sqlx::query_scalar(
+        "SELECT COUNT(*) FROM email_log WHERE project_id = ? AND timestamp >= ?",
+    )
+    .bind(&project.0)
+    .bind(&cutoff)
+    .fetch_one(&state.pool)
+    .await
+    {
+        Ok(total) => total,
+        Err(error) => {
+            tracing::error!(error = %error, "operator email log count failed");
+            return operator_store_unavailable();
+        }
+    };
+    let rows: Vec<(
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> = match sqlx::query_as(
+        "SELECT timestamp, direction, operation_id, status, recipient, \
+                error_code, provider_reference \
+         FROM email_log WHERE project_id = ? AND timestamp >= ? \
+         ORDER BY timestamp DESC, id DESC LIMIT ? OFFSET ?",
+    )
+    .bind(&project.0)
+    .bind(&cutoff)
+    .bind(page.limit as i64)
+    .bind(page.offset as i64)
+    .fetch_all(&state.pool)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::error!(error = %error, "operator email log read failed");
+            return operator_store_unavailable();
+        }
+    };
+    let logs: Vec<Value> = rows
+        .into_iter()
+        .map(
+            |(timestamp, direction, operation_id, status, recipient, error_code, provider_reference)| {
+                json!({
+                    "timestamp": timestamp,
+                    "direction": direction,
+                    "operationId": operation_id,
+                    "recipient": recipient,
+                    "status": status,
+                    "errorCode": error_code,
+                    "providerReference": provider_reference,
+                })
+            },
+        )
+        .collect();
+    ok_json(paged_body(page, total, "logs", Value::Array(logs)))
+}
+
+pub(super) async fn operator_attempts(
+    State(state): State<AppState>,
+    Extension(_auth): Extension<OperatorAuth>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if let Some(res) = ensure_enabled(&state) {
+        return res;
+    }
+    if let Some(project) = query.get("project") {
+        match resolve_project_ref(&state, project).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return operator_project_not_found(),
+            Err(error) => {
+                tracing::error!(error = %error, "operator email attempts project read failed");
+                return operator_store_unavailable();
+            }
+        }
+    }
+    let page = match pagination(&query) {
+        Ok(page) => page,
+        Err(res) => return res,
+    };
+    ok_json(paged_body(page, 0, "attempts", json!([])))
+}
+
+pub(super) async fn operator_attempt_resolve(
+    State(state): State<AppState>,
+    Extension(_auth): Extension<OperatorAuth>,
+    Path(_id): Path<String>,
+    Extension(_body): Extension<OperatorBody>,
+) -> Response {
+    if let Some(res) = ensure_enabled(&state) {
+        return res;
+    }
+    err_json(StatusCode::NOT_FOUND, "not_found", "Email attempt not found.")
+}
+
+pub(super) async fn operator_shared_recipients(
+    State(state): State<AppState>,
+    Extension(_auth): Extension<OperatorAuth>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if let Some(res) = ensure_enabled(&state) {
+        return res;
+    }
+    if let Some(project) = query.get("project") {
+        match resolve_project_ref(&state, project).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return operator_project_not_found(),
+            Err(error) => {
+                tracing::error!(error = %error, "operator shared recipients project read failed");
+                return operator_store_unavailable();
+            }
+        }
+    }
+    let page = match pagination(&query) {
+        Ok(page) => page,
+        Err(res) => return res,
+    };
+    ok_json(paged_body(page, 0, "recipients", json!([])))
+}
+
+pub(super) async fn operator_shared_recipient_resolve(
+    State(state): State<AppState>,
+    Extension(_auth): Extension<OperatorAuth>,
+    Path(_id): Path<String>,
+    Extension(_body): Extension<OperatorBody>,
+) -> Response {
+    if let Some(res) = ensure_enabled(&state) {
+        return res;
+    }
+    err_json(
+        StatusCode::NOT_FOUND,
+        "not_found",
+        "Shared inbound recipient not found; Noite does not receive inbound email.",
+    )
+}
+
+pub(super) async fn operator_operation_resolve(
+    State(state): State<AppState>,
+    Extension(_auth): Extension<OperatorAuth>,
+    Path(id): Path<String>,
+    Extension(_body): Extension<OperatorBody>,
+) -> Response {
+    if let Some(res) = ensure_enabled(&state) {
+        return res;
+    }
+    let row: Result<Option<(String, String)>, _> = sqlx::query_as(
+        "SELECT project_id, status FROM email_operation WHERE operation_id = ? LIMIT 1",
+    )
+    .bind(&id)
+    .fetch_optional(&state.pool)
+    .await;
+    match row {
+        Ok(None) => err_json(StatusCode::NOT_FOUND, "not_found", "Email operation not found."),
+        Ok(Some(_)) => err_json(
+            StatusCode::CONFLICT,
+            "conflict",
+            "Email operation is not awaiting operator resolution.",
+        ),
+        Err(error) => {
+            tracing::error!(error = %error, "operator email operation read failed");
+            operator_store_unavailable()
+        }
+    }
+}
+
+async fn operator_domains_rows(
+    state: &AppState,
+    project_id: Option<&str>,
+) -> sqlx::Result<Vec<Value>> {
+    type RawRow = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+    );
+    let rows: Vec<RawRow> = if let Some(project_id) = project_id {
+        sqlx::query_as(
+            "SELECT domain, project_id, status, verify_token, ingress_secret, verified_at, updated_at \
+             FROM email_domain WHERE project_id = ? ORDER BY domain",
+        )
+        .bind(project_id)
+        .fetch_all(&state.pool)
+        .await?
+    } else {
+        sqlx::query_as(
+            "SELECT domain, project_id, status, verify_token, ingress_secret, verified_at, updated_at \
+             FROM email_domain ORDER BY domain",
+        )
+        .fetch_all(&state.pool)
+        .await?
+    };
+    Ok(rows
+        .into_iter()
+        .map(
+            |(domain, project_id, status, verify_token, ingress_secret, verified_at, updated_at)| {
+                DomainRow {
+                    domain,
+                    project_id,
+                    status,
+                    verify_token,
+                    ingress_secret,
+                    verified_at,
+                    updated_at,
+                }
+                .row_json(None, None)
+            },
+        )
+        .collect())
+}
+
+pub(super) async fn operator_domains_list(
+    State(state): State<AppState>,
+    Extension(_auth): Extension<OperatorAuth>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if let Some(res) = ensure_enabled(&state) {
+        return res;
+    }
+    let project_id = if let Some(project) = query.get("project") {
+        match resolve_project_ref(&state, project).await {
+            Ok(Some((id, _))) => Some(id),
+            Ok(None) => return operator_project_not_found(),
+            Err(error) => {
+                tracing::error!(error = %error, "operator email domains project read failed");
+                return operator_store_unavailable();
+            }
+        }
+    } else {
+        None
+    };
+    match operator_domains_rows(&state, project_id.as_deref()).await {
+        Ok(domains) => ok_json(json!({ "domains": domains })),
+        Err(error) => {
+            tracing::error!(error = %error, "operator email domains read failed");
+            operator_store_unavailable()
+        }
+    }
+}
+
+pub(super) async fn operator_domain_get(
+    State(state): State<AppState>,
+    Extension(_auth): Extension<OperatorAuth>,
+    Path(domain): Path<String>,
+) -> Response {
+    if let Some(res) = ensure_enabled(&state) {
+        return res;
+    }
+    let domain = normalize_domain(&domain);
+    match load_domain(&state, &domain).await {
+        Ok(Some(row)) => ok_json(row.row_json(None, None)),
+        Ok(None) => err_json(StatusCode::NOT_FOUND, "not_found", "Email domain not found."),
+        Err(error) => {
+            tracing::error!(error = %error, "operator email domain read failed");
+            operator_store_unavailable()
+        }
+    }
+}
+
+pub(super) async fn operator_domain_add(
+    State(state): State<AppState>,
+    Extension(auth): Extension<OperatorAuth>,
+    Extension(body): Extension<OperatorBody>,
+) -> Response {
+    if let Some(res) = ensure_enabled(&state) {
+        return res;
+    }
+    let Some(domain) = query_string(body.0.get("domain")).map(normalize_domain) else {
+        return invalid_argument("domain is required.");
+    };
+    if !valid_domain(&domain) {
+        return invalid_argument(format!("invalid email domain `{domain}`"));
+    }
+    if domain == state.config.void_proxy.email_domain.trim().to_ascii_lowercase() {
+        return invalid_argument("the shared mail domain cannot be registered as a custom domain.");
+    }
+    let Some(project_ref) = body.0.get("project").and_then(Value::as_str) else {
+        return invalid_argument("project is required.");
+    };
+    let project = match resolve_project_ref(&state, project_ref).await {
+        Ok(Some(project)) => project,
+        Ok(None) => return operator_project_not_found(),
+        Err(error) => {
+            tracing::error!(error = %error, "operator email domain project read failed");
+            return operator_store_unavailable();
+        }
+    };
+    let existing = match load_domain(&state, &domain).await {
+        Ok(existing) => existing,
+        Err(error) => {
+            tracing::error!(error = %error, "operator email domain read failed");
+            return operator_store_unavailable();
+        }
+    };
+    if let Some(existing) = existing {
+        if existing.project_id != project.0 {
+            return err_json(
+                StatusCode::CONFLICT,
+                "conflict",
+                "that email domain is registered to another project.",
+            );
+        }
+        return ok_json(existing.row_json(None, None));
+    }
+    let target = json!({ "domain": domain, "project": project.0 });
+    if dry_run(&body.0) {
+        return ok_json(preview("email.domain.add", target, json!({})));
+    }
+    let operation_id = attempt_id_from_body(&Value::Object(body.0.clone()));
+    let now = now_iso();
+    let verify_token = new_token();
+    let ingress_secret = new_token();
+    if let Err(error) = sqlx::query(
+        "INSERT INTO email_domain \
+         (domain, project_id, status, verify_token, ingress_secret, created_at, updated_at) \
+         VALUES (?, ?, 'pending', ?, ?, ?, ?)",
+    )
+    .bind(&domain)
+    .bind(&project.0)
+    .bind(&verify_token)
+    .bind(&ingress_secret)
+    .bind(&now)
+    .bind(&now)
+    .execute(&state.pool)
+    .await
+    {
+        tracing::error!(error = %error, "operator email domain insert failed");
+        return operator_store_unavailable();
+    }
+    let row = DomainRow {
+        domain,
+        project_id: project.0.clone(),
+        status: "pending".into(),
+        verify_token,
+        ingress_secret,
+        verified_at: None,
+        updated_at: now,
+    };
+    let readiness = row.readiness();
+    if let Err(error) = save_operation(
+        &state,
+        &project.0,
+        &operation_id,
+        "domain-add",
+        "completed",
+        &readiness,
+        None,
+    )
+    .await
+    {
+        tracing::error!(error = %error, "operator email domain operation write failed");
+        return operator_store_unavailable();
+    }
+    operator_audit(
+        &state,
+        &auth,
+        "operator.email.domain.add",
+        Some(&project.0),
+        Some(&row.domain),
+    )
+    .await;
+    ok_json(row.row_json(Some(&operation_id), Some("completed")))
+}
+
+async fn operator_load_domain(state: &AppState, domain: &str) -> Result<DomainRow, Response> {
+    match load_domain(state, &normalize_domain(domain)).await {
+        Ok(Some(row)) => Ok(row),
+        Ok(None) => Err(err_json(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Email domain not found.",
+        )),
+        Err(error) => {
+            tracing::error!(error = %error, "operator email domain read failed");
+            Err(operator_store_unavailable())
+        }
+    }
+}
+
+pub(super) async fn operator_domain_sync(
+    State(state): State<AppState>,
+    Extension(auth): Extension<OperatorAuth>,
+    Path(domain): Path<String>,
+    Extension(body): Extension<OperatorBody>,
+) -> Response {
+    if let Some(res) = ensure_enabled(&state) {
+        return res;
+    }
+    let mut row = match operator_load_domain(&state, &domain).await {
+        Ok(row) => row,
+        Err(res) => return res,
+    };
+    let target = json!({ "domain": row.domain.clone() });
+    if dry_run(&body.0) {
+        return ok_json(preview("email.domain.sync", target, json!({})));
+    }
+    let verified = check_domain_dns(&state, &mut row).await;
+    let operation_id = models::new_id();
+    let readiness = row.readiness();
+    if let Err(error) = save_operation(
+        &state,
+        &row.project_id,
+        &operation_id,
+        "domain-sync",
+        "completed",
+        &readiness,
+        None,
+    )
+    .await
+    {
+        tracing::error!(error = %error, "operator email domain sync operation failed");
+        return operator_store_unavailable();
+    }
+    operator_audit(
+        &state,
+        &auth,
+        "operator.email.domain.sync",
+        Some(&row.project_id),
+        Some(&row.domain),
+    )
+    .await;
+    let mut result = row.row_json(Some(&operation_id), Some("completed"));
+    if !verified {
+        let challenge = domain_challenge_name(&row.domain);
+        let expected = domain_challenge_value(&row.verify_token);
+        if let Some(outbound) = result
+            .get_mut("readiness")
+            .and_then(|r| r.get_mut("outbound"))
+            .and_then(Value::as_object_mut)
+        {
+            outbound.insert(
+                "reason".into(),
+                Value::String(format!(
+                    "no TXT record at {challenge} with value {expected} found yet; publish it and run sync again"
+                )),
+            );
+        }
+    }
+    ok_json(result)
+}
+
+pub(super) async fn operator_domain_rotate_secret(
+    State(state): State<AppState>,
+    Extension(auth): Extension<OperatorAuth>,
+    Path(domain): Path<String>,
+    Extension(body): Extension<OperatorBody>,
+) -> Response {
+    if let Some(res) = ensure_enabled(&state) {
+        return res;
+    }
+    let mut row = match operator_load_domain(&state, &domain).await {
+        Ok(row) => row,
+        Err(res) => return res,
+    };
+    let target = json!({ "domain": row.domain.clone() });
+    if dry_run(&body.0) {
+        return ok_json(preview("email.domain.rotate-secret", target, json!({})));
+    }
+    let operation_id = attempt_id_from_body(&Value::Object(body.0.clone()));
+    let secret = new_token();
+    let now = now_iso();
+    if let Err(error) = sqlx::query(
+        "UPDATE email_domain SET ingress_secret = ?, updated_at = ? WHERE domain = ?",
+    )
+    .bind(&secret)
+    .bind(&now)
+    .bind(&row.domain)
+    .execute(&state.pool)
+    .await
+    {
+        tracing::error!(error = %error, "operator email domain rotate failed");
+        return operator_store_unavailable();
+    }
+    row.ingress_secret = secret;
+    row.updated_at = now;
+    let readiness = row.readiness();
+    if let Err(error) = save_operation(
+        &state,
+        &row.project_id,
+        &operation_id,
+        "domain-rotate-secret",
+        "completed",
+        &readiness,
+        None,
+    )
+    .await
+    {
+        tracing::error!(error = %error, "operator email domain rotate operation failed");
+        return operator_store_unavailable();
+    }
+    operator_audit(
+        &state,
+        &auth,
+        "operator.email.domain.rotate-secret",
+        Some(&row.project_id),
+        Some(&row.domain),
+    )
+    .await;
+    ok_json(row.row_json(Some(&operation_id), Some("completed")))
+}
+
+pub(super) async fn operator_domain_remove(
+    State(state): State<AppState>,
+    Extension(auth): Extension<OperatorAuth>,
+    Path(domain): Path<String>,
+    Extension(body): Extension<OperatorBody>,
+) -> Response {
+    if let Some(res) = ensure_enabled(&state) {
+        return res;
+    }
+    let row = match operator_load_domain(&state, &domain).await {
+        Ok(row) => row,
+        Err(res) => return res,
+    };
+    let target = json!({ "domain": row.domain.clone() });
+    if dry_run(&body.0) {
+        return ok_json(preview("email.domain.remove", target, json!({})));
+    }
+    if let Err(error) = sqlx::query("DELETE FROM email_domain WHERE domain = ? AND project_id = ?")
+        .bind(&row.domain)
+        .bind(&row.project_id)
+        .execute(&state.pool)
+        .await
+    {
+        tracing::error!(error = %error, "operator email domain delete failed");
+        return operator_store_unavailable();
+    }
+    let operation_id = models::new_id();
+    operator_audit(
+        &state,
+        &auth,
+        "operator.email.domain.remove",
+        Some(&row.project_id),
+        Some(&row.domain),
+    )
+    .await;
+    ok_json(json!({
+        "action": "email.domain.remove",
+        "target": target,
+        "removed": true,
+        "domain": row.domain,
+        "operationId": operation_id,
+        "operationStatus": "completed",
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+    use axum::extract::State;
+    use axum::Extension;
+    use crate::authority::Resource;
+
+    struct Sink {
+        port: u16,
+        data: Arc<Mutex<Vec<String>>>,
+        mail_from: Arc<Mutex<Vec<String>>>,
+        rcpt: Arc<Mutex<Vec<String>>>,
+    }
+
+    async fn sink_conn(
+        stream: TcpStream,
+        data: Arc<Mutex<Vec<String>>>,
+        mail_from: Arc<Mutex<Vec<String>>>,
+        rcpt: Arc<Mutex<Vec<String>>>,
+    ) {
+        let (read, mut write) = stream.into_split();
+        let mut reader = BufReader::new(read);
+        if write.write_all(b"220 sink ESMTP\r\n").await.is_err() {
+            return;
+        }
+        let mut line = String::new();
+        let mut in_data = false;
+        let mut message = String::new();
+        loop {
+            line.clear();
+            let Ok(read) = reader.read_line(&mut line).await else {
+                break;
+            };
+            if read == 0 {
+                break;
+            }
+            if in_data {
+                if line == ".\r\n" || line == ".\n" {
+                    in_data = false;
+                    data.lock().expect("sink data").push(message.clone());
+                    message.clear();
+                    let _ = write.write_all(b"250 2.0.0 queued\r\n").await;
+                } else {
+                    message.push_str(&line);
+                }
+            } else {
+                let upper = line.trim_end().to_ascii_uppercase();
+                if upper.starts_with("EHLO") {
+                    let _ = write.write_all(b"250-sink\r\n250 OK\r\n").await;
+                } else if upper.starts_with("MAIL FROM") {
+                    mail_from.lock().expect("sink from").push(line.trim().to_string());
+                    let _ = write.write_all(b"250 2.1.0 ok\r\n").await;
+                } else if upper.starts_with("RCPT TO") {
+                    rcpt.lock().expect("sink rcpt").push(line.trim().to_string());
+                    let _ = write.write_all(b"250 2.1.5 ok\r\n").await;
+                } else if upper == "DATA" {
+                    in_data = true;
+                    let _ = write.write_all(b"354 end with .\r\n").await;
+                } else if upper == "QUIT" {
+                    let _ = write.write_all(b"221 bye\r\n").await;
+                    let _ = write.flush().await;
+                    break;
+                } else {
+                    let _ = write.write_all(b"250 ok\r\n").await;
+                }
+            }
+            if write.flush().await.is_err() {
+                break;
+            }
+        }
+    }
+
+    async fn start_sink() -> Sink {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind sink");
+        let port = listener.local_addr().expect("sink addr").port();
+        let data = Arc::new(Mutex::new(Vec::new()));
+        let mail_from = Arc::new(Mutex::new(Vec::new()));
+        let rcpt = Arc::new(Mutex::new(Vec::new()));
+        let (d, f, r) = (data.clone(), mail_from.clone(), rcpt.clone());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (d, f, r) = (d.clone(), f.clone(), r.clone());
+                tokio::spawn(sink_conn(stream, d, f, r));
+            }
+        });
+        Sink { port, data, mail_from, rcpt }
+    }
+
+    async fn test_state(port: Option<u16>, policy: EmailRecipientsPolicy) -> (AppState, Arc<crate::dns::FakeResolver>) {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("memory pool");
+        sqlx::raw_sql(include_str!("../../../schema.sql"))
+            .execute(&pool)
+            .await
+            .expect("base schema");
+        crate::deployment_target::store::apply_schema(&pool)
+            .await
+            .expect("targets schema");
+        super::super::schema::apply_schema(&pool)
+            .await
+            .expect("void schema");
+        let mut cfg = crate::config::config_for_tests();
+        cfg.work_dir = std::env::temp_dir()
+            .join(format!("void-email-test-{}", models::new_id()))
+            .to_string_lossy()
+            .into_owned();
+        cfg.void_proxy = crate::config::VoidProxyConfig {
+            email_domain: "mail.example.test".into(),
+            smtp_host: port.map(|_| "127.0.0.1".to_string()).unwrap_or_default(),
+            smtp_port: port,
+            smtp_security: crate::config::SmtpSecurity::None,
+            email_recipients: policy,
+            email_monthly_limit: 200,
+            email_minute_limit: 10,
+            ..crate::config::VoidProxyConfig::default()
+        };
+        let dns = Arc::new(crate::dns::FakeResolver::default());
+        let (tip_tx, _tip_rx) = crate::host::tips::channel();
+        let (log_notify, _log_rx) = tokio::sync::watch::channel(0u64);
+        let state = AppState {
+            pool,
+            config: Arc::new(cfg),
+            procs: crate::host::supervisor::new_procs(),
+            logs: crate::host::logs::new_state(),
+            deploying: crate::host::deploy::new_deploying(),
+            log_notify,
+            wal: crate::host::git_store::build_wal(&crate::config::config_for_tests()),
+            tip_tx,
+            ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            isolation: Arc::new(tokio::sync::RwLock::new(crate::host::isolation::IsolationStatus::default())),
+            state_sync: crate::host::state::StateSync::new(),
+            dns: dns.clone(),
+            bucket_ok: Arc::new(tokio::sync::RwLock::new((true, String::new(), std::time::Instant::now()))),
+            started_at: Utc::now(),
+            source_maps: Default::default(),
+        };
+        (state, dns)
+    }
+
+    async fn insert_app(state: &AppState, id: &str, slug: &str) {
+        sqlx::query(
+            "INSERT INTO app (id, slug, name, subdomain, git_prefix, fleet_bucket, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, 'g', 'b', ?, ?)",
+        )
+        .bind(id)
+        .bind(slug)
+        .bind(slug)
+        .bind(format!("{slug}.localhost"))
+        .bind(now_iso())
+        .bind(now_iso())
+        .execute(&state.pool)
+        .await
+        .expect("app row");
+    }
+
+    fn access_for(project: &str) -> Access {
+        Access {
+            grant_id: "grant-test".into(),
+            principal_id: "owner".into(),
+            scopes: vec![Scope::ProjectRead, Scope::ProjectDeploy],
+            resource: Resource::Project { project_id: project.into() },
+            expires_at: None,
+        }
+    }
+
+    async fn body_json(response: Response) -> (StatusCode, Value) {
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024)
+            .await
+            .expect("body");
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    fn send_body(from: &str, to: &str, key: Option<&str>, subject: &str) -> Map<String, Value> {
+        use base64::Engine as _;
+        let raw = email::build_text_mime(from, to, subject, "Welcome body").expect("mime");
+        let encoded = base64::engine::general_purpose::STANDARD.encode(raw);
+        let mut map = Map::new();
+        map.insert("from".into(), json!(from));
+        map.insert("recipients".into(), json!([to]));
+        map.insert("mimeBase64".into(), json!(encoded));
+        map.insert("requestId".into(), json!(format!("req-{from}-{subject}")));
+        if let Some(key) = key {
+            map.insert("idempotencyKey".into(), json!(key));
+        }
+        map
+    }
+
+    fn extract_token(message: &str) -> String {
+        let marker = "/email/verify/";
+        let start = message.find(marker).expect("verify link") + marker.len();
+        message[start..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn verified_policy_rejects_unverified_and_any_policy_sends_real_mime() {
+        let sink = start_sink().await;
+        let (state, _) = test_state(Some(sink.port), EmailRecipientsPolicy::Verified).await;
+        insert_app(&state, "app_1", "app-one").await;
+        let app = db::get_app(&state.pool, "app_1").await.unwrap().unwrap();
+        let from = "app-one+noreply@mail.example.test";
+        let (status, body) = body_json(handle_send(&state, &app, &send_body(from, "stranger@example.org", None, "Hello")).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ok"], false);
+        assert!(body.get("operationId").and_then(Value::as_str).is_some());
+        assert_eq!(body["deliveries"][0]["error"]["code"], "UNVERIFIED_DESTINATION");
+        assert!(sink.data.lock().unwrap().is_empty(), "unverified destination must not reach SMTP");
+        let (logs_status, logs) = body_json(
+            logs_handler(State(state.clone()), Extension(access_for("app_1")), Path("app_1".into()), Query(LogsQuery { limit: None })).await,
+        ).await;
+        assert_eq!(logs_status, StatusCode::OK);
+        assert_eq!(logs["logs"][0]["status"], "rejected");
+        assert_eq!(logs["logs"][0]["errorCode"], "UNVERIFIED_DESTINATION");
+
+        let (any_state, _) = test_state(Some(sink.port), EmailRecipientsPolicy::Any).await;
+        insert_app(&any_state, "app_2", "app-two").await;
+        let app2 = db::get_app(&any_state.pool, "app_2").await.unwrap().unwrap();
+        let (status, body) = body_json(
+            handle_send(&any_state, &app2, &send_body("app-two@mail.example.test", "stranger@example.org", Some("idem-any"), "Hello")).await,
+        ).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ok"], true, "{body}");
+        assert_eq!(sink.data.lock().unwrap().len(), 1);
+        assert!(sink.data.lock().unwrap()[0].contains("Subject: Hello"));
+        assert!(!sink.mail_from.lock().unwrap().is_empty());
+        assert_eq!(sink.rcpt.lock().unwrap()[0], "RCPT TO:<stranger@example.org>");
+    }
+
+    #[tokio::test]
+    async fn allow_verifies_then_sends_and_creator_fallback_registers_on_first_allow() {
+        let sink = start_sink().await;
+        let (state, _) = test_state(Some(sink.port), EmailRecipientsPolicy::Verified).await;
+        insert_app(&state, "app_1", "app-one").await;
+        sqlx::query("INSERT INTO principal (id, kind, display, created_at) VALUES ('owner', 'operator', 'Operator Name', ?)")
+            .bind(now_iso())
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let (status, added) = body_json(
+            destinations_add_handler(
+                State(state.clone()),
+                Extension(access_for("app_1")),
+                Path("app_1".into()),
+                Json(json!({ "address": "User@Example.ORG" })),
+            )
+            .await,
+        ).await;
+        assert_eq!(status, StatusCode::CREATED, "{added}");
+        assert_eq!(added["status"], "pending");
+        assert_eq!(added["verificationSent"], true);
+        let message = sink.data.lock().unwrap()[0].clone();
+        let token = extract_token(&message);
+        let (verify_status, _) = body_json(verify_email_handler(State(state.clone()), Path(token)).await).await;
+        assert_eq!(verify_status, StatusCode::OK);
+        let (_, listed) = body_json(
+            destinations_list_handler(State(state.clone()), Extension(access_for("app_1")), Path("app_1".into())).await,
+        ).await;
+        assert_eq!(listed[0]["address"], "user@example.org");
+        assert_eq!(listed[0]["status"], "verified");
+        let source: String = sqlx::query_scalar("SELECT source FROM email_destination WHERE project_id = 'app_1'")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(source, "creator", "first allow is the creator fallback when display has no email");
+        let app = db::get_app(&state.pool, "app_1").await.unwrap().unwrap();
+        let (status, sent) = body_json(
+            handle_send(&state, &app, &send_body("app-one@mail.example.test", "user@example.org", None, "Welcome")).await,
+        ).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(sent["ok"], true, "{sent}");
+        assert_eq!(sink.data.lock().unwrap().len(), 2);
+        assert!(sink.data.lock().unwrap()[1].contains("Subject: Welcome"));
+    }
+
+    #[tokio::test]
+    async fn creator_display_email_registers_at_project_creation() {
+        let sink = start_sink().await;
+        let (state, _) = test_state(Some(sink.port), EmailRecipientsPolicy::Verified).await;
+        insert_app(&state, "app_1", "app-one").await;
+        sqlx::query("INSERT INTO principal (id, kind, display, created_at) VALUES ('owner', 'operator', 'Owner@Example.ORG', ?)")
+            .bind(now_iso())
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let app = db::get_app(&state.pool, "app_1").await.unwrap().unwrap();
+        ensure_creator_destination(&state, &app, "owner").await;
+        let (address, status, source): (String, String, String) = sqlx::query_as(
+            "SELECT address, status, source FROM email_destination WHERE project_id = 'app_1'",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(address, "owner@example.org");
+        assert_eq!(status, "pending");
+        assert_eq!(source, "creator");
+        assert_eq!(sink.data.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn monthly_and_minute_quotas_count_attempts_and_fail_with_quota_exceeded() {
+        let sink = start_sink().await;
+        let (state, _) = test_state(Some(sink.port), EmailRecipientsPolicy::Any).await;
+        insert_app(&state, "app_1", "app-one").await;
+        let app = db::get_app(&state.pool, "app_1").await.unwrap().unwrap();
+        let cfg = crate::config::config_for_tests();
+        let mut monthly_cfg = (*state.config).clone();
+        monthly_cfg.void_proxy.email_monthly_limit = 1;
+        monthly_cfg.void_proxy.email_minute_limit = 10;
+        let monthly_state = AppState { config: Arc::new(monthly_cfg), ..state.clone() };
+        let body = send_body("app-one@mail.example.test", "a@example.org", Some("quota-1"), "One");
+        let (status, first) = body_json(handle_send(&monthly_state, &app, &body).await).await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        assert_eq!(first["ok"], true);
+        let (status, second) = body_json(
+            handle_send(&monthly_state, &app, &send_body("app-one@mail.example.test", "a@example.org", Some("quota-2"), "Two")).await,
+        ).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(second["error"]["code"], "QUOTA_EXCEEDED");
+        assert!(second.get("operationId").is_some());
+        let _ = cfg;
+
+        let mut minute_cfg = (*state.config).clone();
+        minute_cfg.void_proxy.email_monthly_limit = 100;
+        minute_cfg.void_proxy.email_minute_limit = 1;
+        let minute_state = AppState { config: Arc::new(minute_cfg), ..state.clone() };
+        let (_, usage) = body_json(
+            usage_handler(State(minute_state.clone()), Extension(access_for("app_1")), Path("app_1".into())).await,
+        ).await;
+        assert_eq!(usage["attempts"], 1);
+        assert_eq!(usage["limit"], 100);
+        let (status, blocked) = body_json(
+            handle_send(&minute_state, &app, &send_body("app-one@mail.example.test", "a@example.org", Some("quota-3"), "Three")).await,
+        ).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(blocked["error"]["code"], "QUOTA_EXCEEDED");
+        assert_eq!(sink.data.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn idempotency_replays_and_conflicts_for_thirty_days() {
+        let sink = start_sink().await;
+        let (state, _) = test_state(Some(sink.port), EmailRecipientsPolicy::Any).await;
+        insert_app(&state, "app_1", "app-one").await;
+        let app = db::get_app(&state.pool, "app_1").await.unwrap().unwrap();
+        let body = send_body("app-one@mail.example.test", "a@example.org", Some("idem-key-1"), "One");
+        let (s1, first) = body_json(handle_send(&state, &app, &body).await).await;
+        let (s2, replay) = body_json(handle_send(&state, &app, &body).await).await;
+        assert_eq!((s1, s2), (StatusCode::OK, StatusCode::OK));
+        assert_eq!(first["operationId"], replay["operationId"]);
+        assert_eq!(sink.data.lock().unwrap().len(), 1);
+        let attempts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM email_log WHERE project_id = 'app_1'")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(attempts, 1);
+        let (status, conflict) = body_json(
+            handle_send(
+                &state,
+                &app,
+                &send_body("app-one@mail.example.test", "a@example.org", Some("idem-key-1"), "Different"),
+            )
+            .await,
+        ).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(conflict["error"]["code"], "IDEMPOTENCY_CONFLICT");
+        let (created, expires): (String, String) = sqlx::query_as(
+            "SELECT created_at, expires_at FROM email_idempotency WHERE project_id = 'app_1' AND idem_key = 'idem-key-1'",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        let created = chrono::DateTime::parse_from_rfc3339(&created).unwrap();
+        let expires = chrono::DateTime::parse_from_rfc3339(&expires).unwrap();
+        let days = (expires - created).num_days();
+        assert!(days >= 29 && days <= 30, "expires in 30 days: {days}");
+    }
+
+    #[test]
+    fn payload_digest_uses_explicit_field_separators() {
+        let recipients = vec![
+            Mailbox { address: "b@example.org".into(), local: "b".into(), domain: "example.org".into() },
+            Mailbox { address: "a@example.org".into(), local: "a".into(), domain: "example.org".into() },
+        ];
+        let digest = payload_digest("from@example.org", &recipients, "base64mime");
+        let expected = sha256_hex(
+            b"from@example.org\x1fa@example.org\x1fb@example.org\x1fbase64mime",
+        );
+        assert_eq!(digest, expected);
+        assert_ne!(digest, sha256_hex(b"from@example.orga@example.orgb@example.orgbase64mime"));
+    }
+
+    #[tokio::test]
+    async fn alias_domain_verification_and_invalid_from() {
+        let sink = start_sink().await;
+        let (state, dns) = test_state(Some(sink.port), EmailRecipientsPolicy::Any).await;
+        insert_app(&state, "app_1", "app-one").await;
+        let app = db::get_app(&state.pool, "app_1").await.unwrap().unwrap();
+        let (status, alias) = body_json(
+            alias_handler(
+                State(state.clone()),
+                Extension(access_for("app_1")),
+                Path("app_1".into()),
+                Json(json!({ "alias": "acme" })),
+            )
+            .await,
+        ).await;
+        assert_eq!(status, StatusCode::OK, "{alias}");
+        assert_eq!(alias["address"], "acme@mail.example.test");
+        let (_, sent) = body_json(
+            handle_send(&state, &app, &send_body("acme+news@mail.example.test", "a@example.org", None, "Alias")).await,
+        ).await;
+        assert_eq!(sent["ok"], true, "{sent}");
+        let (_, bad) = body_json(
+            handle_send(&state, &app, &send_body("other@mail.example.test", "a@example.org", None, "Bad")).await,
+        ).await;
+        assert_eq!(bad["error"]["code"], "INVALID_FROM");
+
+        let (_, added) = body_json(
+            domains_add_handler(
+                State(state.clone()),
+                Extension(access_for("app_1")),
+                Path("app_1".into()),
+                Json(json!({ "domain": "Brand.Example.", "attemptId": "att-1" })),
+            )
+            .await,
+        ).await;
+        assert_eq!(added["domain"], "brand.example");
+        assert_eq!(added["readiness"]["outbound"]["status"], "pending");
+        assert_eq!(added["verification"]["type"], "TXT");
+        assert_eq!(added["verification"]["name"], "_noite-email.brand.example");
+        let value = added["verification"]["value"].as_str().unwrap().to_string();
+        let (_, before) = body_json(
+            handle_send(&state, &app, &send_body("support@brand.example", "a@example.org", None, "Before")).await,
+        ).await;
+        assert_eq!(before["error"]["code"], "INVALID_FROM");
+        dns.set("_noite-email.brand.example", vec![value]);
+        let (status, synced) = body_json(
+            domain_sync_handler(
+                State(state.clone()),
+                Extension(access_for("app_1")),
+                Path(("app_1".into(), "brand.example".into())),
+            )
+            .await,
+        ).await;
+        assert_eq!(status, StatusCode::OK, "{synced}");
+        assert_eq!(synced["status"], "ready");
+        assert_eq!(synced["readiness"]["outbound"]["status"], "ready");
+        let (_, after) = body_json(
+            handle_send(&state, &app, &send_body("support@brand.example", "a@example.org", None, "After")).await,
+        ).await;
+        assert_eq!(after["ok"], true, "{after}");
+        let (_, ops) = body_json(
+            operation_handler(
+                State(state.clone()),
+                Extension(access_for("app_1")),
+                Path(("app_1".into(), synced["operationId"].as_str().unwrap().to_string())),
+            )
+            .await,
+        ).await;
+        assert_eq!(ops["status"], "completed");
+        let (_, settings) = body_json(
+            settings_handler(State(state.clone()), Extension(access_for("app_1")), Path("app_1".into())).await,
+        ).await;
+        assert_eq!(settings["sharedDomain"], "mail.example.test");
+        assert_eq!(settings["domains"]["projectSlug"], "app-one");
+        assert_eq!(settings["sharedInbound"]["status"], "unavailable");
+        let (status, removed) = body_json(
+            domain_remove_handler(
+                State(state.clone()),
+                Extension(access_for("app_1")),
+                Path(("app_1".into(), "brand.example".into())),
+            )
+            .await,
+        ).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(removed["removed"], true);
+    }
+
+    #[tokio::test]
+    async fn operator_email_routes_use_preview_then_apply() {
+        let sink = start_sink().await;
+        let (state, _) = test_state(Some(sink.port), EmailRecipientsPolicy::Verified).await;
+        insert_app(&state, "app_1", "app-one").await;
+        let auth = OperatorAuth { access: access_for("app_1"), session_id: "s1".into(), login: "owner".into() };
+        let mut body = Map::new();
+        body.insert("mode".into(), json!("any"));
+        body.insert("dryRun".into(), json!(true));
+        let (status, preview_body) = body_json(
+            operator_policy_set(State(state.clone()), Extension(auth.clone()), Extension(OperatorBody(body))).await,
+        ).await;
+        assert_eq!(status, StatusCode::OK, "{preview_body}");
+        assert_eq!(preview_body["dryRun"], true);
+        assert_eq!(preview_body["action"], "email.policy.set");
+        let mut apply = Map::new();
+        apply.insert("mode".into(), json!("any"));
+        let (_, applied) = body_json(
+            operator_policy_set(State(state.clone()), Extension(auth.clone()), Extension(OperatorBody(apply))).await,
+        ).await;
+        assert_eq!(applied["mode"], "any");
+        let (_, policy) = body_json(
+            operator_policy_get(State(state.clone()), Extension(auth.clone())).await,
+        ).await;
+        assert_eq!(policy["mode"], "any");
+        let mut limit = Map::new();
+        limit.insert("monthly".into(), json!("5"));
+        let (_, lim) = body_json(
+            operator_limit_set(
+                State(state.clone()),
+                Extension(auth.clone()),
+                Path("app_1".into()),
+                Extension(OperatorBody(limit)),
+            ).await,
+        ).await;
+        assert_eq!(lim["monthly"], 5);
+        let (status, _) = body_json(
+            operator_domains_list(
+                State(state.clone()),
+                Extension(auth),
+                Query(HashMap::new()),
+            ).await,
+        ).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn capability_refusal_when_email_disabled() {
+        let (state, _) = test_state(None, EmailRecipientsPolicy::Verified).await;
+        insert_app(&state, "app_1", "app-one").await;
+        let (status, body) = body_json(
+            usage_handler(State(state.clone()), Extension(access_for("app_1")), Path("app_1".into())).await,
+        ).await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(body["capability"], "email");
+    }
 }
 

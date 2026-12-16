@@ -1,0 +1,53 @@
+---
+title: Email (Void compatible)
+description: Send transactional email from Void apps through the operator's SMTP relay.
+---
+
+Void apps built with the Void runtime use `import { sendEmail } from 'void/email'`. Noite implements the Void 1.17.1 platform email API and send path: the app's `noite-void-proxy` forwards sends to the runner, which owns the operator SMTP relay, verified destinations, quotas, metadata logs and 30-day idempotency records. Sharing one SMTP relay across every app means the operator configures SMTP once.
+
+```ts
+import { sendEmail } from 'void/email';
+
+const result = await sendEmail({
+  from: 'my-app+noreply@mail.example.com',
+  to: 'user@example.com',
+  subject: 'Welcome',
+  text: 'Thanks for signing up!',
+});
+```
+
+## Operator configuration
+
+Set the relay in the runner environment (or the `.env` beside `compose.yaml`). All `NOITE_SMTP_*` and `NOITE_EMAIL_*` settings are runner configuration; `NOITE_SMTP_HOST` enables email.
+
+| Variable | Meaning |
+| --- | --- |
+| `NOITE_SMTP_HOST` | SMTP relay host. Setting it enables email. |
+| `NOITE_SMTP_PORT` | Relay port. Unset uses `587` (`starttls`), `465` (`tls`) or `25` (`none`). |
+| `NOITE_SMTP_SECURITY` | `starttls` (default), `tls` or `none`. `none` is allowed only for loopback hosts. |
+| `NOITE_SMTP_USERNAME`, `NOITE_SMTP_PASSWORD` | Optional relay AUTH credentials; absent disables AUTH. They stay in the runner process and never reach app Workers. |
+| `NOITE_EMAIL_DOMAIN` | Shared mail domain. Required when SMTP is set. The default sender is `<slug>+noreply@<domain>`, and platform verification mail uses `noreply@<domain>`. The relay must accept those senders. |
+| `NOITE_EMAIL_RECIPIENTS` | `verified` (default) or `any`. `verified` refuses every recipient that is not a verified project destination with `UNVERIFIED_DESTINATION`; `any` lets the operator's own relay send to anyone. |
+| `NOITE_EMAIL_MONTHLY_LIMIT`, `NOITE_EMAIL_MINUTE_LIMIT` | Per-project recipient-attempt allowance per UTC calendar month (default `200`) and rolling 60 seconds (default `10`). Failed and outcome-unknown attempts count. `QUOTA_EXCEEDED` answers 429. |
+
+The SMTP relay must accept `From` addresses on the shared `NOITE_EMAIL_DOMAIN` and on any custom domain a project verifies. Plaintext `none` transport and any plaintext endpoint are refused for non-loopback hosts, and in multi tenancy the relay must be publicly reachable (loopback and private ranges fail the boot).
+
+## Recipients and verification
+
+Apps can send on the shared domain as `<slug>[@+tag]@<domain>`, or through the project's permanent alias (`<alias>[@+tag]@<domain>`), or from any address on a verified custom domain. Anything else fails with `INVALID_FROM`.
+
+With the default `verified` policy, a project may send only to verified destinations. Add one with the Void platform API (`POST /projects/{id}/email/destinations` or `void email allow <address>`). Noite mails a verification link pointing at `https://api.<base-domain>/email/verify/<token>`; clicking it marks the destination verified. Adding the address again while it is pending sends a fresh verification link. The project creator's account email (`display` holding an email address) is registered as a pending destination at project creation; operator principals without an email get their first `void email allow` address recorded as the creator destination instead. This fallback and the resend behavior are Noite-specific differences from Cloudflare-hosted Void email.
+
+## Custom sending domains
+
+Register a custom domain with `POST /projects/{id}/email/domains` (body `{ "domain": "brand.example" }`). Ownership is proven by a DNS TXT record at `_noite-email.<domain>` whose value the API returns as `verification.value` (`noite-email-verify=<token>`). Publish it, then call `POST /projects/{id}/email/domains/{domain}/sync`; a matching TXT record flips the domain to `ready` and enables sending from any address on it. `GET` and `DELETE` on the same domain path, and `POST .../rotate-secret`, manage the record. `GET /projects/{id}/email/operations/{id}` reports the retained operation and its `readiness` (`inbound`, `outbound`, `management`).
+
+Unlike Void's Cloudflare-backed setup, Noite never asks for a Cloudflare API token: ownership is the DNS TXT record alone. The Void CLI's `void email domain add` is built around creating a Cloudflare token, so use the platform API (or the operator routes) for Noite domains.
+
+## Deliveries, idempotency and logs
+
+`sendEmail()` returns `{ ok: true, ids, operationId }` when every recipient was accepted, or `{ ok: false, deliveries, operationId }` with per-recipient `ok`, `error.code` and `state` (`rejected`, `failed`, `outcome_unknown`) otherwise. A request-level refusal uses `{ ok: false, error: { code, message }, operationId }`; provider failures after DATA left the runner are reported as `OUTCOME_UNKNOWN` rather than silently retried.
+
+Every send attempt is logged in the project's metadata store (`GET /projects/{id}/email/logs?limit=...`, max 100) with timestamp, direction, operation ID, recipient, status, error code and provider reference, retained 30 days; `GET /projects/{id}/email/usage` reports month, attempts, limit, remaining and received (always zero: Noite does not receive inbound mail). Logs never store subjects, bodies or credentials. A send with `idempotencyKey` replays its stored response for 30 days when the payload (sender, sorted recipients and MIME) matches; a different payload for the same key answers 409 `IDEMPOTENCY_CONFLICT`.
+
+`GET /projects/{id}/email/settings` returns the shared domain, alias, domain management mode and inbound status, and `PUT /projects/{id}/email/alias` sets the permanent alias (it cannot be changed afterwards). Inbound receiving (`email/` handlers) is not implemented on Noite; the manifest accepts `emailProtocolVersion` for sending, and inbound-oriented routes answer the `email` capability refusal or `unavailable` status.
