@@ -1,0 +1,50 @@
+---
+title: Console
+description: The optional browser console for Noite instances: accounts with passkeys, connecting instances, sessions and step-up.
+---
+
+The runner is headless: it has no login page and no control UI of its own. The **Noite Console** is the optional dashboard that drives it over the same `/api/v1` API the CLI uses. You can run a public one (`app.noite.now`) or self-host it, and one console can manage several instances.
+
+```text
+browser ──cookie──▶ console server ──bearer──▶ https://api.<your-instance>/api/v1
+```
+
+The browser never holds a runner token. The console server keeps each instance's OAuth refresh token encrypted at rest, refreshes access tokens on demand, and streams runner responses (including live logs) back to the page.
+
+## Accounts
+
+Console accounts are passkey-only. There are no passwords and no email sign-in.
+
+1. Set `NOITE_ADMIN_EMAIL` on the console to the administrator's email.
+2. The first time the console is opened (`/setup`), that email creates the first passkey account. It is the only account that can be created without an invitation.
+3. After that, new accounts come from an **invitation** an administrator creates on the Members page (share the generated `/signup?invite=…` link), or from **open registration**, which is off by default and toggled by an administrator.
+
+Setup is closed once the first account exists. If `CONSOLE_SETUP_TOKEN` is also set, the setup form requires it as well; it is an optional extra gate on top of the admin email.
+
+## Sessions
+
+- A session is an `HttpOnly`, `Secure`, `SameSite=Lax`, host-only cookie.
+- It slides: 7 days of inactivity signs you out, and it can never live longer than 30 days, after which you sign in again.
+- Sensitive actions (deleting a project, minting tokens, removing members, restoring a snapshot) require a passkey assertion from the last five minutes. The console asks for it.
+
+## Connecting an instance
+
+1. Enter the instance's API origin (`https://api.example.com`) once.
+2. The instance shows its consent page; approve it with your passkey there.
+3. The console stores a refresh token and stays connected. It reconnects silently from then on, and you can disconnect or revoke it from either side (the instance's grant list, or the console's instance settings).
+
+If an instance revokes the grant, the console marks it "Reconnect required" instead of failing silently.
+
+## Running your own console
+
+The console is a Void app: it needs a D1 database, a passkey-capable HTTPS origin, and these settings:
+
+| Variable | Required | Effect |
+| --- | --- | --- |
+| `NOITE_ADMIN_EMAIL` | yes | The only email allowed to create the first account |
+| `CONSOLE_ORIGIN` | yes in production | The console's public origin (passkey RP ID, OAuth redirects) |
+| `CONSOLE_VAULT_KEY` | yes | 32-byte key (base64) encrypting stored instance tokens; rotating it forces reconnecting every instance |
+| `CONSOLE_SETUP_TOKEN` | no | Extra one-time secret required at setup |
+| `BETTER_AUTH_SECRET` | yes | Session signing secret |
+
+Keep `CONSOLE_VAULT_KEY` and `BETTER_AUTH_SECRET` out of version control, and back up the D1 database: it holds the accounts and the encrypted instance connections.
