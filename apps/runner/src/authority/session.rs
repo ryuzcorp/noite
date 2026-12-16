@@ -204,8 +204,16 @@ pub async fn disable_principal(
     if done.rows_affected() == 0 {
         return Ok(false);
     }
+    let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM principal WHERE id = ?")
+        .bind(principal_id)
+        .fetch_optional(&mut *conn)
+        .await?;
     let revoked_sessions = revoke_principal_sessions(&mut *conn, principal_id).await?;
-    let revoked_grants = super::grants::revoke_principal_grants(&mut *conn, principal_id).await?;
+    let revoked_grants = if kind.as_deref() == Some("operator") {
+        super::operator::revoke_linked_human_grants(&mut *conn, principal_id).await?
+    } else {
+        super::grants::revoke_principal_grants(&mut *conn, principal_id).await?
+    };
     write_audit(
         &mut *conn,
         &AuditEntry {
@@ -322,7 +330,7 @@ mod tests {
         use super::super::grants::{
             create_entitlement, entitlements_for_principal, NewEntitlement,
         };
-        use super::super::{create_grant, NewGrant, Resource, Scope};
+        use super::super::{create_grant, create_grant_with_origin, NewGrant, Resource, Scope};
         let (pool, _guard) = pool().await;
         let principal = operator(&pool).await;
         create_entitlement(
@@ -336,7 +344,7 @@ mod tests {
         )
         .await
         .expect("entitlement");
-        let (_, bearer) = create_grant(
+        let (_, bearer) = create_grant_with_origin(
             &pool,
             &NewGrant {
                 principal_id: principal.clone(),
@@ -345,9 +353,22 @@ mod tests {
                 resource: Resource::Instance,
                 expires_at: None,
             },
+            "oauth",
         )
         .await
         .expect("grant");
+        let (manual_meta, _manual_bearer) = create_grant(
+            &pool,
+            &NewGrant {
+                principal_id: principal.clone(),
+                label: "manual".to_string(),
+                scopes: vec![Scope::InstanceAdmin],
+                resource: Resource::Instance,
+                expires_at: None,
+            },
+        )
+        .await
+        .expect("manual grant");
         let mut conn = pool.acquire().await.expect("conn");
         assert!(disable_principal(&mut conn, "test", &principal)
             .await
@@ -357,6 +378,16 @@ mod tests {
             .await
             .expect("auth")
             .is_none());
+        let manual_revoked: Option<String> =
+            sqlx::query_scalar("SELECT revoked_at FROM grant WHERE id = ?")
+                .bind(&manual_meta.id)
+                .fetch_one(&pool)
+                .await
+                .expect("manual grant row");
+        assert!(
+            manual_revoked.is_none(),
+            "manual grant must survive principal disable"
+        );
         assert_eq!(
             entitlements_for_principal(&pool, &principal)
                 .await

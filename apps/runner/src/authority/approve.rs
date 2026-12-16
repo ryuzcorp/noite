@@ -16,8 +16,8 @@ use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 
 use super::{
-    bearer_digest, begin_immediate, create_grant, parse_scopes, scopes_json, write_audit,
-    AuditEntry, GrantMeta, NewGrant, Resource, Scope, ADMIN_MUTATE,
+    bearer_digest, begin_immediate, create_grant_with_origin, parse_scopes, scopes_json,
+    write_audit, AuditEntry, GrantMeta, NewGrant, Resource, Scope, ADMIN_MUTATE,
 };
 use crate::models::now_iso;
 
@@ -333,7 +333,7 @@ pub async fn consume_approval(
     let grant_ttl = grant_ttl.unwrap_or(DEFAULT_PAIRING_GRANT_TTL_SECS).max(1);
     let grant_expires_at = (Utc::now() + chrono::Duration::seconds(grant_ttl))
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let (meta, bearer) = create_grant(
+    let (meta, bearer) = create_grant_with_origin(
         &mut *tx,
         &NewGrant {
             principal_id: validated.principal_id,
@@ -342,6 +342,7 @@ pub async fn consume_approval(
             resource: validated.resource,
             expires_at: Some(grant_expires_at),
         },
+        "pairing",
     )
     .await?;
     let (_, project_id, target_id) = meta.resource.parts();

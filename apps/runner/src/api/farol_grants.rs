@@ -242,7 +242,7 @@ pub async fn mint_grant(
         ApiError::internal("internal error")
     })?;
     let minted = async {
-        let (meta, bearer) = authority::grants::create_grant(
+        let (meta, bearer) = authority::grants::create_grant_with_origin(
             &mut *tx,
             &NewGrant {
                 principal_id: access.principal_id.clone(),
@@ -253,6 +253,7 @@ pub async fn mint_grant(
                 },
                 expires_at: Some(expires_at.clone()),
             },
+            "manual",
         )
         .await?;
         authority::write_audit(

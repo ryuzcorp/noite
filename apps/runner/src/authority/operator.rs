@@ -10,23 +10,29 @@
 
 use base64::Engine as _;
 use chrono::{Duration, Utc};
+use constant_time_eq::constant_time_eq;
+use hmac::{Hmac, KeyInit, Mac};
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 use sqlx::{SqliteConnection, SqlitePool};
 
 use super::{
     bearer_digest, create_entitlement, create_principal, write_audit, AuditEntry, NewEntitlement,
     Resource, Scope,
 };
+use crate::host::master_key::MasterKey;
 use crate::models::{new_id, now_iso};
 
 /// Handoff code lifetime on `id.<base>`.
 pub const CODE_TTL_SECS: i64 = 60;
-/// Pending operator sign-in state lifetime on `api.<base>`.
+/// Stateless signed hand-off state lifetime on `api.<base>`.
 pub const STATE_TTL_SECS: i64 = 600;
-/// Browser-bound nonce cookie tying the pending state to the browser that
-/// started the hand-off.
-pub const HANDOFF_COOKIE: &str = "__Host-noite_handoff";
-/// Maximum live pending hand-off states kept at once.
-pub const MAX_PENDING_STATES: i64 = 10_000;
+/// Per-flow browser-bound nonce cookie prefix. Each flow gets its own cookie
+/// (`__Host-noite_handoff_<sid>`) so two tabs do not overwrite each other.
+pub const HANDOFF_COOKIE_PREFIX: &str = "__Host-noite_handoff_";
+/// HMAC domain separator for the stateless operator hand-off state.
+const HANDOFF_STATE_DOMAIN: &[u8] = b"noite-operator-handoff-v1\n";
+type HandoffHmac = Hmac<Sha256>;
 /// Bootstrap pairing link lifetime.
 pub const BOOTSTRAP_TTL_SECS: i64 = 30 * 60;
 /// Recovery link lifetime.
@@ -134,6 +140,20 @@ pub async fn principal_for_identity(
     .fetch_optional(pool)
     .await?;
     Ok(row.map(|r| r.0))
+}
+
+/// Whether a Noite ID user is linked to a principal (for passkey-change
+/// protection: linked users must verify with a passkey).
+pub async fn identity_is_linked(
+    pool: &SqlitePool,
+    identity_user_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let found: Option<(i64,)> =
+        sqlx::query_as("SELECT 1 FROM principal_identity WHERE identity_user_id = ? LIMIT 1")
+            .bind(identity_user_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(found.is_some())
 }
 
 // ---------------------------------------------------------------------------
@@ -319,6 +339,24 @@ pub async fn consume_invitation(
     Ok(row.map(invitation_from_row))
 }
 
+/// Consume every other open admin-link invitation of a principal after one
+/// link invitation has been claimed, so stale links cannot revive the link
+/// if the identity user is later deleted.
+pub async fn consume_other_link_invitations(
+    conn: &mut SqliteConnection,
+    principal_id: &str,
+) -> Result<u64, sqlx::Error> {
+    let done = sqlx::query(
+        "UPDATE operator_invitation SET consumed_at = ? \
+         WHERE principal_id = ? AND label = 'link' AND consumed_at IS NULL",
+    )
+    .bind(now_iso())
+    .bind(principal_id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(done.rows_affected())
+}
+
 /// Mark an invitation revoked (consumed) and disable an unclaimed principal.
 pub async fn revoke_invitation(
     conn: &mut SqliteConnection,
@@ -352,45 +390,92 @@ pub async fn revoke_invitation(
 }
 
 // ---------------------------------------------------------------------------
-// Sign-in hand-off: pending state on api.<base>, code on id.<base>
+// Sign-in hand-off: stateless HMAC state on api.<base>, code on id.<base>
 // ---------------------------------------------------------------------------
 
-pub async fn create_auth_state(
-    pool: &SqlitePool,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct HandoffPayload {
+    v: u8,
+    flow: String,
+    return_to: String,
+    nonce_digest: String,
+    sid: String,
+    exp: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct HandoffState {
+    pub return_to: String,
+    pub nonce_digest: String,
+    pub sid: String,
+}
+
+fn handoff_mac(master: &MasterKey, payload: &[u8]) -> HandoffHmac {
+    let mut mac =
+        HandoffHmac::new_from_slice(master.as_bytes()).expect("HMAC accepts any key length");
+    mac.update(HANDOFF_STATE_DOMAIN);
+    mac.update(payload);
+    mac
+}
+
+/// Create a stateless, HMAC-signed hand-off state bound to a per-flow
+/// browser nonce cookie (`HANDOFF_COOKIE_PREFIX + sid`).
+pub fn create_handoff_state(
+    master: &MasterKey,
+    flow: &str,
     return_to: &str,
-) -> Result<Option<(String, String)>, sqlx::Error> {
-    let state = random_token("nos_");
+) -> anyhow::Result<(String, String, String)> {
     let nonce = random_token("noh_");
-    let now = now_iso();
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    sqlx::query("DELETE FROM operator_auth_state WHERE expires_at <= ?")
-        .bind(&now)
-        .execute(&mut *tx)
-        .await?;
-    let pending: (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM operator_auth_state WHERE consumed_at IS NULL AND expires_at > ?",
-    )
-    .bind(&now)
-    .fetch_one(&mut *tx)
-    .await?;
-    if pending.0 >= MAX_PENDING_STATES {
-        tx.rollback().await.ok();
-        return Ok(None);
+    let sid_bytes: [u8; 8] = rand::random();
+    let sid: String = sid_bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let payload = HandoffPayload {
+        v: 1,
+        flow: flow.to_string(),
+        return_to: return_to.to_string(),
+        nonce_digest: digest(&nonce),
+        sid: sid.clone(),
+        exp: (Utc::now() + Duration::seconds(STATE_TTL_SECS)).timestamp(),
+    };
+    let payload_bytes = serde_json::to_vec(&payload)?;
+    let mac = handoff_mac(master, &payload_bytes).finalize().into_bytes();
+    let state = format!(
+        "{}.{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&payload_bytes),
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac)
+    );
+    Ok((state, nonce, sid))
+}
+
+/// Verify an HMAC-signed hand-off state without any database state. Returns
+/// `None` for malformed, tampered, or expired states.
+pub fn verify_handoff_state(master: &MasterKey, state: &str) -> Option<HandoffState> {
+    if state.is_empty() || state.len() > 4096 {
+        return None;
     }
-    sqlx::query(
-        "INSERT INTO operator_auth_state \
-         (state_digest, nonce_digest, return_to, created_at, expires_at) \
-         VALUES (?, ?, ?, ?, ?)",
-    )
-    .bind(digest(&state))
-    .bind(digest(&nonce))
-    .bind(return_to)
-    .bind(&now)
-    .bind(expiry_in(STATE_TTL_SECS))
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(Some((state, nonce)))
+    let (payload_part, mac_part) = state.split_once('.')?;
+    let payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_part)
+        .ok()?;
+    let mac_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(mac_part)
+        .ok()?;
+    handoff_mac(master, &payload_bytes)
+        .verify_slice(&mac_bytes)
+        .ok()?;
+    let payload: HandoffPayload = serde_json::from_slice(&payload_bytes).ok()?;
+    if payload.v != 1
+        || payload.flow.is_empty()
+        || payload.sid.is_empty()
+        || payload.return_to.len() > 2048
+        || payload.exp <= Utc::now().timestamp()
+    {
+        return None;
+    }
+    Some(HandoffState {
+        return_to: payload.return_to,
+        nonce_digest: payload.nonce_digest,
+        sid: payload.sid,
+    })
 }
 
 /// Mint a single-use, 60 s operator handoff code after the linked user has
@@ -433,45 +518,32 @@ pub struct RedeemedHandoff {
     pub return_to: String,
 }
 
-/// Redeem the pending state + one-time code atomically, verify the code's
-/// origin and live link, open the operator session and commit the audit
-/// row. Any failure rolls back everything, so a refused attempt burns
+/// Redeem the verified hand-off state + one-time code atomically, verify the
+/// code's origin and live link, open the operator session and commit the
+/// audit row. Any failure rolls back everything, so a refused attempt burns
 /// neither the state nor the code.
 pub async fn redeem_handoff(
     pool: &SqlitePool,
     code: &str,
-    state: &str,
+    state: &HandoffState,
     origin: &str,
     nonce: &str,
     previous_session_token: Option<&str>,
 ) -> Result<Option<RedeemedHandoff>, sqlx::Error> {
-    if code.is_empty()
-        || code.len() > 256
-        || state.is_empty()
-        || state.len() > 512
-        || nonce.is_empty()
-        || nonce.len() > 512
-    {
+    if code.is_empty() || code.len() > 256 || nonce.is_empty() || nonce.len() > 512 {
+        return Ok(None);
+    }
+    let nonce_digest = digest(nonce);
+    if !constant_time_eq(state.nonce_digest.as_bytes(), nonce_digest.as_bytes()) {
+        return Ok(None);
+    }
+    // The api-origin binding: return_to must be on this exact origin.
+    let origin_prefix = format!("{origin}/");
+    if state.return_to != origin && !state.return_to.starts_with(&origin_prefix) {
         return Ok(None);
     }
     let now = now_iso();
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let state_row: Option<(String,)> = sqlx::query_as(
-        "UPDATE operator_auth_state SET consumed_at = ? \
-         WHERE state_digest = ? AND nonce_digest = ? \
-           AND consumed_at IS NULL AND expires_at > ? \
-         RETURNING return_to",
-    )
-    .bind(&now)
-    .bind(digest(state))
-    .bind(digest(nonce))
-    .bind(&now)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some((return_to,)) = state_row else {
-        tx.rollback().await.ok();
-        return Ok(None);
-    };
     let code_row: Option<(String, String, String)> = sqlx::query_as(
         "SELECT id, principal_id, identity_user_id FROM identity_operator_code \
          WHERE code_digest = ? AND origin = ? AND consumed_at IS NULL AND expires_at > ?",
@@ -540,7 +612,7 @@ pub async fn redeem_handoff(
     tx.commit().await?;
     Ok(Some(RedeemedHandoff {
         session_token,
-        return_to,
+        return_to: state.return_to.clone(),
     }))
 }
 
@@ -682,22 +754,25 @@ pub async fn revoke_linked_human_access(
     conn: &mut SqliteConnection,
     principal_id: &str,
 ) -> Result<(), sqlx::Error> {
-    let now = now_iso();
     super::session::revoke_principal_sessions(&mut *conn, principal_id).await?;
-    sqlx::query(
-        "UPDATE grant SET revoked_at = ? WHERE principal_id = ? AND revoked_at IS NULL \
-         AND (label LIKE 'oauth %' OR label LIKE 'void cli%' OR label = 'void operator session')",
-    )
-    .bind(&now)
-    .bind(principal_id)
-    .execute(&mut *conn)
-    .await?;
-    super::oauth::revoke_principal_refresh_families(&mut *conn, principal_id).await?;
+    revoke_linked_human_grants(&mut *conn, principal_id).await?;
+    Ok(())
+}
+
+/// Revoke every human-bound access path except explicit `manual` grants:
+/// OAuth/CLI/operator-session/project-token/pairing/OIDC-origin grants,
+/// OAuth refresh families, and pending `void_login` approvals. Entitlements
+/// and `manual` grants survive.
+pub async fn revoke_linked_human_grants(
+    conn: &mut SqliteConnection,
+    principal_id: &str,
+) -> Result<u64, sqlx::Error> {
+    let revoked = super::grants::revoke_non_manual_grants(&mut *conn, principal_id).await?;
     sqlx::query("UPDATE void_login SET consumed = 1 WHERE principal_id = ? AND consumed = 0")
         .bind(principal_id)
         .execute(&mut *conn)
         .await?;
-    Ok(())
+    Ok(revoked)
 }
 
 /// Revoke every live grant and session of a principal (account takeover):

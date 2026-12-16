@@ -334,7 +334,7 @@ pub(super) async fn create_session(
             "The login session was revoked. Sign in again.",
         );
     }
-    let (meta, bearer) = match authority::create_grant(
+    let (meta, bearer) = match authority::create_grant_with_origin(
         &mut *tx,
         &NewGrant {
             principal_id: principal_id.clone(),
@@ -343,6 +343,7 @@ pub(super) async fn create_session(
             resource: Resource::Instance,
             expires_at: Some(expires_at.clone()),
         },
+        "operator_session",
     )
     .await
     {

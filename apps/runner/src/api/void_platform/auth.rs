@@ -493,7 +493,8 @@ pub async fn login_page_handler(
             .path_and_query()
             .map(|p| p.as_str().to_string())
             .unwrap_or_else(|| "/auth/login".to_string());
-        return crate::api::farol_auth::start_operator_handoff(&state, &return_to).await;
+        return crate::api::farol_auth::start_operator_handoff(&state, &return_to, "cli_login")
+            .await;
     }
     if let Err(e) = apply_schema(&state.pool).await {
         tracing::error!(error = %e, "void schema failed");
@@ -1360,7 +1361,7 @@ pub async fn login_token_handler(
         resource: resource.clone(),
         expires_at: Some(grant_expires_at),
     };
-    match authority::create_grant(&state.pool, &grant).await {
+    match authority::create_grant_with_origin(&state.pool, &grant, "cli_login").await {
         Ok((meta, token)) => {
             state.state_sync.mark_dirty();
             audit(
@@ -1503,7 +1504,8 @@ pub(crate) async fn mint_project_token_grant(
         expires_at: Some(expires_at),
     };
     let mut tx = authority::begin_immediate(&state.pool).await?;
-    let (meta, bearer) = authority::create_grant(&mut *tx, &grant).await?;
+    let (meta, bearer) =
+        authority::create_grant_with_origin(&mut *tx, &grant, "project_token").await?;
     authority::mark_project_token(&mut tx, &meta.id).await?;
     tx.commit().await?;
     Ok((meta, bearer))
@@ -1902,7 +1904,7 @@ pub async fn renew_token_handler(
         resource,
         expires_at: Some(expiry),
     };
-    let minted = authority::create_grant(&mut *tx, &grant).await;
+    let minted = authority::create_grant_with_origin(&mut *tx, &grant, "project_token").await;
     let (meta, token) = match minted {
         Ok(ok) => ok,
         Err(e) => {

@@ -2979,6 +2979,87 @@ async fn email_code_session_requires_passkey_stepup_for_operator_handoff() {
     );
     assert!(stepped.headers.get("location").is_none());
 
+    // A linked email-code session cannot enroll, verify, or remove passkeys.
+    let mut conn = h.state.pool.acquire().await.unwrap();
+    store::register_passkey(
+        &mut conn,
+        &user_id,
+        "linked-credential",
+        -7,
+        b"cose-key",
+        0,
+        "internal",
+        "",
+        "linked",
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    let options = id_post_json(
+        &h,
+        "/identity/passkeys/options",
+        Some(&email_session),
+        json!({}),
+    )
+    .await;
+    assert_eq!(options.status, StatusCode::FORBIDDEN, "{}", options.text());
+    assert_eq!(options.json()["error"], "passkey_required");
+    let complete = id_post_json(
+        &h,
+        "/identity/passkeys/complete",
+        Some(&email_session),
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        complete.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        complete.text()
+    );
+    assert_eq!(complete.json()["error"], "passkey_required");
+    let id_cookie = format!("{}={}", store::SESSION_COOKIE, email_session);
+    let delete = req(
+        &h,
+        "DELETE",
+        "/identity/passkeys/linked-credential",
+        Some(ID_HOST),
+        &[("origin", ID_ORIGIN), ("cookie", &id_cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(delete.status, StatusCode::FORBIDDEN, "{}", delete.text());
+    assert_eq!(delete.json()["error"], "passkey_required");
+    assert_eq!(
+        store::list_passkeys(&h.state.pool, &user_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Unlinked email-code accounts keep the existing passkey behavior.
+    let unlinked_user = seed_user(&h, "unlinked-email@example.com", "Unlinked").await;
+    let mut conn = h.state.pool.acquire().await.unwrap();
+    let (_, unlinked_email_session) =
+        store::create_session(&mut conn, &unlinked_user, store::AUTH_EMAIL_CODE)
+            .await
+            .unwrap();
+    drop(conn);
+    let unlinked_options = id_post_json(
+        &h,
+        "/identity/passkeys/options",
+        Some(&unlinked_email_session),
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        unlinked_options.status,
+        StatusCode::OK,
+        "{}",
+        unlinked_options.text()
+    );
+
     let passkey_session = seed_session(&h, &user_id).await;
     let redirected = id_get(&h, &authorize_path, Some(&passkey_session)).await;
     assert_eq!(
@@ -3005,6 +3086,7 @@ async fn seed_linked_access(
     String,
     String,
     String,
+    String,
 ) {
     let principal = format!("op-{}", crate::models::new_id());
     crate::authority::create_principal(&h.state.pool, &principal, "operator", "Linked")
@@ -3021,7 +3103,7 @@ async fn seed_linked_access(
     let (_, session) = crate::authority::create_session(&h.state.pool, &principal)
         .await
         .unwrap();
-    let (oauth, _) = crate::authority::create_grant(
+    let (oauth, _) = crate::authority::create_grant_with_origin(
         &h.state.pool,
         &crate::authority::NewGrant {
             principal_id: principal.clone(),
@@ -3030,10 +3112,11 @@ async fn seed_linked_access(
             resource: crate::authority::Resource::Instance,
             expires_at: None,
         },
+        "oauth",
     )
     .await
     .unwrap();
-    let (cli, _) = crate::authority::create_grant(
+    let (cli, _) = crate::authority::create_grant_with_origin(
         &h.state.pool,
         &crate::authority::NewGrant {
             principal_id: principal.clone(),
@@ -3042,6 +3125,20 @@ async fn seed_linked_access(
             resource: crate::authority::Resource::Instance,
             expires_at: None,
         },
+        "cli_login",
+    )
+    .await
+    .unwrap();
+    let (project_token, _) = crate::authority::create_grant_with_origin(
+        &h.state.pool,
+        &crate::authority::NewGrant {
+            principal_id: principal.clone(),
+            label: "my project token".to_string(),
+            scopes: vec![crate::authority::Scope::ProjectRead],
+            resource: crate::authority::Resource::Instance,
+            expires_at: None,
+        },
+        "project_token",
     )
     .await
     .unwrap();
@@ -3049,7 +3146,7 @@ async fn seed_linked_access(
         &h.state.pool,
         &crate::authority::NewGrant {
             principal_id: principal.clone(),
-            label: "manual".to_string(),
+            label: "oauth manual".to_string(),
             scopes: vec![crate::authority::Scope::ProjectRead],
             resource: crate::authority::Resource::Instance,
             expires_at: None,
@@ -3076,6 +3173,7 @@ async fn seed_linked_access(
         manual.id,
         family,
         manual_bearer,
+        project_token.id,
     )
 }
 
@@ -3093,7 +3191,7 @@ async fn identity_disable_delete_unlink_and_disable_guard_operator_access() {
     let h = Harness::new().await;
     // Disable revokes sessions, OAuth/CLI grants and refresh families, but
     // leaves a manual bearer untouched.
-    let (principal, user, session, oauth, cli, manual, family, manual_bearer) =
+    let (principal, user, session, oauth, cli, manual, family, manual_bearer, project_token) =
         seed_linked_access(&h, "disable@example.com").await;
     assert!(crate::authority::load_session(&h.state.pool, &session)
         .await
@@ -3114,6 +3212,7 @@ async fn identity_disable_delete_unlink_and_disable_guard_operator_access() {
     assert_eq!(open_sessions.0, 0);
     assert!(grant_revoked(&h, &oauth).await);
     assert!(grant_revoked(&h, &cli).await);
+    assert!(grant_revoked(&h, &project_token).await);
     assert!(!grant_revoked(&h, &manual).await);
     let family_revoked: Option<String> =
         sqlx::query_scalar("SELECT revoked_at FROM oauth_refresh_family WHERE family_id = ?")
@@ -3130,7 +3229,7 @@ async fn identity_disable_delete_unlink_and_disable_guard_operator_access() {
     );
 
     // Delete revokes the same linked access and removes the link.
-    let (principal2, user2, session2, oauth2, cli2, _manual2, family2, _bearer2) =
+    let (principal2, user2, session2, oauth2, cli2, _manual2, family2, _bearer2, project_token2) =
         seed_linked_access(&h, "delete@example.com").await;
     assert!(store::delete_user(&h.state.pool, &user2).await.unwrap());
     assert!(crate::authority::load_session(&h.state.pool, &session2)
@@ -3139,6 +3238,7 @@ async fn identity_disable_delete_unlink_and_disable_guard_operator_access() {
         .is_none());
     assert!(grant_revoked(&h, &oauth2).await);
     assert!(grant_revoked(&h, &cli2).await);
+    assert!(grant_revoked(&h, &project_token2).await);
     let family2_revoked: Option<String> =
         sqlx::query_scalar("SELECT revoked_at FROM oauth_refresh_family WHERE family_id = ?")
             .bind(&family2)
@@ -3156,7 +3256,7 @@ async fn identity_disable_delete_unlink_and_disable_guard_operator_access() {
 
     // Removing the link or disabling the identity user alone refuses the
     // session on every subsequent load.
-    let (principal3, _user3, session3, _oauth3, _cli3, _manual3, _family3, _bearer3) =
+    let (principal3, _user3, session3, _oauth3, _cli3, _manual3, _family3, _bearer3, _project3) =
         seed_linked_access(&h, "unlink@example.com").await;
     sqlx::query("DELETE FROM principal_identity WHERE principal_id = ?")
         .bind(&principal3)
@@ -3168,7 +3268,7 @@ async fn identity_disable_delete_unlink_and_disable_guard_operator_access() {
         .unwrap()
         .is_none());
 
-    let (_principal4, user4, session4, _oauth4, _cli4, _manual4, _family4, _bearer4) =
+    let (_principal4, user4, session4, _oauth4, _cli4, _manual4, _family4, _bearer4, _project4) =
         seed_linked_access(&h, "guarded@example.com").await;
     sqlx::query("UPDATE identity_user SET disabled_at = ? WHERE id = ?")
         .bind(crate::models::now_iso())
@@ -3221,6 +3321,15 @@ async fn admin_link_binds_existing_principals_to_new_or_existing_noite_id_users(
     .await
     .expect("admin link");
     assert_eq!(linked["principal_id"], principal);
+    let link_expires =
+        chrono::DateTime::parse_from_rfc3339(linked["expires_at"].as_str().expect("expires_at"))
+            .expect("rfc3339")
+            .with_timezone(&chrono::Utc);
+    let link_ttl = (link_expires - chrono::Utc::now()).num_seconds();
+    assert!(
+        (25 * 60..=31 * 60).contains(&link_ttl),
+        "admin link invite should expire in ~30 min, got {link_ttl}s"
+    );
     let invite_url = linked["invite_url"].as_str().unwrap();
     assert!(invite_url.starts_with(&format!("{ID_ORIGIN}/signup#nio_")));
     let token = invite_url.rsplit('#').next().unwrap().to_string();
@@ -3263,6 +3372,22 @@ async fn admin_link_binds_existing_principals_to_new_or_existing_noite_id_users(
         .next()
         .unwrap()
         .to_string();
+    // A second admin link for the same principal must be consumed when one
+    // is claimed, so it cannot revive the link after user deletion.
+    let duplicate_link = crate::authority::admin::exec_admin_for_test(
+        &h.state.pool,
+        &["link", "--principal", principal2],
+        Some(API_ORIGIN),
+    )
+    .await
+    .expect("duplicate admin link");
+    let duplicate_token = duplicate_link["invite_url"]
+        .as_str()
+        .unwrap()
+        .rsplit('#')
+        .next()
+        .unwrap()
+        .to_string();
     let existing_user = seed_user(&h, "existing-claimer@example.com", "Claimer").await;
     let existing_session = seed_session(&h, &existing_user).await;
     let claimed = id_post_json(
@@ -3278,6 +3403,24 @@ async fn admin_link_binds_existing_principals_to_new_or_existing_noite_id_users(
             .await
             .unwrap();
     assert_eq!(linked_claim.as_deref(), Some(principal2));
+    assert!(store::delete_user(&h.state.pool, &existing_user)
+        .await
+        .unwrap());
+    let fresh_user = seed_user(&h, "stale-link@example.com", "Stale Link").await;
+    let fresh_session = seed_session(&h, &fresh_user).await;
+    let stale = id_post_json(
+        &h,
+        "/identity/operator/claim",
+        Some(&fresh_session),
+        json!({"token": duplicate_token}),
+    )
+    .await;
+    assert_eq!(
+        stale.status,
+        StatusCode::BAD_REQUEST,
+        "other link invitations must be consumed: {}",
+        stale.text()
+    );
 
     // Linking an already-linked principal is refused.
     let again = crate::authority::admin::exec_admin_for_test(
@@ -3291,7 +3434,7 @@ async fn admin_link_binds_existing_principals_to_new_or_existing_noite_id_users(
 }
 
 #[tokio::test]
-async fn auth_pages_are_rate_limited_and_pending_states_capped() {
+async fn auth_pages_are_rate_limited_and_handoff_flood_does_not_block_fresh_browser() {
     for path in [
         "/auth/signin",
         "/auth/account",
@@ -3315,32 +3458,30 @@ async fn auth_pages_are_rate_limited_and_pending_states_capped() {
     }
 
     let h = Harness::with_config(|cfg| cfg.auth_rate_per_min = 1_000_000).await;
-    let now = crate::models::now_iso();
-    let expires = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
-    let mut tx = h.state.pool.begin().await.unwrap();
-    for i in 0..crate::authority::operator::MAX_PENDING_STATES {
-        sqlx::query(
-            "INSERT INTO operator_auth_state \
-             (state_digest, nonce_digest, return_to, created_at, expires_at) \
-             VALUES (?, ?, 'http://api.localhost:9080/auth/account', ?, ?)",
+    // A flood of pending hand-offs from one client must not consume a
+    // global budget that refuses a fresh browser.
+    for _ in 0..10_005 {
+        let resp = req(
+            &h,
+            "GET",
+            "/auth/signin",
+            Some(API_HOST),
+            &[("x-noite-client-ip", "198.51.100.7")],
+            None,
         )
-        .bind(format!("state-{i}"))
-        .bind(format!("nonce-{i}"))
-        .bind(&now)
-        .bind(&expires)
-        .execute(&mut *tx)
-        .await
-        .unwrap();
+        .await;
+        assert_eq!(resp.status, StatusCode::FOUND, "{}", resp.text());
     }
-    tx.commit().await.unwrap();
-    let capped = req(&h, "GET", "/auth/signin", Some(API_HOST), &[], None).await;
-    assert_eq!(
-        capped.status,
-        StatusCode::TOO_MANY_REQUESTS,
-        "{}",
-        capped.text()
-    );
-    assert!(capped.text().contains("rate_limited"), "{}", capped.text());
+    let fresh = req(
+        &h,
+        "GET",
+        "/auth/signin",
+        Some(API_HOST),
+        &[("x-noite-client-ip", "203.0.113.9")],
+        None,
+    )
+    .await;
+    assert_eq!(fresh.status, StatusCode::FOUND, "{}", fresh.text());
     h.finish().await;
 }
 
@@ -3445,12 +3586,17 @@ async fn pending_handoff(h: &Harness, next: Option<&str>) -> (String, String) {
     let resp = req(h, "GET", &path, Some(API_HOST), &[], None).await;
     assert_eq!(resp.status, StatusCode::FOUND, "{}", resp.text());
     let state = query_param(&resp.location(), "state").expect("state in authorize redirect");
-    let nonce = set_cookie_token(&resp, crate::authority::operator::HANDOFF_COOKIE);
-    assert!(!nonce.is_empty(), "handoff nonce cookie missing");
-    (
-        state,
-        format!("{}={nonce}", crate::authority::operator::HANDOFF_COOKIE),
-    )
+    let pair = resp
+        .set_cookie()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        pair.starts_with(crate::authority::operator::HANDOFF_COOKIE_PREFIX),
+        "handoff nonce cookie missing: {pair}"
+    );
+    (state, pair)
 }
 
 async fn callback_get(h: &Harness, code: &str, state: &str, cookie: Option<&str>) -> Resp {
@@ -3528,8 +3674,16 @@ async fn complete_operator_handoff(h: &Harness, id_cookie: &str, next: Option<&s
     };
     let first = req(h, "GET", &signin_path, Some(API_HOST), &[], None).await;
     assert_eq!(first.status, StatusCode::FOUND, "{}", first.text());
-    let handoff_nonce = set_cookie_token(&first, crate::authority::operator::HANDOFF_COOKIE);
-    assert!(!handoff_nonce.is_empty(), "handoff nonce missing");
+    let handoff_cookie = first
+        .set_cookie()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        handoff_cookie.starts_with(crate::authority::operator::HANDOFF_COOKIE_PREFIX),
+        "handoff nonce missing"
+    );
     let authorize_url = first.location();
     assert!(
         authorize_url.starts_with(&format!("{ID_ORIGIN}/operator/authorize?")),
@@ -3556,16 +3710,7 @@ async fn complete_operator_handoff(h: &Harness, id_cookie: &str, next: Option<&s
     );
     let code = query_param(&callback_url, "code").expect("code");
     let callback_state = query_param(&callback_url, "state").expect("state");
-    callback_get(
-        h,
-        &code,
-        &callback_state,
-        Some(&format!(
-            "{}={handoff_nonce}",
-            crate::authority::operator::HANDOFF_COOKIE
-        )),
-    )
-    .await
+    callback_get(h, &code, &callback_state, Some(&handoff_cookie)).await
 }
 
 async fn bootstrap_admin(
@@ -3686,15 +3831,12 @@ async fn operator_handoff_is_single_use_expiring_origin_bound_and_state_checked(
     let (ok_state, ok_nonce) = pending_handoff(&h, None).await;
     let no_nonce = callback_get(&h, &code, &ok_state, None).await;
     assert_eq!(no_nonce.status, StatusCode::BAD_REQUEST);
+    let cookie_name = ok_nonce.split('=').next().unwrap();
     let wrong_nonce = callback_get(
         &h,
         &code,
         &ok_state,
-        Some(&format!(
-            "{}={}",
-            crate::authority::operator::HANDOFF_COOKIE,
-            "wrong_nonce"
-        )),
+        Some(&format!("{cookie_name}=wrong_nonce")),
     )
     .await;
     assert_eq!(wrong_nonce.status, StatusCode::BAD_REQUEST);
@@ -3717,9 +3859,11 @@ async fn operator_handoff_is_single_use_expiring_origin_bound_and_state_checked(
         .filter_map(|v| v.to_str().ok().map(str::to_string))
         .collect();
     assert!(
-        set_cookies
-            .iter()
-            .any(|c| c.contains("__Host-noite_handoff=;") && c.contains("Max-Age=0")),
+        set_cookies.iter().any(|c| {
+            c.starts_with(crate::authority::operator::HANDOFF_COOKIE_PREFIX)
+                && c.contains("=;")
+                && c.contains("Max-Age=0")
+        }),
         "{set_cookies:?}"
     );
     let operator_token = set_cookie_token(&landed, OPERATOR_COOKIE);
@@ -3779,6 +3923,26 @@ async fn operator_handoff_is_single_use_expiring_origin_bound_and_state_checked(
     let refused = callback_get(&h, &wrong_origin, &state, Some(&nonce)).await;
     assert_eq!(refused.status, StatusCode::BAD_REQUEST);
 
+    // API-origin binding on the signed state as well: a state minted for
+    // another API origin is refused even with a valid code and nonce.
+    let wrong_state_origin = "http://other-api.localhost:9080/auth/account";
+    let master = h.state.config.require_master_key().expect("master key");
+    let (other_state, other_nonce, other_sid) =
+        crate::authority::operator::create_handoff_state(master, "signin", wrong_state_origin)
+            .unwrap();
+    let other_cookie = format!(
+        "{}{}={}",
+        crate::authority::operator::HANDOFF_COOKIE_PREFIX,
+        other_sid,
+        other_nonce
+    );
+    let good_code = crate::authority::operator::mint_code(&h.state.pool, &user_id, API_ORIGIN)
+        .await
+        .unwrap()
+        .expect("code");
+    let refused = callback_get(&h, &good_code, &other_state, Some(&other_cookie)).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+
     // Disabled principal: authorize refuses, and a pre-minted code fails on
     // redeem.
     let code_before_disable =
@@ -3810,6 +3974,63 @@ async fn operator_handoff_is_single_use_expiring_origin_bound_and_state_checked(
     let (state, nonce) = pending_handoff(&h, None).await;
     let refused = callback_get(&h, &code_before_disable, &state, Some(&nonce)).await;
     assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn operator_handoff_parallel_tabs_keep_separate_nonces() {
+    let h = Harness::new().await;
+    let principal_id = "op-parallel";
+    crate::authority::create_principal(&h.state.pool, principal_id, "operator", "Parallel")
+        .await
+        .unwrap();
+    let user_id = seed_user(&h, "parallel@example.com", "Parallel User").await;
+    let mut conn = h.state.pool.acquire().await.unwrap();
+    crate::authority::operator::link_identity(&mut conn, principal_id, &user_id)
+        .await
+        .unwrap();
+    drop(conn);
+    let session = seed_session(&h, &user_id).await;
+    let return_to = format!("{API_ORIGIN}/auth/account");
+
+    // Two tabs start independent handoffs; each gets its own nonce cookie.
+    let (state1, cookie1) = pending_handoff(&h, None).await;
+    let (state2, cookie2) = pending_handoff(&h, None).await;
+    assert_ne!(
+        cookie1.split('=').next(),
+        cookie2.split('=').next(),
+        "parallel tabs must not share a cookie name"
+    );
+    let authorized1 = id_get(
+        &h,
+        &format!(
+            "/operator/authorize?return_to={}&state={}",
+            urlencode(&return_to),
+            urlencode(&state1)
+        ),
+        Some(&session),
+    )
+    .await;
+    assert_eq!(authorized1.status, StatusCode::FOUND);
+    let code1 = query_param(&authorized1.location(), "code").expect("code1");
+    let landed1 = callback_get(&h, &code1, &state1, Some(&cookie1)).await;
+    assert_eq!(landed1.status, StatusCode::FOUND, "{}", landed1.text());
+
+    // Completing tab 1 must not break tab 2's nonce.
+    let authorized2 = id_get(
+        &h,
+        &format!(
+            "/operator/authorize?return_to={}&state={}",
+            urlencode(&return_to),
+            urlencode(&state2)
+        ),
+        Some(&session),
+    )
+    .await;
+    assert_eq!(authorized2.status, StatusCode::FOUND);
+    let code2 = query_param(&authorized2.location(), "code").expect("code2");
+    let landed2 = callback_get(&h, &code2, &state2, Some(&cookie2)).await;
+    assert_eq!(landed2.status, StatusCode::FOUND, "{}", landed2.text());
     h.finish().await;
 }
 
@@ -4028,7 +4249,7 @@ async fn recovery_adds_passkey_and_revokes_old_passkeys_and_sessions() {
             .unwrap()
             .is_some()
     );
-    let (oauth_grant, _oauth_bearer) = crate::authority::create_grant(
+    let (oauth_grant, _oauth_bearer) = crate::authority::create_grant_with_origin(
         &h.state.pool,
         &crate::authority::NewGrant {
             principal_id: principal_id.clone(),
@@ -4037,10 +4258,11 @@ async fn recovery_adds_passkey_and_revokes_old_passkeys_and_sessions() {
             resource: crate::authority::Resource::Instance,
             expires_at: None,
         },
+        "oauth",
     )
     .await
     .unwrap();
-    let (cli_grant, _cli_bearer) = crate::authority::create_grant(
+    let (cli_grant, _cli_bearer) = crate::authority::create_grant_with_origin(
         &h.state.pool,
         &crate::authority::NewGrant {
             principal_id: principal_id.clone(),
@@ -4049,6 +4271,7 @@ async fn recovery_adds_passkey_and_revokes_old_passkeys_and_sessions() {
             resource: crate::authority::Resource::Instance,
             expires_at: None,
         },
+        "cli_login",
     )
     .await
     .unwrap();

@@ -73,7 +73,7 @@ pub(super) async fn authorize(
 ) -> Response {
     let Some(raw_state) = q
         .state
-        .filter(|s| !s.is_empty() && s.len() <= 512)
+        .filter(|s| !s.is_empty() && s.len() <= 4096)
         .map(|s| s.to_string())
     else {
         return text_error(StatusCode::BAD_REQUEST, "state is required");
@@ -263,6 +263,17 @@ pub(super) async fn claim(
                 "Identity authority unavailable",
             );
         }
+    }
+    if let Err(e) = links::consume_other_link_invitations(&mut tx, &invitation.principal_id).await {
+        tracing::error!(
+            error = format!("{e:#}"),
+            "consume other link invitations failed"
+        );
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "authority_unavailable",
+            "Identity authority unavailable",
+        );
     }
     for group_id in &invitation.groups {
         let _ = sqlx::query(

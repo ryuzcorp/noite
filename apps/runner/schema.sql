@@ -605,6 +605,7 @@ CREATE TABLE IF NOT EXISTS grant (
   id TEXT PRIMARY KEY NOT NULL,
   principal_id TEXT NOT NULL REFERENCES principal(id) ON DELETE CASCADE,
   label TEXT NOT NULL DEFAULT '',
+  origin TEXT NOT NULL DEFAULT 'manual',
   token_digest TEXT NOT NULL UNIQUE,
   scopes TEXT NOT NULL,
   resource_type TEXT NOT NULL CHECK (resource_type IN ('instance', 'project', 'target')),
@@ -1052,18 +1053,10 @@ CREATE TABLE IF NOT EXISTS void_operator_user (
 );
 
 -- Human operator authentication (SPEC-V2 §4.4): humans sign in through
--- Noite ID (`id.<base>`) and receive a runner session here. The one-time
--- sign-in handoff state binds each browser redirect; the code itself lives
+-- Noite ID (`id.<base>`) and receive a runner session here. The signed
+-- hand-off state is stateless (HMAC, instance key); the one-time code lives
 -- in `identity_operator_code` on the Noite ID side. Passkeys belong only to
 -- Noite ID users (`identity_passkey`).
-CREATE TABLE IF NOT EXISTS operator_auth_state (
-  state_digest TEXT PRIMARY KEY NOT NULL,
-  nonce_digest TEXT NOT NULL,
-  return_to TEXT NOT NULL,
-  created_at TEXT NOT NULL,
-  expires_at TEXT NOT NULL,
-  consumed_at TEXT
-);
 -- One row per live runner session (SPEC-V2 §4.4): the cookie
 -- `__Host-noite_session` carries the bearer, only its SHA-256 digest is
 -- stored. A session authorizes the runner's own `/auth` (and later
@@ -1372,7 +1365,7 @@ CREATE TABLE IF NOT EXISTS identity_session (
   id TEXT PRIMARY KEY NOT NULL,
   user_id TEXT NOT NULL REFERENCES identity_user(id) ON DELETE CASCADE,
   token_digest TEXT NOT NULL UNIQUE,
-  auth_method TEXT NOT NULL DEFAULT 'passkey'
+  auth_method TEXT NOT NULL DEFAULT 'email_code'
     CHECK (auth_method IN ('passkey', 'email_code')),
   created_at TEXT NOT NULL,
   last_seen_at TEXT NOT NULL,

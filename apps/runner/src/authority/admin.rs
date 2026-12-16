@@ -33,9 +33,10 @@ use super::approve::{
 };
 use super::operator::{self, NewInvitation, BOOTSTRAP_TTL_SECS, INVITATION_TTL_SECS};
 use super::{
-    begin_immediate, consume_approval, create_entitlement, create_grant, create_principal,
-    disable_principal, enable_principal, list_grants, revoke_grant_match, write_audit, AuditEntry,
-    GrantMeta, NewEntitlement, NewGrant, Resource, RevokeResolution, Scope, ADMIN_MUTATE,
+    begin_immediate, consume_approval, create_entitlement, create_grant, create_grant_with_origin,
+    create_principal, disable_principal, enable_principal, list_grants, revoke_grant_match,
+    write_audit, AuditEntry, GrantMeta, NewEntitlement, NewGrant, Resource, RevokeResolution,
+    Scope, ADMIN_MUTATE,
 };
 use crate::host::master_key::MasterKey;
 use crate::models::new_id;
@@ -1139,7 +1140,7 @@ async fn mutate_in(
                 },
             )
             .await?;
-            let (meta, bearer) = create_grant(
+            let (meta, bearer) = create_grant_with_origin(
                 &mut **conn,
                 &NewGrant {
                     principal_id: principal_id.clone(),
@@ -1148,6 +1149,7 @@ async fn mutate_in(
                     resource: Resource::Instance,
                     expires_at: None,
                 },
+                "manual",
             )
             .await?;
             // The bearer keeps headless use working; the Noite ID link
@@ -1282,7 +1284,7 @@ async fn mutate_in(
                     "instance:* scopes require --instance; project/target grants never carry them"
                 );
             }
-            let (meta, bearer) = create_grant(
+            let (meta, bearer) = create_grant_with_origin(
                 &mut **conn,
                 &NewGrant {
                     principal_id: g.principal.clone(),
@@ -1291,6 +1293,7 @@ async fn mutate_in(
                     resource: g.resource.clone(),
                     expires_at: g.ttl_secs.map(expires_at),
                 },
+                "manual",
             )
             .await?;
             write_audit(
@@ -1448,7 +1451,7 @@ async fn mutate_in(
                     email: "",
                     name: &display,
                     groups: &[],
-                    ttl_secs: INVITATION_TTL_SECS,
+                    ttl_secs: BOOTSTRAP_TTL_SECS,
                 },
             )
             .await?;

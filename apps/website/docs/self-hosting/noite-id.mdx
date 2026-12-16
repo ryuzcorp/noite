@@ -30,7 +30,7 @@ Human operator principals have no passkeys of their own. Flows on `api.<base>` t
 
 - **Bootstrap:** `noite-runner admin init` on first run prints a one-time `https://id.<base>/signup#nio_…` link. It creates or claims a Noite ID user and links it to the new `instance:admin` operator principal.
 - **Invitations:** `noite-runner admin invite` and `POST /api/v1/invites` create a Noite ID invitation linked to a new operator principal and its grants. A signed-in Noite ID user can claim a pending invitation instead of creating a new account.
-- **Recovery:** `noite-runner admin recover --principal <id>` prints a one-time `https://id.<base>/recover#nor_…` link that adds a passkey to the linked Noite ID user. Noite ID's takeover rules apply: old passkeys and sessions are revoked, while grants and entitlements stay.
+- **Recovery:** `noite-runner admin recover --principal <id>` prints a one-time `https://id.<base>/recover#nor_…` link that adds a passkey to the linked Noite ID user. Noite ID's takeover rules apply: old passkeys, sessions, OAuth access/refresh families and every non-manual grant (OAuth, CLI login, operator-session, project-token, pairing and OIDC origins) are revoked; manual grants and entitlements stay.
 - Hosted mode refuses human sign-in as before.
 
 ## Connect an OIDC app

@@ -39,8 +39,8 @@ use crate::api::farol_auth::{
 };
 use crate::authority::oauth::{self, NewClient, NewRefresh, ResolvedClient};
 use crate::authority::{
-    bearer_digest, begin_immediate, create_grant, held_access, held_refresh_access, oidc,
-    revoke_grant_by_digest, write_audit, write_audit_with_extra_scopes, Access, AuditEntry,
+    bearer_digest, begin_immediate, create_grant_with_origin, held_access, held_refresh_access,
+    oidc, revoke_grant_by_digest, write_audit, write_audit_with_extra_scopes, Access, AuditEntry,
     NewGrant, Resource, Scope,
 };
 use crate::config::Config;
@@ -752,7 +752,8 @@ async fn authorize_page(
             .path_and_query()
             .map(|p| p.as_str())
             .unwrap_or("/oauth/authorize");
-        return crate::api::farol_auth::start_operator_handoff(&state, next).await;
+        return crate::api::farol_auth::start_operator_handoff(&state, next, "oauth_authorize")
+            .await;
     };
     let client_id = q.client_id.clone().unwrap_or_default();
     if client_id.is_empty() {
@@ -810,7 +811,7 @@ async fn authorize_page(
             .path_and_query()
             .map(|p| p.as_str())
             .unwrap_or("/oauth/authorize");
-        return crate::api::farol_auth::start_operator_handoff(&state, next).await;
+        return crate::api::farol_auth::start_operator_handoff(&state, next, "oauth_consent").await;
     }
     render_consent(&valid)
 }
@@ -1354,7 +1355,7 @@ async fn code_exchange(state: AppState, form: TokenForm) -> Response {
     );
     let expires_at =
         (chrono::Utc::now() + chrono::Duration::seconds(oauth::ACCESS_TTL_SECS)).to_rfc3339();
-    let (meta, bearer) = match create_grant(
+    let (meta, bearer) = match create_grant_with_origin(
         &mut *tx,
         &NewGrant {
             principal_id: claimed.principal_id.clone(),
@@ -1363,6 +1364,7 @@ async fn code_exchange(state: AppState, form: TokenForm) -> Response {
             resource: claimed.resource.clone(),
             expires_at: Some(expires_at),
         },
+        "oauth",
     )
     .await
     {
@@ -1587,7 +1589,7 @@ async fn refresh_exchange(state: AppState, form: TokenForm) -> Response {
     );
     let expires_at =
         (chrono::Utc::now() + chrono::Duration::seconds(oauth::ACCESS_TTL_SECS)).to_rfc3339();
-    let (meta, bearer) = match create_grant(
+    let (meta, bearer) = match create_grant_with_origin(
         &mut *tx,
         &NewGrant {
             principal_id: used.principal_id.clone(),
@@ -1596,6 +1598,7 @@ async fn refresh_exchange(state: AppState, form: TokenForm) -> Response {
             resource: used.resource.clone(),
             expires_at: Some(expires_at),
         },
+        "oauth",
     )
     .await
     {
@@ -2179,6 +2182,7 @@ async fn delete_trust_policy(
 mod tests {
     use super::*;
     use crate::api::tests::Harness;
+    use crate::authority::create_grant;
     use crate::models::new_id;
     use tower::ServiceExt;
 

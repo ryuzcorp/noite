@@ -29,6 +29,10 @@ pub struct NewGrant {
     pub expires_at: Option<String>,
 }
 
+/// Default origin for operator-created bearer grants: explicit admin/API
+/// grants that survive human-account revocation.
+pub const ORIGIN_MANUAL: &str = "manual";
+
 /// A `grant` row without its digest: digests never leave the database.
 /// `kind` tells bearers (capabilities) from entitlements (standing).
 pub struct GrantMeta {
@@ -149,20 +153,40 @@ pub async fn create_grant<'e, E>(
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
+    create_grant_with_origin(executor, grant, ORIGIN_MANUAL).await
+}
+
+/// Mint a grant tagged with its origin (`oauth`, `cli_login`,
+/// `operator_session`, `project_token`, `pairing`, `oidc`, `manual`, …).
+/// Human-account revocation kills every non-manual origin.
+pub async fn create_grant_with_origin<'e, E>(
+    executor: E,
+    grant: &NewGrant,
+    origin: &str,
+) -> Result<(GrantMeta, String), sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     check_scopes_fit_resource(&grant.scopes, &grant.resource)?;
     let bearer = mint_bearer();
     let digest = bearer_digest(&bearer);
     let id = new_id();
     let now = now_iso();
     let (resource_type, project_id, target_id) = grant.resource.parts();
+    let origin = if origin.trim().is_empty() {
+        ORIGIN_MANUAL
+    } else {
+        origin.trim()
+    };
     sqlx::query(
-        "INSERT INTO grant (id, principal_id, label, token_digest, scopes, resource_type, \
+        "INSERT INTO grant (id, principal_id, label, origin, token_digest, scopes, resource_type, \
          project_id, target_id, expires_at, revoked_at, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
     )
     .bind(&id)
     .bind(&grant.principal_id)
     .bind(&grant.label)
+    .bind(origin)
     .bind(&digest)
     .bind(scopes_json(&grant.scopes))
     .bind(resource_type)
@@ -504,6 +528,24 @@ pub async fn revoke_principal_grants(
 ) -> Result<u64, sqlx::Error> {
     let done = sqlx::query(
         "UPDATE grant SET revoked_at = ? WHERE principal_id = ? AND revoked_at IS NULL",
+    )
+    .bind(now_iso())
+    .bind(principal_id)
+    .execute(&mut *conn)
+    .await?;
+    super::oauth::revoke_principal_refresh_families(&mut *conn, principal_id).await?;
+    Ok(done.rows_affected())
+}
+
+/// Revoke every live grant of a human principal except explicit `manual`
+/// grants an admin created, plus its OAuth refresh families.
+pub async fn revoke_non_manual_grants(
+    conn: &mut SqliteConnection,
+    principal_id: &str,
+) -> Result<u64, sqlx::Error> {
+    let done = sqlx::query(
+        "UPDATE grant SET revoked_at = ? WHERE principal_id = ? AND revoked_at IS NULL \
+         AND origin <> 'manual'",
     )
     .bind(now_iso())
     .bind(principal_id)

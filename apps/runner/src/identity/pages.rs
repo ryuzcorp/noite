@@ -1349,6 +1349,19 @@ pub(super) async fn register_complete(
                 "This invitation is no longer available",
             );
         }
+        if let Err(e) =
+            crate::authority::operator::consume_other_link_invitations(&mut tx, principal_id).await
+        {
+            tracing::error!(
+                error = format!("{e:#}"),
+                "consume other link invitations failed"
+            );
+            return json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "authority_unavailable",
+                "Identity authority unavailable",
+            );
+        }
     }
     let (_, token) =
         match store::create_session(&mut tx, &pending_user_id, store::AUTH_PASSKEY).await {
@@ -1833,6 +1846,34 @@ pub(super) async fn list_own_passkeys(
     }
 }
 
+async fn refuse_email_code_passkey_change(
+    state: &AppState,
+    session: &store::SessionUser,
+) -> Option<Response> {
+    if session.auth_method == store::AUTH_PASSKEY {
+        return None;
+    }
+    match crate::authority::operator::identity_is_linked(&state.pool, &session.user.id).await {
+        Ok(true) => Some(json_error(
+            StatusCode::FORBIDDEN,
+            "passkey_required",
+            "Verify with a passkey before changing passkeys on an operator-linked account",
+        )),
+        Ok(false) => None,
+        Err(e) => {
+            tracing::error!(
+                error = format!("{e:#}"),
+                "operator link check failed before passkey change"
+            );
+            Some(json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "authority_unavailable",
+                "Identity authority unavailable",
+            ))
+        }
+    }
+}
+
 pub(super) async fn delete_own_passkey(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1842,6 +1883,9 @@ pub(super) async fn delete_own_passkey(
         Ok(s) => s,
         Err(res) => return res,
     };
+    if let Some(res) = refuse_email_code_passkey_change(&state, &session).await {
+        return res;
+    }
     match store::remove_passkey(&state.pool, &session.user.id, &cred_id).await {
         Ok(true) => no_store(Json(json!({ "ok": true })).into_response()),
         Ok(false) => json_error(StatusCode::NOT_FOUND, "not_found", "Passkey not found"),
@@ -1871,6 +1915,9 @@ pub(super) async fn passkeys_options(
         Ok(s) => s,
         Err(res) => return res,
     };
+    if let Some(res) = refuse_email_code_passkey_change(&state, &session).await {
+        return res;
+    }
     let exclude = store::list_passkeys(&state.pool, &session.user.id)
         .await
         .unwrap_or_default()
@@ -1933,6 +1980,9 @@ pub(super) async fn passkeys_complete(
         Ok(s) => s,
         Err(res) => return res,
     };
+    if let Some(res) = refuse_email_code_passkey_change(&state, &session).await {
+        return res;
+    }
     let Some(challenge_id) = body
         .get("challenge_id")
         .and_then(|v| v.as_str())

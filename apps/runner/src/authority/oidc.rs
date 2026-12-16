@@ -925,7 +925,7 @@ where
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let label = format!("gha {}", policy.repository);
     let label = label.chars().take(128).collect::<String>();
-    super::grants::create_grant(
+    super::grants::create_grant_with_origin(
         executor,
         &super::NewGrant {
             principal_id: policy.principal_id.clone(),
@@ -934,6 +934,7 @@ where
             resource: policy.resource.clone(),
             expires_at: Some(expires_at),
         },
+        "oidc",
     )
     .await
 }

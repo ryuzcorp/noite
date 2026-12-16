@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use super::farol_ingest::KeyRateLimiter;
 use crate::authority::operator::{
-    NewInvitation, HANDOFF_COOKIE, INVITATION_TTL_SECS, STATE_TTL_SECS,
+    NewInvitation, HANDOFF_COOKIE_PREFIX, INVITATION_TTL_SECS, STATE_TTL_SECS,
 };
 use crate::authority::{
     self, held_access, write_audit, Access, AuditEntry, Resource, Scope, SESSION_ABSOLUTE_SECS,
@@ -246,20 +246,21 @@ fn clear_cookie_headers() -> HeaderMap {
     headers
 }
 
-fn handoff_nonce_from(headers: &HeaderMap) -> Option<String> {
+fn handoff_nonce_from(headers: &HeaderMap, sid: &str) -> Option<String> {
     let cookie = headers.get(header::COOKIE)?.to_str().ok()?;
+    let name = format!("{HANDOFF_COOKIE_PREFIX}{sid}=");
     cookie.split(';').find_map(|part| {
         part.trim()
-            .strip_prefix(&format!("{HANDOFF_COOKIE}="))
+            .strip_prefix(&name)
             .filter(|value| !value.is_empty())
             .map(str::to_string)
     })
 }
 
-fn set_handoff_cookie_headers(nonce: &str) -> HeaderMap {
+fn set_handoff_cookie_headers(sid: &str, nonce: &str) -> HeaderMap {
     let mut headers = HeaderMap::new();
     let value = format!(
-        "{HANDOFF_COOKIE}={nonce}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={STATE_TTL_SECS}"
+        "{HANDOFF_COOKIE_PREFIX}{sid}={nonce}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={STATE_TTL_SECS}"
     );
     headers.insert(
         header::SET_COOKIE,
@@ -268,10 +269,11 @@ fn set_handoff_cookie_headers(nonce: &str) -> HeaderMap {
     headers
 }
 
-fn clear_handoff_cookie_header() -> HeaderValue {
-    HeaderValue::from_static(
-        "__Host-noite_handoff=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
-    )
+fn clear_handoff_cookie_header(sid: &str) -> HeaderValue {
+    HeaderValue::from_str(&format!(
+        "{HANDOFF_COOKIE_PREFIX}{sid}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT"
+    ))
+    .expect("handoff sid is hex")
 }
 
 /// Mutating session endpoints require proof the call came from our own page:
@@ -434,27 +436,34 @@ fn sanitize_return_path(raw: Option<&str>) -> String {
     }
 }
 
-/// Start the operator sign-in hand-off: persist the pending state bound to
-/// this API origin and redirect the browser to Noite ID's
-/// `/operator/authorize`. Covers `/auth/signin`, OAuth authorize/consent,
-/// the CLI login page and invitations.
-pub(crate) async fn start_operator_handoff(state: &AppState, raw_return_to: &str) -> Response {
+/// Start the operator sign-in hand-off: mint a stateless HMAC-signed state
+/// bound to this API origin and a per-flow browser nonce cookie, then
+/// redirect the browser to Noite ID's `/operator/authorize`. Covers
+/// `/auth/signin`, OAuth authorize/consent, the CLI login page and
+/// invitations.
+pub(crate) async fn start_operator_handoff(
+    state: &AppState,
+    raw_return_to: &str,
+    flow: &str,
+) -> Response {
     let return_to = format!(
         "{}{}",
         state.config.public_api_origin(),
         sanitize_return_path(Some(raw_return_to))
     );
-    let (state_token, nonce) =
-        match authority::operator::create_auth_state(&state.pool, &return_to).await {
-            Ok(Some(pair)) => pair,
-            Ok(None) => {
-                return deny(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "rate_limited",
-                    "Too many pending sign-in requests; slow down and retry",
-                    Some(60),
-                );
-            }
+    let master = match state.config.require_master_key() {
+        Ok(master) => master,
+        Err(e) => {
+            tracing::error!(
+                error = format!("{e:#}"),
+                "operator handoff master key unavailable"
+            );
+            return db_unavailable();
+        }
+    };
+    let (state_token, nonce, sid) =
+        match authority::operator::create_handoff_state(master, flow, &return_to) {
+            Ok(triple) => triple,
             Err(e) => {
                 tracing::error!(
                     error = format!("{e:#}"),
@@ -473,7 +482,8 @@ pub(crate) async fn start_operator_handoff(state: &AppState, raw_return_to: &str
     let mut res = (StatusCode::FOUND, [(header::LOCATION, url.to_string())]).into_response();
     res.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    res.headers_mut().extend(set_handoff_cookie_headers(&nonce));
+    res.headers_mut()
+        .extend(set_handoff_cookie_headers(&sid, &nonce));
     res
 }
 
@@ -488,7 +498,7 @@ async fn signin(
         return res;
     }
     let next = q.get("next").map(String::as_str).unwrap_or("/auth/account");
-    start_operator_handoff(&state, next).await
+    start_operator_handoff(&state, next, "signin").await
 }
 
 async fn callback(
@@ -511,7 +521,26 @@ async fn callback(
             None,
         );
     }
-    let Some(nonce) = handoff_nonce_from(&headers) else {
+    let master = match state.config.require_master_key() {
+        Ok(master) => master,
+        Err(e) => {
+            tracing::error!(
+                error = format!("{e:#}"),
+                "operator handoff master key unavailable"
+            );
+            return db_unavailable();
+        }
+    };
+    let Some(verified_state) = authority::operator::verify_handoff_state(master, expected_state)
+    else {
+        return deny(
+            StatusCode::BAD_REQUEST,
+            "invalid_handoff",
+            "The sign-in hand-off is invalid or expired; start again",
+            None,
+        );
+    };
+    let Some(nonce) = handoff_nonce_from(&headers, &verified_state.sid) else {
         return deny(
             StatusCode::BAD_REQUEST,
             "invalid_handoff",
@@ -524,7 +553,7 @@ async fn callback(
     match authority::operator::redeem_handoff(
         &state.pool,
         code,
-        expected_state,
+        &verified_state,
         &origin,
         &nonce,
         previous.as_deref(),
@@ -537,8 +566,10 @@ async fn callback(
                 (StatusCode::FOUND, [(header::LOCATION, redeemed.return_to)]).into_response();
             res.headers_mut()
                 .extend(set_cookie_headers(&redeemed.session_token));
-            res.headers_mut()
-                .append(header::SET_COOKIE, clear_handoff_cookie_header());
+            res.headers_mut().append(
+                header::SET_COOKIE,
+                clear_handoff_cookie_header(&verified_state.sid),
+            );
             no_store(res)
         }
         Ok(None) => deny(
@@ -668,7 +699,7 @@ async fn account_page(
         None => None,
     };
     let Some(session) = session else {
-        return start_operator_handoff(&state, "/auth/account").await;
+        return start_operator_handoff(&state, "/auth/account", "account").await;
     };
     let id_logout = format!("{}/logout", state.config.public_identity_origin());
     let body = format!(
