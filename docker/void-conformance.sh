@@ -637,7 +637,7 @@ echo "static->worker flip serves D1 rows: ok"
 log "8d2. Worker source maps enabled (original sources retainable)"
 # The VICE template opts the Worker out of source maps (top-level
 # build.sourcemap: false). Turn them on for this project: the 1.15 build
-# writes dist/ssr.original-sources.json beside the Worker, and a 1.15 CLI
+# writes dist/ssr.original-sources.json beside the Worker, and a 1.17 CLI
 # requires /capabilities.originalSources plus the store upload response.
 MAPAPP="$APP-maps"
 rm -rf "$WORK/$MAPAPP" && mkdir -p "$WORK/$MAPAPP"
@@ -1059,7 +1059,7 @@ log "12c. sandbox (SPEC-V2 §14 slice 2: stock void deploy of a getSandbox app)"
 # controller entry the CLI strips from the staged config (F3), builds the
 # pinned default recipe instead of the CLI package's Dockerfile path (F4),
 # and the live route proves exec + file roundtrip over HTTP. Runs once per
-# CLI in the void-compat matrix (1.13.1, 1.14.0 and 1.15.0/latest).
+# CLI in the void-compat matrix (1.13.1 and 1.17.1/latest).
 SBX="$APP-sbx"
 rm -rf "$WORK/$SBX" && cp -r "$WORK/$APP" "$WORK/$SBX"
 # Explicit platformImage passes the CLI's local-image gate

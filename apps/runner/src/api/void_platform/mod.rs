@@ -20,6 +20,7 @@
 //! in-flight cancel all refuse loudly or stay unwired; the deploy log says
 //! which.
 
+pub(crate) mod ai;
 pub(crate) mod analytics;
 pub(crate) mod auth;
 mod builds;
@@ -100,6 +101,10 @@ pub fn public_router() -> Router<AppState> {
 /// [`grant_middleware`] and checks its scope against the project.
 pub fn router(state: &AppState) -> Router<AppState> {
     Router::new()
+        .route("/ai/run", post(ai::run_handler))
+        .route("/ai/models", post(ai::models_handler))
+        .route("/ai/toMarkdown", post(ai::to_markdown_handler))
+        .route("/ai/provider", post(ai::provider_handler))
         .route("/me", get(auth::whoami_handler))
         .route(
             "/projects",

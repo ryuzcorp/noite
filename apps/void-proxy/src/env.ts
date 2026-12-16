@@ -23,10 +23,8 @@ export interface EdgeCache {
  * Proxy environment. Every field arrives as a plain-text var or a binding the
  * runner renders per fleet. Email is forwarded to the runner's public API
  * origin with the fleet's own token; SMTP credentials never enter the proxy.
- *
- * Security rule: proxy vars hold no operator-wide secret (no shared SMTP
- * password, no shared AI gateway key), only the per-fleet proxy token and
- * per-app endpoint keys.
+ * The operator's AI base/key/alias map are rendered into the proxy's own
+ * vars only, never into app Worker vars.
  */
 export interface Env {
   /** Noite app id. `projectId` in every request body is pinned to this. */
@@ -45,12 +43,12 @@ export interface Env {
   readonly __VOID_EMAIL_ENABLED?: string;
   /** Same KV namespace id the app uses for ISR. Required for `/revalidate`. */
   readonly ISR_CACHE?: IsrKvNamespace;
-  /** `/ai/*` answers 501 unless this is exactly `1`. */
-  readonly VOID_PROXY_AI_ENABLED?: string;
-  /** JSON model map for `/ai/run`: `{ "<model>": { "endpoint", "model" } }`. */
-  readonly VOID_PROXY_AI_MODELS?: string;
-  /** Per-app key for the operator AI endpoint (absent = keyless endpoint). */
-  readonly VOID_PROXY_AI_API_KEY?: string;
+  /** OpenAI-compatible upstream base URL. Setting it enables `/ai/*`. */
+  readonly NOITE_AI_BASE_URL?: string;
+  /** Optional upstream bearer key; proxy-only, never an app Worker var. */
+  readonly NOITE_AI_API_KEY?: string;
+  /** Optional JSON alias map: Void model name -> upstream model. */
+  readonly NOITE_AI_MODELS?: string;
 }
 
 /** Test seams. Production callers omit this and get the platform defaults. */

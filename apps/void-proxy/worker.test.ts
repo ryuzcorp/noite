@@ -153,10 +153,7 @@ describe("routing", () => {
   test("GET /health reports configured bindings", async () => {
     const env = makeEnv({
       ISR_CACHE: new FakeKv(),
-      VOID_PROXY_AI_ENABLED: "1",
-      VOID_PROXY_AI_MODELS: JSON.stringify({
-        "@cf/x": { endpoint: "https://e", model: "m" },
-      }),
+      NOITE_AI_BASE_URL: "https://ai.example.com/v1",
       __VOID_API_ORIGIN: "https://api.example.test",
       __VOID_EMAIL_ENABLED: "1",
     });
@@ -817,7 +814,11 @@ describe("/revalidate edge purge", () => {
       "src/routes.ts",
       "src/revalidate.ts",
       "src/email/send.ts",
+      "src/ai-utils.ts",
       "src/ai.ts",
+      "src/ai-models.ts",
+      "src/ai-markdown.ts",
+      "src/bridge.ts",
     ];
 
     const sources = await Promise.all(

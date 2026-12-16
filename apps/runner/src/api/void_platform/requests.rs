@@ -1,7 +1,7 @@
 //! `GET /projects/:id/requests`: the project's edge request feed for
 //! `void project requests [--status 5xx] [--range] [--json]`.
 //!
-//! Wire (stock `void` 1.15.0): `GET /projects/:id/requests?since&limit&status`
+//! Wire (stock `void` 1.17.1): `GET /projects/:id/requests?since&limit&status`
 //! → `{data: [{timestamp, type, method, status, bytes, durationMs, host,
 //! path, userAgent}], runtimeLogs?}` oldest first. `since` is a range (`15m`,
 //! `2h`, `3d`, default `1h`); `status` is `all` (or absent), a class (`5xx`)

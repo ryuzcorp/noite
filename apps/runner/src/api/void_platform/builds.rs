@@ -1,6 +1,6 @@
 //! Void build listing and logs: `void build logs [build] [--follow]`.
 //!
-//! Wire (stock `void` 1.15.0):
+//! Wire (stock `void` 1.17.1):
 //! - `GET /projects/:id/builds?limit` → `{builds: [{id, status, executor,
 //!   commit_sha, branch, exit_code, error, logs_url, created_at, started_at,
 //!   completed_at}]}` (newest first, `limit` default 20, capped 100).

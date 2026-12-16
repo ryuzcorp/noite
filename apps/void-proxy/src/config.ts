@@ -13,6 +13,15 @@
  * Email forwarding carries no SMTP credentials or recipient state: the
  * runner owns both, and the proxy only forwards `/email/send` to the public
  * API origin with the fleet token.
+ *
+ * The AI subsystem is one `Subsystem<AiSettings>`: `NOITE_AI_BASE_URL`
+ * enables it (`Off` when absent), the optional key and alias map parse into
+ * `Ready`, and an unusable base URL/alias map is `Misconfigured` (502 with
+ * the detail). `/health` reports whether it is ready.
+ *
+ * Transitions happen only when the operator changes the environment; nothing
+ * here is cached across requests, so every request sees one consistent
+ * snapshot.
  */
 
 import { isRecord, sanitizeForLog } from "./auth.ts";
@@ -37,23 +46,16 @@ export interface EmailForwardConfig {
 
 export type EmailConfig = Subsystem<EmailForwardConfig>;
 
-export interface AiModelMapping {
-  readonly endpoint: string;
-  readonly model: string;
+export interface AiSettings {
+  /** Normalized OpenAI-compatible upstream base URL (no trailing slash). */
+  readonly baseUrl: string;
+  /** Optional upstream bearer key; proxy-only, never an app Worker var. */
+  readonly apiKey: string | null;
+  /** Void model name -> upstream model; unmapped names pass through. */
+  readonly aliases: Readonly<Record<string, string>>;
 }
 
-export type AiModelsConfig =
-  | {
-      readonly _tag: "Ready";
-      readonly models: Readonly<Record<string, AiModelMapping>>;
-    }
-  | { readonly _tag: "Misconfigured"; readonly detail: string };
-
-export interface AiConfig {
-  /** `VOID_PROXY_AI_ENABLED === "1"`: the `/ai/*` capability gate. */
-  readonly enabled: boolean;
-  readonly models: AiModelsConfig;
-}
+export type AiConfig = Subsystem<AiSettings>;
 
 export interface ProxyConfig {
   readonly ai: AiConfig;
@@ -104,11 +106,13 @@ const readEmailConfig = (env: Env): EmailConfig => {
   };
 };
 
-const readAiModels = (env: Env): AiModelsConfig => {
-  const raw = (env.VOID_PROXY_AI_MODELS ?? "").trim();
-
+const readAiAliases = (
+  raw: string
+):
+  | { readonly aliases: Record<string, string> }
+  | { readonly detail: string } => {
   if (!raw) {
-    return { _tag: "Ready", models: {} };
+    return { aliases: {} };
   }
 
   let parsed: unknown;
@@ -116,33 +120,67 @@ const readAiModels = (env: Env): AiModelsConfig => {
   try {
     parsed = JSON.parse(raw);
   } catch {
-    return { _tag: "Misconfigured", detail: "ai model map invalid" };
+    return { detail: "ai model aliases invalid" };
   }
 
   if (!isRecord(parsed)) {
-    return { _tag: "Misconfigured", detail: "ai model map invalid" };
+    return { detail: "ai model aliases invalid" };
   }
 
-  const models: Record<string, AiModelMapping> = {};
+  const aliases: Record<string, string> = {};
 
   for (const [key, value] of Object.entries(parsed)) {
-    if (
-      isRecord(value) &&
-      typeof value.endpoint === "string" &&
-      typeof value.model === "string"
-    ) {
-      models[key] = { endpoint: value.endpoint, model: value.model };
+    if (typeof value !== "string" || value.trim().length === 0) {
+      return { detail: "ai model aliases invalid" };
     }
+
+    aliases[key] = value.trim();
   }
 
-  return { _tag: "Ready", models };
+  return { aliases };
+};
+
+const readAiConfig = (env: Env): AiConfig => {
+  const baseRaw = (env.NOITE_AI_BASE_URL ?? "").trim();
+
+  if (!baseRaw) {
+    return { _tag: "Off" };
+  }
+
+  let baseUrl: string;
+
+  try {
+    const parsed = new URL(baseRaw);
+
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return { _tag: "Misconfigured", detail: "ai base url must be http(s)" };
+    }
+
+    baseUrl = baseRaw.replace(/\/+$/u, "");
+  } catch {
+    return { _tag: "Misconfigured", detail: "ai base url invalid" };
+  }
+
+  const aliasResult = readAiAliases((env.NOITE_AI_MODELS ?? "").trim());
+
+  if ("detail" in aliasResult) {
+    return { _tag: "Misconfigured", detail: aliasResult.detail };
+  }
+
+  const apiKey = (env.NOITE_AI_API_KEY ?? "").trim();
+
+  return {
+    _tag: "Ready",
+    value: {
+      aliases: aliasResult.aliases,
+      apiKey: apiKey.length > 0 ? apiKey : null,
+      baseUrl,
+    },
+  };
 };
 
 export const readProxyConfig = (env: Env): ProxyConfig => ({
-  ai: {
-    enabled: env.VOID_PROXY_AI_ENABLED === "1",
-    models: readAiModels(env),
-  },
+  ai: readAiConfig(env),
   email: readEmailConfig(env),
   isr: env.ISR_CACHE
     ? { _tag: "Ready", value: env.ISR_CACHE }

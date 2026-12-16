@@ -29,7 +29,7 @@ use crate::{
 use super::{
     err,
     events::last_seq,
-    manifest::{validate_manifest_with_email, Refusal},
+    manifest::{validate_manifest_with_capabilities, Refusal},
     projects::app_scoped,
     schema::apply_schema,
 };
@@ -1608,11 +1608,12 @@ pub async fn deploy_handler(
             ),
         );
     }
-    let validated = match validate_manifest_with_email(
+    let validated = match validate_manifest_with_capabilities(
         &manifest,
         edge_enforces_https(&state.config),
         !state.config.sandbox_disabled,
         state.config.void_proxy.email_enabled(),
+        state.config.void_proxy.ai_enabled(),
     ) {
         Ok(validated) => validated,
         Err(refusal) => return refusal_response(&refusal),
@@ -2202,7 +2203,7 @@ mod tests {
             .expect("discovery");
         let (status, json) = response_json(res).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(json["platformVersion"], "1.15.0", "{json}");
+        assert_eq!(json["platformVersion"], "1.17.0", "{json}");
         assert_eq!(json["workerModuleStore"], true, "{json}");
         assert_eq!(json["directWorkerUpload"], true, "{json}");
         let res = app
@@ -2224,6 +2225,8 @@ mod tests {
             ("originalSources", true),
             ("flagship", false),
             ("images", false),
+            ("workersAi", false),
+            ("workerSettings", false),
         ] {
             assert_eq!(json[name], want, "{name}: {json}");
         }

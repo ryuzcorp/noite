@@ -4063,7 +4063,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(disc["platformVersion"], "1.15.0", "{disc}");
+        assert_eq!(disc["platformVersion"], "1.17.0", "{disc}");
         assert_eq!(disc["workerModuleStore"], true, "{disc}");
         assert_eq!(disc["capabilities"]["images"], false, "{disc}");
         let (status, caps, _) = roundtrip(
@@ -4079,6 +4079,8 @@ mod tests {
             ("browserRun", false),
             ("flagship", false),
             ("images", false),
+            ("workersAi", false),
+            ("workerSettings", false),
         ] {
             assert_eq!(caps[name], want, "{name}: {caps}");
         }

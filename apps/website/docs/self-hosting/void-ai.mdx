@@ -1,0 +1,98 @@
+---
+title: Void AI
+description: Run `void/ai` and `cloudflare.ai` bindings against one operator-configured OpenAI-compatible upstream.
+---
+
+Noite implements Void's AI proxy for every hosted Void app. The operator configures one OpenAI-compatible endpoint; each app reaches it through the cohosted `noite-void-proxy` over the `__VOID_PROXY` service binding. No provider key is needed in app Worker variables.
+
+## Operator configuration
+
+| Variable | Meaning |
+| --- | --- |
+| `NOITE_AI_BASE_URL` | OpenAI-compatible base URL (for example `https://api.openai.com/v1` or `https://openrouter.ai/api/v1`). Setting it enables AI for every app. Empty disables AI. |
+| `NOITE_AI_API_KEY` | Optional bearer key for the upstream. It is rendered into the cohosted proxy only and never into app Worker variables. |
+| `NOITE_AI_MODELS` | Optional JSON alias map, Void model name to upstream model: `{"@cf/meta/llama-3.3-70b-instruct-fp8-fast":"gpt-4o-mini"}`. Unmapped names pass through unchanged. |
+
+```bash
+NOITE_AI_BASE_URL=https://api.openai.com/v1
+NOITE_AI_API_KEY=sk-…
+NOITE_AI_MODELS={"@cf/meta/llama-3.3-70b-instruct-fp8-fast":"gpt-4o-mini"}
+```
+
+`http://` upstreams are allowed only for loopback hosts. In `NOITE_TENANCY=multi` the proxy runs inside a tenant fleet, whose egress policy cannot reach loopback or private addresses, so such bases fail boot validation naming `NOITE_AI_BASE_URL`. Changes take effect on the next app deploy, like other deploy-time configuration.
+
+When `NOITE_AI_BASE_URL` is unset, discovery and `/capabilities` keep AI off and every `/ai/*` call returns `501`:
+
+```json
+{"error":"platform capability unavailable","capability":"ai","message":"This Void platform does not enable Workers AI."}
+```
+
+## App usage (`void/ai`)
+
+```ts
+import { ai } from "void/ai";
+
+const result = await ai.run("@cf/meta/llama-3.3-70b-instruct-fp8-fast", {
+  messages: [{ role: "user", content: "Hello" }],
+});
+```
+
+Chat requests go to `/chat/completions`. `inputs.messages` is sent as-is; `inputs.prompt` is wrapped as one user message. `stream`, `tools` (Workers AI's `{name, description, parameters}` or OpenAI's function form), `tool_choice` and JSON-mode `response_format` are forwarded.
+
+### Model families and response shapes
+
+Families are decided from the **alias-resolved** model name (apply `NOITE_AI_MODELS` first):
+
+| Resolved name / input | Path and response |
+| --- | --- |
+| Workers AI style (`@cf/...`, `@hf/...`) | `/chat/completions`; response translated to `{ response, tool_calls?, usage? }`. `tool_calls` entries are `{ name, arguments }` with parsed JSON arguments when possible. Streaming emits Workers AI SSE: `data: {"response":"..."}` … `data: [DONE]`. |
+| Gateway/OpenAI style (`openai/...`, `google/...`, bare names) | `/chat/completions`; the upstream OpenAI JSON or SSE body is returned unchanged. |
+| `{ text: string \| string[] }` | `/embeddings`; response translated to Workers AI `{ shape, data }`. |
+| Image model (name contains `dall-e`, `gpt-image`, `imagen`, `flux`, `stable-diffusion`, `stable-image`, `dreamshaper`, `sdxl`, `text-to-image`, or `image` with a prompt) | `/images/generations`; `b64_json` response bytes become an `image/png` response (or the upstream binary response). `ai.image()` returns that `Response`; `ai.run()` returns a `Blob`. |
+
+Streaming failures after the response has started end with Void's terminal event rather than a broken connection:
+
+```
+event: void:error
+data: {"message":"Generation was interrupted. Please try again."}
+```
+
+An upstream `429` becomes the `UsageLimit` wire shape (`code: "usage_limit"`, `resource: "ai"`, `reason: "rate_limit"`, `message`, optional `retryAt` from `Retry-After`). Upstream non-429 errors retain their status and body.
+
+### Models and Markdown
+
+`ai.models(params)` fetches the upstream `GET /models` and maps it to Cloudflare's model-list entries (`id`, `source`, `name`, `description`, `task`, `tags`, `properties`). Tasks are inferred from the model id (`Text Embeddings`, `Text-to-Image`, or `Text Generation`); the `task` filter matches the task name or slug, and `search`, `source`, `page` and `per_page` are honored.
+
+`ai.toMarkdown(documents, options)` converts locally, without calling an upstream model. Text, Markdown, HTML, CSV and JSON are accepted; HTML becomes Markdown, CSV becomes a Markdown table, and JSON becomes a pretty-printed fenced `json` block. Other types return `415` with `{ error: "unsupported file type", message }` (invalid JSON returns `400`). Because documents travel over JSON, pass text as `blob`/`text`/`content` strings, data URLs, base64 payloads (`encoding: "base64"` or `{ __voidFile: true, data, type }`), or byte arrays; a serialized empty Blob has no bytes and is refused.
+
+`ai.provider(provider).fetch(path, init)` keeps Void's semantics: the app supplies its own provider key and receives the provider's native response. The operator AI key is never used for provider-native calls.
+
+## Direct binding (`cloudflare.ai`)
+
+```ts
+// void.config.ts
+export default defineConfig({
+  cloudflare: { ai: { binding: "AI" } },
+});
+```
+
+On a team platform, Void 1.17 sends manifest v10 with `bindings.workersAi: "AI"` (and `bindings.ai: true` when `void/ai` is used). Noite validates the binding name, requires AI to be enabled, and wraps the Worker entry to expose `c.env.AI` (or the configured name) backed by the same platform proxy:
+
+- `run(model, inputs, options)` — normal results, `stream` `ReadableStream`, `returnRawResponse` `Response`, and binary image results as `Blob`;
+- `models(params)` — the mapped model list;
+- `toMarkdown(files, options)` — local conversion (and the no-argument service form with `transform`/`supported`);
+- `gateway()` and `autorag()` throw; there is no AI Gateway or AutoRAG on Noite.
+
+Over the upstream's `429`, a direct binding call rejects with an error carrying `AI usage limit exceeded` and `status = 429`. Without the binding name in `void.config.ts`, `c.env.AI` is not provided.
+
+## `void dev` on a linked project
+
+When a project is linked and has no deployed proxy in development, Void's HTTP backend calls the platform's `/ai/run`, `/ai/models`, `/ai/toMarkdown` and `/ai/provider` with the project bearer (`__VOID_TOKEN`, `__VOID_PROXY_URL`) and no `aiToken`. The runner authenticates the bearer with its ordinary project scope, forwards the body to the same handlers the cohosted proxy uses, and streams the response back.
+
+## Differences from Cloudflare
+
+- One upstream endpoint serves every model; third-party gateway models are simply whatever models that OpenAI-compatible endpoint exposes and accepts.
+- AI Gateway cache, retry, timeout and logging headers are not applied; `ai.provider().fetch()` goes directly to the provider.
+- `toMarkdown` is local and supports only the five text formats above (no PDF, DOCX or image conversion).
+- Model listing task metadata is inferred from model ids because OpenAI-compatible `/models` has no Cloudflare task data.
+- Operator usage limits are whatever the configured upstream enforces; an upstream 429 is surfaced as Void's `UsageLimit`.

@@ -26,10 +26,10 @@
 //! omitted; the fleet token and AI key are [`RenderedCohost`] secrets, so a
 //! rotation flips the content hash and redeploys the proxy. SMTP settings
 //! never enter proxy vars — the runner owns them.
-//!
-//! Proxy-only settings (`VOID_PROXY_AI_API_KEY`) are ordinary Settings rows
-//! that [`split_proxy_settings`] pulls out of the Worker-vars input before
-//! the merges — they only ever reach the proxy render, never the app's vars.
+//! The operator AI base URL, key and alias map (`NOITE_AI_*`) are
+//! proxy-only vars: the key never reaches app Worker vars. The proxy has no
+//! per-app credential settings: SMTP belongs to the runner and AI belongs to
+//! the operator.
 
 use serde_json::{json, Value};
 
@@ -42,9 +42,8 @@ use crate::host::void_deploy;
 pub const MAIL_IDEMPOTENCY_BINDING: &str = "MAIL_IDEMPOTENCY";
 pub const MAIL_IDEMPOTENCY_NAMESPACE_ID: &str = "noite-void-proxy-mail";
 
-/// Proxy-only setting name: per-app AI endpoint key that only the proxy
-/// render consumes. Reserved as a Worker var on Void apps.
-pub const AI_API_KEY_SETTING: &str = "VOID_PROXY_AI_API_KEY";
+// No per-app proxy-only settings remain: email SMTP is runner config and AI
+// credentials are operator config rendered into the proxy's own vars.
 
 /// Deploy order among cohosted scripts: the proxy deploys after the
 /// sandbox controller ([`super::void_sandbox::SANDBOX_ORDER`]) and before
@@ -53,7 +52,7 @@ pub const PROXY_ORDER: u32 = 10;
 
 /// Vars holding secrets: substituted by their hashes for the content
 /// hash, so a rotation redeploys the proxy.
-const SECRET_VARS: &[&str] = &[void_deploy::PROXY_TOKEN_VAR, AI_API_KEY_SETTING];
+const SECRET_VARS: &[&str] = &[void_deploy::PROXY_TOKEN_VAR, "NOITE_AI_API_KEY"];
 
 /// The embedded proxy worker: `worker.ts` plus the `src/` tree it
 /// imports. The list is explicit (and pinned by test) so tests, helpers
@@ -80,8 +79,24 @@ const PROXY_SOURCES: &[CohostSource] = &[
         contents: include_str!("../../../void-proxy/src/revalidate.ts"),
     },
     CohostSource {
+        path: "src/ai-utils.ts",
+        contents: include_str!("../../../void-proxy/src/ai-utils.ts"),
+    },
+    CohostSource {
         path: "src/ai.ts",
         contents: include_str!("../../../void-proxy/src/ai.ts"),
+    },
+    CohostSource {
+        path: "src/ai-models.ts",
+        contents: include_str!("../../../void-proxy/src/ai-models.ts"),
+    },
+    CohostSource {
+        path: "src/ai-markdown.ts",
+        contents: include_str!("../../../void-proxy/src/ai-markdown.ts"),
+    },
+    CohostSource {
+        path: "src/bridge.ts",
+        contents: include_str!("../../../void-proxy/src/bridge.ts"),
     },
     CohostSource {
         path: "src/email/send.ts",
@@ -106,29 +121,17 @@ pub const PROXY_SCRIPT: CohostedScript = CohostedScript {
 };
 
 /// One fleet's proxy-only settings, split out of the Worker-vars input.
+/// Noite has no per-app proxy credentials: email SMTP is runner config and
+/// AI credentials are operator config.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct ProxySettings {
-    pub ai_api_key: Option<String>,
-}
+pub struct ProxySettings {}
 
-/// Split the proxy-only settings out of the merged Worker settings (app
-/// settings with the environment's overrides applied): the AI key becomes
-/// the proxy render's input, everything else flows to the app merges
-/// untouched and in order. Empty values read as unset (the worker treats
-/// missing and empty identically).
+/// Leave every app Worker setting untouched for the app merges. Kept as a
+/// seam for the deploy caller.
 pub fn split_proxy_settings(
     settings: Vec<(String, String)>,
 ) -> (ProxySettings, Vec<(String, String)>) {
-    let mut proxy = ProxySettings::default();
-    let mut rest = Vec::with_capacity(settings.len());
-    for (name, value) in settings {
-        if name == AI_API_KEY_SETTING {
-            proxy.ai_api_key = (!value.is_empty()).then_some(value);
-        } else {
-            rest.push((name, value));
-        }
-    }
-    (proxy, rest)
+    (ProxySettings::default(), settings)
 }
 
 /// What one fleet's proxy renders from: identity, the runner API origin and
@@ -176,16 +179,9 @@ pub fn render_proxy(ctx: &ProxyRenderCtx<'_>) -> RenderedCohost {
             Value::String("1".to_string()),
         );
     }
-    if operator.ai_enabled {
-        vars.insert(
-            "VOID_PROXY_AI_ENABLED".to_string(),
-            Value::String("1".to_string()),
-        );
-    }
-    put(&mut vars, "VOID_PROXY_AI_MODELS", &operator.ai_models);
-    if let Some(key) = &ctx.settings.ai_api_key {
-        put(&mut vars, AI_API_KEY_SETTING, key);
-    }
+    put(&mut vars, "NOITE_AI_BASE_URL", &operator.ai_base_url);
+    put(&mut vars, "NOITE_AI_API_KEY", &operator.ai_api_key);
+    put(&mut vars, "NOITE_AI_MODELS", &operator.ai_models);
     RenderedCohost {
         script: &PROXY_SCRIPT,
         secret_vars: SECRET_VARS,
@@ -222,17 +218,14 @@ mod tests {
             email_recipients: crate::config::EmailRecipientsPolicy::Verified,
             email_monthly_limit: 200,
             email_minute_limit: 10,
-            ai_enabled: true,
-            ai_models: r#"{"@cf/m": {"endpoint": "https://ai.example.com/v1", "model": "m"}}"#
-                .to_string(),
-            ai_allow_plaintext: false,
+            ai_base_url: "https://ai.example.com/v1".to_string(),
+            ai_api_key: "operator-ai-key".to_string(),
+            ai_models: r#"{"@cf/m":"gpt-4o-mini"}"#.to_string(),
         }
     }
 
     fn settings() -> ProxySettings {
-        ProxySettings {
-            ai_api_key: Some("app-a-ai-key".to_string()),
-        }
+        ProxySettings::default()
     }
 
     /// The embedded set is exactly SPEC's list — the entry plus the `src/`
@@ -250,7 +243,11 @@ mod tests {
                 "src/isr-keys.ts",
                 "src/auth.ts",
                 "src/revalidate.ts",
+                "src/ai-utils.ts",
                 "src/ai.ts",
+                "src/ai-models.ts",
+                "src/ai-markdown.ts",
+                "src/bridge.ts",
                 "src/email/send.ts",
                 "src/config.ts",
                 "src/routes.ts",
@@ -311,9 +308,9 @@ mod tests {
                     "__VOID_ENVIRONMENT_ID": "env-1",
                     "__VOID_EMAIL_DOMAIN": "mail.example.com",
                     "__VOID_EMAIL_ENABLED": "1",
-                    "VOID_PROXY_AI_ENABLED": "1",
-                    "VOID_PROXY_AI_MODELS": r#"{"@cf/m": {"endpoint": "https://ai.example.com/v1", "model": "m"}}"#,
-                    "VOID_PROXY_AI_API_KEY": "app-a-ai-key",
+                    "NOITE_AI_BASE_URL": "https://ai.example.com/v1",
+                    "NOITE_AI_API_KEY": "operator-ai-key",
+                    "NOITE_AI_MODELS": r#"{"@cf/m":"gpt-4o-mini"}"#,
                 },
             })
         );
@@ -370,9 +367,7 @@ mod tests {
             api_origin: "https://api.noite.example",
             environment_id: None,
             operator: &operator,
-            settings: &ProxySettings {
-                ai_api_key: Some("ai-key-a".to_string()),
-            },
+            settings: &ProxySettings::default(),
         });
         let b = render_proxy(&ProxyRenderCtx {
             app_id: "app-b",
@@ -381,55 +376,48 @@ mod tests {
             api_origin: "https://api.noite.example",
             environment_id: Some("env-b"),
             operator: &operator,
-            settings: &ProxySettings {
-                ai_api_key: Some("ai-key-b".to_string()),
-            },
+            settings: &ProxySettings::default(),
         });
         let a_text = serde_json::to_string(&a.config).unwrap();
         let b_text = serde_json::to_string(&b.config).unwrap();
-        for secret in ["token-a", "ai-key-a", "shared-smtp-secret"] {
+        for secret in ["token-a", "shared-smtp-secret"] {
             assert!(!b_text.contains(secret), "B's render leaks {}", secret);
         }
-        for secret in ["token-b", "ai-key-b", "shared-smtp-secret"] {
+        for secret in ["token-b", "shared-smtp-secret"] {
             assert!(!a_text.contains(secret), "A's render leaks {}", secret);
         }
         assert!(b_text.contains("env-b"), "B's render lost its environment");
         assert!(!a_text.contains("env-b"), "A's render leaked B's environment");
-        // …while the operator section is shared.
-        for shared in ["api.noite.example", "mail.example.com", "ai.example.com"] {
+        // …while the operator section, including the proxy-only AI key,
+        // is shared by every fleet.
+        for shared in [
+            "api.noite.example",
+            "mail.example.com",
+            "ai.example.com",
+            "operator-ai-key",
+        ] {
             assert!(a_text.contains(shared), "A lost {}", shared);
             assert!(b_text.contains(shared), "B lost {}", shared);
         }
     }
 
-    /// The split pulls the AI credential out of the Worker-vars input and
-    /// leaves everything else — order included — for the app merges.
+    /// Noite has no per-app proxy credentials: every Worker setting passes
+    /// through to the app merges untouched and in order.
     #[test]
     fn proxy_only_settings_split_out_of_worker_vars() {
         let (proxy, rest) = split_proxy_settings(vec![
             ("MODEL".to_string(), "x".to_string()),
             ("PORT".to_string(), "1".to_string()),
-            (AI_API_KEY_SETTING.to_string(), "k".to_string()),
+            ("NOITE_AI_MODELS".to_string(), "m".to_string()),
         ]);
-        assert_eq!(
-            proxy,
-            ProxySettings {
-                ai_api_key: Some("k".to_string()),
-            }
-        );
+        assert_eq!(proxy, ProxySettings::default());
         assert_eq!(
             rest,
             vec![
                 ("MODEL".to_string(), "x".to_string()),
                 ("PORT".to_string(), "1".to_string()),
+                ("NOITE_AI_MODELS".to_string(), "m".to_string()),
             ]
         );
-
-        let (proxy, rest) = split_proxy_settings(vec![
-            (AI_API_KEY_SETTING.to_string(), String::new()),
-            ("MODEL".to_string(), "x".to_string()),
-        ]);
-        assert_eq!(proxy.ai_api_key, None);
-        assert_eq!(rest, vec![("MODEL".to_string(), "x".to_string())]);
     }
 }

@@ -123,26 +123,6 @@ pub fn strip_endpoint_userinfo(endpoint: &str) -> String {
     out
 }
 
-/// Host part of an http(s) URL without new deps: strip scheme, authority,
-/// port. None when no `://` or empty host. A bracketed literal yields its
-/// address (`https://[::1]:8080/x` → `::1`); splitting the port at the
-/// first colon would return `[` instead.
-fn url_host(raw: &str) -> Option<String> {
-    let (_, rest) = raw.split_once("://")?;
-    let auth = rest.split('/').next().unwrap_or("");
-    let auth = auth.split('@').next_back().unwrap_or("");
-    let host = if let Some(bracketed) = auth.strip_prefix('[') {
-        bracketed.split(']').next().unwrap_or("")
-    } else {
-        auth.split(':').next().unwrap_or("")
-    };
-    let host = host.trim().trim_matches('.');
-    if host.is_empty() {
-        return None;
-    }
-    Some(host.to_string())
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tenancy {
     Single,
@@ -820,8 +800,7 @@ pub fn parse_do_not_track(raw: Option<&str>) -> bool {
         .is_some_and(|v| !v.is_empty() && v != "0")
 }
 
-/// Strict opt-in flag (`NOITE_VOID_AI_ENABLED`, `NOITE_VOID_SMTP_ALLOW_PLAINTEXT`,
-/// `NOITE_VOID_AI_ALLOW_PLAINTEXT`):
+/// Strict opt-in flag (`NOITE_VOID_SMTP_ALLOW_PLAINTEXT`):
 /// unset or blank is off, `1`/`true`/`on` (case-insensitive) is on,
 /// `0`/`false`/`off` is explicitly off, and anything else records a boot
 /// problem naming the var — a typo'd `yes` must fail loudly, never arm a
@@ -930,9 +909,10 @@ impl EmailRecipientsPolicy {
 }
 
 /// Operator config for Noite's Void platform email and AI features (SPEC,
-/// Void platform proxy). Email and AI are both off unless configured here.
-/// The SMTP credentials stay in the runner process (they are never rendered
-/// into a tenant fleet's proxy vars); the AI endpoint key is per app.
+/// Void platform proxy). Email is off unless configured here, and AI is
+/// enabled by `NOITE_AI_BASE_URL`. SMTP credentials stay in the runner
+/// process; the AI base URL/key/alias map render into the proxy's own vars
+/// only, never into app Worker vars.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VoidProxyConfig {
     /// Sender domain every shared-domain `from` address is pinned to
@@ -957,20 +937,15 @@ pub struct VoidProxyConfig {
     /// Rolling 60-second recipient-attempt allowance
     /// (`NOITE_EMAIL_MINUTE_LIMIT`, default 10).
     pub email_minute_limit: u32,
-    /// `/ai/*` live (`NOITE_VOID_AI_ENABLED=1`); otherwise every AI call
-    /// answers 501.
-    pub ai_enabled: bool,
-    /// Model map JSON for `/ai/run` (`NOITE_VOID_AI_MODELS`):
-    /// `{ "<model>": { "endpoint", "model" } }`. Validated at boot.
+    /// OpenAI-compatible upstream base URL (`NOITE_AI_BASE_URL`). Setting
+    /// it enables AI for every app on this install; empty disables it.
+    pub ai_base_url: String,
+    /// Optional upstream bearer key (`NOITE_AI_API_KEY`). Rendered only into
+    /// each fleet's proxy vars, never into app Worker vars.
+    pub ai_api_key: String,
+    /// Optional JSON alias map (`NOITE_AI_MODELS`): Void model name ->
+    /// upstream model. Unmapped names pass through unchanged.
     pub ai_models: String,
-    /// Plaintext AI endpoints allowed (`NOITE_VOID_AI_ALLOW_PLAINTEXT=1`):
-    /// without it every `http://` model endpoint fails the boot, and with
-    /// it only loopback endpoints boot — the per-app key travels in the
-    /// upstream `Authorization` header, so plaintext past loopback would
-    /// leak it on the wire. In multi tenancy the allowance is inert:
-    /// loopback endpoints are unreachable from tenant fleets, so they
-    /// fail the boot with or without it.
-    pub ai_allow_plaintext: bool,
 }
 
 impl Default for VoidProxyConfig {
@@ -985,9 +960,9 @@ impl Default for VoidProxyConfig {
             email_recipients: EmailRecipientsPolicy::Verified,
             email_monthly_limit: 200,
             email_minute_limit: 10,
-            ai_enabled: false,
+            ai_base_url: String::new(),
+            ai_api_key: String::new(),
             ai_models: String::new(),
-            ai_allow_plaintext: false,
         }
     }
 }
@@ -1083,12 +1058,21 @@ impl VoidProxyConfig {
             email_recipients,
             email_monthly_limit: count("NOITE_EMAIL_MONTHLY_LIMIT", 200, problems),
             email_minute_limit: count("NOITE_EMAIL_MINUTE_LIMIT", 10, problems),
-            ai_enabled: env_flag("NOITE_VOID_AI_ENABLED", problems),
-            ai_models: env::var("NOITE_VOID_AI_MODELS")
+            ai_base_url: env::var("NOITE_AI_BASE_URL")
                 .map(|v| v.trim().to_string())
                 .unwrap_or_default(),
-            ai_allow_plaintext: env_flag("NOITE_VOID_AI_ALLOW_PLAINTEXT", problems),
+            ai_api_key: env::var("NOITE_AI_API_KEY")
+                .map(|v| v.trim().to_string())
+                .unwrap_or_default(),
+            ai_models: env::var("NOITE_AI_MODELS")
+                .map(|v| v.trim().to_string())
+                .unwrap_or_default(),
         }
+    }
+
+    /// Whether AI is configured for this install (the base URL is set).
+    pub fn ai_enabled(&self) -> bool {
+        !self.ai_base_url.is_empty()
     }
 
     /// Boot validation for the proxy section, appended to `validate`'s
@@ -1157,80 +1141,54 @@ impl VoidProxyConfig {
                 self.smtp_host, reason
             ));
         }
-        if self.smtp_security == SmtpSecurity::None
-            && !self.smtp_host.is_empty()
-            && !self.email_domain.is_empty()
-            && !is_loopback_host(&self.smtp_host)
-        {
-            // Already reported above; no second problem for the same var.
+        if !self.ai_base_url.is_empty() {
+            match reqwest::Url::parse(&self.ai_base_url) {
+                Ok(url) if matches!(url.scheme(), "http" | "https") && url.host_str().is_some() => {
+                    let host = url.host_str().unwrap_or("");
+                    if url.scheme() == "http" && !is_loopback_host(host) {
+                        problems.push(format!(
+                            "NOITE_AI_BASE_URL uses a plaintext http endpoint; http is allowed only for loopback hosts (got {:?})",
+                            self.ai_base_url
+                        ));
+                    }
+                    let egress_refusal = if tenancy.enforces_isolation() {
+                        proxy_egress_refusal(host).map(|reason| (host, reason))
+                    } else {
+                        None
+                    };
+                    if let Some((host, reason)) = egress_refusal {
+                        problems.push(format!(
+                            "NOITE_AI_BASE_URL host {:?} is unreachable from tenant fleets in multi/hosted tenancy ({}; fleet egress rejects loopback and private destinations, so use a publicly reachable endpoint)",
+                            host, reason
+                        ));
+                    }
+                }
+                _ => problems.push(format!(
+                    "NOITE_AI_BASE_URL must be an http(s) URL, got {:?}",
+                    self.ai_base_url
+                )),
+            }
         }
         if !self.ai_models.is_empty() {
             match serde_json::from_str::<serde_json::Value>(&self.ai_models) {
                 Ok(serde_json::Value::Object(map)) => {
-                    for (model, mapping) in &map {
-                        let endpoint = mapping.get("endpoint").and_then(|v| v.as_str());
-                        let target = mapping.get("model").and_then(|v| v.as_str());
-                        let endpoint_ok = endpoint.is_some_and(|url| {
-                            (url.starts_with("http://") || url.starts_with("https://"))
-                                && url_host(url).is_some()
-                        });
-                        if !endpoint_ok {
+                    for (model, target) in &map {
+                        if target
+                            .as_str()
+                            .is_none_or(|upstream| upstream.trim().is_empty())
+                        {
                             problems.push(format!(
-                                "NOITE_VOID_AI_MODELS[{:?}] needs an `endpoint` http(s) URL, got {}",
-                                model,
-                                endpoint.map_or("nothing".to_string(), |u| format!("{:?}", u))
-                            ));
-                        }
-                        // Plaintext AI endpoints carry the per-app key in an
-                        // `Authorization` header, so `http` needs the
-                        // explicit allowance — and even then only loopback
-                        // sidecars boot (anything past loopback would leak
-                        // the key on the wire).
-                        if let Some(url) = endpoint.filter(|url| url.starts_with("http://")) {
-                            if !self.ai_allow_plaintext {
-                                problems.push(format!(
-                                    "NOITE_VOID_AI_MODELS[{:?}] uses a plaintext http endpoint; set NOITE_VOID_AI_ALLOW_PLAINTEXT=1 to allow http loopback endpoints",
-                                    model
-                                ));
-                            } else if !url_host(url).is_some_and(|host| is_loopback_host(&host)) {
-                                problems.push(format!(
-                                    "NOITE_VOID_AI_MODELS[{:?}] uses a plaintext http endpoint to a non-loopback host (http endpoints must be loopback sidecars)",
-                                    model
-                                ));
-                            }
-                        }
-                        let endpoint_refusal = if tenancy.enforces_isolation() {
-                            endpoint.and_then(url_host).and_then(|host| {
-                                proxy_egress_refusal(&host).map(|reason| (host, reason))
-                            })
-                        } else {
-                            None
-                        };
-                        if let Some((host, reason)) = endpoint_refusal {
-                            problems.push(format!(
-                                "NOITE_VOID_AI_MODELS[{:?}] endpoint host {:?} is unreachable from tenant fleets in multi/hosted tenancy ({}; fleet egress rejects loopback and private destinations, so use a publicly reachable endpoint)",
-                                model, host, reason
-                            ));
-                        }
-                        if target.is_none_or(|m| m.trim().is_empty()) {
-                            problems.push(format!(
-                                "NOITE_VOID_AI_MODELS[{:?}] needs a non-empty `model` name",
+                                "NOITE_AI_MODELS[{:?}] must map to a non-empty upstream model string",
                                 model
                             ));
                         }
                     }
                 }
                 _ => problems.push(
-                    "NOITE_VOID_AI_MODELS must be a JSON object like `{\"<model>\": {\"endpoint\": \"https://…\", \"model\": \"…\"}}`"
+                    "NOITE_AI_MODELS must be a JSON object mapping Void model names to upstream model names, e.g. `{\"@cf/meta/llama-3.3-70b-instruct-fp8-fast\":\"gpt-4o-mini\"}`"
                         .into(),
                 ),
             }
-        }
-        if !self.ai_models.is_empty() && !self.ai_enabled {
-            problems.push(
-                "NOITE_VOID_AI_MODELS is set but NOITE_VOID_AI_ENABLED is not `1` (every AI call would answer 501)"
-                    .into(),
-            );
         }
     }
 }
@@ -1273,8 +1231,8 @@ fn is_cgnat_v4(ip: &std::net::Ipv4Addr) -> bool {
     octets[0] == 100 && (octets[1] & 0xc0) == 0x40
 }
 
-/// Why a Void proxy upstream host (`NOITE_SMTP_HOST`, an
-/// `NOITE_VOID_AI_MODELS` endpoint) can never answer from a tenant fleet
+/// Why a Void proxy upstream host (`NOITE_SMTP_HOST`, a `NOITE_AI_BASE_URL`
+/// endpoint) can never answer from a tenant fleet
 /// in multi tenancy: the fleet egress policy rejects fleet→loopback/private
 /// destinations, so the boot refuses it instead of 502ing at send time.
 /// Literal IPs classify by range (loopback, private including ULA,
@@ -5210,9 +5168,9 @@ mod tests {
                 "NOITE_SMTP_PASSWORD",
                 "NOITE_EMAIL_DOMAIN",
                 "NOITE_EMAIL_RECIPIENTS",
-                "NOITE_VOID_AI_ENABLED",
-                "NOITE_VOID_AI_MODELS",
-                "NOITE_VOID_AI_ALLOW_PLAINTEXT",
+                "NOITE_AI_BASE_URL",
+                "NOITE_AI_API_KEY",
+                "NOITE_AI_MODELS",
                 "NOITE_VOID_SANDBOX_MAX_CONCURRENT",
                 "VOID_SANDBOX_BUNDLE_DIR",
                 "RUNNER_CI",
@@ -6150,7 +6108,9 @@ mod tests {
             assert_eq!(proxy.email_monthly_limit, 200);
             assert_eq!(proxy.email_minute_limit, 10);
             assert!(!proxy.email_enabled());
-            assert!(!proxy.ai_enabled);
+            assert!(!proxy.ai_enabled());
+            assert!(proxy.ai_base_url.is_empty());
+            assert!(proxy.ai_api_key.is_empty());
             assert!(proxy.ai_models.is_empty());
         });
     }
@@ -6198,7 +6158,7 @@ mod tests {
     }
 
     /// A fully configured section parses: SMTP relay fields, recipient
-    /// policy and quotas pass through verbatim.
+    /// policy, quotas and the operator AI settings pass through verbatim.
     #[test]
     fn void_proxy_full_config_parses() {
         with_env(
@@ -6212,11 +6172,9 @@ mod tests {
                 ("NOITE_EMAIL_RECIPIENTS", "any"),
                 ("NOITE_EMAIL_MONTHLY_LIMIT", "500"),
                 ("NOITE_EMAIL_MINUTE_LIMIT", "25"),
-                ("NOITE_VOID_AI_ENABLED", "1"),
-                (
-                    "NOITE_VOID_AI_MODELS",
-                    r#"{"@cf/meta/llama": {"endpoint": "https://ai.example.com/v1", "model": "llama"}}"#,
-                ),
+                ("NOITE_AI_BASE_URL", "https://ai.example.com/v1"),
+                ("NOITE_AI_API_KEY", "operator-key"),
+                ("NOITE_AI_MODELS", r#"{"@cf/meta/llama":"gpt-4o-mini"}"#),
             ],
             || {
                 let cfg = Config::from_env().expect("full proxy config must boot");
@@ -6231,21 +6189,20 @@ mod tests {
                 assert_eq!(proxy.email_monthly_limit, 500);
                 assert_eq!(proxy.email_minute_limit, 25);
                 assert!(proxy.email_enabled());
-                assert!(proxy.ai_enabled);
-                assert!(proxy.ai_models.contains("@cf/meta/llama"));
-                assert!(!proxy.ai_allow_plaintext);
+                assert!(proxy.ai_enabled());
+                assert_eq!(proxy.ai_base_url, "https://ai.example.com/v1");
+                assert_eq!(proxy.ai_api_key, "operator-key");
+                assert_eq!(proxy.ai_models, r#"{"@cf/meta/llama":"gpt-4o-mini"}"#);
             },
         );
     }
 
     /// Every malformed proxy value refuses the boot naming the var: modes,
-    /// ports, flags, domain/host shapes, allowlist entries and the model
-    /// map — plus the cross-field rules (host without domain, plain
-    /// without the allowance, models without the AI flag, `http` AI
-    /// endpoints without the allowance or past loopback).
+    /// ports, flags, domain/host shapes, allowlist entries and the AI base
+    /// URL/alias map — plus the cross-field rules (host without domain,
+    /// plain without the allowance, non-loopback plaintext AI URLs).
     #[test]
     fn void_proxy_misconfiguration_fails_boot_naming_the_var() {
-        let models = r#"{"@cf/m": {"endpoint": "https://ai.example.com/v1", "model": "m"}}"#;
         let cases: &[(&[(&str, &str)], &str)] = &[
             (&[("NOITE_SMTP_SECURITY", "ssl")], "NOITE_SMTP_SECURITY"),
             (&[("NOITE_SMTP_PORT", "smtp")], "NOITE_SMTP_PORT"),
@@ -6258,7 +6215,6 @@ mod tests {
                 ],
                 "NOITE_SMTP_SECURITY",
             ),
-            (&[("NOITE_VOID_AI_ENABLED", "yes")], "NOITE_VOID_AI_ENABLED"),
             (
                 &[("NOITE_EMAIL_DOMAIN", "not a domain")],
                 "NOITE_EMAIL_DOMAIN",
@@ -6319,60 +6275,26 @@ mod tests {
                 &[("NOITE_EMAIL_MINUTE_LIMIT", "-1")],
                 "NOITE_EMAIL_MINUTE_LIMIT",
             ),
+            (&[("NOITE_AI_BASE_URL", "not-a-url")], "NOITE_AI_BASE_URL"),
             (
-                &[("NOITE_VOID_AI_MODELS", "not json")],
-                "NOITE_VOID_AI_MODELS",
-            ),
-            (&[("NOITE_VOID_AI_MODELS", "[1]")], "NOITE_VOID_AI_MODELS"),
-            (
-                &[(
-                    "NOITE_VOID_AI_MODELS",
-                    r#"{"m": {"endpoint": "https://ai.example.com/v1"}}"#,
-                )],
-                "NOITE_VOID_AI_MODELS",
+                &[("NOITE_AI_BASE_URL", "ftp://ai.example.com/v1")],
+                "NOITE_AI_BASE_URL",
             ),
             (
-                &[(
-                    "NOITE_VOID_AI_MODELS",
-                    r#"{"m": {"endpoint": "gopher://x", "model": "m"}}"#,
-                )],
-                "NOITE_VOID_AI_MODELS",
-            ),
-            // Plaintext AI endpoints: refused without the allowance, and
-            // past loopback even with it (a LAN name still crosses the
-            // wire in cleartext).
-            (
-                &[(
-                    "NOITE_VOID_AI_MODELS",
-                    r#"{"m": {"endpoint": "http://127.0.0.1:8080/v1", "model": "m"}}"#,
-                )],
-                "NOITE_VOID_AI_ALLOW_PLAINTEXT",
+                &[("NOITE_AI_BASE_URL", "http://ai.example.com/v1")],
+                "NOITE_AI_BASE_URL",
             ),
             (
-                &[("NOITE_VOID_AI_ALLOW_PLAINTEXT", "yes")],
-                "NOITE_VOID_AI_ALLOW_PLAINTEXT",
+                &[("NOITE_AI_BASE_URL", "http://nas.local:8080/v1")],
+                "NOITE_AI_BASE_URL",
             ),
+            (&[("NOITE_AI_MODELS", "not json")], "NOITE_AI_MODELS"),
+            (&[("NOITE_AI_MODELS", "[1]")], "NOITE_AI_MODELS"),
             (
-                &[
-                    ("NOITE_VOID_AI_ALLOW_PLAINTEXT", "1"),
-                    (
-                        "NOITE_VOID_AI_MODELS",
-                        r#"{"m": {"endpoint": "http://ai.example.com/v1", "model": "m"}}"#,
-                    ),
-                ],
-                "NOITE_VOID_AI_MODELS",
+                &[("NOITE_AI_MODELS", r#"{"m":{"upstream":1}}"#)],
+                "NOITE_AI_MODELS",
             ),
-            (
-                &[
-                    ("NOITE_VOID_AI_ALLOW_PLAINTEXT", "1"),
-                    (
-                        "NOITE_VOID_AI_MODELS",
-                        r#"{"m": {"endpoint": "http://nas.local:8080/v1", "model": "m"}}"#,
-                    ),
-                ],
-                "NOITE_VOID_AI_MODELS",
-            ),
-            (&[("NOITE_VOID_AI_MODELS", models)], "NOITE_VOID_AI_ENABLED"),
+            (&[("NOITE_AI_MODELS", r#"{"m":""}"#)], "NOITE_AI_MODELS"),
         ];
         for (vars, var) in cases {
             with_env(vars, || {
@@ -6394,7 +6316,6 @@ mod tests {
                 ("NOITE_EMAIL_RECIPIENTS", "ANY"),
                 ("NOITE_EMAIL_MONTHLY_LIMIT", "0"),
                 ("NOITE_EMAIL_MINUTE_LIMIT", "0"),
-                ("NOITE_VOID_AI_ENABLED", "off"),
             ],
             || {
                 let cfg = Config::from_env().expect("loopback none must boot");
@@ -6407,7 +6328,7 @@ mod tests {
                 assert_eq!(proxy.email_monthly_limit, 0);
                 assert_eq!(proxy.email_minute_limit, 0);
                 assert!(proxy.email_enabled());
-                assert!(!proxy.ai_enabled);
+                assert!(!proxy.ai_enabled());
             },
         );
         // Security defaults: unset port follows the transport.
@@ -6421,20 +6342,18 @@ mod tests {
         assert_eq!(proxy.effective_smtp_port(), 465);
         proxy.smtp_security = SmtpSecurity::None;
         assert_eq!(proxy.effective_smtp_port(), 25);
-        // `http` AI endpoints boot only with the allowance on loopback
-        // sidecars (`127/8`, `localhost`).
+        // Plaintext `http` AI base URLs boot for loopback hosts without any
+        // extra allowance flag.
         with_env(
             &[
-                ("NOITE_VOID_AI_ENABLED", "1"),
-                ("NOITE_VOID_AI_ALLOW_PLAINTEXT", "1"),
-                (
-                    "NOITE_VOID_AI_MODELS",
-                    r#"{"a": {"endpoint": "http://127.0.0.1:8080/v1", "model": "m"}, "b": {"endpoint": "http://localhost:11434/v1", "model": "m"}}"#,
-                ),
+                ("NOITE_AI_BASE_URL", "http://127.0.0.1:8080/v1"),
+                ("NOITE_AI_API_KEY", "local-key"),
+                ("NOITE_AI_MODELS", r#"{"@cf/m":"local-model"}"#),
             ],
             || {
-                let cfg = Config::from_env().expect("http loopback+allowance must boot");
-                assert!(cfg.void_proxy.ai_allow_plaintext);
+                let cfg = Config::from_env().expect("http loopback base must boot");
+                assert!(cfg.void_proxy.ai_enabled());
+                assert_eq!(cfg.void_proxy.ai_api_key, "local-key");
             },
         );
     }
@@ -6501,9 +6420,9 @@ mod tests {
                 },
             );
         }
-        // AI endpoint URLs on the same forms. The plaintext allowance is
-        // set throughout, so the `http` loopback legs pin that the
-        // allowance cannot save them in multi.
+        // AI base URLs on the same forms: both https private/loopback hosts
+        // and http loopback hosts boot in single tenancy and fail in multi
+        // because the tenant fleet egress policy cannot reach them.
         let refused_endpoints = [
             "https://127.0.0.1/v1",
             "https://[::1]/v1",
@@ -6524,33 +6443,19 @@ mod tests {
             "http://localhost:11434/v1",
         ];
         for endpoint in refused_endpoints {
-            let models = format!(
-                "{{\"m\": {{\"endpoint\": {:?}, \"model\": \"m\"}}}}",
-                endpoint
-            );
             with_env(
-                &[
-                    ("NOITE_TENANCY", "multi"),
-                    ("NOITE_VOID_AI_ENABLED", "1"),
-                    ("NOITE_VOID_AI_ALLOW_PLAINTEXT", "1"),
-                    ("NOITE_VOID_AI_MODELS", models.as_str()),
-                ],
+                &[("NOITE_TENANCY", "multi"), ("NOITE_AI_BASE_URL", endpoint)],
                 || {
                     let err = Config::from_env().expect_err("multi must refuse the endpoint");
                     let msg = format!("{err:#}");
                     assert!(
-                        msg.contains("NOITE_VOID_AI_MODELS"),
+                        msg.contains("NOITE_AI_BASE_URL"),
                         "names the var for {endpoint:?}: {msg}"
                     );
                 },
             );
             with_env(
-                &[
-                    ("NOITE_TENANCY", "single"),
-                    ("NOITE_VOID_AI_ENABLED", "1"),
-                    ("NOITE_VOID_AI_ALLOW_PLAINTEXT", "1"),
-                    ("NOITE_VOID_AI_MODELS", models.as_str()),
-                ],
+                &[("NOITE_TENANCY", "single"), ("NOITE_AI_BASE_URL", endpoint)],
                 || {
                     Config::from_env().expect("single keeps the endpoint it always allowed");
                 },
@@ -6595,16 +6500,8 @@ mod tests {
                 );
             }
             for endpoint in endpoints {
-                let models = format!(
-                    "{{\"m\": {{\"endpoint\": {:?}, \"model\": \"m\"}}}}",
-                    endpoint
-                );
                 with_env(
-                    &[
-                        ("NOITE_TENANCY", tenancy),
-                        ("NOITE_VOID_AI_ENABLED", "1"),
-                        ("NOITE_VOID_AI_MODELS", models.as_str()),
-                    ],
+                    &[("NOITE_TENANCY", tenancy), ("NOITE_AI_BASE_URL", endpoint)],
                     || {
                         Config::from_env().expect("public endpoint must boot");
                     },

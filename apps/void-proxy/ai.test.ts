@@ -1,13 +1,15 @@
 // /ai/*: provider envelope round-trips, auth defaults, path guard, error
 // mapping, SSE passthrough, /ai/run model map, and the 501 shapes.
 /* oxlint-disable anti-slop/no-runtime-typeof, anti-slop/no-unsafe-dictionary-type, anti-slop/no-known-value-widening, anti-slop/require-safety-comment-for-type-assertion -- tests shuttle untyped JSON bodies and assert on parsed shapes */
+/* oxlint-disable anti-slop/no-shape-in-symbol-names -- assertions name the Workers AI embeddings wire field `shape` */
 import { createServer } from "node:http";
 
 import { describe, expect, test } from "vite-plus/test";
 
 import { PROVIDER_BASE_URLS, PROVIDER_AUTH_DEFAULTS } from "./src/ai.ts";
-import type { Env } from "./src/env.ts";
+import type { Env, ProxyDeps } from "./src/env.ts";
 import { makeEnv, post } from "./test-helpers.ts";
+import { handleFetch } from "./worker.ts";
 
 interface SeenRequest {
   url: string;
@@ -141,7 +143,7 @@ const localFetch =
   };
 
 const aiEnv = (overrides: Partial<Env> = {}): Env =>
-  makeEnv({ VOID_PROXY_AI_ENABLED: "1", ...overrides });
+  makeEnv({ NOITE_AI_BASE_URL: "https://ai.example.com/v1", ...overrides });
 
 const providerBody = (
   overrides: Record<string, unknown> = {}
@@ -154,7 +156,7 @@ const providerBody = (
 });
 
 describe("ai capability gate", () => {
-  test("/ai/* without the flag is a 501", async () => {
+  test("/ai/* without an AI base URL is the platform capability refusal", async () => {
     for (const path of [
       "/ai/provider",
       "/ai/run",
@@ -164,8 +166,23 @@ describe("ai capability gate", () => {
       // oxlint-disable-next-line eslint/no-await-in-loop -- sequential cases, each asserted before the next
       const { status, json } = await post(path, providerBody(), makeEnv());
       expect(status).toBe(501);
-      expect(json).toEqual({ error: "ai not configured" });
+      expect(json).toEqual({
+        capability: "ai",
+        error: "platform capability unavailable",
+        message: "This Void platform does not enable Workers AI.",
+      });
     }
+  });
+
+  test("an unusable alias map is a 502 detail", async () => {
+    const { status, json } = await post(
+      "/ai/run",
+      { inputs: { prompt: "hi" }, model: "@cf/x" },
+      aiEnv({ NOITE_AI_MODELS: "{nope" })
+    );
+
+    expect(status).toBe(502);
+    expect(json).toEqual({ error: "ai model aliases invalid" });
   });
 });
 
@@ -861,7 +878,6 @@ describe("/ai/provider responses", () => {
         method: "POST",
       });
 
-      const { handleFetch } = await import("./worker.ts");
       const res = await handleFetch(req, aiEnv(), deps);
       expect(res.status).toBe(200);
       expect(res.headers.get("content-type")).toBe("text/event-stream");
@@ -886,230 +902,455 @@ describe("/ai/provider responses", () => {
   });
 });
 
-describe("/ai/run", () => {
-  const MODELS = {
-    "@cf/meta/llama": {
-      endpoint: "https://operator.example.com/v1",
-      model: "llama-local",
-    },
-  };
+const WORKERS_CHAT = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+const GATEWAY_CHAT = "openai/gpt-4.1-mini";
 
+const sseFetch = (frames: readonly string[]) => (): Promise<Response> =>
+  Promise.resolve(
+    new Response(
+      new ReadableStream({
+        start(controller) {
+          for (const frame of frames) {
+            controller.enqueue(new TextEncoder().encode(frame));
+          }
+
+          controller.close();
+        },
+      }),
+      { headers: { "content-type": "text/event-stream" } }
+    )
+  );
+
+const failingSseFetch = (firstFrame: string) => (): Promise<Response> => {
+  let pulls = 0;
+
+  return Promise.resolve(
+    new Response(
+      new ReadableStream({
+        pull(controller) {
+          if (pulls === 0) {
+            pulls += 1;
+            controller.enqueue(new TextEncoder().encode(firstFrame));
+
+            return;
+          }
+
+          controller.error(new Error("upstream reset"));
+        },
+      }),
+      { headers: { "content-type": "text/event-stream" } }
+    )
+  );
+};
+
+const postRun = (
+  env: Env,
+  body: Record<string, unknown>,
+  deps: ProxyDeps = {}
+): Promise<Response> =>
+  handleFetch(
+    new Request("https://proxy/ai/run", {
+      body: JSON.stringify({
+        aiToken: "test-token-0123456789abcdef",
+        projectId: "proj_test123",
+        ...body,
+      }),
+      headers: { "content-type": "application/json" },
+      method: "POST",
+    }),
+    env,
+    deps
+  );
+
+describe("/ai/run", () => {
   test("missing model is a 400", async () => {
     const { status, json } = await post("/ai/run", { inputs: {} }, aiEnv());
     expect(status).toBe(400);
     expect(json).toEqual({ error: "model required" });
   });
 
-  test("unmapped model is a loud 501, never a substitute", async () => {
-    const env = aiEnv({ VOID_PROXY_AI_MODELS: JSON.stringify(MODELS) });
-
-    const { status, json } = await post(
-      "/ai/run",
-      { inputs: { messages: [] }, model: "@cf/other/model" },
-      env
-    );
-
-    expect(status).toBe(501);
-    expect(json).toEqual({
-      error: "model not available",
-      model: "@cf/other/model",
-    });
-  });
-
-  test("missing map means every model is unavailable", async () => {
-    const { status, json } = await post(
-      "/ai/run",
-      { inputs: { messages: [] }, model: "@cf/meta/llama" },
-      aiEnv()
-    );
-
-    expect(status).toBe(501);
-    expect(json).toEqual({
-      error: "model not available",
-      model: "@cf/meta/llama",
-    });
-  });
-
-  test("invalid map JSON is a 502", async () => {
-    const env = aiEnv({ VOID_PROXY_AI_MODELS: "{nope" });
-
-    const { status, json } = await post(
-      "/ai/run",
-      { inputs: { messages: [] }, model: "@cf/meta/llama" },
-      env
-    );
-
-    expect(status).toBe(502);
-    expect(json).toEqual({ error: "ai model map invalid" });
-  });
-
-  test("non-chat inputs are a 501 with a clear message", async () => {
-    const env = aiEnv({ VOID_PROXY_AI_MODELS: JSON.stringify(MODELS) });
-
-    const { status, json } = await post(
-      "/ai/run",
-      { inputs: { prompt: "draw me a sheep" }, model: "@cf/meta/llama" },
-      env
-    );
-
-    expect(status).toBe(501);
-    expect(json).toEqual({
-      error: "model input not supported",
-      message:
-        "Noite /ai/run supports chat inputs ({ messages: [...] }) only; this model input has another task shape.",
-    });
-  });
-
-  test("mapped chat calls POST the endpoint with the mapped model", async () => {
+  test("Workers AI chat maps the OpenAI response and forwards tools/JSON mode", async () => {
     const upstream = await startUpstream(() =>
-      Response.json({ choices: [{ index: 0 }], usage: { t: 1 } })
+      Response.json({
+        choices: [
+          {
+            message: {
+              content: '{"ok":true}',
+              role: "assistant",
+              tool_calls: [
+                {
+                  function: { arguments: '{"q":"x"}', name: "lookup" },
+                  id: "call_1",
+                  type: "function",
+                },
+              ],
+            },
+          },
+        ],
+        usage: { completion_tokens: 2, prompt_tokens: 1, total_tokens: 3 },
+      })
     );
 
     try {
       const seenUrls: string[] = [];
 
-      const env = aiEnv({
-        VOID_PROXY_AI_API_KEY: "app-key",
-        VOID_PROXY_AI_MODELS: JSON.stringify(MODELS),
-      });
-
       const { status, json } = await post(
         "/ai/run",
         {
           inputs: {
+            max_tokens: 50,
             messages: [{ content: "hi", role: "user" }],
-            temperature: 0.5,
+            response_format: { type: "json_object" },
+            temperature: 0.2,
+            tool_choice: { name: "lookup" },
+            tools: [
+              {
+                description: "Look up",
+                name: "lookup",
+                parameters: {
+                  properties: { q: { type: "string" } },
+                  type: "object",
+                },
+              },
+            ],
           },
-          model: "@cf/meta/llama",
+          model: WORKERS_CHAT,
         },
-        env,
+        aiEnv(),
         { fetchUpstream: localFetch(upstream.url, seenUrls) }
       );
 
       expect(status).toBe(200);
-      // Endpoint-native shape passes through untranslated.
-      expect(json).toEqual({ choices: [{ index: 0 }], usage: { t: 1 } });
-      expect(seenUrls).toEqual([
-        "https://operator.example.com/v1/chat/completions",
-      ]);
+      expect(json).toEqual({
+        response: '{"ok":true}',
+        tool_calls: [{ arguments: { q: "x" }, name: "lookup" }],
+        usage: { completion_tokens: 2, prompt_tokens: 1, total_tokens: 3 },
+      });
+      expect(seenUrls).toEqual(["https://ai.example.com/v1/chat/completions"]);
       const seen = onlyRequest(upstream.requests);
-      expect(seen.method).toBe("POST");
-      expect(seen.headers["authorization"]).toBe("Bearer app-key");
       expect(JSON.parse(new TextDecoder().decode(seen.body))).toEqual({
+        max_tokens: 50,
         messages: [{ content: "hi", role: "user" }],
-        model: "llama-local",
-        temperature: 0.5,
+        model: WORKERS_CHAT,
+        response_format: { type: "json_object" },
+        temperature: 0.2,
+        tool_choice: { function: { name: "lookup" }, type: "function" },
+        tools: [
+          {
+            function: {
+              description: "Look up",
+              name: "lookup",
+              parameters: {
+                properties: { q: { type: "string" } },
+                type: "object",
+              },
+            },
+            type: "function",
+          },
+        ],
       });
     } finally {
       upstream.close();
     }
   });
 
-  test("keyless endpoints send no authorization header", async () => {
-    const upstream = await startUpstream(() => Response.json({ ok: true }));
+  test("gateway chat wraps prompt and returns the OpenAI shape unchanged", async () => {
+    const openAiResponse = {
+      choices: [{ index: 0, message: { content: "Hello", role: "assistant" } }],
+      created: 123,
+      id: "chatcmpl-1",
+      model: GATEWAY_CHAT,
+      object: "chat.completion",
+      usage: { completion_tokens: 1, prompt_tokens: 1, total_tokens: 2 },
+    };
+
+    const upstream = await startUpstream(() => Response.json(openAiResponse));
 
     try {
-      const env = aiEnv({ VOID_PROXY_AI_MODELS: JSON.stringify(MODELS) });
-      await post(
+      const { status, json } = await post(
         "/ai/run",
-        { inputs: { messages: [] }, model: "@cf/meta/llama" },
-        env,
-        {
-          fetchUpstream: localFetch(upstream.url),
-        }
+        { inputs: { prompt: "Hello" }, model: GATEWAY_CHAT },
+        aiEnv({ NOITE_AI_API_KEY: "operator-secret" }),
+        { fetchUpstream: localFetch(upstream.url) }
       );
-      expect(
-        onlyRequest(upstream.requests).headers["authorization"]
-      ).toBeUndefined();
+
+      expect(status).toBe(200);
+      expect(json).toEqual(openAiResponse);
+      const seen = onlyRequest(upstream.requests);
+      expect(seen.headers.authorization).toBe("Bearer operator-secret");
+      expect(JSON.parse(new TextDecoder().decode(seen.body))).toEqual({
+        messages: [{ content: "Hello", role: "user" }],
+        model: GATEWAY_CHAT,
+      });
     } finally {
       upstream.close();
     }
   });
 
-  test("stream:true streams SSE through", async () => {
-    const frames = ['data: {"x":1}\n\n', "data: [DONE]\n\n"];
-
-    const upstream = await startUpstream(
-      () =>
-        new Response(
-          new ReadableStream({
-            start(controller) {
-              for (const frame of frames) {
-                controller.enqueue(new TextEncoder().encode(frame));
-              }
-
-              controller.close();
-            },
-          }),
-          { headers: { "content-type": "text/event-stream" } }
-        )
+  test("alias-resolved names decide the family and upstream model", async () => {
+    const upstream = await startUpstream(() =>
+      Response.json({
+        choices: [{ message: { content: "aliased", role: "assistant" } }],
+      })
     );
 
     try {
-      const env = aiEnv({ VOID_PROXY_AI_MODELS: JSON.stringify(MODELS) });
-      const { handleFetch } = await import("./worker.ts");
-
-      const res = await handleFetch(
-        new Request("https://proxy/ai/run", {
-          body: JSON.stringify({
-            aiToken: "test-token-0123456789abcdef",
-            inputs: { messages: [], stream: true },
-            model: "@cf/meta/llama",
-            projectId: "proj_test123",
-          }),
-          headers: { "content-type": "application/json" },
-          method: "POST",
+      const env = aiEnv({
+        NOITE_AI_MODELS: JSON.stringify({
+          "@cf/alias-to-gateway": GATEWAY_CHAT,
+          "custom/alias-to-worker": "@cf/resolved-worker",
         }),
+      });
+
+      const gateway = await post(
+        "/ai/run",
+        {
+          inputs: { messages: [{ content: "hi", role: "user" }] },
+          model: "@cf/alias-to-gateway",
+        },
         env,
         { fetchUpstream: localFetch(upstream.url) }
+      );
+
+      expect(gateway.status).toBe(200);
+      expect(gateway.json).toEqual({
+        choices: [{ message: { content: "aliased", role: "assistant" } }],
+      });
+
+      const worker = await post(
+        "/ai/run",
+        {
+          inputs: { messages: [{ content: "hi", role: "user" }] },
+          model: "custom/alias-to-worker",
+        },
+        env,
+        { fetchUpstream: localFetch(upstream.url) }
+      );
+
+      expect(worker.status).toBe(200);
+      expect(worker.json).toEqual({ response: "aliased" });
+
+      const models = upstream.requests.map((request) => {
+        const body = JSON.parse(new TextDecoder().decode(request.body)) as {
+          model: string;
+        };
+
+        return body.model;
+      });
+
+      expect(models).toEqual([GATEWAY_CHAT, "@cf/resolved-worker"]);
+    } finally {
+      upstream.close();
+    }
+  });
+
+  test("Workers AI streaming emits Workers AI SSE", async () => {
+    const env = aiEnv();
+
+    const res = await postRun(
+      env,
+      {
+        inputs: { messages: [{ content: "hi", role: "user" }], stream: true },
+        model: WORKERS_CHAT,
+      },
+      {
+        fetchUpstream: sseFetch([
+          'data: {"choices":[{"delta":{"content":"Hel"}}]}\n\n',
+          'data: {"choices":[{"delta":{"content":"lo"}}]}\n\n',
+          "data: [DONE]\n\n",
+        ]),
+      }
+    );
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("text/event-stream");
+    expect(await res.text()).toBe(
+      'data: {"response":"Hel"}\n\n' +
+        'data: {"response":"lo"}\n\n' +
+        "data: [DONE]\n\n"
+    );
+  });
+
+  test("gateway streaming keeps OpenAI SSE bytes unchanged", async () => {
+    const frames = [
+      'data: {"choices":[{"delta":{"content":"Hel"}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":"lo"}}]}\n\n',
+      "data: [DONE]\n\n",
+    ];
+
+    const res = await postRun(
+      aiEnv(),
+      {
+        inputs: { messages: [{ content: "hi", role: "user" }], stream: true },
+        model: GATEWAY_CHAT,
+      },
+      { fetchUpstream: sseFetch(frames) }
+    );
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("text/event-stream");
+    expect(await res.text()).toBe(frames.join(""));
+  });
+
+  test.each([
+    [WORKERS_CHAT, 'data: {"response":"Hel"}\n\n'],
+    [GATEWAY_CHAT, 'data: {"choices":[{"delta":{"content":"Hel"}}]}\n\n'],
+  ])(
+    "mid-stream failure on %s ends with the terminal void:error event",
+    async (model, firstFrame) => {
+      const res = await postRun(
+        aiEnv(),
+        {
+          inputs: { messages: [{ content: "hi", role: "user" }], stream: true },
+          model,
+        },
+        {
+          fetchUpstream: failingSseFetch(
+            'data: {"choices":[{"delta":{"content":"Hel"}}]}\n\n'
+          ),
+        }
       );
 
       expect(res.status).toBe(200);
-      expect(res.headers.get("content-type")).toBe("text/event-stream");
-      expect(await res.text()).toBe(frames.join(""));
-    } finally {
-      upstream.close();
+      const text = await res.text();
+      expect(text).toContain(firstFrame);
+      expect(
+        text.endsWith(
+          'event: void:error\ndata: {"message":"Generation was interrupted. Please try again."}\n\n'
+        )
+      ).toBe(true);
+      expect(text).not.toContain("data: [DONE]");
     }
-  });
+  );
 
-  test("stream:true with an upstream error returns the error, not 200 SSE", async () => {
+  test("upstream 429 becomes the UsageLimit wire shape", async () => {
     const upstream = await startUpstream(() =>
       Response.json(
-        { error: { message: "bad key", type: "auth" } },
-        { status: 401 }
+        { error: { message: "quota" } },
+        { headers: { "retry-after": "30" }, status: 429 }
       )
     );
 
     try {
-      const env = aiEnv({ VOID_PROXY_AI_MODELS: JSON.stringify(MODELS) });
-      const { handleFetch } = await import("./worker.ts");
-
       const res = await handleFetch(
         new Request("https://proxy/ai/run", {
           body: JSON.stringify({
             aiToken: "test-token-0123456789abcdef",
-            inputs: { messages: [], stream: true },
-            model: "@cf/meta/llama",
+            inputs: { messages: [] },
+            model: GATEWAY_CHAT,
             projectId: "proj_test123",
           }),
           headers: { "content-type": "application/json" },
           method: "POST",
         }),
-        env,
+        aiEnv(),
         { fetchUpstream: localFetch(upstream.url) }
       );
 
-      expect(res.status).toBe(401);
-      expect(res.headers.get("content-type")).not.toBe("text/event-stream");
-      expect(await res.json()).toEqual({
-        error: { message: "bad key", type: "auth" },
+      expect(res.status).toBe(429);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      expect(await res.json()).toMatchObject({
+        code: "usage_limit",
+        message: "AI usage limit exceeded.",
+        reason: "rate_limit",
+        resource: "ai",
+      });
+      expect(res.headers.get("retry-after")).toBe("30");
+    } finally {
+      upstream.close();
+    }
+  });
+
+  test("embedding inputs call /embeddings and return {shape,data}", async () => {
+    const upstream = await startUpstream(() =>
+      Response.json({
+        data: [
+          { embedding: [4, 5, 6], index: 1, object: "embedding" },
+          { embedding: [1, 2, 3], index: 0, object: "embedding" },
+        ],
+        model: "@cf/baai/bge-base-en-v1.5",
+        object: "list",
+      })
+    );
+
+    try {
+      const seenUrls: string[] = [];
+
+      const { status, json } = await post(
+        "/ai/run",
+        {
+          inputs: { text: ["a", "b"] },
+          model: "@cf/baai/bge-base-en-v1.5",
+        },
+        aiEnv(),
+        { fetchUpstream: localFetch(upstream.url, seenUrls) }
+      );
+
+      expect(status).toBe(200);
+      expect(json).toEqual({
+        data: [
+          [1, 2, 3],
+          [4, 5, 6],
+        ],
+        shape: [2, 3],
+      });
+      expect(seenUrls).toEqual(["https://ai.example.com/v1/embeddings"]);
+      expect(
+        JSON.parse(
+          new TextDecoder().decode(onlyRequest(upstream.requests).body)
+        )
+      ).toEqual({
+        input: ["a", "b"],
+        model: "@cf/baai/bge-base-en-v1.5",
       });
     } finally {
       upstream.close();
     }
   });
 
-  test("upstream errors pass through endpoint-native", async () => {
+  test("image models call /images/generations and return image bytes", async () => {
+    const imageBytes = new TextEncoder().encode("PNGDATA");
+
+    const upstream = await startUpstream(() =>
+      Response.json({
+        data: [{ b64_json: Buffer.from(imageBytes).toString("base64") }],
+      })
+    );
+
+    try {
+      const seenUrls: string[] = [];
+
+      const res = await postRun(
+        aiEnv(),
+        {
+          inputs: { prompt: "a cat", size: "512x512" },
+          model: "openai/dall-e-3",
+        },
+        { fetchUpstream: localFetch(upstream.url, seenUrls) }
+      );
+
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toBe("image/png");
+      expect(new Uint8Array(await res.arrayBuffer())).toEqual(imageBytes);
+      expect(seenUrls).toEqual([
+        "https://ai.example.com/v1/images/generations",
+      ]);
+      expect(
+        JSON.parse(
+          new TextDecoder().decode(onlyRequest(upstream.requests).body)
+        )
+      ).toEqual({
+        model: "openai/dall-e-3",
+        prompt: "a cat",
+        response_format: "b64_json",
+        size: "512x512",
+      });
+    } finally {
+      upstream.close();
+    }
+  });
+
+  test("upstream non-429 errors pass through", async () => {
     const upstream = await startUpstream(() =>
       Response.json(
         { error: { message: "bad key", type: "auth" } },
@@ -1118,12 +1359,10 @@ describe("/ai/run", () => {
     );
 
     try {
-      const env = aiEnv({ VOID_PROXY_AI_MODELS: JSON.stringify(MODELS) });
-
       const { status, json } = await post(
         "/ai/run",
-        { inputs: { messages: [] }, model: "@cf/meta/llama" },
-        env,
+        { inputs: { messages: [] }, model: WORKERS_CHAT },
+        aiEnv(),
         { fetchUpstream: localFetch(upstream.url) }
       );
 
@@ -1135,12 +1374,10 @@ describe("/ai/run", () => {
   });
 
   test("upstream transport failure is a 502", async () => {
-    const env = aiEnv({ VOID_PROXY_AI_MODELS: JSON.stringify(MODELS) });
-
     const { status, json } = await post(
       "/ai/run",
-      { inputs: { messages: [] }, model: "@cf/meta/llama" },
-      env,
+      { inputs: { messages: [] }, model: WORKERS_CHAT },
+      aiEnv(),
       { fetchUpstream: () => Promise.reject(new Error("dial failed")) }
     );
 
@@ -1149,17 +1386,238 @@ describe("/ai/run", () => {
   });
 });
 
-describe("/ai/models and /ai/toMarkdown", () => {
-  test.each(["/ai/models", "/ai/toMarkdown"])(
-    "%s is a loud 501",
-    async (path) => {
-      const { status, json } = await post(path, { inputs: {} }, aiEnv());
-      expect(status).toBe(501);
-      expect(json).toEqual({
-        error: "not available",
-        message:
-          "This operation requires the Workers AI binding, which Noite does not provide.",
-      });
+describe("/ai/models", () => {
+  const modelList = {
+    data: [
+      { id: "gpt-4o", name: "GPT-4o", owned_by: "openai" },
+      { id: "text-embedding-3-small" },
+      { id: "openai/dall-e-3" },
+    ],
+  };
+
+  test("maps GET /models to the Cloudflare model list shape and honors task", async () => {
+    const upstream = await startUpstream(() => Response.json(modelList));
+
+    try {
+      const seenUrls: string[] = [];
+
+      const all = await post(
+        "/ai/models",
+        { inputs: {} },
+        aiEnv({ NOITE_AI_API_KEY: "operator-secret" }),
+        { fetchUpstream: localFetch(upstream.url, seenUrls) }
+      );
+
+      expect(all.status).toBe(200);
+      expect(seenUrls).toEqual(["https://ai.example.com/v1/models"]);
+      expect(onlyRequest(upstream.requests).method).toBe("GET");
+      expect(onlyRequest(upstream.requests).headers.authorization).toBe(
+        "Bearer operator-secret"
+      );
+      expect(all.json).toEqual([
+        {
+          description: "",
+          id: "gpt-4o",
+          name: "GPT-4o",
+          properties: [],
+          source: 1,
+          tags: [],
+          task: {
+            description: "Generates text from prompts and conversations.",
+            id: "text-generation",
+            name: "Text Generation",
+          },
+        },
+        {
+          description: "",
+          id: "text-embedding-3-small",
+          name: "text-embedding-3-small",
+          properties: [],
+          source: 1,
+          tags: [],
+          task: {
+            description: "Generates vector embeddings from text.",
+            id: "text-embeddings",
+            name: "Text Embeddings",
+          },
+        },
+        {
+          description: "",
+          id: "openai/dall-e-3",
+          name: "openai/dall-e-3",
+          properties: [],
+          source: 1,
+          tags: [],
+          task: {
+            description: "Generates images from text prompts.",
+            id: "text-to-image",
+            name: "Text-to-Image",
+          },
+        },
+      ]);
+
+      const textOnly = await post(
+        "/ai/models",
+        { inputs: { task: "Text Generation" } },
+        aiEnv(),
+        { fetchUpstream: localFetch(upstream.url) }
+      );
+
+      expect(textOnly.status).toBe(200);
+      expect(textOnly.json).toEqual([
+        expect.objectContaining({ id: "gpt-4o" }),
+      ]);
+
+      const imageOnly = await post(
+        "/ai/models",
+        { inputs: { task: "text-to-image" } },
+        aiEnv(),
+        { fetchUpstream: localFetch(upstream.url) }
+      );
+
+      expect(imageOnly.status).toBe(200);
+      expect(imageOnly.json).toEqual([
+        expect.objectContaining({ id: "openai/dall-e-3" }),
+      ]);
+    } finally {
+      upstream.close();
     }
-  );
+  });
+
+  test("upstream 429 becomes UsageLimit", async () => {
+    const upstream = await startUpstream(() =>
+      Response.json({}, { status: 429 })
+    );
+
+    try {
+      const { status, json } = await post(
+        "/ai/models",
+        { inputs: {} },
+        aiEnv(),
+        { fetchUpstream: localFetch(upstream.url) }
+      );
+
+      expect(status).toBe(429);
+      expect(json).toMatchObject({
+        code: "usage_limit",
+        resource: "ai",
+      });
+    } finally {
+      upstream.close();
+    }
+  });
+});
+
+describe("/ai/toMarkdown", () => {
+  test("converts text, markdown, HTML, CSV and JSON locally", async () => {
+    const { status, json } = await post(
+      "/ai/toMarkdown",
+      {
+        inputs: [
+          { blob: "plain text", name: "a.txt" },
+          { blob: "# Heading", name: "b.md" },
+          {
+            blob: '<h1>Title</h1><p>Hello <strong>world</strong> <a href="https://example.com">link</a></p>',
+            name: "c.html",
+          },
+          { blob: "name,age\nAlice,30\nBob,40", name: "d.csv" },
+          { blob: '{"a":1}', name: "e.json", mimeType: "application/json" },
+        ],
+      },
+      aiEnv()
+    );
+
+    expect(status).toBe(200);
+    expect(json).toEqual([
+      expect.objectContaining({
+        data: "plain text",
+        format: "markdown",
+        mimeType: "text/plain",
+        name: "a.txt",
+      }),
+      expect.objectContaining({ data: "# Heading", mimeType: "text/markdown" }),
+      expect.objectContaining({
+        data: "# Title\n\nHello **world** [link](https://example.com)",
+        mimeType: "text/html",
+      }),
+      expect.objectContaining({
+        data: "| name | age |\n| --- | --- |\n| Alice | 30 |\n| Bob | 40 |\n",
+        mimeType: "text/csv",
+      }),
+      expect.objectContaining({
+        data: '```json\n{\n  "a": 1\n}\n```',
+        mimeType: "application/json",
+      }),
+    ]);
+  });
+
+  test("accepts a single document and data URL/base64 blobs", async () => {
+    const { status, json } = await post(
+      "/ai/toMarkdown",
+      {
+        inputs: {
+          blob: `data:text/csv;base64,${Buffer.from("a,b\n1,2").toString("base64")}`,
+          name: "sheet.csv",
+        },
+      },
+      aiEnv()
+    );
+
+    expect(status).toBe(200);
+    expect(json).toEqual(
+      expect.objectContaining({
+        data: "| a | b |\n| --- | --- |\n| 1 | 2 |\n",
+      })
+    );
+  });
+
+  test("refuses unsupported documents with a clear JSON error", async () => {
+    const { status, json } = await post(
+      "/ai/toMarkdown",
+      {
+        inputs: [
+          {
+            blob: "%PDF-1.7",
+            mimeType: "application/pdf",
+            name: "report.pdf",
+          },
+        ],
+      },
+      aiEnv()
+    );
+
+    expect(status).toBe(415);
+    expect(json).toEqual({
+      error: "unsupported file type",
+      message:
+        "toMarkdown supports text, Markdown, HTML, CSV and JSON only; cannot convert application/pdf (report.pdf)",
+    });
+  });
+
+  test("refuses invalid JSON and unserializable blobs", async () => {
+    const badJson = await post(
+      "/ai/toMarkdown",
+      { inputs: [{ blob: "{nope", name: "bad.json" }] },
+      aiEnv()
+    );
+
+    expect(badJson.status).toBe(400);
+    expect(badJson.json).toEqual({
+      error: "invalid toMarkdown input",
+      message: "toMarkdown cannot parse JSON document bad.json",
+    });
+
+    const emptyBlob = await post(
+      "/ai/toMarkdown",
+      { inputs: [{ blob: {}, name: "x.txt" }] },
+      aiEnv()
+    );
+
+    expect(emptyBlob.status).toBe(400);
+    expect(emptyBlob.json).toEqual({
+      error: "invalid toMarkdown input",
+      message:
+        "toMarkdown input x.txt has no readable text; send the document as a string, data URL or base64 payload",
+    });
+  });
 });
