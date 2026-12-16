@@ -34,8 +34,9 @@ use super::farol_data::{resolve_scope, run_mutation, scrub_error, segment, Targe
 pub const KV_VALUE_CAP: usize = 1024 * 1024;
 /// Default key-listing page size.
 pub const KV_LIST_DEFAULT: u32 = 100;
-/// Hard key-listing page cap.
-pub const KV_LIST_MAX: u32 = 1000;
+/// Hard key-listing page cap: one below Cello's 1000-row listing ceiling so
+/// the look-ahead row still yields a cursor on a full page.
+pub const KV_LIST_MAX: u32 = 999;
 /// Largest listing prefix/cursor handed to `cello kv list`.
 const KV_LIST_INPUT_CAP: usize = 2048;
 
@@ -142,8 +143,8 @@ pub fn router() -> Router<AppState> {
 )]
 pub(super) struct KvApi;
 
-fn validate_key(key: &str) -> Result<(), ApiError> {
-    host_storage::kv::valid_key(key).map_err(ApiError::bad)
+fn validate_key(key: &str) -> Result<(), KvError> {
+    host_storage::kv::valid_key(key).map_err(KvError::InvalidKey)
 }
 
 fn validate_list_input(value: &str, what: &'static str) -> Result<(), ApiError> {
@@ -156,8 +157,9 @@ fn validate_list_input(value: &str, what: &'static str) -> Result<(), ApiError> 
     Ok(())
 }
 
-/// Content type sniff for raw KV bytes: JSON object/array, HTML, UTF-8 text,
-/// else binary.
+/// Content type sniff for raw KV bytes: JSON object/array, UTF-8 text, else
+/// binary. HTML never gets an HTML media type: tenant-controlled bytes are
+/// served as `text/plain` with `nosniff`, sandbox CSP and attachment headers.
 fn sniff_content_type(bytes: &[u8]) -> &'static str {
     let trimmed = bytes
         .iter()
@@ -168,13 +170,6 @@ fn sniff_content_type(bytes: &[u8]) -> &'static str {
     if trimmed.starts_with(b"{") || trimmed.starts_with(b"[") {
         return "application/json";
     }
-    let lower: Vec<u8> = trimmed
-        .iter()
-        .map(|byte| byte.to_ascii_lowercase())
-        .collect();
-    if lower.starts_with(b"<!doctype") || lower.starts_with(b"<html") {
-        return "text/html; charset=utf-8";
-    }
     if std::str::from_utf8(bytes).is_ok()
         && !bytes
             .iter()
@@ -183,6 +178,32 @@ fn sniff_content_type(bytes: &[u8]) -> &'static str {
         return "text/plain; charset=utf-8";
     }
     "application/octet-stream"
+}
+
+/// KV route error: key validation answers 400 `invalid_key`; scope and
+/// backend errors keep the ApiError mapping.
+pub(crate) enum KvError {
+    Api(ApiError),
+    InvalidKey(&'static str),
+}
+
+impl From<ApiError> for KvError {
+    fn from(error: ApiError) -> Self {
+        Self::Api(error)
+    }
+}
+
+impl IntoResponse for KvError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Api(error) => error.into_response(),
+            Self::InvalidKey(message) => (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "code": "invalid_key", "message": message })),
+            )
+                .into_response(),
+        }
+    }
 }
 
 /// List the KV bindings of the addressed target. Needs `project:data:read`.
@@ -270,7 +291,7 @@ pub async fn kv_value(
     target: Option<&str>,
     binding: &str,
     key: &str,
-) -> Result<(Vec<u8>, bool), ApiError> {
+) -> Result<(Vec<u8>, bool), KvError> {
     let resolved = resolve_scope(
         state,
         access,
@@ -306,7 +327,7 @@ pub async fn kv_put_value(
     binding: &str,
     key: &str,
     value: Bytes,
-) -> Result<KvPutResult, ApiError> {
+) -> Result<KvPutResult, KvError> {
     let resolved = resolve_scope(
         state,
         access,
@@ -361,7 +382,7 @@ pub async fn kv_delete_value(
     target: Option<&str>,
     binding: &str,
     key: &str,
-) -> Result<KvDeleteResult, ApiError> {
+) -> Result<KvDeleteResult, KvError> {
     let resolved = resolve_scope(
         state,
         access,
@@ -398,7 +419,7 @@ pub async fn kv_delete_value(
 #[utoipa::path(
     get,
     path = "/api/v1/projects/{project_id}/data/kv",
-    params(("project_id" = String, Path, description = "Project id"), TargetQuery),
+    params(("project_id" = String, Path, description = "Project id or slug"), TargetQuery),
     responses((status = 200, description = "KV namespaces bound in the deployed config", body = Vec<KvNamespaceView>), (status = 403, description = "Denied: missing data scope, target-scoped grant, or preview target")),
     security(("grant" = []))
 )]
@@ -417,7 +438,7 @@ async fn list_kv_handler(
     get,
     path = "/api/v1/projects/{project_id}/data/kv/{binding}",
     params(
-        ("project_id" = String, Path, description = "Project id"),
+        ("project_id" = String, Path, description = "Project id or slug"),
         ("binding" = String, Path, description = "KV binding name"),
         TargetQuery,
         KvListQuery
@@ -448,12 +469,12 @@ async fn list_keys_handler(
     get,
     path = "/api/v1/projects/{project_id}/data/kv/{binding}/value",
     params(
-        ("project_id" = String, Path, description = "Project id"),
+        ("project_id" = String, Path, description = "Project id or slug"),
         ("binding" = String, Path, description = "KV binding name"),
         KvValueQuery,
         TargetQuery
     ),
-    responses((status = 200, description = "Raw KV value bytes, capped at 1 MiB (x-noite-truncated: 1 when capped)"), (status = 403, description = "Denied: missing data scope, target-scoped grant, or preview target"), (status = 404, description = "Key or namespace not found")),
+    responses((status = 200, description = "Raw KV value bytes, capped at 1 MiB (x-noite-truncated: 1 when capped); sent as an attachment with nosniff and a sandbox CSP"), (status = 400, description = "Invalid key"), (status = 403, description = "Denied: missing data scope, target-scoped grant, or preview target"), (status = 404, description = "Key or namespace not found")),
     security(("grant" = []))
 )]
 async fn get_value_handler(
@@ -480,6 +501,18 @@ async fn get_value_handler(
             response
                 .headers_mut()
                 .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+            response.headers_mut().insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            response.headers_mut().insert(
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static("sandbox"),
+            );
+            response.headers_mut().insert(
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_static("attachment"),
+            );
             if truncated {
                 response.headers_mut().insert(
                     HeaderName::from_static("x-noite-truncated"),
@@ -496,12 +529,12 @@ async fn get_value_handler(
     put,
     path = "/api/v1/projects/{project_id}/data/kv/{binding}/value",
     params(
-        ("project_id" = String, Path, description = "Project id"),
+        ("project_id" = String, Path, description = "Project id or slug"),
         ("binding" = String, Path, description = "KV binding name"),
         KvValueQuery,
         TargetQuery
     ),
-    responses((status = 200, description = "KV write outcome", body = KvPutResult), (status = 403, description = "Denied: missing data write scope, target-scoped grant, or preview target"), (status = 413, description = "Value exceeds the 1 MiB cap")),
+    responses((status = 200, description = "KV write outcome", body = KvPutResult), (status = 400, description = "Invalid key"), (status = 403, description = "Denied: missing data write scope, target-scoped grant, or preview target"), (status = 413, description = "Value exceeds the 1 MiB cap")),
     security(("grant" = []))
 )]
 async fn put_value_handler(
@@ -563,12 +596,12 @@ async fn put_value_handler(
     delete,
     path = "/api/v1/projects/{project_id}/data/kv/{binding}/value",
     params(
-        ("project_id" = String, Path, description = "Project id"),
+        ("project_id" = String, Path, description = "Project id or slug"),
         ("binding" = String, Path, description = "KV binding name"),
         KvValueQuery,
         TargetQuery
     ),
-    responses((status = 200, description = "KV delete outcome", body = KvDeleteResult), (status = 403, description = "Denied: missing data write scope, target-scoped grant, or preview target")),
+    responses((status = 200, description = "KV delete outcome", body = KvDeleteResult), (status = 400, description = "Invalid key"), (status = 403, description = "Denied: missing data write scope, target-scoped grant, or preview target")),
     security(("grant" = []))
 )]
 async fn delete_value_handler(
@@ -577,7 +610,7 @@ async fn delete_value_handler(
     Path((project_id, binding)): Path<(String, String)>,
     Query(query): Query<TargetQuery>,
     Query(value): Query<KvValueQuery>,
-) -> Result<Json<KvDeleteResult>, ApiError> {
+) -> Result<Json<KvDeleteResult>, KvError> {
     kv_delete_value(
         &state,
         &access,
@@ -958,6 +991,69 @@ esac
         let parsed: serde_json::Value = serde_json::from_slice(&body).expect("json");
         assert_eq!(parsed["bytes"], KV_VALUE_CAP as u64);
 
+        let _ = std::fs::remove_dir_all(&fake_dir);
+        h.finish().await;
+    }
+
+    #[tokio::test]
+    async fn kv_html_values_are_text_and_sandboxed() {
+        let (h, app, fake_dir, token) = kv_fixture().await;
+        let html = b"<!doctype html><script>alert(1)</script>";
+        std::fs::write(fake_dir.join("value.bin"), html).expect("html fixture");
+        let path = format!("/api/v1/projects/{}/data/kv/KV/value?key=page", app.id);
+        let (status, headers, bytes) = send_raw(&h, "GET", &path, Some(&token), None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(bytes, html);
+        assert_eq!(headers[header::CONTENT_TYPE], "text/plain; charset=utf-8");
+        assert_eq!(headers["x-content-type-options"], "nosniff");
+        assert_eq!(headers["content-security-policy"], "sandbox");
+        assert_eq!(headers["content-disposition"], "attachment");
+        let _ = std::fs::remove_dir_all(&fake_dir);
+        h.finish().await;
+    }
+
+    #[tokio::test]
+    async fn kv_rejects_dash_keys_as_invalid_key() {
+        let (h, app, fake_dir, token) = kv_fixture().await;
+        let path = format!("/api/v1/projects/{}/data/kv/KV/value?key=--help", app.id);
+        for (method, body) in [
+            ("GET", None),
+            ("PUT", Some(b"nope".to_vec())),
+            ("DELETE", None),
+        ] {
+            let (status, body) = send_json(&h, method, &path, &token, body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{method}: {body}");
+            assert_eq!(body["code"], "invalid_key", "{method}: {body}");
+        }
+        assert!(
+            !fake_dir.join("put-key").exists() && !fake_dir.join("get-key").exists(),
+            "dash keys must not reach cello"
+        );
+        let _ = std::fs::remove_dir_all(&fake_dir);
+        h.finish().await;
+    }
+
+    #[tokio::test]
+    async fn kv_full_page_at_max_limit_returns_cursor() {
+        let (h, app, fake_dir, token) = kv_fixture().await;
+        let lines: Vec<String> = (0..1000)
+            .map(|index| format!("{{\"name\":\"k{index:03}\"}}"))
+            .collect();
+        std::fs::write(fake_dir.join("list.jsonl"), lines.join("\n") + "\n").expect("1000 keys");
+        // `limit=1000` clamps to 999 so the 1000-row look-ahead still yields a
+        // cursor instead of silently stopping.
+        let path = format!("/api/v1/projects/{}/data/kv/KV?limit=1000", app.id);
+        let (status, body) = send_json(&h, "GET", &path, &token, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let keys = body["keys"].as_array().expect("keys");
+        assert_eq!(keys.len(), 999);
+        assert_eq!(keys[0]["name"], "k000");
+        assert_eq!(keys[998]["name"], "k998");
+        assert_eq!(body["nextCursor"], "k998");
+        assert_eq!(
+            std::fs::read_to_string(fake_dir.join("last-limit")).expect("limit marker"),
+            "1000"
+        );
         let _ = std::fs::remove_dir_all(&fake_dir);
         h.finish().await;
     }
