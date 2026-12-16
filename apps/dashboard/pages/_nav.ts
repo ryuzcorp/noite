@@ -32,8 +32,9 @@ export const NAV: readonly NavItem[] = [
   { href: "/projects", label: "Projects", icon: LayoutGrid },
   { href: "/invites", label: "Invites", icon: UserPlus, adminOnly: true },
   // vice:nav-items — add_example inserts pages above this line
+  { href: "/instances", label: "Instances", icon: Plug },
   { href: "/settings", label: "Settings", icon: Settings },
-  { href: "/", label: "Runner", icon: Plug },
+  { href: "/account", label: "Account", icon: KeyRound },
 ];
 
 /** Project-scoped workspace tabs rendered under the active project header

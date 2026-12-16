@@ -19,7 +19,7 @@ import {
 import { atom, watch } from "ilha";
 
 import { inspectDoClass, listDoClasses, RunnerError } from "./_lib/runner.ts";
-import { hasScope } from "./_lib/session.ts";
+import { hasScope } from "./_lib/console.ts";
 import type { DoInspect } from "./_lib/api.ts";
 import { DataDenied, Note, Row, Subtle } from "./_ui.tsx";
 

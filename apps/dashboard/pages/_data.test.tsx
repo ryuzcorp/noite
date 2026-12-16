@@ -4,18 +4,28 @@
 import { afterEach, expect, test } from "vite-plus/test";
 import { render } from "ilha/test";
 
-import { clearSession, setSession, type Session } from "./_lib/session.ts";
+import { loadConsole } from "./_lib/console.ts";
 import DataPage from "./data.tsx";
 
-const SESSION: Session = {
-  kind: "pairing",
-  expiresAt: null,
-  grantId: "grant-1",
-  principalId: "principal-1",
-  runnerUrl: "http://api.noite.localhost:9080",
-  scope: "project:read project:data:read project:data:write",
-  scopes: ["project:read", "project:data:read", "project:data:write"],
-  resource: null,
+const ME = {
+  user: { id: "user-1", name: "Test", email: "test@example.com" },
+  instances: [
+    {
+      id: "inst-1",
+      kind: "connected",
+      displayName: "Test instance",
+      apiOrigin: "http://api.noite.localhost:9080",
+      issuer: "http://api.noite.localhost:9080",
+      scope: "project:read project:data:read project:data:write",
+      scopes: ["project:read", "project:data:read", "project:data:write"],
+      status: "ok",
+      statusMessage: null,
+      createdAt: 1,
+      updatedAt: 1,
+      lastUsedAt: 1,
+    },
+  ],
+  currentInstanceId: "inst-1",
 };
 
 const PRODUCTION = { id: "tgt-prod", kind: "production", sourceRef: "production" };
@@ -31,6 +41,9 @@ function stubFetch(): void {
   realFetch = globalThis.fetch;
   globalThis.fetch = (async (input: unknown) => {
     const url = String(input);
+    if (url === "/api/me" || url.startsWith("/api/me?")) {
+      return new Response(JSON.stringify(ME), { status: 200 });
+    }
     if (url.endsWith("/targets")) {
       return new Response(JSON.stringify(targetsResponse), { status: 200 });
     }
@@ -50,7 +63,6 @@ function stubFetch(): void {
 }
 
 afterEach(() => {
-  clearSession();
   targetsResponse = [PRODUCTION, PREVIEW];
   d1Response = { body: { databases: [] }, status: 200 };
   doResponse = { body: { classes: [] }, status: 200 };
@@ -62,7 +74,7 @@ afterEach(() => {
 });
 
 async function pairAndLoadTargets() {
-  setSession(SESSION, "bearer-1");
+  await loadConsole(true);
   const ui = render(DataPage);
   await ui.settled();
   await ui.input("#data-project", "proj-1");
@@ -97,7 +109,7 @@ test("a target round trip keeps the project form", async () => {
 
 test("a target round trip keeps the project form on a hydrated mount", async () => {
   stubFetch();
-  setSession(SESSION, "bearer-1");
+  await loadConsole(true);
   const ui = render(DataPage, { ssr: true });
   await ui.settled();
   expect(ui.errors).toEqual([]);

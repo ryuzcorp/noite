@@ -1,0 +1,13 @@
+{
+  "version": "7",
+  "dialect": "sqlite",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1797410442956,
+      "tag": "20261216084042_worthless_rachel_grey",
+      "breakpoints": true
+    }
+  ]
+}

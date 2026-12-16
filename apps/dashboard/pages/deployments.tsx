@@ -26,9 +26,9 @@ import {
   listTargets,
   RunnerError,
 } from "./_lib/runner.ts";
-import { readActiveProject, readSession } from "./_lib/store.ts";
+import { readSession, sessionGrantLabel } from "./_lib/console.ts";
+import { readActiveProject } from "./_lib/store.ts";
 import { ProjectWorkspaceHeader, shortSha } from "./_project-chrome.tsx";
-import { sessionGrantLabel } from "./_lib/session.ts";
 import type { DeploymentPage, TargetAttempt, TargetSummary } from "./_lib/api.ts";
 import {
   CopyChip,
@@ -369,7 +369,7 @@ export default function Deployments() {
       {active !== null ? null : (
         <PageHeader
           title="Deployments"
-          description={`Runner ${session.runnerUrl} · ${sessionGrantLabel(session)}`}
+          description={`${session.apiOrigin} · ${sessionGrantLabel(session)}`}
         />
       )}
       <HistoryPanel

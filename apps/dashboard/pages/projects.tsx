@@ -37,12 +37,11 @@ import {
   readStream,
   RunnerError,
 } from "./_lib/runner.ts";
-import { sessionGrantLabel } from "./_lib/session.ts";
+import { readSession, sessionGrantLabel } from "./_lib/console.ts";
 import {
   getActiveProject,
   getSidebarProjects,
   readActiveProject,
-  readSession,
   setActiveProject,
   setSidebarProjects,
 } from "./_lib/store.ts";
@@ -372,7 +371,7 @@ function ProjectOverview({ projectId, runnerUrl }: { projectId: string; runnerUr
         <div class={cardHeader()}>
           <h2 class={cardTitle()}>Live Logs &amp; Events</h2>
           <p class={cardDescription()}>
-            Fetch-based SSE stream — bearer stays in the Authorization header, stopped on unmount.
+            Fetch-based SSE stream — the console proxy injects the bearer, stopped on unmount.
           </p>
         </div>
         <div class={cardContent()}>
@@ -670,7 +669,7 @@ export default function Projects() {
     <div class={stylex.attrs(styles.stack).class}>
       <PageHeader
         title="Projects"
-        description={`${session.runnerUrl} · ${sessionGrantLabel(session)}`}
+        description={`${session.apiOrigin} · ${sessionGrantLabel(session)}`}
       />
       <ProjectDirectory key={session.runnerUrl} runnerUrl={session.runnerUrl} />
     </div>

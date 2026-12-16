@@ -20,8 +20,8 @@ import {
   shaError,
   startReplay,
 } from "./_lib/runner.ts";
-import { hasScope, sessionGrantLabel } from "./_lib/session.ts";
-import { readActiveProject, readSession } from "./_lib/store.ts";
+import { hasScope, readSession, sessionGrantLabel } from "./_lib/console.ts";
+import { readActiveProject } from "./_lib/store.ts";
 import { ProjectWorkspaceHeader } from "./_project-chrome.tsx";
 import type { ReplayDiff, ReplayDisplay, ReplayRunSummary, SchemaDump } from "./_lib/api.ts";
 import { Mono, Note, PageHeader, Row, StatusBadge, Subtle, Unpaired } from "./_ui.tsx";
@@ -380,7 +380,7 @@ export default function Replay() {
       {active !== null ? null : (
         <PageHeader
           title="Replay"
-          description={`Runner ${session.runnerUrl} · ${sessionGrantLabel(session)}`}
+          description={`${session.apiOrigin} · ${sessionGrantLabel(session)}`}
         />
       )}
       <ReplayPanel

@@ -1,26 +1,14 @@
-// Browser-direct runner client: every call is a browser `fetch` straight
-// to the runner's /api/v1 API with the session bearer in the `Authorization`
-// header. The Void server never sees the bearer and serves no runner data:
-// no loader or action in this app may import this module.
+// Same-origin runner client: every call goes through the console proxy at
+// `/api/i/<instanceId>/...` with the console session cookie. The browser
+// never sees runner tokens; the server refreshes and injects the bearer.
 //
-// Transport rules (mirroring `packages/cli/src/farol-projects.ts` and
-// `examples/dashboard/index.html`):
-// - runner URL: https, or http on loopback only; origin only (no creds,
-//   query, fragment, or path).
-// - bearer travels in exactly one place: the `Authorization` header.
-// - `redirect: "error"` (the bearer must never leak onto another origin),
-//   `credentials: "omit"`, `AbortSignal.timeout` (the runner bounds
-//   handling at 15 s).
-// - runner errors are `{code, message}`; the pairing and OAuth endpoints
-//   answer with standardized OAuth errors instead.
-// - OAuth sessions re-auth silently on expiry/401 (`auth-flow.ts`); the
-//   pre-expiry skew below starts the redirect just before the bearer dies.
-import { SCOPES } from "./scopes.ts";
-import { clearSession, getGrant, getSession, setSession } from "./session.ts";
-import { bumpSession } from "./store.ts";
-import { browserEnv, handleUnauthorized } from "./auth-flow.ts";
-import { noteHttpResponse, notePaired, noteRefused, noteTransportDown } from "./reachability.ts";
-import { rememberPairing } from "./remembered.ts";
+// Transport rules:
+// - `consoleFetch` adds the CSRF header and sends same-origin credentials.
+// - `redirect: "error"` so a request can never follow a redirect elsewhere.
+// - runner errors are `{code, message}`; the proxy answers the same shape.
+// - SSE streams pass through the proxy unbuffered and are parsed here with a
+//   `fetch` reader (EventSource cannot send the CSRF header).
+import { consoleFetch } from "./console.ts";
 import type {
   AddDomainBody,
   AppMetric,
@@ -73,7 +61,6 @@ import type {
   StartReplayResult,
   TargetAttempt,
   TargetSummary,
-  TokenResponse,
   TriageErrorBody,
   TriggerDeploymentBody,
   TriggerRollbackBody,
@@ -84,57 +71,14 @@ import type {
 /** How long one API call may take. The runner bounds handling at 15 s. */
 export const API_TIMEOUT_MS = 30_000;
 
-/** Re-auth starts this far before the bearer dies, so expiry never wins a
- * race with a call in flight. */
-export const EXPIRY_SKEW_MS = 30_000;
-
-const LOOPBACK: Record<string, true> = {
-  "::1": true,
-  "[::1]": true,
-  "127.0.0.1": true,
-  localhost: true,
-};
-
-/** Any `*.localhost` name resolves to loopback (RFC 6761) and is a secure
- * context in every browser — this is the documented Farol dev setup
- * (`http://api.noite.localhost:9080`), not a public host. */
-function isLoopbackHost(hostname: string): boolean {
-  return LOOPBACK[hostname] === true || hostname.endsWith(".localhost");
-}
-
-/** Why a runner URL is unusable, or `null` when it may carry a bearer. */
-export function runnerUrlError(raw: string): string | null {
-  let url: URL;
-  try {
-    url = new URL(raw.trim());
-  } catch {
-    return `Runner URL is not a valid URL: ${raw.trim()}`;
+/** Map an `/api/v1/...` path onto the same-origin proxy base `/api/i/<id>`. */
+export function proxyUrl(proxyBase: string, path: string): string {
+  const suffix = path.startsWith("/api/v1") ? path.slice("/api/v1".length) : path;
+  const base = proxyBase.endsWith("/") ? proxyBase.slice(0, -1) : proxyBase;
+  if (suffix === "") {
+    return base;
   }
-  if (url.username !== "" || url.password !== "") {
-    return "Runner URL must not contain credentials.";
-  }
-  if (url.search !== "" || url.hash !== "") {
-    return "Runner URL must not contain a query or fragment.";
-  }
-  if (url.pathname !== "/") {
-    return "Enter the runner origin only, without a path.";
-  }
-  if (url.protocol === "https:") {
-    return null;
-  }
-  if (url.protocol === "http:" && isLoopbackHost(url.hostname)) {
-    return null;
-  }
-  return "Runner URL must be https (plain http is loopback-only).";
-}
-
-/** Validated by `runnerUrlError` first; strips the trailing slash. */
-export function normalizeApiBase(raw: string): string {
-  const problem = runnerUrlError(raw);
-  if (problem !== null) {
-    throw new RunnerError(400, "invalid_runner_url", problem);
-  }
-  return new URL(raw.trim()).origin;
+  return `${base}${suffix.startsWith("/") ? suffix : `/${suffix}`}`;
 }
 
 export class RunnerError extends Error {
@@ -202,277 +146,41 @@ async function readError(res: Response): Promise<RunnerError> {
 }
 
 interface CallOptions {
-  /** Bearer override for the pairing exchange (no grant yet). */
-  grant?: string;
   method?: string;
   body?: unknown;
   signal?: AbortSignal;
 }
 
-async function call<T>(runnerUrl: string, path: string, options: CallOptions = {}): Promise<T> {
-  const session = getSession();
-  if (
-    session?.kind === "oauth" &&
-    session.expiresAt !== null &&
-    Date.parse(session.expiresAt) - Date.now() < EXPIRY_SKEW_MS
-  ) {
-    // The bearer is (near-)expired: re-auth before sending a doomed call,
-    // preserving the current route. A dead runner keeps the session and
-    // reads as an outage instead.
-    const env = browserEnv();
-    const outcome = env === null ? "ended" : await handleUnauthorized(env);
-    if (outcome === "redirecting") {
-      throw new RunnerError(401, "reauth_redirect", "Signing in again — one moment.");
-    }
-    if (outcome === "offline") {
-      noteTransportDown();
-      throw new RunnerError(0, "network_error", "Cannot reach the runner.");
-    }
-    throw new RunnerError(401, "not_paired", "Sign in again.");
+async function call<T>(proxyBase: string, path: string, options: CallOptions = {}): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (options.body !== undefined) {
+    headers["content-type"] = "application/json";
   }
-  const grant = options.grant ?? getGrant();
-  if (grant === null || grant === "") {
-    throw new RunnerError(401, "not_paired", "Pair with the runner first.");
-  }
-  const headers: Record<string, string> = {
-    authorization: `Bearer ${grant}`,
-    "content-type": "application/json",
-  };
   let res: Response;
   try {
-    res = await fetch(`${runnerUrl}${path}`, {
+    res = await consoleFetch(proxyUrl(proxyBase, path), {
       method: options.method ?? "GET",
       headers,
       body: options.body === undefined ? undefined : JSON.stringify(options.body),
-      redirect: "error",
-      credentials: "omit",
-      cache: "no-store",
       signal: options.signal ?? AbortSignal.timeout(API_TIMEOUT_MS),
     });
   } catch (error) {
     if (options.signal?.aborted === true) {
-      // The caller went away (unmount abort): not an outage, so the
-      // reachability note stays untouched.
       throw new RunnerError(0, "aborted", "Request cancelled.");
     }
-    noteTransportDown();
     throw new RunnerError(
       0,
       "network_error",
       error instanceof Error
-        ? `Cannot reach the runner: ${error.message}. Is the URL right and this origin allowed?`
+        ? `Cannot reach the runner: ${error.message}`
         : "Cannot reach the runner.",
     );
   }
   if (!res.ok) {
-    if (res.status === 401) {
-      // The bearer is dead (revoked or expired): OAuth sessions re-auth
-      // silently, preserving the route; anything else ends the session so
-      // the banner offers sign-in. A 401 proves the runner is up, so even
-      // an unanswered discovery ends the session — outages never do.
-      noteHttpResponse(res.status);
-      const env = browserEnv();
-      const outcome = env === null ? "ended" : await handleUnauthorized(env);
-      if (outcome === "redirecting") {
-        throw new RunnerError(401, "reauth_redirect", "Signing in again — one moment.");
-      }
-      if (outcome === "offline") {
-        clearSession();
-        bumpSession();
-        noteRefused();
-      }
-    } else {
-      noteHttpResponse(res.status);
-    }
     throw await readError(res);
   }
-  noteHttpResponse(res.status);
   return (await res.json()) as T;
 }
-
-/** Project ids are runner-issued (`[A-Za-z0-9_-]`): anything else is dropped
- * from the command rather than interpolated into a shell line. */
-const PROJECT_ID_RE = /^[A-Za-z0-9_-]+$/;
-
-/** The exact admin-socket command the operator runs to approve a challenge. */
-export function approveCommand(
-  challenge: string,
-  scopes: readonly string[],
-  projectId?: string,
-): string {
-  const scopeFlags = scopes.map((scope) => ` \\\n  --scope ${scope}`).join("");
-  const project = (projectId ?? "").trim();
-  // No project picked → an instance grant. A project id that fails the
-  // pattern gets no resource flag at all (the runner refuses the command)
-  // rather than silently widening to `--instance`.
-  const resourceFlag =
-    project === ""
-      ? " \\\n  --instance"
-      : PROJECT_ID_RE.test(project)
-        ? ` \\\n  --project ${project}`
-        : "";
-  return `noite-runner admin approve create --principal <id>${scopeFlags}${resourceFlag} \\\n  --challenge ${challenge}`;
-}
-
-export interface ExchangeInput {
-  runnerUrl: string;
-  code: string;
-  verifier: string;
-}
-
-/** Exchange the one-use `ap_…` code for a scoped grant (public endpoint). */
-export async function exchangeCode(input: ExchangeInput): Promise<void> {
-  let res: Response;
-  try {
-    res = await fetch(`${input.runnerUrl}/api/v1/pairing/token`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        grant_type: "authorization_code",
-        code: input.code.trim(),
-        code_verifier: input.verifier,
-      }),
-      redirect: "error",
-      credentials: "omit",
-      cache: "no-store",
-      signal: AbortSignal.timeout(API_TIMEOUT_MS),
-    });
-  } catch (error) {
-    throw new RunnerError(
-      0,
-      "network_error",
-      error instanceof Error
-        ? `Cannot reach the runner: ${error.message}.`
-        : "Cannot reach the runner.",
-    );
-  }
-  if (!res.ok) {
-    throw await readError(res);
-  }
-  const token = (await res.json()) as TokenResponse;
-  const scopes = token.scope.split(" ").filter((scope) => scope !== "");
-  setSession(
-    {
-      kind: "pairing",
-      expiresAt: token.expires_at ?? null,
-      grantId: token.grant_id,
-      principalId: token.principal_id,
-      runnerUrl: input.runnerUrl,
-      scope: token.scope,
-      scopes,
-      resource: null,
-    },
-    token.access_token,
-  );
-  // The grant stays in memory only — but its origin (never the bearer) is
-  // remembered on this device, so a reload re-pairs in one click.
-  rememberPairing(input.runnerUrl, scopes);
-  notePaired();
-}
-
-/** Visible ASCII only: prevents whitespace or header-control injection. */
-const BEARER_TOKEN_RE = /^[\x21-\x7E]+$/u;
-
-export interface OperatorGrantInput {
-  runnerUrl: string;
-  grant: string;
-  /** Optional UI scope hints; the runner still enforces the minted grant's
-   * real scopes on every request. */
-  scopes?: readonly string[];
-}
-
-/**
- * Connect directly to a runner (e.g. a hosted `NOITE_TENANCY=hosted` instance
- * reached over a `/api/v1`-only HTTPS tunnel or an SSH loopback tunnel where
- * pairing is disabled) using an operator bearer minted via
- * `noite-runner admin grant create`.
- *
- * Security invariants:
- * - Enforces canonical HTTPS origins (or plain HTTP on loopback only).
- * - Verifies the bearer live against `GET /api/v1/projects?limit=1` with
- *   `redirect: "error"`, `credentials: "omit"`, `cache: "no-store"`.
- * - Keeps the bearer strictly in memory (`setSession`) and never writes
- *   anything to browser storage.
- */
-export async function connectOperatorGrant(input: OperatorGrantInput): Promise<void> {
-  const runnerUrl = normalizeApiBase(input.runnerUrl);
-  const token = input.grant.trim();
-  if (token === "") {
-    throw new RunnerError(400, "invalid_grant", "Paste an operator bearer token.");
-  }
-  if (!BEARER_TOKEN_RE.test(token)) {
-    throw new RunnerError(
-      400,
-      "invalid_grant",
-      "Operator bearer token must not contain spaces or control characters.",
-    );
-  }
-  let res: Response;
-  try {
-    res = await fetch(`${runnerUrl}/api/v1/projects?limit=1`, {
-      method: "GET",
-      headers: {
-        authorization: `Bearer ${token}`,
-      },
-      redirect: "error",
-      credentials: "omit",
-      cache: "no-store",
-      signal: AbortSignal.timeout(API_TIMEOUT_MS),
-    });
-  } catch (error) {
-    throw new RunnerError(
-      0,
-      "network_error",
-      error instanceof Error
-        ? `Cannot reach the runner: ${error.message}. Is the URL right and this origin allowed?`
-        : "Cannot reach the runner.",
-    );
-  }
-  if (!res.ok) {
-    throw await readError(res);
-  }
-  let body: Partial<ProjectPage> | null = null;
-  try {
-    body = (await res.json()) as Partial<ProjectPage>;
-  } catch {
-    body = null;
-  }
-  if (body === null || typeof body !== "object" || !Array.isArray(body.projects)) {
-    throw new RunnerError(
-      502,
-      "unexpected_response",
-      "The endpoint did not answer like a Noite runner (/api/v1/projects).",
-    );
-  }
-  const uiScopes =
-    input.scopes !== undefined && input.scopes.length > 0
-      ? [...input.scopes]
-      : SCOPES.map((option) => option.scope);
-  setSession(
-    {
-      kind: "operator-bearer",
-      expiresAt: null,
-      grantId: "",
-      principalId: "",
-      runnerUrl,
-      scope: "runner-enforced scopes",
-      scopes: uiScopes,
-      resource: null,
-    },
-    token,
-  );
-  notePaired();
-}
-
-/** Revoke the caller's own grant, then drop the session either way. */
-export async function unpair(runnerUrl: string): Promise<void> {
-  try {
-    await call<{ revoked: boolean }>(runnerUrl, "/api/v1/pairing/revoke", { method: "POST" });
-  } finally {
-    clearSession();
-  }
-}
-
 // --- Invites (`instance:admin` only) ------------------------------------------
 
 /** Mint an operator invite. The token-bearing URL is in the response once. */
@@ -1175,9 +883,8 @@ export function objectPreview(
   );
 }
 
-/** Raw bytes as a `Blob`: the bearer travels in the `Authorization`
- * header, never in the URL — the returned object URL carries no token, so
- * it is safe to hand to a download link. */
+/** Raw bytes as a `Blob`: the bearer never reaches the browser or the URL —
+ * the console proxy injects it server-side. */
 export async function downloadObject(
   runnerUrl: string,
   projectId: string,
@@ -1186,32 +893,25 @@ export async function downloadObject(
   signal?: AbortSignal,
   targetId?: string,
 ): Promise<Blob> {
-  const grant = getGrant();
-  if (grant === null || grant === "") {
-    throw new RunnerError(401, "not_paired", "Pair with the runner first.");
-  }
   const params = new URLSearchParams({ key });
   if (targetId !== undefined && targetId !== "") {
     params.set("target", targetId);
   }
   let res: Response;
   try {
-    res = await fetch(
-      `${runnerUrl}${dataPath(projectId, `/r2/${encodeURIComponent(bucket)}/object/raw`)}?${params.toString()}`,
-      {
-        headers: { authorization: `Bearer ${grant}` },
-        redirect: "error",
-        credentials: "omit",
-        cache: "no-store",
-        signal: signal ?? AbortSignal.timeout(API_TIMEOUT_MS),
-      },
+    res = await consoleFetch(
+      proxyUrl(
+        runnerUrl,
+        `${dataPath(projectId, `/r2/${encodeURIComponent(bucket)}/object/raw`)}?${params.toString()}`,
+      ),
+      { signal: signal ?? AbortSignal.timeout(API_TIMEOUT_MS) },
     );
   } catch (error) {
     throw new RunnerError(
       0,
       "network_error",
       error instanceof Error
-        ? `Cannot reach the runner: ${error.message}. Is the URL right and this origin allowed?`
+        ? `Cannot reach the runner: ${error.message}`
         : "Cannot reach the runner.",
     );
   }
@@ -1255,30 +955,26 @@ export async function uploadObject(
   input: UploadInput = {},
   targetId?: string,
 ): Promise<UploadResult> {
-  const grant = getGrant();
-  if (grant === null || grant === "") {
-    throw new RunnerError(401, "not_paired", "Pair with the runner first.");
-  }
   const params = new URLSearchParams({ key });
   if (targetId !== undefined && targetId !== "") {
     params.set("target", targetId);
   }
   const contentType = input.contentType ?? file.type;
-  const headers: Record<string, string> = { authorization: `Bearer ${grant}` };
+  const headers: Record<string, string> = {};
   if (contentType !== "") {
     headers["content-type"] = contentType;
   }
   let res: Response;
   try {
-    res = await fetch(
-      `${runnerUrl}${dataPath(projectId, `/r2/${encodeURIComponent(bucket)}/object`)}?${params.toString()}`,
+    res = await consoleFetch(
+      proxyUrl(
+        runnerUrl,
+        `${dataPath(projectId, `/r2/${encodeURIComponent(bucket)}/object`)}?${params.toString()}`,
+      ),
       {
         method: "PUT",
         headers,
         body: file,
-        redirect: "error",
-        credentials: "omit",
-        cache: "no-store",
         signal: input.signal ?? AbortSignal.timeout(uploadTimeoutMs(file.size)),
       } as RequestInit,
     );
@@ -1287,7 +983,7 @@ export async function uploadObject(
       0,
       "network_error",
       error instanceof Error
-        ? `Cannot reach the runner: ${error.message}. Is the URL right and this origin allowed?`
+        ? `Cannot reach the runner: ${error.message}`
         : "Cannot reach the runner.",
     );
   }
@@ -1334,11 +1030,11 @@ export function deleteManyObjects(
 
 // --- Fetch-based SSE ----------------------------------------------------------
 //
-// The runner's streams authenticate with an `Authorization` header and
-// recheck the grant on every frame, so the browser's `EventSource` cannot
-// be used (it sends no headers). This reader parses the SSE framing over
-// `fetch` instead: resolves on each `data:` frame, reconnects with
-// backoff on drops, and stops on abort (callers abort on unmount).
+// The runner's streams are authenticated by the console proxy injecting the
+// bearer; the browser uses `fetch` (not EventSource) so the CSRF header and
+// same-origin cookie travel with the request. This reader parses the SSE
+// framing: resolves on each `data:` frame, reconnects with backoff on drops,
+// and stops on abort (callers abort on unmount).
 
 export interface StreamFrame {
   event: string;
@@ -1362,21 +1058,14 @@ export async function* readStream(
   path: string,
   options: StreamOptions,
 ): AsyncGenerator<StreamFrame, void, void> {
-  const grant = getGrant();
-  if (grant === null || grant === "") {
-    throw new RunnerError(401, "not_paired", "Pair with the runner first.");
-  }
   const retries = options.retries ?? 5;
   let attempt = 0;
   let buffer = "";
   let pendingEvent = "message";
 
   const connect = async (): Promise<Response> => {
-    const res = await fetch(`${runnerUrl}${path}`, {
-      headers: { authorization: `Bearer ${grant}`, accept: "text/event-stream" },
-      redirect: "error",
-      credentials: "omit",
-      cache: "no-store",
+    const res = await consoleFetch(proxyUrl(runnerUrl, path), {
+      headers: { accept: "text/event-stream" },
       signal: options.signal,
     });
     if (!res.ok || res.body === null) {

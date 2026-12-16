@@ -19,9 +19,9 @@ import {
   getMetricsVersion,
   RunnerError,
 } from "./_lib/runner.ts";
-import { readActiveProject, readSession } from "./_lib/store.ts";
+import { readSession, sessionGrantLabel } from "./_lib/console.ts";
+import { readActiveProject } from "./_lib/store.ts";
 import { ProjectWorkspaceHeader } from "./_project-chrome.tsx";
-import { sessionGrantLabel } from "./_lib/session.ts";
 import type { AppMetric, MetricsBreakdown } from "./_lib/api.ts";
 import { Mono, NeedsScope, Note, PageHeader, Row, Subtle, Unpaired } from "./_ui.tsx";
 
@@ -394,7 +394,7 @@ export default function Metrics() {
       {active !== null ? null : (
         <PageHeader
           title="Metrics"
-          description={`Runner ${session.runnerUrl} · ${sessionGrantLabel(session)}`}
+          description={`${session.apiOrigin} · ${sessionGrantLabel(session)}`}
         />
       )}
       <MetricsPanel

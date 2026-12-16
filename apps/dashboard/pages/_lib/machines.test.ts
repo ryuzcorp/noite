@@ -4,14 +4,6 @@
 import { describe, expect, test } from "vite-plus/test";
 
 import {
-  Connection,
-  connectionChallenged,
-  connectionCodeSubmitted,
-  connectionFailed,
-  connectionRunnerChanged,
-  connectionStart,
-  connectionSucceeded,
-  connectionUnpaired,
   deployCancelled,
   deployConfirmed,
   deployDismissed,
@@ -41,51 +33,6 @@ import {
   uploadStarted,
   uploadSucceeded,
 } from "./machines.ts";
-
-describe("connection", () => {
-  test("pairing walks Disconnected → Challenged → Exchanging → Paired", () => {
-    const start = connectionStart("https://runner.example");
-    expect(start._tag).toBe("Disconnected");
-    const challenged = connectionChallenged(start, "verifier", "challenge");
-    expect(challenged._tag).toBe("Challenged");
-    const exchanging = connectionCodeSubmitted(challenged);
-    expect(exchanging._tag).toBe("Exchanging");
-    expect(connectionSucceeded(exchanging)._tag).toBe("Paired");
-  });
-
-  test("a failed exchange keeps the runner URL for retry", () => {
-    const exchanging = connectionCodeSubmitted(
-      connectionChallenged(connectionStart("https://runner.example"), "v", "c"),
-    );
-    const failed = connectionFailed(exchanging, "invalid_grant");
-    expect(failed._tag).toBe("Failed");
-    if (failed._tag === "Failed") {
-      expect(failed.runnerUrl).toBe("https://runner.example");
-      expect(failed.error).toBe("invalid_grant");
-    }
-    const retry = connectionChallenged(failed, "v2", "c2");
-    expect(retry._tag).toBe("Challenged");
-  });
-
-  test("success and failure are refused outside their states", () => {
-    const start = connectionStart("https://runner.example");
-    expect(connectionSucceeded(start)._tag).toBe("Disconnected");
-    expect(connectionFailed(start, "x")._tag).toBe("Disconnected");
-    expect(connectionCodeSubmitted(start)._tag).toBe("Disconnected");
-    const paired = Connection.Paired({ runnerUrl: "https://runner.example" });
-    expect(connectionChallenged(paired, "v", "c")._tag).toBe("Paired");
-    expect(connectionRunnerChanged(paired, "https://other.example")._tag).toBe("Paired");
-  });
-
-  test("unpairing returns to Disconnected, keeping the URL for re-pair", () => {
-    const paired = Connection.Paired({ runnerUrl: "https://runner.example" });
-    const next = connectionUnpaired(paired);
-    expect(next._tag).toBe("Disconnected");
-    if (next._tag === "Disconnected") {
-      expect(next.runnerUrl).toBe("https://runner.example");
-    }
-  });
-});
 
 describe("deploy request", () => {
   test("deploy walks Confirming → Sending → Done with one idempotency key", () => {

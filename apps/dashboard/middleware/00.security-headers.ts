@@ -1,10 +1,9 @@
 import { defineMiddleware } from "void";
 
-// Shell-only hardening: the dashboard never renders runner data server-side,
-// but every shell response still carries framing and sniffing guards. Scoped
-// narrowly on purpose: no `connect-src` (or any fetch/XHR) restriction — the
-// browser talks to the operator's runner origin directly, and a CSP
-// `connect-src` here would break pairing against it.
+// Response hardening: every console response carries framing and sniffing
+// guards. Scoped narrowly on purpose: no `connect-src` (or any fetch/XHR)
+// restriction — the browser talks same-origin to the console proxy, and the
+// app's own assets and auth flow must keep working.
 export default defineMiddleware(async (c, next) => {
   await next();
   c.res.headers.set("Content-Security-Policy", "frame-ancestors 'self'");

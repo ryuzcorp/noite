@@ -2,98 +2,54 @@ import { afterEach, expect, test } from "vite-plus/test";
 
 import { render, renderHtml } from "ilha/test";
 
-import { clearSession, getSession, setSession } from "./_lib/session.ts";
+import { loadConsole } from "./_lib/console.ts";
 import Home from "./index.tsx";
 
-test("the sign-in page explains the trust model", async () => {
-  const html = await renderHtml(() => <Home />, { markers: false, snapshot: false });
-  expect(html).toContain("Sign in with a passkey");
-  expect(html).toContain("Runner API origin");
-  expect(html).toContain("lives in memory only");
-  // The token lives in memory only: no persistence copy anywhere in markup.
-  expect(html).not.toContain("localStorage");
-  expect(html).not.toContain("sessionStorage");
-  // All three sign-in methods stay directly discoverable in the tab list.
-  expect(html).toContain("Passkey");
-  expect(html).toContain("Operator grant");
-  expect(html).toContain("Break-glass");
-});
+const realFetch = globalThis.fetch;
 
 afterEach(() => {
-  clearSession();
-  globalThis.localStorage.clear();
+  globalThis.fetch = realFetch;
 });
 
-test("a remembered runner URL prefills the form for one-click sign-in", async () => {
-  globalThis.localStorage.setItem("noite.runner-url", "https://api.example.com");
-  globalThis.localStorage.setItem("noite.runner-scopes", "project:read project:data:read");
+test("the home page explains the console model and links to instances", async () => {
+  const html = await renderHtml(() => <Home />, { markers: false, snapshot: false });
+  expect(html).toContain("Noite Console");
+  expect(html).not.toContain("localStorage");
+  expect(html).not.toContain("sessionStorage");
+  expect(html).toContain('href="/instances"');
+  expect(html).toContain('href="/account"');
+});
+
+test("a loaded console session names the current instance", async () => {
+  globalThis.fetch = (async () =>
+    new Response(
+      JSON.stringify({
+        user: { id: "u1", name: "Ada", email: "ada@example.com" },
+        instances: [
+          {
+            id: "inst-1",
+            kind: "connected",
+            displayName: "Production",
+            apiOrigin: "https://api.noite.now",
+            issuer: "https://api.noite.now",
+            scope: "project:read",
+            scopes: ["project:read"],
+            status: "ok",
+            statusMessage: null,
+            createdAt: 1,
+            updatedAt: 1,
+            lastUsedAt: 1,
+          },
+        ],
+        currentInstanceId: "inst-1",
+      }),
+      { status: 200 },
+    )) as unknown as typeof fetch;
+  await loadConsole(true);
   const ui = render(Home);
   await ui.settled();
-  expect(ui.query<HTMLInputElement>("#runner-url")?.value).toBe("https://api.example.com");
-  expect(ui.text()).toContain("Forget remembered URL");
+  expect(ui.text()).toContain("Production");
+  expect(ui.text()).toContain("https://api.noite.now");
+  expect(ui.text()).toContain("Open projects");
   ui.unmount();
-});
-
-test("forgetting drops the remembered URL", async () => {
-  globalThis.localStorage.setItem("noite.runner-url", "https://api.example.com");
-  const ui = render(Home);
-  await ui.settled();
-  await ui.click("section[aria-label='Sign in'] button:nth-of-type(2)");
-  expect(globalThis.localStorage.getItem("noite.runner-url")).toBeNull();
-  expect(ui.text()).not.toContain("Forget remembered URL");
-  ui.unmount();
-});
-
-test("a remembered project resource prefills the Project field", async () => {
-  globalThis.localStorage.setItem("noite.runner-url", "https://api.example.com");
-  globalThis.localStorage.setItem("noite.oauth-resource", "noite:project:demo");
-  const ui = render(Home);
-  await ui.settled();
-  expect(ui.query<HTMLInputElement>("#signin-project")?.value).toBe("demo");
-  ui.unmount();
-});
-
-test("an instance resource leaves the Project field empty", async () => {
-  globalThis.localStorage.setItem("noite.runner-url", "https://api.example.com");
-  globalThis.localStorage.setItem("noite.oauth-resource", "noite:instance");
-  const ui = render(Home);
-  await ui.settled();
-  expect(ui.query<HTMLInputElement>("#signin-project")?.value).toBe("");
-  ui.unmount();
-});
-
-test("disconnecting an operator bearer session clears RAM without calling /api/v1/pairing/revoke", async () => {
-  const realFetch = globalThis.fetch;
-  let called = false;
-  globalThis.fetch = (async () => {
-    called = true;
-    return new Response("{}", { status: 404 });
-  }) as unknown as typeof fetch;
-  setSession(
-    {
-      expiresAt: null,
-      grantId: "",
-      kind: "operator-bearer",
-      principalId: "",
-      resource: null,
-      runnerUrl: "https://runner.example.com",
-      scope: "runner-enforced scopes",
-      scopes: ["project:read", "instance:admin"],
-    },
-    "nt_operator_secret",
-  );
-  try {
-    const ui = render(Home);
-    await ui.settled();
-    expect(ui.text()).toContain("Connected to https://runner.example.com");
-    expect(ui.text()).toContain("Disconnect (clear token)");
-    expect(ui.text()).not.toContain("Manage passkeys");
-    await ui.click("section[aria-label='Signed in'] button");
-    expect(called).toBe(false);
-    expect(getSession()).toBeNull();
-    ui.unmount();
-  } finally {
-    globalThis.fetch = realFetch;
-    clearSession();
-  }
 });

@@ -22,26 +22,24 @@ import type { View } from "ilha";
 import type { JSX } from "ilha/jsx-runtime";
 import type { IconNode } from "lucide";
 
-import { browserEnv, startSilentReauth } from "./_lib/auth-flow.ts";
 import {
-  loadRememberedResource,
-  loadRememberedRunner,
-  loadRememberedScopes,
-} from "./_lib/remembered.ts";
-import { listProjects } from "./_lib/runner.ts";
-import { getSession, type Session } from "./_lib/session.ts";
-import {
-  getSidebarLoadedFor,
-  onSessionChange,
-  readActiveProject,
+  loadConsole,
+  onConsoleChange,
+  readConsoleState,
   readSession,
+  type ConsoleSession,
+} from "./_lib/console.ts";
+import { listProjects } from "./_lib/runner.ts";
+import {
+  clearActiveProject,
+  getSidebarLoadedFor,
+  readActiveProject,
   readSidebarProjects,
   setActiveProject,
   setSidebarProjects,
 } from "./_lib/store.ts";
 import { appBrand } from "./_brand.ts";
 import { NAV } from "./_nav.ts";
-import { ReachabilityBanner } from "./_reachability.tsx";
 import { brandThemeStyle } from "./_theme.ts";
 import { StatusDot } from "./_ui.tsx";
 // CSS order is the cascade: `ui-sdk-layer.css` declares `@layer ui-sdk, coatx`
@@ -282,14 +280,8 @@ function runnerHost(url: string): string {
   }
 }
 
-function sessionModeShort(session: Session): string {
-  if (session.kind === "operator-bearer") {
-    return "Operator grant";
-  }
-  if (session.kind === "pairing") {
-    return "Pairing grant";
-  }
-  return "Passkey";
+function sessionModeShort(session: ConsoleSession): string {
+  return session.instance.status === "ok" ? `${session.instance.kind}` : session.instance.status;
 }
 
 function ErrorFallback({ reset }: { error: Error; reset(): void }) {
@@ -318,49 +310,48 @@ function ErrorFallback({ reset }: { error: Error; reset(): void }) {
 export default function Layout({ children }: { children?: View }) {
   const path = useRouter().path;
   const session = readSession();
+  const consoleState = readConsoleState();
   const activeProject = readActiveProject();
   const sidebarProjects = readSidebarProjects();
+  const publicPage = path === "/login" || path === "/setup";
 
-  // Returning profile, no token in memory: silent re-auth once per load.
-  watch.once(() => {
-    const env = browserEnv();
-    if (env === null || path.startsWith("/oauth/callback")) {
+  watch.once((ctx) => {
+    if (ctx.ssr || typeof window === "undefined" || publicPage) {
       return;
     }
-    if (getSession() !== null) {
-      return;
+    if (consoleState.status === "idle") {
+      void loadConsole();
     }
-    const remembered = loadRememberedRunner();
-    if (remembered === null) {
-      return;
-    }
-    const scopes = loadRememberedScopes();
-    if (scopes.length === 0) {
-      return;
-    }
-    void startSilentReauth(env, {
-      runnerUrl: remembered,
-      scopes,
-      resource: loadRememberedResource(),
-    });
   });
 
-  // Populate the sidebar's live project list automatically whenever a runner
-  // session becomes active (client-side only, once per runner URL).
   watch.once(() => {
     if (typeof window === "undefined") {
       return;
     }
+    let lastSession: ConsoleSession | null = null;
     const syncProjects = (): void => {
-      const current = getSession();
-      if (current === null || getSidebarLoadedFor() === current.runnerUrl) {
+      const current = readSession();
+      if (current === null) {
+        if (lastSession !== null) {
+          lastSession = null;
+          clearActiveProject();
+        }
         return;
       }
-      const targetUrl = current.runnerUrl;
-      void listProjects(targetUrl, undefined, 50)
+      if (lastSession?.instanceId === current.instanceId) {
+        return;
+      }
+      lastSession = current;
+      clearActiveProject();
+      if (getSidebarLoadedFor() === current.instanceId) {
+        return;
+      }
+      const targetBase = current.runnerUrl;
+      void listProjects(targetBase, undefined, 50)
         .then((page) => {
-          if (getSession() === current) {
-            setSidebarProjects(page.projects, targetUrl);
+          const live = readSession();
+          if (live?.instanceId === current.instanceId) {
+            setSidebarProjects(page.projects, current.instanceId);
           }
         })
         .catch(() => {
@@ -368,8 +359,20 @@ export default function Layout({ children }: { children?: View }) {
         });
     };
     syncProjects();
-    return onSessionChange(syncProjects);
+    return onConsoleChange(syncProjects);
   });
+
+  if (publicPage) {
+    return (
+      <div class={stylex.attrs(styles.root).class} style={brandThemeStyle()}>
+        <div class={stylex.attrs(styles.content).class}>
+          <main class={stylex.attrs(styles.main).class}>
+            <ErrorBoundary fallback={ErrorFallback}>{children}</ErrorBoundary>
+          </main>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div class={stylex.attrs(styles.root).class} style={brandThemeStyle()}>
@@ -457,15 +460,15 @@ export default function Layout({ children }: { children?: View }) {
 
         <div class={sidebarFooter()}>
           {session === null ? (
-            <Link href="/" class={button({ variant: "outline", size: "sm" })}>
-              Connect runner
+            <Link href="/instances" class={button({ variant: "outline", size: "sm" })}>
+              Connect an instance
             </Link>
           ) : (
-            <Link href="/" class={stylex.attrs(styles.runnerCard).class}>
+            <Link href="/instances" class={stylex.attrs(styles.runnerCard).class}>
               <span class={stylex.attrs(styles.runnerHostRow).class}>
-                <StatusDot status="running" />
+                <StatusDot status={session.instance.status === "ok" ? "running" : "warning"} />
                 <span class={stylex.attrs(styles.truncate).class}>
-                  {runnerHost(session.runnerUrl)}
+                  {session.displayName || runnerHost(session.apiOrigin)}
                 </span>
               </span>
               <span class={stylex.attrs(styles.runnerMeta).class}>
@@ -478,7 +481,6 @@ export default function Layout({ children }: { children?: View }) {
 
       <div class={stylex.attrs(styles.content).class}>
         <main class={stylex.attrs(styles.main).class}>
-          <ReachabilityBanner />
           <ErrorBoundary fallback={ErrorFallback}>{children}</ErrorBoundary>
         </main>
       </div>

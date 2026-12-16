@@ -29,8 +29,8 @@ import {
   shaError,
   triggerDeployment,
 } from "./_lib/runner.ts";
-import { hasScope, sessionGrantLabel } from "./_lib/session.ts";
-import { readActiveProject, readSession } from "./_lib/store.ts";
+import { hasScope, readSession, sessionGrantLabel } from "./_lib/console.ts";
+import { readActiveProject } from "./_lib/store.ts";
 import { ProjectWorkspaceHeader } from "./_project-chrome.tsx";
 import type { Project, TargetAttempt } from "./_lib/api.ts";
 import { Mono, Note, PageHeader, Row, StatusBadge, Subtle, Unpaired } from "./_ui.tsx";
@@ -375,7 +375,7 @@ export default function Deploy() {
       {active !== null ? null : (
         <PageHeader
           title="Deploy"
-          description={`Runner ${session.runnerUrl} · ${sessionGrantLabel(session)}`}
+          description={`${session.apiOrigin} · ${sessionGrantLabel(session)}`}
         />
       )}
       <DeployPanel

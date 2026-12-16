@@ -13,8 +13,7 @@ import { atom, watch } from "ilha";
 
 import { createInvite, listInvites, revokeInvite, RunnerError } from "./_lib/runner.ts";
 import { SCOPES } from "./_lib/scopes.ts";
-import { hasScope } from "./_lib/session.ts";
-import { readSession } from "./_lib/store.ts";
+import { hasScope, readSession } from "./_lib/console.ts";
 import type { InviteResponse, InviteSummary } from "./_lib/api.ts";
 import { Mono, Note, PageHeader, Row, Subtle, Unpaired } from "./_ui.tsx";
 
@@ -400,7 +399,7 @@ export default function Invites() {
     <div class={stylex.attrs(styles.stack).class}>
       <PageHeader
         title="Invites"
-        description={`Mint and revoke operator invites on ${session.runnerUrl}.`}
+        description={`Mint and revoke operator invites on ${session.apiOrigin}.`}
       />
       <InviteForm runnerUrl={session.runnerUrl} onCreated={() => refreshKey.update((n) => n + 1)} />
       <InviteList key={refreshKey()} runnerUrl={session.runnerUrl} />

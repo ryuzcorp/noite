@@ -1,87 +1,11 @@
-// Closed lifecycle machines: pairing/connection, deploy request, ops
-// confirm, stream connection, and the data flows (R2 upload, D1 row edit).
-// Each lifecycle is one `Data.TaggedEnum` with guarded transitions as pure
-// functions — never parallel flags, never raw status string compares in
-// components. Transitions are table-tested in `machines.test.ts`; adding a
-// variant updates its table there first.
+// Closed lifecycle machines: deploy request, ops confirm, stream connection,
+// and the data flows (R2 upload, D1 row edit). Each lifecycle is one
+// `Data.TaggedEnum` with guarded transitions as pure functions — never
+// parallel flags, never raw status string compares in components.
+// Transitions are table-tested in `machines.test.ts`; adding a variant updates
+// its table there first.
 
 import { Data } from "effect";
-
-// --- Pairing / connection ------------------------------------------------------
-//
-// ```mermaid
-// stateDiagram-v2
-//   [*] --> Disconnected
-//   Disconnected --> Challenged: ChallengeReady
-//   Challenged --> Exchanging: CodeSubmitted
-//   Challenged --> Disconnected: RunnerChanged
-//   Exchanging --> Paired: ExchangeSucceeded
-//   Exchanging --> Failed: ExchangeFailed
-//   Challenged --> Failed: ChallengeFailed
-//   Failed --> Challenged: ChallengeReady
-//   Failed --> Disconnected: RunnerChanged
-//   Paired --> Disconnected: Unpaired
-// ```
-
-export type Connection = Data.TaggedEnum<{
-  Disconnected: { readonly runnerUrl: string | null; readonly error: string | null };
-  Challenged: { readonly runnerUrl: string; readonly verifier: string; readonly challenge: string };
-  Exchanging: { readonly runnerUrl: string; readonly verifier: string };
-  Paired: { readonly runnerUrl: string };
-  Failed: { readonly runnerUrl: string | null; readonly error: string };
-}>;
-
-export const Connection = Data.taggedEnum<Connection>();
-
-export function connectionStart(runnerUrl: string): Connection {
-  return Connection.Disconnected({ error: null, runnerUrl });
-}
-
-export function connectionChallenged(
-  state: Connection,
-  verifier: string,
-  challenge: string,
-): Connection {
-  if (state._tag !== "Disconnected" && state._tag !== "Failed") {
-    return state;
-  }
-  if (state.runnerUrl === null) {
-    return Connection.Failed({ error: "Set the runner URL first.", runnerUrl: null });
-  }
-  return Connection.Challenged({ challenge, runnerUrl: state.runnerUrl, verifier });
-}
-
-export function connectionCodeSubmitted(state: Connection): Connection {
-  if (state._tag !== "Challenged") {
-    return state;
-  }
-  return Connection.Exchanging({ runnerUrl: state.runnerUrl, verifier: state.verifier });
-}
-
-export function connectionSucceeded(state: Connection): Connection {
-  if (state._tag !== "Exchanging") {
-    return state;
-  }
-  return Connection.Paired({ runnerUrl: state.runnerUrl });
-}
-
-export function connectionFailed(state: Connection, error: string): Connection {
-  if (state._tag !== "Exchanging" && state._tag !== "Challenged") {
-    return state;
-  }
-  return Connection.Failed({ error, runnerUrl: state.runnerUrl });
-}
-
-export function connectionUnpaired(state: Connection): Connection {
-  return Connection.Disconnected({ error: null, runnerUrl: state.runnerUrl });
-}
-
-export function connectionRunnerChanged(state: Connection, runnerUrl: string): Connection {
-  if (state._tag === "Paired" || state._tag === "Exchanging") {
-    return state;
-  }
-  return Connection.Disconnected({ error: null, runnerUrl });
-}
 
 // --- Deploy request ------------------------------------------------------------
 //

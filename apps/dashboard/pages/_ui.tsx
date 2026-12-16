@@ -1,5 +1,5 @@
 // Shared presentational pieces: page headers, status dots/badges, copy chips,
-// empty/loading states, unpaired guard, error notes, and mono blocks.
+// empty/loading states, instance guard, error notes, and mono blocks.
 // Surfaces are coatx@0.1.0-beta.3 recipes; layout is small StyleX blocks.
 
 import { Link } from "@ilha/void";
@@ -162,17 +162,17 @@ export function Note({
 
 export function Unpaired({ what }: { what: string }) {
   return (
-    <section aria-label="Not signed in" class={card()}>
+    <section aria-label="No instance" class={card()}>
       <div class={cardHeader()}>
-        <h2 class={cardTitle()}>Connect a runner</h2>
+        <h2 class={cardTitle()}>Connect a Noite instance</h2>
         <p class={cardDescription()}>
-          {what} requires an active runner session. Sign in with a passkey or paste a scoped
-          operator grant — credentials stay in memory only.
+          {what} requires a connected instance. Add one once with the runner's passkey consent; the
+          console keeps the connection alive for you.
         </p>
       </div>
       <div class={cardContent()}>
-        <Link href="/" class={button()}>
-          Connect runner
+        <Link href="/instances" class={button()}>
+          Manage instances
         </Link>
       </div>
     </section>

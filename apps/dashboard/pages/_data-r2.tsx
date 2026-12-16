@@ -47,7 +47,7 @@ import {
   RunnerError,
   uploadObject,
 } from "./_lib/runner.ts";
-import { hasScope } from "./_lib/session.ts";
+import { hasScope } from "./_lib/console.ts";
 import type { R2File, R2Preview } from "./_lib/api.ts";
 import { DataDenied, Note, Row, Subtle } from "./_ui.tsx";
 

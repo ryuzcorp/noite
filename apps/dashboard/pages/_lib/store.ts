@@ -1,13 +1,7 @@
-// Reactive client-side stores for components. The bearer itself stays in
-// `session.ts` (in-memory only); this module holds no atoms at all — ilha
-// forbids primitives outside a component render (ILHA001). Each component
-// calls `readSession()`, `readActiveProject()`, or `readSidebarProjects()`
-// at the top level of its render: that creates one per-instance tick atom
-// plus a `watch.once` listener, cleaned up on unmount.
-
+// Reactive client-side stores for the active project and sidebar project list.
+// The console session itself lives in `console.ts` (server-owned cookie).
 import { atom, watch } from "ilha";
 
-import { getSession, type Session } from "./session.ts";
 import type { Project } from "./api.ts";
 
 export interface ActiveProject {
@@ -19,7 +13,6 @@ export interface ActiveProject {
   readonly servingSha?: string;
 }
 
-const sessionBumps = new Set<() => void>();
 const projectBumps = new Set<() => void>();
 const listBumps = new Set<() => void>();
 
@@ -41,33 +34,6 @@ function subscribe(set: Set<() => void>): void {
   tick();
 }
 
-export function readSession(): Session | null {
-  subscribe(sessionBumps);
-  return getSession();
-}
-
-let lastSessionRef: Session | null = null;
-
-/** Wake every mounted `readSession` reader. Call after sign-in/exchange/sign-out. */
-export function bumpSession(): void {
-  const current = getSession();
-  if (current === null || current !== lastSessionRef) {
-    lastSessionRef = current;
-    activeProject = null;
-    sidebarProjects = [];
-    sidebarLoadedFor = null;
-    for (const bump of projectBumps) {
-      bump();
-    }
-    for (const bump of listBumps) {
-      bump();
-    }
-  }
-  for (const bump of sessionBumps) {
-    bump();
-  }
-}
-
 export function getActiveProject(): ActiveProject | null {
   return activeProject;
 }
@@ -75,13 +41,6 @@ export function getActiveProject(): ActiveProject | null {
 export function readActiveProject(): ActiveProject | null {
   subscribe(projectBumps);
   return activeProject;
-}
-
-export function onSessionChange(listener: () => void): () => void {
-  sessionBumps.add(listener);
-  return () => {
-    sessionBumps.delete(listener);
-  };
 }
 
 export function setActiveProject(project: ActiveProject | Project | null): void {
@@ -114,9 +73,9 @@ export function readSidebarProjects(): readonly Project[] {
   return sidebarProjects;
 }
 
-export function setSidebarProjects(projects: readonly Project[], runnerUrl: string): void {
+export function setSidebarProjects(projects: readonly Project[], instanceKey: string): void {
   sidebarProjects = projects;
-  sidebarLoadedFor = runnerUrl;
+  sidebarLoadedFor = instanceKey;
   if (activeProject !== null) {
     const updated = projects.find((item) => item.id === activeProject?.id);
     if (updated !== undefined) {
@@ -137,3 +96,17 @@ export function setSidebarProjects(projects: readonly Project[], runnerUrl: stri
     bump();
   }
 }
+
+export function clearActiveProject(): void {
+  activeProject = null;
+  sidebarProjects = [];
+  sidebarLoadedFor = null;
+  for (const bump of projectBumps) {
+    bump();
+  }
+  for (const bump of listBumps) {
+    bump();
+  }
+}
+
+export { atom, watch };
