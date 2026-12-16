@@ -540,7 +540,10 @@ pub async fn void_access(
     if !is_loopback_peer(peer) {
         return text_error(StatusCode::FORBIDDEN, "loopback peer required");
     }
-    let client_ip = client_ip(&headers, peer);
+    let client_cap = state
+        .config
+        .edge_sees_clients()
+        .then(|| client_ip(&headers, peer));
     let Some(host) = original_host(&headers).map(str::to_string) else {
         return text_error(StatusCode::BAD_REQUEST, "missing host");
     };
@@ -645,7 +648,7 @@ pub async fn void_access(
         &authority::bearer_digest(&state_token),
         &app.id,
         &binding_host,
-        &client_ip,
+        client_cap.as_deref(),
         current_url.as_str(),
         &expires_at,
     )
