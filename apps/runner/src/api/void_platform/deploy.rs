@@ -26,7 +26,13 @@ use crate::{
     AppState,
 };
 
-use super::{err, events::last_seq, manifest::Refusal, projects::app_scoped, schema::apply_schema};
+use super::{
+    err,
+    events::last_seq,
+    manifest::{validate_manifest_with_capabilities, Refusal},
+    projects::app_scoped,
+    schema::apply_schema,
+};
 
 const MAX_UPLOAD_URLS_BATCH: usize = 5000;
 const MAX_WORKER_CODE_BYTES: u64 = 64 * 1024 * 1024;
@@ -1602,10 +1608,11 @@ pub async fn deploy_handler(
             ),
         );
     }
-    let validated = match super::manifest::validate_manifest_with_ai(
+    let validated = match validate_manifest_with_capabilities(
         &manifest,
         edge_enforces_https(&state.config),
         !state.config.sandbox_disabled,
+        state.config.void_proxy.email_enabled(),
         state.config.void_proxy.ai_enabled(),
     ) {
         Ok(validated) => validated,

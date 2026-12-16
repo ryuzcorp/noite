@@ -184,18 +184,20 @@ See [Edge protection](/self-hosting/protection) for how these fit together.
 
 | Var | Default | Effect | Owner |
 | --- | --- | --- | --- |
-| `NOITE_VOID_EMAIL_DOMAIN` | _(empty)_ | Sender domain every Void `from` is pinned to (`<slug>[+tag]@<domain>`); required for email | runner-owned |
-| `NOITE_VOID_SMTP_HOST` | _(empty)_ | SMTP relay host; email is enabled iff set | runner-owned |
-| `NOITE_VOID_SMTP_PORT` | _(empty)_ | Relay port; unset = `587`/`465`/`25` by mode | runner-owned |
-| `NOITE_VOID_SMTP_MODE` | `starttls` | `starttls`, `implicit` or `plain` | runner-owned |
-| `NOITE_VOID_SMTP_ALLOW_PLAINTEXT` | _(empty)_ | `1` allows `plain` (the proxy refuses it otherwise) | runner-owned |
-| `NOITE_VOID_EMAIL_ALLOWLIST` | _(empty)_ | Admission: comma/space-separated exact addresses or `@domain` exact domains (subdomains do not match); empty fails closed | runner-owned |
+| `NOITE_SMTP_HOST` | _(empty)_ | SMTP relay host; email is enabled iff set | runner-owned |
+| `NOITE_SMTP_PORT` | _(empty)_ | Relay port; unset = `587`/`465`/`25` by security mode | runner-owned |
+| `NOITE_SMTP_SECURITY` | `starttls` | `starttls`, `tls` or `none` (`none` only for loopback hosts) | runner-owned |
+| `NOITE_SMTP_USERNAME` / `NOITE_SMTP_PASSWORD` | _(empty)_ | Optional relay AUTH credentials; absent disables AUTH | runner-owned |
+| `NOITE_EMAIL_DOMAIN` | _(empty)_ | Shared mail domain (`<slug>[+tag]@<domain>` and `noreply@<domain>`); required when SMTP is set | runner-owned |
+| `NOITE_EMAIL_RECIPIENTS` | `verified` | `verified` (only verified destinations) or `any` | runner-owned |
+| `NOITE_EMAIL_MONTHLY_LIMIT` | `200` | Per-project recipient attempts per UTC calendar month | runner-owned |
+| `NOITE_EMAIL_MINUTE_LIMIT` | `10` | Per-project recipient attempts per rolling 60 seconds | runner-owned |
 | `NOITE_AI_BASE_URL` | _(empty)_ | OpenAI-compatible base URL; setting it enables AI, empty disables it (every `/ai/*` call answers `501`) | runner-owned |
 | `NOITE_AI_API_KEY` | _(empty)_ | Optional upstream bearer key; rendered into the proxy only, never into app Worker variables | runner-owned |
 | `NOITE_AI_MODELS` | _(empty)_ | Optional JSON alias map `Void model name -> upstream model`; unmapped names pass through | runner-owned |
 | `NOITE_VOID_SANDBOX_MAX_CONCURRENT` | `4` | Max concurrent live sandboxes per Void fleet (`0` admits none) | runner-owned |
 
-Unset `NOITE_AI_BASE_URL` (or no SMTP relay) means AI calls (or email sends) answer `501`; `/revalidate` needs no operator config. Per-app credentials (the SMTP login) are tenant Settings, never operator config — see [Void AI](/self-hosting/void-ai) and [Void email and AI](/self-hosting/operations#void-email-and-ai). Misconfigured values refuse the boot naming the var. In multi tenancy the relay host and AI base URL host must be publicly reachable — loopback, private, link-local, CGNAT and ULA addresses, and obviously local names (`localhost`, `*.local`, `*.internal`, single-label names), refuse the boot naming the var.
+Unset `NOITE_AI_BASE_URL` (or no SMTP relay) means AI calls (or email sends) answer `501`; `/revalidate` needs no operator config. Email SMTP and AI credentials are operator config only — there are no per-app SMTP or AI credentials. See [Void AI](/self-hosting/void-ai) and [Void email and AI](/self-hosting/operations#void-email-and-ai). Misconfigured values refuse the boot naming the var. In multi tenancy the relay host and AI base URL host must be publicly reachable — loopback, private, link-local, CGNAT and ULA addresses, and obviously local names (`localhost`, `*.local`, `*.internal`, single-label names), refuse the boot naming the var.
 
 ## Publish gate and platform contract
 

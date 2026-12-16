@@ -26,8 +26,7 @@
 //!   revoked). Revocation consumes the invitation exactly like
 //!   `DELETE /api/v1/invites/:id`.
 //! - **Cloudflare-runtime families with no Noite backing subsystem**:
-//!   Zero Trust/Access, security audits/scans/finding workflows, email
-//!   sending and domain setup, hosted Void platform workers, signup
+//!   Zero Trust/Access, security audits/scans/finding workflows, hosted Void platform workers, signup
 //!   allowlists, system maintenance operations, and Cloudflare plan/auth
 //!   configuration. Each route answers a loud structured 501 before any
 //!   preview (a mutation that cannot apply never returns a preview), never
@@ -65,6 +64,7 @@ use crate::authority::{self, AuditEntry, Resource};
 use crate::AppState;
 
 use super::auth::HUMAN_SCOPES;
+use super::email as platform_email;
 use super::operator_core::{
     dry_run, err_json, err_json_details, internal_error, ok_json, page_fields, pagination, preview,
     OperatorAuth, OperatorBody,
@@ -145,8 +145,10 @@ capability_refusal!(
 );
 
 // --- Email ------------------------------------------------------------------
-
-capability_refusal!(email, "email", "This Void platform does not enable email.");
+// Real adapter over the runner's platform email tables, SMTP config, quota
+// overrides and DNS TXT ownership checks (`super::email`); when the operator
+// has not configured SMTP every route still answers the structured
+// capability refusal above.
 
 // --- Signup -----------------------------------------------------------------
 
@@ -269,27 +271,63 @@ pub(super) fn router() -> Router<AppState> {
             "/operator/v1/projects/{id}/security/public-request/bypass",
             post(security),
         )
-        // Email (capability `email`).
-        .route("/operator/v1/email/policy", get(email).post(email))
-        .route("/operator/v1/email/settings", get(email).post(email))
-        .route("/operator/v1/email/projects/{project}/limit", post(email))
-        .route("/operator/v1/email/projects/{project}/logs", get(email))
-        .route("/operator/v1/email/attempts", get(email))
-        .route("/operator/v1/email/attempts/{id}/resolve", post(email))
-        .route("/operator/v1/email/shared-recipients", get(email))
+        // Email (capability `email`; real adapter when SMTP is configured).
+        .route(
+            "/operator/v1/email/policy",
+            get(platform_email::operator_policy_get).post(platform_email::operator_policy_set),
+        )
+        .route(
+            "/operator/v1/email/settings",
+            get(platform_email::operator_settings_get).post(platform_email::operator_settings_set),
+        )
+        .route(
+            "/operator/v1/email/projects/{project}/limit",
+            post(platform_email::operator_limit_set),
+        )
+        .route(
+            "/operator/v1/email/projects/{project}/logs",
+            get(platform_email::operator_logs),
+        )
+        .route(
+            "/operator/v1/email/attempts",
+            get(platform_email::operator_attempts),
+        )
+        .route(
+            "/operator/v1/email/attempts/{id}/resolve",
+            post(platform_email::operator_attempt_resolve),
+        )
+        .route(
+            "/operator/v1/email/shared-recipients",
+            get(platform_email::operator_shared_recipients),
+        )
         .route(
             "/operator/v1/email/shared-recipients/{id}/resolve",
-            post(email),
+            post(platform_email::operator_shared_recipient_resolve),
         )
-        .route("/operator/v1/email/operations/{id}/resolve", post(email))
-        .route("/operator/v1/email/domains", get(email).post(email))
-        .route("/operator/v1/email/domains/{domain}", get(email))
-        .route("/operator/v1/email/domains/{domain}/sync", post(email))
+        .route(
+            "/operator/v1/email/operations/{id}/resolve",
+            post(platform_email::operator_operation_resolve),
+        )
+        .route(
+            "/operator/v1/email/domains",
+            get(platform_email::operator_domains_list).post(platform_email::operator_domain_add),
+        )
+        .route(
+            "/operator/v1/email/domains/{domain}",
+            get(platform_email::operator_domain_get),
+        )
+        .route(
+            "/operator/v1/email/domains/{domain}/sync",
+            post(platform_email::operator_domain_sync),
+        )
         .route(
             "/operator/v1/email/domains/{domain}/rotate-secret",
-            post(email),
+            post(platform_email::operator_domain_rotate_secret),
         )
-        .route("/operator/v1/email/domains/{domain}/remove", post(email))
+        .route(
+            "/operator/v1/email/domains/{domain}/remove",
+            post(platform_email::operator_domain_remove),
+        )
         // Signup restrictions/allowlist (single-operator invite model).
         .route("/operator/v1/signup", get(signup))
         .route("/operator/v1/signup/restrict", post(signup))

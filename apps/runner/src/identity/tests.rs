@@ -26,6 +26,21 @@ async fn seed_session(h: &Harness, user_id: &str) -> String {
     token
 }
 
+/// Harness configured with the runner's shared SMTP transport pointing at a
+/// loopback test sink (plaintext is allowed for loopback only).
+async fn smtp_harness(port: u16) -> Harness {
+    Harness::with_config(|cfg| {
+        cfg.void_proxy = crate::config::VoidProxyConfig {
+            email_domain: "mail.example.com".into(),
+            smtp_host: "127.0.0.1".into(),
+            smtp_port: Some(port),
+            smtp_security: crate::config::SmtpSecurity::None,
+            ..crate::config::VoidProxyConfig::default()
+        };
+    })
+    .await
+}
+
 #[tokio::test]
 async fn edge_code_is_single_use_expiring_and_bound() {
     let h = Harness::new().await;
@@ -1405,13 +1420,6 @@ async fn admin_api_manages_directory_clients_setting_and_signing_keys() {
 #[tokio::test]
 async fn email_login_code_round_trips_through_configured_smtp() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    struct SmtpGuard;
-    impl Drop for SmtpGuard {
-        fn drop(&mut self) {
-            super::email::set_test_smtp(None);
-        }
-    }
-    let _guard = SmtpGuard;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -1457,16 +1465,7 @@ async fn email_login_code_round_trips_through_configured_smtp() {
             wr.flush().await.unwrap();
         }
     });
-    super::email::set_test_smtp(Some(super::email::SmtpSettings {
-        host: "127.0.0.1".to_string(),
-        port,
-        security: super::email::SmtpSecurity::None,
-        username: None,
-        password: None,
-        from: "noreply@mail.example.com".to_string(),
-    }));
-
-    let h = Harness::new().await;
+    let h = smtp_harness(port).await;
     let user_id = seed_user(&h, "code@example.com", "Code User").await;
     // The request must answer before SMTP delivers: its socket has not even
     // been greeted yet.
@@ -1497,6 +1496,27 @@ async fn email_login_code_round_trips_through_configured_smtp() {
         "{message}"
     );
     assert!(message.contains("To: code@example.com"), "{message}");
+    assert!(
+        message.contains("Subject: Your Noite ID sign-in code"),
+        "{message}"
+    );
+    let reserved = message
+        .lines()
+        .find_map(|line| line.strip_prefix("From: "))
+        .and_then(|address| address.split_once('@').map(|(local, _)| local.to_string()))
+        .expect("From header");
+    assert!(crate::email::local_part_reserved(&reserved), "{message}");
+    // Identity mail bypasses the project email quota/log tables.
+    let project_mail_log: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM email_log")
+        .fetch_one(&h.state.pool)
+        .await
+        .unwrap();
+    let project_mail_limit: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM email_limit")
+        .fetch_one(&h.state.pool)
+        .await
+        .unwrap();
+    assert_eq!(project_mail_log.0, 0);
+    assert_eq!(project_mail_limit.0, 0);
     let code = message
         .split(|c: char| !c.is_ascii_digit())
         .find(|digits| digits.len() == 6)
@@ -2241,13 +2261,6 @@ async fn unverified_email_is_hidden_from_edge_identity_until_verified() {
 #[tokio::test]
 async fn open_signup_with_smtp_sends_verification_code_for_typed_email() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    struct SmtpGuard;
-    impl Drop for SmtpGuard {
-        fn drop(&mut self) {
-            super::email::set_test_smtp(None);
-        }
-    }
-    let _guard = SmtpGuard;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -2265,6 +2278,7 @@ async fn open_signup_with_smtp_sends_verification_code_for_typed_email() {
                 if in_data {
                     if line == "." {
                         wr.write_all(b"250 queued\r\n").await.unwrap();
+                        wr.flush().await.unwrap();
                         let _ = tx.send(data.clone());
                         data.clear();
                         in_data = false;
@@ -2294,16 +2308,7 @@ async fn open_signup_with_smtp_sends_verification_code_for_typed_email() {
             }
         }
     });
-    super::email::set_test_smtp(Some(super::email::SmtpSettings {
-        host: "127.0.0.1".to_string(),
-        port,
-        security: super::email::SmtpSecurity::None,
-        username: None,
-        password: None,
-        from: "noreply@mail.example.com".to_string(),
-    }));
-
-    let h = Harness::new().await;
+    let h = smtp_harness(port).await;
     seed_admin(&h).await;
     let (status, _) = h
         .rest(
@@ -2683,24 +2688,9 @@ async fn consent_pages_carry_redirect_origin_in_form_action_csp() {
 
 #[tokio::test]
 async fn open_signup_verification_mail_shares_per_target_budget() {
-    struct SmtpGuard;
-    impl Drop for SmtpGuard {
-        fn drop(&mut self) {
-            super::email::set_test_smtp(None);
-        }
-    }
-    let _guard = SmtpGuard;
-    // Enabled configuration; port 1 is never dialled because no mail is sent.
-    super::email::set_test_smtp(Some(super::email::SmtpSettings {
-        host: "127.0.0.1".to_string(),
-        port: 1,
-        security: super::email::SmtpSecurity::None,
-        username: None,
-        password: None,
-        from: "noreply@mail.example.com".to_string(),
-    }));
-
-    let h = Harness::new().await;
+    // Enabled configuration; port 1 is never dialled because no user exists
+    // for the request spurts and the signup verification send is limited.
+    let h = smtp_harness(1).await;
     seed_admin(&h).await;
     let (status, _) = h
         .rest(

@@ -3,8 +3,9 @@
 //!
 //! Each Void fleet carries one runner-owned `noite-void-proxy` script next
 //! to the tenant app, reachable only through the app's in-fleet
-//! `__VOID_PROXY` service binding. The proxy is self-sufficient
-//! (fleet-local KV plus direct egress) and never calls the runner.
+//! `__VOID_PROXY` service binding. `/email/send` forwards the runtime's
+//! request to the runner's public API origin using the fleet's own token;
+//! the runner owns SMTP, recipient state and quotas.
 //!
 //! Sources: `apps/void-proxy/worker.ts` (the cello `main` entry) plus the
 //! whole `src/` tree it imports, embedded with `include_str!` — the same
@@ -19,24 +20,16 @@
 //!
 //! Render ([`render_proxy`]): `wrangler.json` with the proxy's name, main,
 //! the `ISR_CACHE` binding (the same namespace id the app's own injection
-//! uses, so the proxy purges what the app caches) and the fixed-id
-//! `MAIL_IDEMPOTENCY` binding, plus vars per the SPEC Env contract:
-//! identity (app id, slug, the fleet's token), the operator's email/AI
-//! section, and the fleet's proxy-only settings. Unset optionals are
-//! omitted (the worker treats missing and empty identically); the token,
-//! SMTP credential and AI key are [`RenderedCohost`] secrets, so a
-//! rotation flips the content hash and redeploys the proxy.
-//!
-//! Proxy-only settings (`VOID_PROXY_SMTP_USERNAME`,
-//! `VOID_PROXY_SMTP_PASSWORD`) are ordinary
-//! Settings rows (served like any other setting — single-operator premise,
-//! the control worker redacts values for the UI — inheritable and
-//! per-environment overridable) that [`split_proxy_settings`] pulls out of
-//! the Worker-vars input before the merges — they only ever reach the
-//! proxy render, never the app's vars or any process env (the names are
-//! [`crate::host::worker_vars`]-reserved on Void apps and process-reserved
-//! everywhere). The operator AI base URL, key and alias map (`NOITE_AI_*`)
-//! are also proxy-only vars: the key never reaches app Worker vars.
+//! uses, so the proxy purges what the app caches), plus vars: identity
+//! (app id, slug, the fleet's token), the runner's public API origin, the
+//! optional preview environment id and the AI section. Unset optionals are
+//! omitted; the fleet token and AI key are [`RenderedCohost`] secrets, so a
+//! rotation flips the content hash and redeploys the proxy. SMTP settings
+//! never enter proxy vars — the runner owns them.
+//! The operator AI base URL, key and alias map (`NOITE_AI_*`) are
+//! proxy-only vars: the key never reaches app Worker vars. The proxy has no
+//! per-app credential settings: SMTP belongs to the runner and AI belongs to
+//! the operator.
 
 use serde_json::{json, Value};
 
@@ -49,12 +42,8 @@ use crate::host::void_deploy;
 pub const MAIL_IDEMPOTENCY_BINDING: &str = "MAIL_IDEMPOTENCY";
 pub const MAIL_IDEMPOTENCY_NAMESPACE_ID: &str = "noite-void-proxy-mail";
 
-/// Proxy-only setting names: per-app credentials that only the proxy
-/// render consumes. Reserved as Worker vars on Void apps, so on a Void
-/// app these names can only mean the proxy — any other use fails the
-/// deploy naming them.
-pub const SMTP_USERNAME_SETTING: &str = "VOID_PROXY_SMTP_USERNAME";
-pub const SMTP_PASSWORD_SETTING: &str = "VOID_PROXY_SMTP_PASSWORD";
+// No per-app proxy-only settings remain: email SMTP is runner config and AI
+// credentials are operator config rendered into the proxy's own vars.
 
 /// Deploy order among cohosted scripts: the proxy deploys after the
 /// sandbox controller ([`super::void_sandbox::SANDBOX_ORDER`]) and before
@@ -63,12 +52,7 @@ pub const PROXY_ORDER: u32 = 10;
 
 /// Vars holding secrets: substituted by their hashes for the content
 /// hash, so a rotation redeploys the proxy.
-const SECRET_VARS: &[&str] = &[
-    void_deploy::PROXY_TOKEN_VAR,
-    SMTP_USERNAME_SETTING,
-    SMTP_PASSWORD_SETTING,
-    "NOITE_AI_API_KEY",
-];
+const SECRET_VARS: &[&str] = &[void_deploy::PROXY_TOKEN_VAR, "NOITE_AI_API_KEY"];
 
 /// The embedded proxy worker: `worker.ts` plus the `src/` tree it
 /// imports. The list is explicit (and pinned by test) so tests, helpers
@@ -115,14 +99,6 @@ const PROXY_SOURCES: &[CohostSource] = &[
         contents: include_str!("../../../void-proxy/src/bridge.ts"),
     },
     CohostSource {
-        path: "src/email/validate.ts",
-        contents: include_str!("../../../void-proxy/src/email/validate.ts"),
-    },
-    CohostSource {
-        path: "src/email/smtp.ts",
-        contents: include_str!("../../../void-proxy/src/email/smtp.ts"),
-    },
-    CohostSource {
         path: "src/email/send.ts",
         contents: include_str!("../../../void-proxy/src/email/send.ts"),
     },
@@ -145,40 +121,29 @@ pub const PROXY_SCRIPT: CohostedScript = CohostedScript {
 };
 
 /// One fleet's proxy-only settings, split out of the Worker-vars input.
+/// Noite has no per-app proxy credentials: email SMTP is runner config and
+/// AI credentials are operator config.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct ProxySettings {
-    pub smtp_username: Option<String>,
-    pub smtp_password: Option<String>,
-}
+pub struct ProxySettings {}
 
-/// Split the proxy-only settings out of the merged Worker settings (app
-/// settings with the environment's overrides applied): the three
-/// credential names become the proxy render's input, everything else
-/// flows to the app merges untouched and in order. Empty values read as
-/// unset (the worker treats missing and empty identically).
+/// Leave every app Worker setting untouched for the app merges. Kept as a
+/// seam for the deploy caller.
 pub fn split_proxy_settings(
     settings: Vec<(String, String)>,
 ) -> (ProxySettings, Vec<(String, String)>) {
-    let mut proxy = ProxySettings::default();
-    let mut rest = Vec::with_capacity(settings.len());
-    for (name, value) in settings {
-        let some = (!value.is_empty()).then(|| value.clone());
-        match name.as_str() {
-            SMTP_USERNAME_SETTING => proxy.smtp_username = some,
-            SMTP_PASSWORD_SETTING => proxy.smtp_password = some,
-            _ => rest.push((name, value)),
-        }
-    }
-    (proxy, rest)
+    (ProxySettings::default(), settings)
 }
 
-/// What one fleet's proxy renders from: identity, the operator section
-/// and the fleet's proxy-only settings.
+/// What one fleet's proxy renders from: identity, the runner API origin and
+/// environment id, the operator section and the fleet's proxy-only settings.
 pub struct ProxyRenderCtx<'a> {
     pub app_id: &'a str,
     pub app_slug: &'a str,
     pub proxy_token: &'a str,
+    pub api_origin: &'a str,
+    pub environment_id: Option<&'a str>,
     pub operator: &'a VoidProxyConfig,
+    #[allow(dead_code)]
     pub settings: &'a ProxySettings,
 }
 
@@ -200,38 +165,19 @@ pub fn render_proxy(ctx: &ProxyRenderCtx<'_>) -> RenderedCohost {
     // The token is minted non-empty; `put` still guards the render.
     put(&mut vars, void_deploy::PROXY_TOKEN_VAR, ctx.proxy_token);
     let operator = ctx.operator;
+    put(&mut vars, "__VOID_API_ORIGIN", ctx.api_origin);
+    if let Some(environment_id) = ctx.environment_id {
+        put(&mut vars, "__VOID_ENVIRONMENT_ID", environment_id);
+    }
     put(
         &mut vars,
         void_deploy::EMAIL_DOMAIN_VAR,
         &operator.email_domain,
     );
-    put(&mut vars, "VOID_PROXY_SMTP_HOST", &operator.smtp_host);
-    if let Some(port) = operator.smtp_port {
+    if operator.email_enabled() {
         vars.insert(
-            "VOID_PROXY_SMTP_PORT".to_string(),
-            Value::String(port.to_string()),
-        );
-    }
-    vars.insert(
-        "VOID_PROXY_SMTP_MODE".to_string(),
-        Value::String(operator.smtp_mode.as_str().to_string()),
-    );
-    if operator.smtp_allow_plaintext {
-        vars.insert(
-            "VOID_PROXY_SMTP_ALLOW_PLAINTEXT".to_string(),
+            "__VOID_EMAIL_ENABLED".to_string(),
             Value::String("1".to_string()),
-        );
-    }
-    if let Some(username) = &ctx.settings.smtp_username {
-        put(&mut vars, SMTP_USERNAME_SETTING, username);
-    }
-    if let Some(password) = &ctx.settings.smtp_password {
-        put(&mut vars, SMTP_PASSWORD_SETTING, password);
-    }
-    if !operator.email_allowlist.is_empty() {
-        vars.insert(
-            "VOID_PROXY_EMAIL_ALLOWLIST".to_string(),
-            Value::String(operator.email_allowlist.join(",")),
         );
     }
     put(&mut vars, "NOITE_AI_BASE_URL", &operator.ai_base_url);
@@ -246,7 +192,6 @@ pub fn render_proxy(ctx: &ProxyRenderCtx<'_>) -> RenderedCohost {
             "compatibility_date": "2026-09-01",
             "kv_namespaces": [
                 {"binding": void_deploy::ISR_CACHE_BINDING, "id": void_deploy::ISR_CACHE_NAMESPACE_ID},
-                {"binding": MAIL_IDEMPOTENCY_BINDING, "id": MAIL_IDEMPOTENCY_NAMESPACE_ID},
             ],
             "vars": Value::Object(vars),
         }),
@@ -268,9 +213,12 @@ mod tests {
             email_domain: "mail.example.com".to_string(),
             smtp_host: "smtp.example.com".to_string(),
             smtp_port: Some(2525),
-            smtp_mode: crate::config::VoidSmtpMode::Implicit,
-            smtp_allow_plaintext: false,
-            email_allowlist: vec!["ops@example.com".to_string(), "@example.com".to_string()],
+            smtp_security: crate::config::SmtpSecurity::Tls,
+            smtp_username: Some("ops".to_string()),
+            smtp_password: Some("shared-smtp-secret".to_string()),
+            email_recipients: crate::config::EmailRecipientsPolicy::Verified,
+            email_monthly_limit: 200,
+            email_minute_limit: 10,
             ai_base_url: "https://ai.example.com/v1".to_string(),
             ai_api_key: "operator-ai-key".to_string(),
             ai_models: r#"{"@cf/m":"gpt-4o-mini"}"#.to_string(),
@@ -278,10 +226,7 @@ mod tests {
     }
 
     fn settings() -> ProxySettings {
-        ProxySettings {
-            smtp_username: Some("app-a-smtp-user".to_string()),
-            smtp_password: Some("app-a-smtp-pass".to_string()),
-        }
+        ProxySettings::default()
     }
 
     /// The embedded set is exactly SPEC's list — the entry plus the `src/`
@@ -304,8 +249,6 @@ mod tests {
                 "src/ai-models.ts",
                 "src/ai-markdown.ts",
                 "src/bridge.ts",
-                "src/email/validate.ts",
-                "src/email/smtp.ts",
                 "src/email/send.ts",
                 "src/config.ts",
                 "src/routes.ts",
@@ -332,15 +275,18 @@ mod tests {
         }
     }
 
-    /// The golden render: name, main, both KV bindings and every var the
-    /// SPEC Env contract names — identity, operator section, per-app
-    /// credentials — with nothing else.
+    /// The golden render: name, main, the ISR KV binding, the API origin
+    /// and every var the render contract names — identity, operator
+    /// section, per-app credentials — with nothing else. SMTP settings
+    /// never enter proxy vars.
     #[test]
     fn golden_render_carries_the_env_contract() {
         let ctx = ProxyRenderCtx {
             app_id: "app-1",
             app_slug: "blog",
             proxy_token: "fleet-token",
+            api_origin: "https://api.noite.example",
+            environment_id: Some("env-1"),
             operator: &operator(),
             settings: &settings(),
         };
@@ -354,40 +300,38 @@ mod tests {
                 "compatibility_date": "2026-09-01",
                 "kv_namespaces": [
                     {"binding": "ISR_CACHE", "id": "noite-isr-cache"},
-                    {"binding": "MAIL_IDEMPOTENCY", "id": "noite-void-proxy-mail"},
                 ],
                 "vars": {
                     "__PROJECT_ID": "app-1",
                     "__VOID_PROJECT_SLUG": "blog",
                     "__VOID_PROXY_TOKEN": "fleet-token",
+                    "__VOID_API_ORIGIN": "https://api.noite.example",
+                    "__VOID_ENVIRONMENT_ID": "env-1",
                     "__VOID_EMAIL_DOMAIN": "mail.example.com",
-                    "VOID_PROXY_SMTP_HOST": "smtp.example.com",
-                    "VOID_PROXY_SMTP_PORT": "2525",
-                    "VOID_PROXY_SMTP_MODE": "implicit",
-                    "VOID_PROXY_SMTP_USERNAME": "app-a-smtp-user",
-                    "VOID_PROXY_SMTP_PASSWORD": "app-a-smtp-pass",
-                    "VOID_PROXY_EMAIL_ALLOWLIST": "ops@example.com,@example.com",
+                    "__VOID_EMAIL_ENABLED": "1",
                     "NOITE_AI_BASE_URL": "https://ai.example.com/v1",
                     "NOITE_AI_API_KEY": "operator-ai-key",
                     "NOITE_AI_MODELS": r#"{"@cf/m":"gpt-4o-mini"}"#,
                 },
             })
         );
-        // No plaintext flag when the operator leaves it off.
-        assert!(rendered.config["vars"]
-            .as_object()
-            .is_some_and(|vars| !vars.contains_key("VOID_PROXY_SMTP_ALLOW_PLAINTEXT")));
+        let text = serde_json::to_string(&rendered.config).unwrap();
+        for secret in ["smtp.example.com", "shared-smtp-secret", "ops"] {
+            assert!(!text.contains(secret), "proxy vars must not carry {secret}");
+        }
     }
 
     /// The disabled-operator golden: no email/AI section, no credentials —
-    /// identity, the SMTP mode default and the bindings only. The proxy
-    /// still deploys: `/revalidate` needs no operator config.
+    /// identity, the API origin and the binding only. The proxy still
+    /// deploys: `/revalidate` needs no operator config.
     #[test]
     fn golden_render_with_everything_unset_is_identity_only() {
         let ctx = ProxyRenderCtx {
             app_id: "app-1",
             app_slug: "blog",
             proxy_token: "fleet-token",
+            api_origin: "https://api.noite.example",
+            environment_id: None,
             operator: &VoidProxyConfig::default(),
             settings: &ProxySettings::default(),
         };
@@ -400,22 +344,20 @@ mod tests {
                 "compatibility_date": "2026-09-01",
                 "kv_namespaces": [
                     {"binding": "ISR_CACHE", "id": "noite-isr-cache"},
-                    {"binding": "MAIL_IDEMPOTENCY", "id": "noite-void-proxy-mail"},
                 ],
                 "vars": {
                     "__PROJECT_ID": "app-1",
                     "__VOID_PROJECT_SLUG": "blog",
                     "__VOID_PROXY_TOKEN": "fleet-token",
-                    "VOID_PROXY_SMTP_MODE": "starttls",
+                    "__VOID_API_ORIGIN": "https://api.noite.example",
                 },
             })
         );
     }
 
-    /// Isolation, render-level: two fleets' renders share the operator
-    /// section but never each other's identity or credentials — A's SMTP
-    /// password and AI key appear nowhere in B's config, and B's token
-    /// nowhere in A's.
+    /// Isolation, render-level: two fleets' renders never carry each
+    /// other's identity or credentials and never the operator SMTP secret;
+    /// the operator email/AI section is shared.
     #[test]
     fn fleet_renders_never_carry_each_others_secrets() {
         let operator = operator();
@@ -423,35 +365,38 @@ mod tests {
             app_id: "app-a",
             app_slug: "a",
             proxy_token: "token-a",
+            api_origin: "https://api.noite.example",
+            environment_id: None,
             operator: &operator,
-            settings: &ProxySettings {
-                smtp_username: Some("smtp-user-a".to_string()),
-                smtp_password: Some("smtp-pass-a".to_string()),
-            },
+            settings: &ProxySettings::default(),
         });
         let b = render_proxy(&ProxyRenderCtx {
             app_id: "app-b",
             app_slug: "b",
             proxy_token: "token-b",
+            api_origin: "https://api.noite.example",
+            environment_id: Some("env-b"),
             operator: &operator,
-            settings: &ProxySettings {
-                smtp_username: Some("smtp-user-b".to_string()),
-                smtp_password: Some("smtp-pass-b".to_string()),
-            },
+            settings: &ProxySettings::default(),
         });
         let a_text = serde_json::to_string(&a.config).unwrap();
         let b_text = serde_json::to_string(&b.config).unwrap();
-        for secret in ["token-a", "smtp-user-a", "smtp-pass-a"] {
+        for secret in ["token-a", "shared-smtp-secret"] {
             assert!(!b_text.contains(secret), "B's render leaks {}", secret);
         }
-        for secret in ["token-b", "smtp-user-b", "smtp-pass-b"] {
+        for secret in ["token-b", "shared-smtp-secret"] {
             assert!(!a_text.contains(secret), "A's render leaks {}", secret);
         }
+        assert!(b_text.contains("env-b"), "B's render lost its environment");
+        assert!(
+            !a_text.contains("env-b"),
+            "A's render leaked B's environment"
+        );
         // …while the operator section, including the proxy-only AI key,
         // is shared by every fleet.
         for shared in [
-            "smtp.example.com",
-            "ops@example.com",
+            "api.noite.example",
+            "mail.example.com",
             "ai.example.com",
             "operator-ai-key",
         ] {
@@ -460,37 +405,23 @@ mod tests {
         }
     }
 
-    /// The split pulls the three credential names out of the Worker-vars
-    /// input and leaves everything else — order included — for the app
-    /// merges. Empty credential values read as unset.
+    /// Noite has no per-app proxy credentials: every Worker setting passes
+    /// through to the app merges untouched and in order.
     #[test]
     fn proxy_only_settings_split_out_of_worker_vars() {
         let (proxy, rest) = split_proxy_settings(vec![
             ("MODEL".to_string(), "x".to_string()),
-            (SMTP_USERNAME_SETTING.to_string(), "u".to_string()),
             ("PORT".to_string(), "1".to_string()),
-            (SMTP_PASSWORD_SETTING.to_string(), "p".to_string()),
+            ("NOITE_AI_MODELS".to_string(), "m".to_string()),
         ]);
-        assert_eq!(
-            proxy,
-            ProxySettings {
-                smtp_username: Some("u".to_string()),
-                smtp_password: Some("p".to_string()),
-            }
-        );
+        assert_eq!(proxy, ProxySettings::default());
         assert_eq!(
             rest,
             vec![
                 ("MODEL".to_string(), "x".to_string()),
                 ("PORT".to_string(), "1".to_string()),
+                ("NOITE_AI_MODELS".to_string(), "m".to_string()),
             ]
         );
-
-        let (proxy, rest) = split_proxy_settings(vec![
-            (SMTP_PASSWORD_SETTING.to_string(), String::new()),
-            ("MODEL".to_string(), "x".to_string()),
-        ]);
-        assert_eq!(proxy.smtp_password, None);
-        assert_eq!(rest, vec![("MODEL".to_string(), "x".to_string())]);
     }
 }

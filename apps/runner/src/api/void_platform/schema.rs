@@ -254,6 +254,84 @@ pub async fn apply_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     )
     .execute(pool)
     .await?;
+    // Void platform email state (destination/domain/alias/operations,
+    // 30-day idempotency and metadata logs, quota overrides). The complete
+    // shape lives in `schema.sql`; request-path tests and handlers call this
+    // idempotently.
+    for sql in [
+        "CREATE TABLE IF NOT EXISTS email_destination (
+            id TEXT PRIMARY KEY NOT NULL,
+            project_id TEXT NOT NULL REFERENCES app(id) ON DELETE CASCADE,
+            address TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('pending', 'verified', 'failed')),
+            verify_token_digest TEXT,
+            verify_expires_at TEXT,
+            created_at TEXT NOT NULL,
+            verified_at TEXT,
+            source TEXT NOT NULL DEFAULT 'user',
+            UNIQUE (project_id, address)
+        )",
+        "CREATE INDEX IF NOT EXISTS idx_email_destination_project ON email_destination(project_id, created_at)",
+        "CREATE TABLE IF NOT EXISTS email_project_settings (
+            project_id TEXT PRIMARY KEY NOT NULL REFERENCES app(id) ON DELETE CASCADE,
+            alias TEXT NOT NULL UNIQUE,
+            created_at TEXT NOT NULL
+        )",
+        "CREATE TABLE IF NOT EXISTS email_domain (
+            domain TEXT PRIMARY KEY NOT NULL,
+            project_id TEXT NOT NULL REFERENCES app(id) ON DELETE CASCADE,
+            status TEXT NOT NULL CHECK (status IN ('pending', 'ready', 'disabled')),
+            verify_token TEXT NOT NULL,
+            ingress_secret TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            verified_at TEXT,
+            updated_at TEXT NOT NULL
+        )",
+        "CREATE INDEX IF NOT EXISTS idx_email_domain_project ON email_domain(project_id, domain)",
+        "CREATE TABLE IF NOT EXISTS email_operation (
+            project_id TEXT NOT NULL,
+            operation_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('pending', 'completed', 'failed', 'unknown')),
+            readiness_json TEXT NOT NULL,
+            error TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (project_id, operation_id)
+        )",
+        "CREATE TABLE IF NOT EXISTS email_idempotency (
+            project_id TEXT NOT NULL,
+            idem_key TEXT NOT NULL,
+            digest TEXT NOT NULL,
+            status INTEGER NOT NULL,
+            body_json TEXT NOT NULL,
+            operation_id TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            PRIMARY KEY (project_id, idem_key)
+        )",
+        "CREATE INDEX IF NOT EXISTS idx_email_idempotency_expires ON email_idempotency(expires_at)",
+        "CREATE TABLE IF NOT EXISTS email_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id TEXT NOT NULL,
+            operation_id TEXT NOT NULL,
+            timestamp TEXT NOT NULL,
+            direction TEXT NOT NULL CHECK (direction IN ('sent', 'received')),
+            recipient TEXT,
+            status TEXT NOT NULL,
+            error_code TEXT,
+            provider_reference TEXT
+        )",
+        "CREATE INDEX IF NOT EXISTS idx_email_log_project_time ON email_log(project_id, timestamp DESC, id DESC)",
+        "CREATE TABLE IF NOT EXISTS email_limit (
+            project_id TEXT PRIMARY KEY NOT NULL REFERENCES app(id) ON DELETE CASCADE,
+            monthly INTEGER,
+            burst INTEGER,
+            updated_at TEXT NOT NULL
+        )",
+    ] {
+        sqlx::query(sql).execute(pool).await?;
+    }
     // A 308-stamped database created before the per-deploy pin owner and
     // staged inventory columns still carries the old shapes: probe and heal
     // them here too, not only at boot.

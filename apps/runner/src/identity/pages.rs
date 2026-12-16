@@ -3,7 +3,7 @@
 //! management (own passkeys + connected apps), and email recovery codes.
 
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use axum::{
@@ -641,7 +641,7 @@ pub(super) async fn config_info(State(state): State<AppState>) -> Response {
     no_store(
         Json(json!({
             "signup_open": open,
-            "email_login": super::email::email_login_enabled(),
+            "email_login": super::email::email_login_enabled(&state.config),
         }))
         .into_response(),
     )
@@ -1032,18 +1032,19 @@ pub(crate) fn validate_email(email: &str) -> bool {
                 .is_some_and(|(l, d)| !l.is_empty() && d.contains('.')))
 }
 
-fn spawn_send_code(email: String, code: String) {
-    tokio::spawn(async move {
-        if let Err(e) = super::email::send_login_code(&email, &code).await {
-            tracing::warn!(error = %e, "identity login code email failed");
-        }
-    });
-}
-
-fn spawn_email_code_for_user(pool: sqlx::SqlitePool, user_id: String, email: String) {
+fn spawn_email_code_for_user(
+    pool: sqlx::SqlitePool,
+    cfg: Arc<crate::config::Config>,
+    user_id: String,
+    email: String,
+) {
     tokio::spawn(async move {
         match store::issue_email_code(&pool, &user_id).await {
-            Ok(code) => spawn_send_code(email, code),
+            Ok(code) => {
+                if let Err(e) = super::email::send_login_code(&cfg, &email, &code).await {
+                    tracing::warn!(error = %e, "identity login code email failed");
+                }
+            }
             Err(e) => tracing::error!(error = format!("{e:#}"), "identity email code issue failed"),
         }
     });
@@ -1376,13 +1377,21 @@ pub(super) async fn register_complete(
         .unwrap_or_default();
     let mut email_verification_sent = false;
     if let Some(user) = &user {
-        if !user.email.is_empty() && !user.email_verified && super::email::email_login_enabled() {
+        if !user.email.is_empty()
+            && !user.email_verified
+            && super::email::email_login_enabled(&state.config)
+        {
             // Share the per-target verification-mail budget with the
             // email-code request endpoint so open sign-up cannot be used to
             // mail-bomb an address.
             let target_key = format!("email-request-target:{}", user.email.to_ascii_lowercase());
             if limited(&EMAIL_REQUEST_TARGET, &target_key).is_none() {
-                spawn_email_code_for_user(state.pool.clone(), user.id.clone(), user.email.clone());
+                spawn_email_code_for_user(
+                    state.pool.clone(),
+                    state.config.clone(),
+                    user.id.clone(),
+                    user.email.clone(),
+                );
                 email_verification_sent = true;
             }
         }
@@ -1444,7 +1453,7 @@ pub(super) async fn email_request(
     ) {
         return res;
     }
-    if !super::email::email_login_enabled() {
+    if !super::email::email_login_enabled(&state.config) {
         return json_error(
             StatusCode::BAD_REQUEST,
             "email_not_configured",
@@ -1455,12 +1464,14 @@ pub(super) async fn email_request(
         // Lookup, code issue and SMTP delivery all happen off the response
         // path so the timing is identical whether or not the email exists.
         let pool = state.pool.clone();
+        let cfg = state.config.clone();
         tokio::spawn(async move {
             if let Ok(Some(user)) = store::get_user_by_email(&pool, &email).await {
                 if !user.disabled && !user.email.is_empty() {
                     match store::issue_email_code(&pool, &user.id).await {
                         Ok(code) => {
-                            if let Err(e) = super::email::send_login_code(&user.email, &code).await
+                            if let Err(e) =
+                                super::email::send_login_code(&cfg, &user.email, &code).await
                             {
                                 tracing::warn!(error = %e, "identity login code email failed");
                             }

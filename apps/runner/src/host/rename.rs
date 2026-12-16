@@ -861,6 +861,9 @@ async fn rename_app_inner(
     if !crate::lifecycle::slug_ok(cfg, new_slug) {
         anyhow::bail!("invalid slug");
     }
+    if crate::email::alias_taken(pool, new_slug, Some(app_id)).await? {
+        anyhow::bail!("slug already taken as an email alias");
+    }
     let Some(_claim) = deploy::claim_wait_owned(deploying, app_id, Duration::from_secs(120)).await
     else {
         anyhow::bail!("deploy in flight; retry rename shortly");

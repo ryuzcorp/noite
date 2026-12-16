@@ -44,12 +44,17 @@ pub const CAPABILITIES: &[(&str, bool)] = &[
     ("images", false),
 ];
 
-pub(crate) fn capabilities_json(sandbox_enabled: bool, ai_enabled: bool) -> Value {
+pub(crate) fn capabilities_json(
+    sandbox_enabled: bool,
+    ai_enabled: bool,
+    email_enabled: bool,
+) -> Value {
     let mut map = serde_json::Map::new();
     for (name, on) in CAPABILITIES {
         let on = match *name {
             "sandbox" => sandbox_enabled,
             "ai" | "workersAi" => ai_enabled,
+            "email" => email_enabled,
             _ => *on,
         };
         map.insert((*name).to_string(), Value::Bool(on));
@@ -59,7 +64,11 @@ pub(crate) fn capabilities_json(sandbox_enabled: bool, ai_enabled: bool) -> Valu
 
 /// The install's capability map derived from one config snapshot.
 pub(crate) fn capabilities_for(config: &crate::config::Config) -> Value {
-    capabilities_json(!config.sandbox_disabled, config.void_proxy.ai_enabled())
+    capabilities_json(
+        !config.sandbox_disabled,
+        config.void_proxy.ai_enabled(),
+        config.void_proxy.email_enabled(),
+    )
 }
 
 fn host_only(host: &str) -> &str {
@@ -220,12 +229,18 @@ mod tests {
 
     #[test]
     fn discovery_advertises_noite_login_schema_3() {
-        for (sandbox_enabled, ai_enabled) in [(false, false), (false, true), (true, true)] {
-            let caps = capabilities_json(sandbox_enabled, ai_enabled);
+        for (sandbox_enabled, ai_enabled, email_enabled) in [
+            (false, false, false),
+            (false, true, false),
+            (false, false, true),
+            (true, true, true),
+        ] {
+            let caps = capabilities_json(sandbox_enabled, ai_enabled, email_enabled);
             for (name, on) in CAPABILITIES {
                 let want = match *name {
                     "sandbox" => sandbox_enabled,
                     "ai" | "workersAi" => ai_enabled,
+                    "email" => email_enabled,
                     _ => *on,
                 };
                 assert_eq!(caps.get(*name), Some(&Value::Bool(want)), "{name}");

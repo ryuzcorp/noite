@@ -8,6 +8,7 @@ export default defineMeta({
     "build",
     "ci",
     "configure",
+    "email",
     "source",
     "environments",
     "pull-requests",
