@@ -368,10 +368,12 @@ fn identity_ok(project_id: &str, identity: &EdgeIdentity) -> Response {
         }
     };
     if !set("void-access-project", project_id)
-        || !set("void-access-email", &identity.email)
         || !set("void-access-sub", &identity.sub)
         || !set("void-access-audience", project_id)
     {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    if identity.email_verified && !set("void-access-email", &identity.email) {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     if !identity.name.is_empty() {

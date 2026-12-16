@@ -240,6 +240,47 @@ async fn protected_project_redirects_browsers_and_401s_non_browsers() {
 }
 
 #[tokio::test]
+async fn unverified_email_is_not_injected() {
+    let h = Harness::new().await;
+    let app = h.seed_app("unverifiedapp").await;
+    let user = identity_store::create_user(
+        &h.state.pool,
+        "pending@example.com",
+        false,
+        "pending",
+        "Pending User",
+    )
+    .await
+    .unwrap();
+    protect(&h, &app.id, vec![]).await;
+    let token =
+        identity_edge::create_session(&h.state.pool, &app.id, "unverifiedapp.localhost", &user.id)
+            .await
+            .unwrap();
+    let response = call(
+        &h,
+        headers(
+            "unverifiedapp",
+            "/",
+            "application/json",
+            &[("cookie", &format!("{SESSION_COOKIE}={token}"))],
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get("void-access-project").unwrap(),
+        app.id.as_str()
+    );
+    assert_eq!(
+        response.headers().get("void-access-sub").unwrap(),
+        user.id.as_str()
+    );
+    assert!(response.headers().get("void-access-email").is_none());
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn callback_sets_host_only_session_cookie_and_identity_reaches_request() {
     let h = Harness::new().await;
     let app = h.seed_app("secureapp").await;

@@ -60,12 +60,12 @@ On a protected request with a valid session, the Worker receives:
 | Header | Value |
 | --- | --- |
 | `Void-Access-Project` | The project id the identity was verified for |
-| `Void-Access-Email` | The Noite ID user's email |
+| `Void-Access-Email` | The Noite ID user's email, only when Noite ID has verified it |
 | `Void-Access-Sub` | The Noite ID user's id |
 | `Void-Access-Name` | The user's display name, percent-encoded; absent when empty |
 | `Void-Access-Audience` | The project id (Noite has no Cloudflare AUD tag) |
 
-The edge deletes every client-sent `void-access-*` header on every project request, public or protected, before anything reaches the Worker. `Cf-Access-Jwt-Assertion` from a client is replaced with `void-stripped`, `Cf-Access-Token` is removed, and a `CF_Authorization` cookie is dropped.
+The edge deletes every client-sent `void-access-*` header on every project request, public or protected, before anything reaches the Worker. `Cf-Access-Jwt-Assertion` from a client is replaced with `void-stripped`, `Cf-Access-Token` is removed, and a `CF_Authorization` cookie is dropped. Noite ID invitation sign-ups and verified recovery addresses carry a verified email; an unverified account has no `Void-Access-Email` header.
 
 Apps using `void/auth` with no `auth.ts` sign the visitor in automatically; `requireAuth` and `getAccessIdentity` read the dispatch identity:
 
