@@ -25,6 +25,10 @@ pub const MAX_GROUP_ID_LEN: usize = 128;
 /// Maximum pending login states retained per project host before the oldest
 /// entries are dropped on the next navigation.
 pub const MAX_PENDING_STATES_PER_HOST: i64 = 64;
+/// Maximum pending login states retained per client IP on one project host,
+/// inside the per-host cap, so one anonymous client cannot evict other
+/// visitors' pending sign-ins.
+pub const MAX_PENDING_STATES_PER_CLIENT: i64 = 8;
 
 /// The project's protection settings. `allowed_groups` empty admits every
 /// active Noite ID user.
@@ -128,12 +132,14 @@ pub async fn protected_ids(pool: &SqlitePool) -> sqlx::Result<Vec<String>> {
 }
 
 /// Store one pending login state for the edge callback (digest of the
-/// opaque state token). Expired states are pruned on insert.
+/// opaque state token). Expired states are pruned on insert, then the newest
+/// rows are kept within both the per-host and per-client-IP caps.
 pub async fn put_access_state(
     pool: &SqlitePool,
     state_digest: &str,
     project_id: &str,
     host: &str,
+    client_ip: &str,
     return_to: &str,
     expires_at: &str,
 ) -> sqlx::Result<()> {
@@ -157,14 +163,32 @@ pub async fn put_access_state(
     .bind(MAX_PENDING_STATES_PER_HOST - 1)
     .execute(&mut *tx)
     .await?;
+    // Inside the host cap, one client IP may hold at most
+    // `MAX_PENDING_STATES_PER_CLIENT - 1` rows before this insert.
+    sqlx::query(
+        "DELETE FROM project_access_state \
+         WHERE host = ? AND client_ip = ? AND state_digest NOT IN ( \
+           SELECT state_digest FROM project_access_state \
+           WHERE host = ? AND client_ip = ? \
+           ORDER BY expires_at DESC, rowid DESC LIMIT ? \
+         )",
+    )
+    .bind(host)
+    .bind(client_ip)
+    .bind(host)
+    .bind(client_ip)
+    .bind(MAX_PENDING_STATES_PER_CLIENT - 1)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query(
         "INSERT OR REPLACE INTO project_access_state \
-         (state_digest, project_id, host, return_to, expires_at) \
-         VALUES (?, ?, ?, ?, ?)",
+         (state_digest, project_id, host, client_ip, return_to, expires_at) \
+         VALUES (?, ?, ?, ?, ?, ?)",
     )
     .bind(state_digest)
     .bind(project_id)
     .bind(host)
+    .bind(client_ip)
     .bind(return_to)
     .bind(expires_at)
     .execute(&mut *tx)
@@ -222,6 +246,7 @@ pub async fn apply_schema(pool: &SqlitePool) -> sqlx::Result<()> {
             state_digest TEXT PRIMARY KEY NOT NULL,
             project_id TEXT NOT NULL,
             host TEXT NOT NULL,
+            client_ip TEXT NOT NULL DEFAULT '',
             return_to TEXT NOT NULL,
             expires_at TEXT NOT NULL
         )",
@@ -275,27 +300,44 @@ mod tests {
                 &format!("digest-{i}"),
                 "app_1",
                 "app.example",
+                &format!("192.0.2.{}", i % 250),
                 "/",
                 future,
             )
             .await
             .unwrap();
         }
-        put_access_state(&pool, "other-host", "app_2", "other.example", "/", future)
-            .await
-            .unwrap();
+        put_access_state(
+            &pool,
+            "other-host",
+            "app_2",
+            "other.example",
+            "192.0.2.1",
+            "/",
+            future,
+        )
+        .await
+        .unwrap();
         // Expired rows are pruned (and do not consume the host's cap).
         sqlx::query(
             "INSERT INTO project_access_state \
-             (state_digest, project_id, host, return_to, expires_at) \
-             VALUES ('expired', 'app_1', 'app.example', '/', '2000-01-01T00:00:00.000Z')",
+             (state_digest, project_id, host, client_ip, return_to, expires_at) \
+             VALUES ('expired', 'app_1', 'app.example', '192.0.2.1', '/', '2000-01-01T00:00:00.000Z')",
         )
         .execute(&pool)
         .await
         .unwrap();
-        put_access_state(&pool, "newest", "app_1", "app.example", "/", future)
-            .await
-            .unwrap();
+        put_access_state(
+            &pool,
+            "newest",
+            "app_1",
+            "app.example",
+            "192.0.2.250",
+            "/",
+            future,
+        )
+        .await
+        .unwrap();
         let count: (i64,) =
             sqlx::query_as("SELECT COUNT(*) FROM project_access_state WHERE host = 'app.example'")
                 .fetch_one(&pool)
@@ -322,6 +364,73 @@ mod tests {
                 .unwrap()
                 .is_some(),
             "newest state remains usable"
+        );
+    }
+
+    #[tokio::test]
+    async fn one_client_cannot_evict_other_clients_pending_states() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("pool");
+        apply_schema(&pool).await.expect("schema");
+        let future = "2999-01-01T00:00:00.000Z";
+        for i in 0..MAX_PENDING_STATES_PER_CLIENT + 2 {
+            put_access_state(
+                &pool,
+                &format!("noisy-{i}"),
+                "app_1",
+                "app.example",
+                "203.0.113.9",
+                "/",
+                future,
+            )
+            .await
+            .unwrap();
+        }
+        put_access_state(
+            &pool,
+            "other-client",
+            "app_1",
+            "app.example",
+            "198.51.100.7",
+            "/",
+            future,
+        )
+        .await
+        .unwrap();
+        let noisy: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM project_access_state \
+             WHERE host = 'app.example' AND client_ip = '203.0.113.9'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(noisy.0, MAX_PENDING_STATES_PER_CLIENT);
+        let other: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM project_access_state \
+             WHERE host = 'app.example' AND client_ip = '198.51.100.7'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            other.0, 1,
+            "the noisy client cannot evict another client's state"
+        );
+        assert!(
+            take_access_state(&pool, "other-client", "app_1", "app.example")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            take_access_state(&pool, "noisy-0", "app_1", "app.example")
+                .await
+                .unwrap()
+                .is_none(),
+            "the noisy client's oldest state was evicted at its own cap"
         );
     }
 

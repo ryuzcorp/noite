@@ -103,9 +103,17 @@ async fn audit(
     }
 }
 
-async fn push_after_change(state: &AppState, app_id: &str) {
-    if let Err(error) = crate::host::edge_table::push_routes(&state.pool, &state.config).await {
-        tracing::warn!(%error, project = %app_id, "edge route push after zero trust change failed");
+async fn push_after_change(state: &AppState, app_id: &str) -> Result<(), ()> {
+    match crate::host::edge_table::push_routes(&state.pool, &state.config).await {
+        Ok(crate::host::edge_table::Pushed::Accepted) => Ok(()),
+        Ok(other) => {
+            tracing::warn!(?other, project = %app_id, "edge route push after zero trust change failed");
+            Err(())
+        }
+        Err(error) => {
+            tracing::warn!(%error, project = %app_id, "edge route push after zero trust change failed");
+            Err(())
+        }
     }
 }
 
@@ -239,15 +247,26 @@ pub async fn project_put_handler(
             "authority unavailable".into(),
         );
     }
+    let pushed = push_after_change(&state, &app.id).await;
     audit(
         &state.pool,
         &access,
         "project.zero_trust",
         Some(&app.id),
-        "ok",
+        if pushed.is_ok() {
+            "ok"
+        } else {
+            "edge_push_failed"
+        },
     )
     .await;
-    push_after_change(&state, &app.id).await;
+    if pushed.is_err() {
+        return err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "edge route update failed".into(),
+        );
+    }
     (StatusCode::OK, Json(status_value(&app, &settings))).into_response()
 }
 
@@ -282,15 +301,26 @@ pub async fn project_reconcile_handler(
             );
         }
     };
-    push_after_change(&state, &app.id).await;
+    let pushed = push_after_change(&state, &app.id).await;
     audit(
         &state.pool,
         &access,
         "project.zero_trust.reconcile",
         Some(&app.id),
-        "ok",
+        if pushed.is_ok() {
+            "ok"
+        } else {
+            "edge_push_failed"
+        },
     )
     .await;
+    if pushed.is_err() {
+        return err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "edge route update failed".into(),
+        );
+    }
     (StatusCode::OK, Json(status_value(&app, &settings))).into_response()
 }
 
@@ -600,6 +630,12 @@ pub(crate) async fn operator_project_set(
             "The operator request failed. Inspect platform events before retrying a mutation.",
         );
     }
+    let pushed = push_after_change(&state, &app.id).await;
+    let outcome = if pushed.is_ok() {
+        "ok"
+    } else {
+        "edge_push_failed"
+    };
     super::operator_core::authority_audit(
         &state.pool,
         &auth,
@@ -607,7 +643,7 @@ pub(crate) async fn operator_project_set(
         Some(&app.id),
         None,
         None,
-        "ok",
+        outcome,
     )
     .await;
     audit(
@@ -615,10 +651,16 @@ pub(crate) async fn operator_project_set(
         &auth.access,
         "project.zero_trust",
         Some(&app.id),
-        "ok",
+        outcome,
     )
     .await;
-    push_after_change(&state, &app.id).await;
+    if pushed.is_err() {
+        return err_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "The operator request failed. Inspect platform events before retrying a mutation.",
+        );
+    }
     ok_json(status_value(&app, &settings))
 }
 
@@ -667,9 +709,12 @@ pub(crate) async fn operator_project_reconcile(
             json!({"project": project_json(&app, &settings)}),
         ));
     }
-    if let Err(error) = crate::host::edge_table::push_routes(&state.pool, &state.config).await {
-        tracing::warn!(%error, "operator zero trust project reconcile route push failed");
-    }
+    let pushed = push_after_change(&state, &app.id).await;
+    let outcome = if pushed.is_ok() {
+        "ok"
+    } else {
+        "edge_push_failed"
+    };
     super::operator_core::authority_audit(
         &state.pool,
         &auth,
@@ -677,7 +722,7 @@ pub(crate) async fn operator_project_reconcile(
         Some(&app.id),
         None,
         None,
-        "ok",
+        outcome,
     )
     .await;
     audit(
@@ -685,8 +730,15 @@ pub(crate) async fn operator_project_reconcile(
         &auth.access,
         "project.zero_trust.reconcile",
         Some(&app.id),
-        "ok",
+        outcome,
     )
     .await;
+    if pushed.is_err() {
+        return err_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "The operator request failed. Inspect platform events before retrying a mutation.",
+        );
+    }
     ok_json(status_value(&app, &settings))
 }
