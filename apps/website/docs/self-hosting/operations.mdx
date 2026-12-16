@@ -141,16 +141,17 @@ NOITE_VOID_EMAIL_ALLOWLIST=@example.com,ops@example.org
 
 Senders are pinned to `<slug>[+tag]@<domain>`; every recipient must parse as one addr-spec (a malformed address fails the whole send with 400 `INVALID_TO`), and recipients outside the allowlist are refused per-recipient (an empty allowlist fails closed: nothing sends). `@domain` entries match that domain exactly — subdomains need their own entry. A send carries an idempotency key (Void sends one per call): the proxy replays the recorded response for that key for 24 hours and submits nothing — also for a partial accept, so a retry never re-sends to a recipient the relay already took — while a send where no delivery was *observed* accepted (failed, outcome unknown, or every recipient refused) is not recorded at all, so retrying with the same key really retries. An `outcome_unknown` delivery means the message data left and no reply arrived: the relay may already have queued it, so check the relay's log before retrying, or the retry can deliver a duplicate. The SMTP login is per app, in each app's Settings (`VOID_PROXY_SMTP_USERNAME` / `VOID_PROXY_SMTP_PASSWORD`) — never here: proxy vars are plaintext in the fleet bucket, so no shared operator password may fan out to every fleet. `plain` SMTP additionally needs `NOITE_VOID_SMTP_ALLOW_PLAINTEXT=1`, and the runner refuses `plain` without it.
 
-AI needs the flag plus, for `/ai/run`, a model map to an OpenAI-compatible endpoint:
+AI uses one operator-configured OpenAI-compatible endpoint:
 
 ```bash
-NOITE_VOID_AI_ENABLED=1
-NOITE_VOID_AI_MODELS={"@cf/meta/llama-3-8b": {"endpoint": "https://ai.example.com/v1", "model": "llama"}}
+NOITE_AI_BASE_URL=https://api.openai.com/v1
+NOITE_AI_API_KEY=sk-…                                  # optional; proxy-only
+NOITE_AI_MODELS={"@cf/meta/llama-3.3-70b-instruct-fp8-fast":"gpt-4o-mini"}
 ```
 
-Unmapped models answer a loud `501` (never a silent substitute), and `/ai/run` returns the endpoint's native response shape untranslated. The endpoint key, when the endpoint needs one, is per app (`VOID_PROXY_AI_API_KEY` in Settings); `/ai/provider` always uses the tenant's own provider key, never operator config. Endpoints are `https` except loopback sidecars (a local model server on `127.0.0.1`/`localhost`), which additionally need `NOITE_VOID_AI_ALLOW_PLAINTEXT=1` — the runner refuses any other `http` endpoint at boot, since the per-app key would travel unencrypted. A new app deploy picks up operator-config changes (like any deploy-time value, they apply from the next deploy).
+`NOITE_AI_BASE_URL` enables AI; unset means every `/ai/*` call answers the platform capability `501`. `NOITE_AI_API_KEY` is rendered only into each fleet's `noite-void-proxy`, never into app Worker variables; `NOITE_AI_MODELS` is an optional alias map and unmapped names pass through unchanged. `http://` bases are allowed only for loopback hosts, and in multi tenancy the relay/endpoints must be publicly reachable because the proxy runs inside the tenant fleet and its egress policy rejects private and loopback addresses. See [Void AI](/self-hosting/void-ai) for the app surface, model-family rules, `toMarkdown`, the `cloudflare.ai` binding and `void dev` behavior.
 
-In multi tenancy (`NOITE_TENANCY=multi`) the relay and every AI endpoint must be publicly reachable: the proxy runs inside the tenant fleet, and the fleet egress policy rejects fleet→loopback/private destinations. A loopback, private, link-local, CGNAT or ULA address — or an obviously local name (`localhost`, `*.local`, `*.internal`, a single-label name) — fails the boot naming the var, instead of answering 502/`UPSTREAM_ERROR` at send time. In particular `NOITE_VOID_AI_ALLOW_PLAINTEXT=1` (loopback `http` sidecars) cannot work in multi; single-tenancy installs keep today's behavior.
+In multi tenancy (`NOITE_TENANCY=multi`) the relay must be publicly reachable: the proxy runs inside the tenant fleet, and the fleet egress policy rejects fleet→loopback/private destinations. A loopback, private, link-local, CGNAT or ULA address — or an obviously local name (`localhost`, `*.local`, `*.internal`, a single-label name) — fails the boot naming the var, instead of answering 502/`UPSTREAM_ERROR` at send time.
 
 ## Void sandboxes
 

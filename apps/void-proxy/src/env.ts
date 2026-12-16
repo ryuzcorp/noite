@@ -48,8 +48,9 @@ export type SocketConnect = (
  * an explicit error instead of crashing; SPEC.md marks which fields each
  * endpoint requires.
  *
- * Security rule: proxy vars must never hold an operator-wide secret (no shared
- * SMTP password, no shared AI gateway key). Per-app credentials only.
+ * The operator's AI base/key/alias map are rendered into the proxy's own
+ * vars only, never into app Worker vars; per-app SMTP credentials stay
+ * per-app.
  */
 export interface Env {
   /** Noite app id. `projectId` in every request body is pinned to this. */
@@ -78,12 +79,12 @@ export interface Env {
   readonly VOID_PROXY_SMTP_PASSWORD?: string;
   /** Comma/whitespace-separated allowlist: exact addresses or `@domain` suffixes. */
   readonly VOID_PROXY_EMAIL_ALLOWLIST?: string;
-  /** `/ai/*` answers 501 unless this is exactly `1`. */
-  readonly VOID_PROXY_AI_ENABLED?: string;
-  /** JSON model map for `/ai/run`: `{ "<model>": { "endpoint", "model" } }`. */
-  readonly VOID_PROXY_AI_MODELS?: string;
-  /** Per-app key for the operator AI endpoint (absent = keyless endpoint). */
-  readonly VOID_PROXY_AI_API_KEY?: string;
+  /** OpenAI-compatible upstream base URL. Setting it enables `/ai/*`. */
+  readonly NOITE_AI_BASE_URL?: string;
+  /** Optional upstream bearer key; proxy-only, never an app Worker var. */
+  readonly NOITE_AI_API_KEY?: string;
+  /** Optional JSON alias map: Void model name -> upstream model. */
+  readonly NOITE_AI_MODELS?: string;
 }
 
 /** Test seams. Production callers omit this and get the platform defaults. */

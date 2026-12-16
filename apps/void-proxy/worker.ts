@@ -32,6 +32,9 @@
 /* oxlint-disable anti-slop/no-runtime-typeof, anti-slop/no-unsafe-dictionary-type, anti-slop/no-unknown-parameters, anti-slop/no-unknown-returns, anti-slop/no-known-value-widening -- untyped-JSON I/O boundary: every handler validates untrusted bodies field-by-field, so typeof-narrowing and open dictionaries are the job, not slop */
 
 import { handleAiProvider, handleAiRun } from "./src/ai.ts";
+import { handleAiToMarkdown } from "./src/ai-markdown.ts";
+import { handleAiModels } from "./src/ai-models.ts";
+import { aiGate } from "./src/ai-utils.ts";
 import {
   asString,
   assertNever,
@@ -52,10 +55,8 @@ import { matchRoute } from "./src/routes.ts";
 const handleHealth = (config: ProxyConfig): Response =>
   json({
     bindings: {
-      ai: config.ai.enabled,
-      aiRun:
-        config.ai.models._tag === "Ready" &&
-        Object.keys(config.ai.models.models).length > 0,
+      ai: config.ai._tag === "Ready",
+      aiRun: config.ai._tag === "Ready",
       // Agrees with what `readSmtpConfig` would accept, so a green probe can
       // never precede a 100 % send failure.
       email: config.email._tag === "Ready",
@@ -103,12 +104,6 @@ const authenticateProxyRequest = (
   }
 
   return { projectId };
-};
-
-const AI_UNAVAILABLE = {
-  error: "not available",
-  message:
-    "This operation requires the Workers AI binding, which Noite does not provide.",
 };
 
 /**
@@ -180,27 +175,43 @@ export const handleFetch = async (
     }
 
     case "AiProvider": {
-      if (!config.ai.enabled) {
-        return json({ error: "ai not configured" }, 501);
+      const refusal = aiGate(config.ai);
+
+      if (refusal) {
+        return refusal;
       }
 
       return handleAiProvider(body, deps);
     }
 
     case "AiRun": {
-      if (!config.ai.enabled) {
-        return json({ error: "ai not configured" }, 501);
+      const refusal = aiGate(config.ai);
+
+      if (refusal || config.ai._tag !== "Ready") {
+        return refusal ?? json({ error: "ai misconfigured" }, 502);
       }
 
-      return handleAiRun(env, config.ai, body, deps);
+      return handleAiRun(config.ai.value, body, deps);
     }
 
-    case "AiUnavailable": {
-      if (!config.ai.enabled) {
-        return json({ error: "ai not configured" }, 501);
+    case "AiModels": {
+      const refusal = aiGate(config.ai);
+
+      if (refusal || config.ai._tag !== "Ready") {
+        return refusal ?? json({ error: "ai misconfigured" }, 502);
       }
 
-      return json(AI_UNAVAILABLE, 501);
+      return handleAiModels(config.ai.value, body, deps);
+    }
+
+    case "AiToMarkdown": {
+      const refusal = aiGate(config.ai);
+
+      if (refusal) {
+        return refusal;
+      }
+
+      return handleAiToMarkdown(body);
     }
 
     case "Revalidate": {

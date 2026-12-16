@@ -16,12 +16,12 @@ use serde_json::{json, Value};
 use crate::AppState;
 
 /// The stock `void` CLI this platform tracks. Discovery's `platformVersion`
-/// must clear every supported CLI's `MIN_PLATFORM_VERSION` (1.15.0 for
-/// `void@1.15.0`); older CLIs (1.13.x, 1.14.x) accept a newer platform and
+/// must clear every supported CLI's `MIN_PLATFORM_VERSION` (1.17.0 for
+/// `void@1.17.1`); older CLIs (1.13.x, 1.14.x) accept a newer platform and
 /// keep using the legacy per-module upload path. `workerModuleStore` advertises
 /// the 1.15 content-addressed module store used for unchanged-module reuse and
 /// original sources.
-pub const PLATFORM_VERSION: &str = "1.15.0";
+pub const PLATFORM_VERSION: &str = "1.17.1";
 
 /// `customDomains` is on: the domain routes are backed by Noite's
 /// `app_domain`/`domain_cf` service. Every capability Cello-backed Noite
@@ -31,6 +31,7 @@ pub const PLATFORM_VERSION: &str = "1.15.0";
 /// stages `manifest.sandbox` exactly when it advertises `true` here.
 pub const CAPABILITIES: &[(&str, bool)] = &[
     ("ai", false),
+    ("workersAi", false),
     ("customDomains", true),
     ("email", false),
     ("githubActions", false),
@@ -43,17 +44,22 @@ pub const CAPABILITIES: &[(&str, bool)] = &[
     ("images", false),
 ];
 
-fn capabilities_json(sandbox_enabled: bool) -> Value {
+pub(crate) fn capabilities_json(sandbox_enabled: bool, ai_enabled: bool) -> Value {
     let mut map = serde_json::Map::new();
     for (name, on) in CAPABILITIES {
-        let on = if *name == "sandbox" {
-            sandbox_enabled
-        } else {
-            *on
+        let on = match *name {
+            "sandbox" => sandbox_enabled,
+            "ai" | "workersAi" => ai_enabled,
+            _ => *on,
         };
         map.insert((*name).to_string(), Value::Bool(on));
     }
     Value::Object(map)
+}
+
+/// The install's capability map derived from one config snapshot.
+pub(crate) fn capabilities_for(config: &crate::config::Config) -> Value {
+    capabilities_json(!config.sandbox_disabled, config.void_proxy.ai_enabled())
 }
 
 fn host_only(host: &str) -> &str {
@@ -135,7 +141,7 @@ pub async fn discovery_handler(
                 ],
                 "protectedByAccess": false,
             },
-            "capabilities": capabilities_json(!state.config.sandbox_disabled),
+            "capabilities": capabilities_for(&state.config),
             "displayName": "Noite",
             "directWorkerUpload": true,
             "installationId": null,
@@ -154,11 +160,13 @@ pub async fn discovery_handler(
 /// from the Worker bundle (`void_original_sources` + CAS). The rest stay
 /// off so the CLI refuses those features client-side with its own upgrade
 /// message before any byte is uploaded.
-pub async fn capabilities_handler() -> impl IntoResponse {
-    Json(deploy_capabilities_json())
+pub async fn capabilities_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(deploy_capabilities_json(
+        state.config.void_proxy.ai_enabled(),
+    ))
 }
 
-fn deploy_capabilities_json() -> Value {
+fn deploy_capabilities_json(ai_enabled: bool) -> Value {
     json!({
         "acceptsExecutionPlans": true,
         "skipMigrations": false,
@@ -167,6 +175,7 @@ fn deploy_capabilities_json() -> Value {
         "originalSources": true,
         "flagship": false,
         "images": false,
+        "workersAi": ai_enabled,
         "migrationProtocolVersion": 2,
         "supportedClassifierVersions": [1],
     })
@@ -209,13 +218,13 @@ mod tests {
 
     #[test]
     fn discovery_advertises_noite_login_schema_3() {
-        for sandbox_enabled in [false, true] {
-            let caps = capabilities_json(sandbox_enabled);
+        for (sandbox_enabled, ai_enabled) in [(false, false), (false, true), (true, true)] {
+            let caps = capabilities_json(sandbox_enabled, ai_enabled);
             for (name, on) in CAPABILITIES {
-                let want = if *name == "sandbox" {
-                    sandbox_enabled
-                } else {
-                    *on
+                let want = match *name {
+                    "sandbox" => sandbox_enabled,
+                    "ai" | "workersAi" => ai_enabled,
+                    _ => *on,
                 };
                 assert_eq!(caps.get(*name), Some(&Value::Bool(want)), "{name}");
             }
@@ -229,24 +238,27 @@ mod tests {
             .split('.')
             .map(|p| p.parse().expect("semver"))
             .collect();
-        assert_eq!(parts, vec![1, 15, 0]);
+        assert_eq!(parts, vec![1, 17, 1]);
     }
 
     #[test]
     fn deploy_capabilities_are_complete_and_honest() {
-        let caps = deploy_capabilities_json();
-        for (name, want) in [
-            ("skipMigrations", false),
-            ("d1ReadReplication", false),
-            ("browserRun", false),
-            ("originalSources", true),
-            ("flagship", false),
-            ("images", false),
-        ] {
-            assert_eq!(caps.get(name), Some(&Value::Bool(want)), "{name}");
+        for (ai_enabled, want) in [(false, false), (true, true)] {
+            let caps = deploy_capabilities_json(ai_enabled);
+            for (name, expected) in [
+                ("skipMigrations", false),
+                ("d1ReadReplication", false),
+                ("browserRun", false),
+                ("originalSources", true),
+                ("flagship", false),
+                ("images", false),
+                ("workersAi", want),
+            ] {
+                assert_eq!(caps.get(name), Some(&Value::Bool(expected)), "{name}");
+            }
+            assert_eq!(caps.get("acceptsExecutionPlans"), Some(&Value::Bool(true)));
+            assert_eq!(caps.get("migrationProtocolVersion"), Some(&json!(2)));
+            assert_eq!(caps.get("supportedClassifierVersions"), Some(&json!([1])));
         }
-        assert_eq!(caps.get("acceptsExecutionPlans"), Some(&Value::Bool(true)));
-        assert_eq!(caps.get("migrationProtocolVersion"), Some(&json!(2)));
-        assert_eq!(caps.get("supportedClassifierVersions"), Some(&json!([1])));
     }
 }

@@ -1418,3 +1418,118 @@ async fn logs_deployment_from_another_project_is_empty() {
     assert_eq!(body["data"], serde_json::json!([]));
     assert_eq!(body.get("deployment"), None);
 }
+
+async fn mock_ai_bridge(
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> impl axum::response::IntoResponse {
+    let bridge = headers
+        .get("x-noite-ai-bridge")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let received: serde_json::Value =
+        serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+    (
+        StatusCode::OK,
+        axum::Json(serde_json::json!({ "bridge": bridge, "received": received })),
+    )
+}
+
+#[tokio::test]
+async fn ai_http_path_uses_project_bearer_and_forwards_to_bridge() {
+    let mut state = void_test_state().await;
+    insert_app(&state, "app_1", "void-test").await;
+    std::sync::Arc::get_mut(&mut state.config)
+        .expect("unique test config")
+        .void_proxy
+        .ai_base_url = "https://ai.example.com/v1".to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock bridge");
+    let addr = listener.local_addr().expect("mock bridge addr");
+    let bridge_app = axum::Router::new()
+        .route("/ai/run", axum::routing::post(mock_ai_bridge))
+        .route("/ai/models", axum::routing::post(mock_ai_bridge))
+        .route("/ai/toMarkdown", axum::routing::post(mock_ai_bridge))
+        .route("/ai/provider", axum::routing::post(mock_ai_bridge));
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, bridge_app).await;
+    });
+    super::ai::set_test_bridge_url(Some(format!("http://{addr}")));
+
+    let (_, reader) = mint(
+        &state,
+        "reader",
+        vec![Scope::ProjectRead],
+        Resource::Project {
+            project_id: "app_1".to_string(),
+        },
+    )
+    .await;
+    let payload = serde_json::json!({
+        "inputs": { "prompt": "hi" },
+        "model": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        "projectId": "app_1",
+    });
+    let (status, body) = roundtrip(
+        router_app(&state),
+        post("/ai/run".to_string(), Some(&reader), payload.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["bridge"], super::ai::TEST_BRIDGE_TOKEN);
+    assert_eq!(body["received"], payload);
+    assert!(body["received"].get("aiToken").is_none());
+
+    for path in ["/ai/models", "/ai/toMarkdown", "/ai/provider"] {
+        // oxlint-disable-next-line no-await-in-loop -- sequential route checks
+        let (status, _) = roundtrip(
+            router_app(&state),
+            post(
+                path.to_string(),
+                Some(&reader),
+                serde_json::json!({ "inputs": {}, "projectId": "app_1" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+    }
+
+    let (status, _) = roundtrip(
+        router_app(&state),
+        post("/ai/run".to_string(), None, payload),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    super::ai::set_test_bridge_url(None);
+    server.abort();
+}
+
+#[tokio::test]
+async fn ai_http_path_reports_disabled_capability() {
+    let state = void_test_state().await;
+    insert_app(&state, "app_1", "void-test").await;
+    let (_, reader) = mint(
+        &state,
+        "reader",
+        vec![Scope::ProjectRead],
+        Resource::Project {
+            project_id: "app_1".to_string(),
+        },
+    )
+    .await;
+    let (status, body) = roundtrip(
+        router_app(&state),
+        post(
+            "/ai/run".to_string(),
+            Some(&reader),
+            serde_json::json!({ "inputs": {}, "projectId": "app_1" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(body["error"], "platform capability unavailable");
+    assert_eq!(body["capability"], "ai");
+}
