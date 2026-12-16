@@ -40,11 +40,11 @@ import {
   type ProjectCardModel,
   type ProjectView,
 } from "./_lib/api-instance.ts";
-import { stepUpWithPasskey } from "./_lib/auth-client.ts";
 import { consoleFetch, getConsoleState, loadConsole } from "./_lib/console.ts";
 import { duration as durationFromMs, shortSha, timeAgo } from "./_lib/format.ts";
 import { projectHref } from "./_lib/route.ts";
 import { listDeployments, readStream, RunnerError } from "./_lib/runner.ts";
+import { beginStepUp } from "./_lib/step-up.ts";
 import { SCOPES } from "./_lib/scopes.ts";
 import { RowLink, Rows, Sparkline, Status, Muted, Dot, Truncate, Mono } from "./_kit.tsx";
 import { NeedsScope } from "./_ui.tsx";
@@ -376,31 +376,43 @@ export async function requestAuthorizeUrl(
   }
 }
 
-/** DELETE an instance connection, stepping up with a passkey on fresh-auth. */
+/** DELETE an instance connection; a fresh-auth refusal redirects to the
+ * instance's passkey verification before returning to re-run the action. */
 export async function disconnectConsoleInstance(
   instanceId: string,
-): Promise<{ ok: true } | { ok: false; failure: ConsoleFailure }> {
+): Promise<{ ok: true; signedOut: boolean } | { ok: false; failure: ConsoleFailure }> {
   const url = `/api/instances/${encodeURIComponent(instanceId)}`;
   try {
-    let response = await consoleFetch(url, { method: "DELETE" });
+    const response = await consoleFetch(url, { method: "DELETE" });
     if (response.status === 403) {
       const failure = await consoleFailure(response);
       if (failure.code !== "fresh_auth_required") {
         return { ok: false, failure };
       }
-      const step = await stepUpWithPasskey();
-      if (!step.ok) {
+      try {
+        await beginStepUp({ instanceId });
+      } catch (error) {
         return {
           ok: false,
-          failure: { code: "fresh_auth_required", message: step.message },
+          failure: {
+            code: "fresh_auth_required",
+            message: error instanceof Error ? error.message : failure.message,
+          },
         };
       }
-      response = await consoleFetch(url, { method: "DELETE" });
+      return {
+        ok: false,
+        failure: {
+          code: "fresh_auth_required",
+          message: "Verify with your passkey on the instance, then disconnect again.",
+        },
+      };
     }
     if (!response.ok) {
       return { ok: false, failure: await consoleFailure(response) };
     }
-    return { ok: true };
+    const data = (await response.json()) as { signedOut?: unknown };
+    return { ok: true, signedOut: data.signedOut === true };
   } catch (error) {
     return {
       ok: false,

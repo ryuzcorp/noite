@@ -8,16 +8,24 @@ import { createTestEnv, type TestEnv } from "void/testing";
 import { SCOPES } from "../scopes.ts";
 import {
   completeConnect,
+  disconnectInstance,
+  fetchRunnerMe,
   parseDiscovery,
+  parseRunnerMe,
   PENDING_TTL_MS,
+  sanitizeReturnTo,
   serializeOAuthNonceCookie,
   startConnect,
+  startReconnect,
+  startSignin,
+  startStepup,
   validateCallbackQuery,
 } from "./connect.ts";
 import { ConsoleError, isConsoleError } from "./errors.ts";
 import { assertPublicInstanceTarget, normalizeInstanceOrigin } from "./origins.ts";
-import { getInstance, getPending } from "./store.ts";
-import { decryptToken, importVaultKey, s256CodeChallenge } from "./vault.ts";
+import { getInstance, getPending, insertConnectedInstance, type InstanceRow } from "./store.ts";
+import { createConsoleSession, hashSessionToken } from "./session.ts";
+import { decryptToken, encryptToken, importVaultKey, s256CodeChallenge } from "./vault.ts";
 
 const NOW = 1_800_000_000_000;
 const TOKEN_B64 = btoa(String.fromCharCode(...new Uint8Array(32).fill(5)));
@@ -44,15 +52,72 @@ beforeEach(async () => {
   await t.reset();
 });
 
+async function seedConsoleUser(id: string, name = "Ada", email: string | null = "ada@example.com") {
+  await db
+    .prepare(
+      `INSERT OR IGNORE INTO console_user (id, display_name, email, created_at, last_seen_at)
+       VALUES (?, ?, ?, ?, ?)`,
+    )
+    .bind(id, name, email, NOW, NOW)
+    .run();
+}
+
+async function seedUserAndSession(
+  userId: string,
+  options: { freshAuthAt?: number; createdAt?: number } = {},
+): Promise<{ sessionId: string; token: string }> {
+  await seedConsoleUser(userId);
+  const created = await createConsoleSession(db, userId, options.createdAt ?? NOW, {
+    freshAuthAt: options.freshAuthAt ?? NOW,
+  });
+  return { sessionId: created.info.session.id, token: created.token };
+}
+
+async function seedInstanceFor(
+  ownerUserId: string,
+  overrides: Partial<InstanceRow> = {},
+): Promise<InstanceRow> {
+  const id = overrides.id ?? "inst-seed";
+  const principalId = overrides.principal_id ?? "principal-1";
+  const apiOrigin = overrides.api_origin ?? API_ORIGIN;
+  await insertConnectedInstance(db, {
+    id,
+    ownerUserId,
+    principalId,
+    kind: "connected",
+    displayName: "Production",
+    apiOrigin,
+    issuer: apiOrigin,
+    authorizationEndpoint: `${apiOrigin}/oauth/authorize`,
+    tokenEndpoint: `${apiOrigin}/oauth/token`,
+    revocationEndpoint: `${apiOrigin}/oauth/revoke`,
+    clientId: CONSOLE_ORIGIN,
+    scope: "project:read",
+    accessTokenEnc: await encryptToken(vaultKey, "nt_old", id, "access"),
+    accessExpiresAt: NOW + 900_000,
+    refreshTokenEnc: await encryptToken(vaultKey, "rt_old", id, "refresh"),
+    now: NOW,
+  });
+  return (await getInstance(db, id)) as InstanceRow;
+}
+
 afterAll(async () => {
   await t.dispose();
 });
+
+const DEFAULT_ME = {
+  principal: { id: "principal-1", name: "Ada", admin: true },
+  identity: { sub: "id-user-1", email: "ada@example.com", name: "Ada" },
+  scopes: ["instance:admin"],
+};
 
 function fakeFetch(
   options: {
     token?: Record<string, unknown> | Response;
     discovery?: unknown;
+    me?: unknown | Response;
     onToken?: (body: URLSearchParams, init?: RequestInit) => void;
+    onMe?: (init?: RequestInit) => void;
     calls?: string[];
   } = {},
 ): typeof fetch {
@@ -60,7 +125,23 @@ function fakeFetch(
     const url = String(input instanceof Request ? input.url : input);
     options.calls?.push(url);
     if (url.endsWith("/.well-known/oauth-authorization-server")) {
-      return Response.json(options.discovery ?? DISCOVERY);
+      if (options.discovery instanceof Response) {
+        return options.discovery.clone();
+      }
+      if (typeof options.discovery === "function") {
+        return (options.discovery as (url: string) => Response | Promise<Response>)(url);
+      }
+      if (options.discovery === undefined) {
+        const origin = new URL(url).origin;
+        return Response.json({
+          ...DISCOVERY,
+          issuer: origin,
+          authorization_endpoint: `${origin}/oauth/authorize`,
+          token_endpoint: `${origin}/oauth/token`,
+          revocation_endpoint: `${origin}/oauth/revoke`,
+        });
+      }
+      return Response.json(options.discovery);
     }
     if (url.endsWith("/oauth/token")) {
       const raw = typeof init?.body === "string" ? init.body : "";
@@ -78,6 +159,16 @@ function fakeFetch(
         },
       );
     }
+    if (url.endsWith("/api/v1/me")) {
+      options.onMe?.(init);
+      if (options.me instanceof Response) {
+        return options.me.clone();
+      }
+      return Response.json(options.me ?? DEFAULT_ME);
+    }
+    if (url.endsWith("/oauth/revoke")) {
+      return Response.json({ revoked: true });
+    }
     throw new Error(`Unexpected fetch ${url}`);
   }) as typeof fetch;
 }
@@ -87,6 +178,8 @@ const publicResolver = async (): Promise<string[]> => ["93.184.216.34"];
 async function startedFlow(
   options: { consoleOrigin?: string; userId?: string; fetchImpl?: typeof fetch } = {},
 ) {
+  const userId = options.userId ?? "user-1";
+  await seedConsoleUser(userId);
   return startConnect(
     {
       db,
@@ -96,7 +189,7 @@ async function startedFlow(
       resolveHost: publicResolver,
     },
     {
-      userId: options.userId ?? "user-1",
+      userId,
       consoleOrigin: options.consoleOrigin ?? CONSOLE_ORIGIN,
       rawUrl: API_ORIGIN,
       displayName: "Production",
@@ -453,6 +546,8 @@ describe("pending connect flow", () => {
     const pending = {
       state: "s1",
       owner_user_id: "u1",
+      mode: "connect" as const,
+      return_to: null,
       instance_id: null,
       api_origin: API_ORIGIN,
       issuer: API_ORIGIN,
@@ -553,6 +648,7 @@ describe("pending connect flow", () => {
 
   test("authorize URL appends parameters onto an endpoint that already has a query", async () => {
     const calls: string[] = [];
+    await seedConsoleUser("user-1");
     const started = await startConnect(
       {
         db,
@@ -664,6 +760,7 @@ describe("pending connect flow", () => {
   });
 
   test("re-runs the public-target check before the token exchange", async () => {
+    await seedConsoleUser("user-1");
     const started = await startConnect(
       {
         db,
@@ -699,5 +796,505 @@ describe("pending connect flow", () => {
     ).rejects.toMatchObject({ code: "private_target" });
     expect(tokenCalls).toEqual([]);
     expect(await instanceCount()).toBe(0);
+  });
+});
+
+describe("instance sign-in flows", () => {
+  test("sign-in creates a console user, connects the instance and starts a fresh session", async () => {
+    const calls: string[] = [];
+    const started = await startSignin(
+      {
+        db,
+        allowLoopback: false,
+        now: () => NOW,
+        fetchImpl: fakeFetch({ calls }),
+        resolveHost: publicResolver,
+      },
+      { consoleOrigin: CONSOLE_ORIGIN, rawUrl: API_ORIGIN, returnTo: "/i/inst-1?tab=logs" },
+    );
+    const pending = await getPending(db, started.state);
+    expect(pending?.mode).toBe("signin");
+    expect(pending?.owner_user_id).toBeNull();
+    expect(pending?.return_to).toBe("/i/inst-1?tab=logs");
+    expect(calls).toEqual([`${API_ORIGIN}/.well-known/oauth-authorization-server`]);
+
+    let meAuth: string | null = null;
+    const result = await completeConnect(
+      {
+        db,
+        vaultKey,
+        allowLoopback: false,
+        now: () => NOW + 5000,
+        fetchImpl: fakeFetch({
+          calls,
+          onMe: (init) => {
+            meAuth = new Headers(init?.headers).get("authorization");
+          },
+        }),
+        resolveHost: publicResolver,
+      },
+      {
+        userId: null,
+        consoleOrigin: CONSOLE_ORIGIN,
+        query: new URLSearchParams({
+          code: "code-123",
+          state: started.state,
+          iss: API_ORIGIN,
+        }),
+        nonceCookie: started.nonce,
+      },
+    );
+    expect(result.mode).toBe("signin");
+    expect(result.returnTo).toBe("/i/inst-1?tab=logs");
+    expect(result.session).not.toBeNull();
+    if (result.session === null) return;
+    expect(meAuth).toBe("Bearer nt_access_token");
+    expect(calls).toContain(`${API_ORIGIN}/api/v1/me`);
+    const user = await db
+      .prepare("SELECT * FROM console_user WHERE id = ?")
+      .bind(result.userId)
+      .first<{ display_name: string; email: string | null }>();
+    expect(user).toMatchObject({ display_name: "Ada", email: "ada@example.com" });
+    const instance = await getInstance(db, result.instanceId);
+    expect(instance?.owner_user_id).toBe(result.userId);
+    expect(instance?.principal_id).toBe("principal-1");
+    expect(await getPending(db, started.state)).toBeNull();
+    const session = await db
+      .prepare("SELECT * FROM console_session WHERE user_id = ?")
+      .bind(result.userId)
+      .first<{ fresh_auth_at: number; token_hash: string }>();
+    expect(session?.fresh_auth_at).toBe(NOW + 5000);
+    expect(session?.token_hash).not.toBe(result.session.token);
+    expect(session?.token_hash).toBe(await hashSessionToken(result.session.token));
+  });
+
+  test("sign-in for an existing principal reuses its owner and rotates the tokens", async () => {
+    const fetchImpl = fakeFetch();
+    const firstStart = await startSignin(
+      {
+        db,
+        allowLoopback: false,
+        now: () => NOW,
+        fetchImpl,
+        resolveHost: publicResolver,
+      },
+      { consoleOrigin: CONSOLE_ORIGIN, rawUrl: API_ORIGIN },
+    );
+    const first = await completeConnect(
+      {
+        db,
+        vaultKey,
+        allowLoopback: false,
+        now: () => NOW,
+        fetchImpl,
+        resolveHost: publicResolver,
+      },
+      {
+        userId: null,
+        consoleOrigin: CONSOLE_ORIGIN,
+        query: new URLSearchParams({ code: "c1", state: firstStart.state, iss: API_ORIGIN }),
+        nonceCookie: firstStart.nonce,
+      },
+    );
+    expect(first.session).not.toBeNull();
+    const secondStart = await startSignin(
+      {
+        db,
+        allowLoopback: false,
+        now: () => NOW + 60_000,
+        fetchImpl: fakeFetch({
+          token: {
+            access_token: "nt_new_access",
+            refresh_token: "rt_new_refresh",
+            token_type: "Bearer",
+            expires_in: 900,
+            scope: "project:read project:deploy",
+          },
+        }),
+        resolveHost: publicResolver,
+      },
+      { consoleOrigin: CONSOLE_ORIGIN, rawUrl: API_ORIGIN },
+    );
+    const second = await completeConnect(
+      {
+        db,
+        vaultKey,
+        allowLoopback: false,
+        now: () => NOW + 60_000,
+        fetchImpl: fakeFetch({
+          token: {
+            access_token: "nt_new_access",
+            refresh_token: "rt_new_refresh",
+            token_type: "Bearer",
+            expires_in: 900,
+            scope: "project:read project:deploy",
+          },
+        }),
+        resolveHost: publicResolver,
+      },
+      {
+        userId: null,
+        consoleOrigin: CONSOLE_ORIGIN,
+        query: new URLSearchParams({ code: "c2", state: secondStart.state, iss: API_ORIGIN }),
+        nonceCookie: secondStart.nonce,
+      },
+    );
+    expect(second.userId).toBe(first.userId);
+    expect(second.instanceId).toBe(first.instanceId);
+    expect(second.session?.token).not.toBe(first.session?.token);
+    const count = await db
+      .prepare("SELECT COUNT(*) AS count FROM console_user")
+      .first<{ count: number }>();
+    expect(Number(count?.count)).toBe(1);
+    const row = await getInstance(db, first.instanceId);
+    expect(row?.scope).toBe("project:read project:deploy");
+    if (row?.access_token_enc !== null && row?.access_token_enc !== undefined) {
+      expect(await decryptToken(vaultKey, row.access_token_enc, row.id, "access")).toBe(
+        "nt_new_access",
+      );
+    }
+  });
+
+  test("connect refuses an instance principal already claimed by another console user", async () => {
+    await seedConsoleUser("user-a", "Ada");
+    await seedConsoleUser("user-b", "Bob", "bob@example.com");
+    await seedInstanceFor("user-a");
+    const started = await startConnect(
+      {
+        db,
+        allowLoopback: false,
+        now: () => NOW,
+        fetchImpl: fakeFetch(),
+        resolveHost: publicResolver,
+      },
+      { userId: "user-b", consoleOrigin: CONSOLE_ORIGIN, rawUrl: API_ORIGIN },
+    );
+    await expect(
+      completeConnect(
+        {
+          db,
+          vaultKey,
+          allowLoopback: false,
+          now: () => NOW + 1000,
+          fetchImpl: fakeFetch(),
+          resolveHost: publicResolver,
+        },
+        {
+          userId: "user-b",
+          consoleOrigin: CONSOLE_ORIGIN,
+          query: new URLSearchParams({ code: "code-1", state: started.state, iss: API_ORIGIN }),
+          nonceCookie: started.nonce,
+        },
+      ),
+    ).rejects.toMatchObject({ code: "instance_claimed" });
+    const rows = await db
+      .prepare("SELECT * FROM instance WHERE owner_user_id = ?")
+      .bind("user-b")
+      .all();
+    expect(rows.results ?? []).toHaveLength(0);
+    expect(await getPending(db, started.state)).toBeNull();
+  });
+
+  test("reconnect refuses a different returned principal", async () => {
+    await seedConsoleUser("user-1");
+    await seedInstanceFor("user-1", { id: "inst-rec", principal_id: "principal-1" });
+    const started = await startReconnect(
+      {
+        db,
+        allowLoopback: false,
+        now: () => NOW,
+        fetchImpl: fakeFetch(),
+        resolveHost: publicResolver,
+      },
+      { userId: "user-1", consoleOrigin: CONSOLE_ORIGIN, instanceId: "inst-rec" },
+    );
+    await expect(
+      completeConnect(
+        {
+          db,
+          vaultKey,
+          allowLoopback: false,
+          now: () => NOW + 1000,
+          fetchImpl: fakeFetch({
+            me: {
+              principal: { id: "principal-2", name: "Eve", admin: false },
+              identity: { sub: "id-user-2", email: "eve@example.com", name: "Eve" },
+              scopes: [],
+            },
+          }),
+          resolveHost: publicResolver,
+        },
+        {
+          userId: "user-1",
+          consoleOrigin: CONSOLE_ORIGIN,
+          query: new URLSearchParams({ code: "code-1", state: started.state, iss: API_ORIGIN }),
+          nonceCookie: started.nonce,
+        },
+      ),
+    ).rejects.toMatchObject({ code: "principal_mismatch" });
+    const row = await getInstance(db, "inst-rec");
+    expect(row?.principal_id).toBe("principal-1");
+    if (row?.refresh_token_enc !== null && row?.refresh_token_enc !== undefined) {
+      expect(await decryptToken(vaultKey, row.refresh_token_enc, row.id, "refresh")).toBe("rt_old");
+    }
+  });
+
+  test("step-up authorizes with prompt=login&max_age=0 and sets fresh_auth_at", async () => {
+    const seeded = await seedUserAndSession("user-1", { freshAuthAt: NOW });
+    await seedInstanceFor("user-1", { id: "inst-step", principal_id: "principal-1" });
+    const started = await startStepup(
+      {
+        db,
+        allowLoopback: false,
+        now: () => NOW,
+        fetchImpl: fakeFetch(),
+        resolveHost: publicResolver,
+      },
+      {
+        userId: "user-1",
+        consoleOrigin: CONSOLE_ORIGIN,
+        instanceId: "inst-step",
+        returnTo: "/i/inst-step/p/p1?tab=env",
+      },
+    );
+    const authorize = new URL(started.authorizeUrl);
+    expect(authorize.searchParams.get("prompt")).toBe("login");
+    expect(authorize.searchParams.get("max_age")).toBe("0");
+    const pending = await getPending(db, started.state);
+    expect(pending?.mode).toBe("stepup");
+    expect(pending?.return_to).toBe("/i/inst-step/p/p1?tab=env");
+
+    const stepNow = NOW + 5 * 60_000;
+    const result = await completeConnect(
+      {
+        db,
+        vaultKey,
+        allowLoopback: false,
+        now: () => stepNow,
+        fetchImpl: fakeFetch({
+          token: {
+            access_token: "nt_step_access",
+            refresh_token: "rt_step_refresh",
+            token_type: "Bearer",
+            expires_in: 900,
+          },
+        }),
+        resolveHost: publicResolver,
+      },
+      {
+        userId: "user-1",
+        sessionId: seeded.sessionId,
+        consoleOrigin: CONSOLE_ORIGIN,
+        query: new URLSearchParams({ code: "code-step", state: started.state, iss: API_ORIGIN }),
+        nonceCookie: started.nonce,
+      },
+    );
+    expect(result.mode).toBe("stepup");
+    expect(result.returnTo).toBe("/i/inst-step/p/p1?tab=env");
+    const session = await db
+      .prepare("SELECT fresh_auth_at FROM console_session WHERE id = ?")
+      .bind(seeded.sessionId)
+      .first<{ fresh_auth_at: number }>();
+    expect(session?.fresh_auth_at).toBe(stepNow);
+    const row = await getInstance(db, "inst-step");
+    if (row?.access_token_enc !== null && row?.access_token_enc !== undefined) {
+      expect(await decryptToken(vaultKey, row.access_token_enc, row.id, "access")).toBe(
+        "nt_step_access",
+      );
+    }
+  });
+
+  test("refuses with identity_unavailable when /api/v1/me fails or lacks principal.id", async () => {
+    const started = await startSignin(
+      {
+        db,
+        allowLoopback: false,
+        now: () => NOW,
+        fetchImpl: fakeFetch(),
+        resolveHost: publicResolver,
+      },
+      { consoleOrigin: CONSOLE_ORIGIN, rawUrl: API_ORIGIN },
+    );
+    await expect(
+      completeConnect(
+        {
+          db,
+          vaultKey,
+          allowLoopback: false,
+          now: () => NOW + 1000,
+          fetchImpl: fakeFetch({ me: new Response("nope", { status: 500 }) }),
+          resolveHost: publicResolver,
+        },
+        {
+          userId: null,
+          consoleOrigin: CONSOLE_ORIGIN,
+          query: new URLSearchParams({ code: "c", state: started.state, iss: API_ORIGIN }),
+          nonceCookie: started.nonce,
+        },
+      ),
+    ).rejects.toMatchObject({ code: "identity_unavailable" });
+    expect(await getPending(db, started.state)).toBeNull();
+
+    const second = await startSignin(
+      {
+        db,
+        allowLoopback: false,
+        now: () => NOW,
+        fetchImpl: fakeFetch(),
+        resolveHost: publicResolver,
+      },
+      { consoleOrigin: CONSOLE_ORIGIN, rawUrl: API_ORIGIN },
+    );
+    await expect(
+      completeConnect(
+        {
+          db,
+          vaultKey,
+          allowLoopback: false,
+          now: () => NOW + 1000,
+          fetchImpl: fakeFetch({ me: { principal: { name: "No id" } } }),
+          resolveHost: publicResolver,
+        },
+        {
+          userId: null,
+          consoleOrigin: CONSOLE_ORIGIN,
+          query: new URLSearchParams({ code: "c", state: second.state, iss: API_ORIGIN }),
+          nonceCookie: second.nonce,
+        },
+      ),
+    ).rejects.toMatchObject({ code: "identity_unavailable" });
+    const users = await db.prepare("SELECT COUNT(*) AS count FROM console_user").first<{
+      count: number;
+    }>();
+    expect(Number(users?.count ?? 0)).toBe(0);
+  });
+
+  test("sign-in retries https://api.<host> when discovery fails on a non-api origin", async () => {
+    const calls: string[] = [];
+    const fetchImpl = (async (input: string | URL | Request) => {
+      const url = String(input instanceof Request ? input.url : input);
+      calls.push(url);
+      if (url === "https://noite.now/.well-known/oauth-authorization-server") {
+        return new Response("not found", { status: 404 });
+      }
+      if (url === "https://api.noite.now/.well-known/oauth-authorization-server") {
+        return Response.json({
+          issuer: "https://api.noite.now",
+          authorization_endpoint: "https://api.noite.now/oauth/authorize",
+          token_endpoint: "https://api.noite.now/oauth/token",
+          revocation_endpoint: "https://api.noite.now/oauth/revoke",
+        });
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    }) as typeof fetch;
+    const started = await startSignin(
+      {
+        db,
+        allowLoopback: false,
+        now: () => NOW,
+        fetchImpl,
+        resolveHost: publicResolver,
+      },
+      { consoleOrigin: CONSOLE_ORIGIN, rawUrl: "noite.now" },
+    );
+    expect(calls).toEqual([
+      "https://noite.now/.well-known/oauth-authorization-server",
+      "https://api.noite.now/.well-known/oauth-authorization-server",
+    ]);
+    const pending = await getPending(db, started.state);
+    expect(pending?.api_origin).toBe("https://api.noite.now");
+    expect(pending?.display_name).toBe("api.noite.now");
+    expect(new URL(started.authorizeUrl).origin).toBe("https://api.noite.now");
+  });
+
+  test("disconnecting the last instance deletes the console user and every session", async () => {
+    await seedConsoleUser("user-1");
+    const first = await createConsoleSession(db, "user-1", NOW);
+    const second = await createConsoleSession(db, "user-1", NOW);
+    await seedInstanceFor("user-1", { id: "inst-last" });
+    const result = await disconnectInstance(
+      { db, vaultKey, allowLoopback: false, now: () => NOW + 1000, fetchImpl: fakeFetch() },
+      { userId: "user-1", instanceId: "inst-last" },
+    );
+    expect(result).toEqual({ instance: null, signedOut: true });
+    const counts = await db
+      .prepare(
+        `SELECT
+           (SELECT COUNT(*) FROM console_user) AS users,
+           (SELECT COUNT(*) FROM console_session) AS sessions,
+           (SELECT COUNT(*) FROM instance) AS instances`,
+      )
+      .first<{ users: number; sessions: number; instances: number }>();
+    expect(counts).toEqual({ users: 0, sessions: 0, instances: 0 });
+    expect(first.token).not.toBe(second.token);
+  });
+
+  test("disconnecting one of several instances keeps the account", async () => {
+    await seedConsoleUser("user-1");
+    const session = await createConsoleSession(db, "user-1", NOW);
+    await seedInstanceFor("user-1", { id: "inst-a" });
+    await seedInstanceFor("user-1", {
+      id: "inst-b",
+      principal_id: "principal-2",
+      api_origin: "https://api2.example.com",
+    });
+    const result = await disconnectInstance(
+      { db, vaultKey, allowLoopback: false, now: () => NOW + 1000, fetchImpl: fakeFetch() },
+      { userId: "user-1", instanceId: "inst-a" },
+    );
+    expect(result.signedOut).toBe(false);
+    expect(result.instance?.status).toBe("needs_reconnect");
+    const row = await db
+      .prepare("SELECT COUNT(*) AS count FROM console_user WHERE id = ?")
+      .bind("user-1")
+      .first<{ count: number }>();
+    expect(Number(row?.count)).toBe(1);
+    const sessionRow = await db
+      .prepare("SELECT COUNT(*) AS count FROM console_session WHERE id = ?")
+      .bind(session.info.session.id)
+      .first<{ count: number }>();
+    expect(Number(sessionRow?.count)).toBe(1);
+  });
+
+  test("parseRunnerMe requires principal.id and keeps identity nullable", () => {
+    expect(
+      parseRunnerMe({
+        principal: { id: "p1", name: null, admin: false },
+        identity: null,
+        scopes: ["project:read"],
+      }),
+    ).toEqual({
+      principal: { id: "p1", name: null, admin: false },
+      identity: null,
+      scopes: ["project:read"],
+    });
+    expect(() => parseRunnerMe({ principal: {} })).toThrow(
+      expect.objectContaining({ code: "identity_unavailable" }),
+    );
+    expect(sanitizeReturnTo("//evil.example", "/instances")).toBe("/instances");
+    expect(sanitizeReturnTo("https://evil.example", "/instances")).toBe("/instances");
+    expect(sanitizeReturnTo("/i/x?y=1#z", "/instances")).toBe("/i/x?y=1#z");
+  });
+
+  test("fetchRunnerMe sends the bearer token and refuses non-200", async () => {
+    let auth: string | null = null;
+    const me = await fetchRunnerMe(
+      (async (input: string | URL | Request, init?: RequestInit) => {
+        auth = new Headers(init?.headers).get("authorization");
+        expect(String(input)).toBe(`${API_ORIGIN}/api/v1/me`);
+        return Response.json(DEFAULT_ME);
+      }) as typeof fetch,
+      API_ORIGIN,
+      "nt_token",
+    );
+    expect(auth).toBe("Bearer nt_token");
+    expect(me.principal.id).toBe("principal-1");
+    await expect(
+      fetchRunnerMe(
+        (async () => new Response("forbidden", { status: 403 })) as unknown as typeof fetch,
+        API_ORIGIN,
+        "nt_token",
+      ),
+    ).rejects.toMatchObject({ code: "identity_unavailable" });
   });
 });

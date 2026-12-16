@@ -15,13 +15,11 @@
     "check": "vp check && vp test run && vp build && tsc --noEmit"
   },
   "dependencies": {
-    "@better-auth/passkey": "1.7.30",
     "@fontsource-variable/geist": "^5.3.0",
     "@fontsource-variable/geist-mono": "^5.3.0",
     "@ilha/ui-sdk": "0.1.0-beta.2",
     "@stylexjs/stylex": "^0.19.2",
     "@ui-sdk/core": "0.1.0-beta.24",
-    "better-auth": "1.7.30",
     "coatx": "^0.1.0-beta.3",
     "effect": "^4.2.0",
     "ilha": "^0.17.2",

@@ -318,6 +318,11 @@ export default function Instances() {
         problem.set(result.failure.message);
         return;
       }
+      if (result.signedOut) {
+        notice.set("Account removed. Signing out.");
+        window.location.assign("/login");
+        return;
+      }
       notice.set("Instance disconnected.");
       await loadConsole(true);
     } finally {
@@ -432,13 +437,15 @@ export default function Instances() {
 
       <ConfirmDialog
         open={pendingDisconnect !== null}
-        title="Disconnect instance?"
+        title={instances.length <= 1 ? "Disconnect and sign out?" : "Disconnect instance?"}
         description={
           pendingDisconnect === null
             ? ""
-            : `The console revokes its refresh token and deletes the vaulted tokens for ${pendingDisconnect.displayName}. You can reconnect later.`
+            : instances.length <= 1
+              ? `This is your only connected instance. Disconnecting deletes your console account and all its sessions, and signs you out. You can sign in again with ${pendingDisconnect.displayName}'s passkey.`
+              : `The console revokes its refresh token and deletes the vaulted tokens for ${pendingDisconnect.displayName}. You can reconnect later.`
         }
-        confirmLabel="Disconnect"
+        confirmLabel={instances.length <= 1 ? "Disconnect and sign out" : "Disconnect"}
         destructive
         working={working()}
         onOpenChange={(open) => {

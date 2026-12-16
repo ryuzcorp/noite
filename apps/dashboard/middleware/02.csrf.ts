@@ -1,5 +1,5 @@
 // CSRF guard for every state-changing console API request, including the
-// proxied runner calls and Better Auth endpoints: require an exact Origin
+// proxied runner calls and sign-in/step-up starts: require an exact Origin
 // match with the console origin plus the x-noite-console custom header.
 import { defineMiddleware } from "void";
 

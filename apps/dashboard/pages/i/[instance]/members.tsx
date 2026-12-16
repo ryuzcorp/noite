@@ -18,7 +18,6 @@ import {
 import { colors } from "coatx/tokens.stylex";
 import { atom, watch } from "ilha";
 
-import { ConsoleAccountsSection } from "../../_console-accounts.tsx";
 import {
   CodeBlock,
   ConfirmDialog,
@@ -130,15 +129,7 @@ function memberRemovalMessage(info: { status: number; code: string; message: str
   return `${info.code}: ${info.message}`;
 }
 
-function MembersBody({
-  instance,
-  runnerUrl,
-  consoleAccountAdmin,
-}: {
-  instance: InstanceSummary;
-  runnerUrl: string;
-  consoleAccountAdmin: boolean;
-}) {
+function MembersBody({ instance, runnerUrl }: { instance: InstanceSummary; runnerUrl: string }) {
   const canAdmin = instance.scopes.includes("instance:admin");
   const members = atom<MemberSummary[] | null>(null);
   const invites = atom<InviteSummary[] | null>(null);
@@ -273,7 +264,6 @@ function MembersBody({
           message="Members and invites require the instance:admin scope."
           scope="instance:admin"
         />
-        {consoleAccountAdmin ? <ConsoleAccountsSection /> : null}
       </div>
     );
   }
@@ -625,8 +615,6 @@ function MembersBody({
         </Panel>
       </Section>
 
-      {consoleAccountAdmin ? <ConsoleAccountsSection /> : null}
-
       <ConfirmDialog
         open={pendingMember !== null}
         title="Remove member?"
@@ -682,7 +670,6 @@ export default function Members() {
         ) : (
           <LoadingRows count={4} />
         )}
-        {state.user?.role === "admin" ? <ConsoleAccountsSection /> : null}
       </div>
     );
   }
@@ -692,7 +679,6 @@ export default function Members() {
       key={`${instance.id}:${route.instanceId}`}
       instance={instance}
       runnerUrl={route.runnerUrl}
-      consoleAccountAdmin={state.user?.role === "admin"}
     />
   );
 }

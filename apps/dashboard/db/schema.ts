@@ -1,20 +1,48 @@
 // Console database schema (Drizzle, generated migrations under db/migrations).
-// Better Auth's user/session/account/verification/passkey tables are emitted
-// by Void alongside these tables when `void db generate` runs.
-import { index, integer, sqliteTable, text } from "void/schema-d1";
+// The console has no accounts of its own: a console user is created from the
+// Noite instance identity that signed in, and one instance row is the durable
+// connection to that instance.
+import { index, integer, sqliteTable, text, uniqueIndex } from "void/schema-d1";
 
-/** Small key/value facts that must be claimable atomically across isolates. */
-export const consoleMeta = sqliteTable("console_meta", {
-  key: text("key").primaryKey(),
-  value: text("value").notNull(),
+/** One console person, named by the instance identity they first signed in with. */
+export const consoleUser = sqliteTable("console_user", {
+  id: text("id").primaryKey(),
+  displayName: text("display_name").notNull(),
+  email: text("email"),
+  createdAt: integer("created_at").notNull(),
+  lastSeenAt: integer("last_seen_at").notNull(),
 });
+
+/** Browser sessions: only the SHA-256 hash of the cookie value is stored. */
+export const consoleSession = sqliteTable(
+  "console_session",
+  {
+    id: text("id").primaryKey(),
+    tokenHash: text("token_hash").notNull().unique(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => consoleUser.id, { onDelete: "cascade" }),
+    createdAt: integer("created_at").notNull(),
+    freshAuthAt: integer("fresh_auth_at").notNull(),
+    lastSeenAt: integer("last_seen_at").notNull(),
+    expiresAt: integer("expires_at").notNull(),
+  },
+  (table) => [
+    index("console_session_user_idx").on(table.userId),
+    index("console_session_expires_idx").on(table.expiresAt),
+  ],
+);
 
 /** One connected (or future managed) Noite instance owned by a console user. */
 export const instance = sqliteTable(
   "instance",
   {
     id: text("id").primaryKey(),
-    ownerUserId: text("owner_user_id").notNull(),
+    ownerUserId: text("owner_user_id")
+      .notNull()
+      .references(() => consoleUser.id, { onDelete: "cascade" }),
+    /** Operator principal on the instance that this connection authenticated. */
+    principalId: text("principal_id").notNull(),
     /** connected | managed */
     kind: text("kind").notNull().default("connected"),
     displayName: text("display_name").notNull(),
@@ -44,6 +72,7 @@ export const instance = sqliteTable(
   (table) => [
     index("instance_owner_idx").on(table.ownerUserId),
     index("instance_last_used_idx").on(table.lastUsedAt),
+    uniqueIndex("instance_origin_principal_idx").on(table.apiOrigin, table.principalId),
   ],
 );
 
@@ -52,8 +81,15 @@ export const oauthPending = sqliteTable(
   "oauth_pending",
   {
     state: text("state").primaryKey(),
-    ownerUserId: text("owner_user_id").notNull(),
-    /** Existing instance id when reconnecting; null for a new connection. */
+    /** Null for `signin`: that flow starts signed out. */
+    ownerUserId: text("owner_user_id").references(() => consoleUser.id, {
+      onDelete: "cascade",
+    }),
+    /** signin | connect | reconnect | stepup */
+    mode: text("mode").notNull().default("connect"),
+    /** Same-origin path to return to after the callback. */
+    returnTo: text("return_to"),
+    /** Existing instance id when reconnecting or stepping up. */
     instanceId: text("instance_id"),
     apiOrigin: text("api_origin").notNull(),
     issuer: text("issuer").notNull(),
@@ -72,25 +108,4 @@ export const oauthPending = sqliteTable(
     expiresAt: integer("expires_at").notNull(),
   },
   (table) => [index("oauth_pending_expires_idx").on(table.expiresAt)],
-);
-
-/** Console-account invitation; only the SHA-256 token hash is stored. */
-export const consoleInvitation = sqliteTable(
-  "console_invitation",
-  {
-    id: text("id").primaryKey(),
-    email: text("email").notNull(),
-    /** admin | member */
-    role: text("role").notNull().default("member"),
-    tokenHash: text("token_hash").notNull(),
-    invitedByUserId: text("invited_by_user_id").notNull(),
-    createdAt: integer("created_at").notNull(),
-    expiresAt: integer("expires_at").notNull(),
-    acceptedAt: integer("accepted_at"),
-  },
-  (table) => [
-    index("console_invitation_email_idx").on(table.email),
-    index("console_invitation_token_hash_idx").on(table.tokenHash),
-    index("console_invitation_expires_idx").on(table.expiresAt),
-  ],
 );

@@ -1,12 +1,10 @@
 // Page access policy. Every document page is protected by default: an
 // unauthenticated GET/HEAD redirects to /login. Only the pages listed in
-// PUBLIC_PAGE_PATHS (and the OAuth connect callback) are reachable signed
-// out. API routes and static assets handle their own access.
+// PUBLIC_PAGE_PATHS (and the OAuth callback route) are reachable signed out.
+// API routes and static assets handle their own access.
 
 export const PUBLIC_PAGE_PATHS: Record<string, true> = {
   "/login": true,
-  "/setup": true,
-  "/signup": true,
 };
 
 /** Asset and tooling paths that are never document pages. */

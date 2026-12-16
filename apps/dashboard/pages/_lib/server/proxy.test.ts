@@ -11,7 +11,8 @@ import {
   MAX_REPLAYABLE_BODY_BYTES,
   type ProxyRuntime,
 } from "./proxy.ts";
-import { getInstance, insertConnectedInstance } from "./store.ts";
+import { setConsoleSession, type ConsoleSessionInfo } from "./session.ts";
+import { getInstance, insertConnectedInstance, insertConsoleUser } from "./store.ts";
 import { encryptToken, importVaultKey } from "./vault.ts";
 
 const NOW = 1_800_000_000_000;
@@ -53,6 +54,13 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   await t.reset();
+  await insertConsoleUser(db, {
+    id: "user-1",
+    display_name: "Ada",
+    email: "ada@example.com",
+    created_at: NOW,
+    last_seen_at: NOW,
+  });
 });
 
 afterAll(async () => {
@@ -73,6 +81,7 @@ async function seed(
   await insertConnectedInstance(db, {
     id: INSTANCE_ID,
     ownerUserId: options.owner ?? "user-1",
+    principalId: "principal-1",
     kind: "connected",
     displayName: "Production",
     apiOrigin: API_ORIGIN,
@@ -144,7 +153,7 @@ test("forwards to /api/v1, injects the bearer, strips cookies/hop-by-hop, and st
     headers: {
       accept: "application/json",
       connection: "keep-alive",
-      cookie: "better-auth.session_token=session-secret",
+      cookie: "__Host-noite_console=session-secret",
       "idempotency-key": "idem-1",
       "x-forwarded-for": "203.0.113.5",
       "x-noite-console": "1",
@@ -558,15 +567,13 @@ test("destructive runner routes require fresh passkey auth", async () => {
     { method: "POST", suffix: "invites" },
   ];
   const now = Date.now();
-  const session = (createdAt: number) => ({
+  const session = (freshAt: number): ConsoleSessionInfo => ({
     user: { id: "user-1", email: "ada@example.com", name: "Ada" },
     session: {
       id: "s1",
-      token: "tok",
-      userId: "user-1",
-      createdAt: new Date(createdAt).toISOString(),
-      updatedAt: new Date(createdAt).toISOString(),
-      expiresAt: new Date(createdAt + 7 * 24 * 60 * 60_000).toISOString(),
+      createdAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + 7 * 24 * 60 * 60_000).toISOString(),
+      freshAuthAt: new Date(freshAt).toISOString(),
     },
   });
   for (const route of gated) {
@@ -583,32 +590,30 @@ test("destructive runner routes require fresh passkey auth", async () => {
       }),
       { origin: CONSOLE_ORIGIN, "x-noite-console": "1" },
     );
-    const stale = await t.run(
-      () =>
-        handleProxyRequest(runtimeWith(fetchImpl), {
-          userId: "user-1",
-          instanceId: INSTANCE_ID,
-          request,
-          suffix: route.suffix,
-          consoleOrigin: CONSOLE_ORIGIN,
-        }),
-      { session: session(now - 10 * 60_000) } as never,
-    );
+    const stale = await t.run(() => {
+      setConsoleSession(session(now - 10 * 60_000));
+      return handleProxyRequest(runtimeWith(fetchImpl), {
+        userId: "user-1",
+        instanceId: INSTANCE_ID,
+        request,
+        suffix: route.suffix,
+        consoleOrigin: CONSOLE_ORIGIN,
+      });
+    });
     expect(stale.status).toBe(403);
     expect(await stale.json()).toMatchObject({ code: "fresh_auth_required" });
     expect(upstreamCalls).toBe(0);
 
-    const fresh = await t.run(
-      () =>
-        handleProxyRequest(runtimeWith(fetchImpl), {
-          userId: "user-1",
-          instanceId: INSTANCE_ID,
-          request,
-          suffix: route.suffix,
-          consoleOrigin: CONSOLE_ORIGIN,
-        }),
-      { session: session(now) } as never,
-    );
+    const fresh = await t.run(() => {
+      setConsoleSession(session(now));
+      return handleProxyRequest(runtimeWith(fetchImpl), {
+        userId: "user-1",
+        instanceId: INSTANCE_ID,
+        request,
+        suffix: route.suffix,
+        consoleOrigin: CONSOLE_ORIGIN,
+      });
+    });
     expect(fresh.status).toBe(200);
     expect(upstreamCalls).toBe(1);
   }
@@ -711,7 +716,7 @@ test("allowlisted Void email routes map to the instance API root with the same s
   const getRequest = proxyRequest("/void/projects/app_1/email/settings?view=1", {
     headers: {
       accept: "application/json",
-      cookie: "better-auth.session_token=session-secret",
+      cookie: "__Host-noite_console=session-secret",
       "x-noite-console": "1",
     },
   });

@@ -1,16 +1,20 @@
-// Console login: passkey sign-in only. The session cookie is HttpOnly, 7 days
-// sliding, capped at 30 days absolute; `/` then lands on the last instance.
-import { Link } from "@ilha/void";
+// Console sign-in through the Noite instance you run: post the instance
+// origin, then follow the instance OAuth/Noite ID passkey flow. The last
+// instance is remembered in localStorage for the next visit.
 import * as stylex from "@stylexjs/stylex";
 import { button } from "coatx/button";
+import { input } from "coatx/input";
+import { label } from "coatx/label";
 import { colors } from "coatx/tokens.stylex";
-import { atom } from "ilha";
-import { KeyRound } from "lucide";
+import { atom, watch } from "ilha";
 
-import { authClient } from "./_lib/auth-client.ts";
-import { Icon } from "./_shell.tsx";
+import { connectErrorMessage } from "./_lib/connect-errors.ts";
+import { consoleFetch } from "./_lib/console.ts";
 import { Note } from "./_ui.tsx";
 import { BrandMark } from "./layout.tsx";
+
+export const LAST_INSTANCE_KEY = "noite.lastInstance";
+const DOCS_INSTALL_URL = "https://noite.now/self-hosting/install/";
 
 const styles = stylex.create({
   stack: {
@@ -40,6 +44,11 @@ const styles = stylex.create({
     lineHeight: 1.5,
     color: colors.mutedForeground,
   },
+  field: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "0.375rem",
+  },
   action: {
     width: "100%",
     height: "2.75rem",
@@ -59,38 +68,78 @@ const styles = stylex.create({
   },
 });
 
-/** Same-origin path from `?next=`, else the console home. */
-export function nextTarget(search: string, origin: string): string {
-  const raw = new URLSearchParams(search).get("next");
-  if (raw !== null && raw.startsWith("/") && !raw.startsWith("//") && !raw.startsWith("/\\")) {
-    try {
-      const target = new URL(raw, origin);
-      if (target.origin === origin) {
-        return `${target.pathname}${target.search}${target.hash}`;
-      }
-    } catch {
-      // Fall through to the console home.
-    }
-  }
-  return "/";
-}
-
 export default function Login() {
+  const instance = atom("");
+  const next = atom<string | null>(null);
   const working = atom(false);
   const problem = atom<string | null>(null);
 
+  watch.once(() => {
+    if (typeof window === "undefined") {
+      return;
+    }
+    try {
+      const saved = window.localStorage.getItem(LAST_INSTANCE_KEY);
+      if (saved !== null && saved !== "") {
+        instance.set(saved);
+      }
+    } catch {
+      // Storage unavailable; the field stays empty.
+    }
+    const query = new URLSearchParams(window.location.search);
+    const error = query.get("connect_error");
+    if (error !== null) {
+      problem.set(connectErrorMessage(error));
+    }
+    const rawNext = query.get("next");
+    if (rawNext !== null && rawNext !== "") {
+      next.set(rawNext);
+    }
+  });
+
   async function signIn(): Promise<void> {
     problem.set(null);
+    const rawUrl = instance().trim();
+    if (rawUrl === "") {
+      problem.set("Enter the instance address.");
+      return;
+    }
     working.set(true);
     try {
-      const result = await authClient.signIn.passkey();
-      if (result.data) {
-        window.location.assign(nextTarget(location.search, location.origin));
+      const response = await consoleFetch("/api/auth/signin", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          instanceUrl: rawUrl,
+          ...(next() === null ? {} : { next: next() }),
+        }),
+      });
+      if (!response.ok) {
+        let code = "connect_failed";
+        try {
+          const body = (await response.json()) as { code?: unknown };
+          if (typeof body.code === "string" && body.code !== "") {
+            code = body.code;
+          }
+        } catch {
+          // Keep the fallback code for non-JSON errors.
+        }
+        problem.set(connectErrorMessage(code));
         return;
       }
-      problem.set(result.error?.message ?? "Passkey sign-in did not complete.");
+      const data = (await response.json()) as { authorizeUrl?: unknown };
+      if (typeof data.authorizeUrl !== "string" || data.authorizeUrl === "") {
+        problem.set("Sign-in could not start.");
+        return;
+      }
+      try {
+        window.localStorage.setItem(LAST_INSTANCE_KEY, rawUrl);
+      } catch {
+        // Persistence unavailable; sign-in still proceeds.
+      }
+      window.location.assign(data.authorizeUrl);
     } catch (error) {
-      problem.set(error instanceof Error ? error.message : "Passkey sign-in failed.");
+      problem.set(error instanceof Error ? error.message : "Sign-in could not start.");
     } finally {
       working.set(false);
     }
@@ -102,7 +151,7 @@ export default function Login() {
       <div class={stylex.attrs(styles.heading).class}>
         <h1 class={stylex.attrs(styles.title).class}>Sign in to Noite</h1>
         <p class={stylex.attrs(styles.lead).class}>
-          Every instance you connect stays connected. One passkey, no passwords.
+          Sign in with the Noite instance you run. Your passkey on that instance is all you need.
         </p>
       </div>
       {problem() === null ? null : (
@@ -110,21 +159,41 @@ export default function Login() {
           {problem()}
         </Note>
       )}
+      <div class={stylex.attrs(styles.field).class}>
+        <label class={label()} for="instance">
+          Instance
+        </label>
+        <input
+          id="instance"
+          class={input()}
+          type="text"
+          autocomplete="off"
+          spellcheck={false}
+          placeholder="noite.example.com"
+          value={instance()}
+          disabled={working()}
+          oninput={(event) => instance.set((event.target as HTMLInputElement).value)}
+          onkeydown={(event) => {
+            if ((event as KeyboardEvent).key === "Enter") {
+              event.preventDefault();
+              void signIn();
+            }
+          }}
+        />
+      </div>
       <button
         type="button"
         class={`${button({ size: "lg" })} ${stylex.attrs(styles.action).class}`}
         disabled={working()}
         onclick={() => void signIn()}
       >
-        <Icon icon={KeyRound} />
-        {working() ? "Waiting for your passkey…" : "Continue with passkey"}
+        {working() ? "Connecting…" : "Continue"}
       </button>
       <p class={stylex.attrs(styles.foot).class}>
-        Setting up a new console? Open the one-time setup link from your install, or go to{" "}
-        <Link href="/setup" class={stylex.attrs(styles.link).class}>
-          setup
-        </Link>
-        .
+        No instance yet?{" "}
+        <a href={DOCS_INSTALL_URL} class={stylex.attrs(styles.link).class}>
+          Install Noite
+        </a>
       </p>
     </div>
   );
