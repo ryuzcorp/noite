@@ -38,13 +38,6 @@ fn require_project_read(access: &Access, project_id: &str) -> Result<(), ApiErro
     }
 }
 
-async fn project_lookup(pool: &sqlx::SqlitePool, id: &str) -> Result<crate::models::App, ApiError> {
-    crate::db::get_app(pool, id.trim())
-        .await
-        .map_err(internal)?
-        .ok_or_else(|| ApiError::not_found("project not found"))
-}
-
 async fn audit(
     pool: &sqlx::SqlitePool,
     access: &Access,
@@ -287,9 +280,13 @@ async fn queue_run_handler(
     Path(project_id): Path<String>,
     Json(body): Json<QueueRunBody>,
 ) -> Result<Json<WorkflowRunView>, ApiError> {
-    let project = project_id.trim().to_string();
-    require_project_deploy(&access, &project)?;
-    let app = project_lookup(&state.pool, &project).await?;
+    let app = super::farol_projects::resolve_scoped_project(
+        &state.pool,
+        &access,
+        project_id.trim(),
+        require_project_deploy,
+    )
+    .await?;
     workflows::apply_schema(&state.pool)
         .await
         .map_err(internal)?;
@@ -371,9 +368,13 @@ async fn list_runs_handler(
     Path(project_id): Path<String>,
     Query(query): Query<RunsQuery>,
 ) -> Result<Json<WorkflowRunPage>, ApiError> {
-    let project = project_id.trim().to_string();
-    require_project_read(&access, &project)?;
-    let app = project_lookup(&state.pool, &project).await?;
+    let app = super::farol_projects::resolve_scoped_project(
+        &state.pool,
+        &access,
+        project_id.trim(),
+        require_project_read,
+    )
+    .await?;
     workflows::apply_schema(&state.pool)
         .await
         .map_err(internal)?;
@@ -424,9 +425,13 @@ async fn run_status_handler(
     Extension(access): Extension<Access>,
     Path((project_id, run_id)): Path<(String, String)>,
 ) -> Result<Json<WorkflowRunView>, ApiError> {
-    let project = project_id.trim().to_string();
-    require_project_read(&access, &project)?;
-    let app = project_lookup(&state.pool, &project).await?;
+    let app = super::farol_projects::resolve_scoped_project(
+        &state.pool,
+        &access,
+        project_id.trim(),
+        require_project_read,
+    )
+    .await?;
     workflows::apply_schema(&state.pool)
         .await
         .map_err(internal)?;
@@ -449,9 +454,13 @@ async fn run_log_handler(
     Extension(access): Extension<Access>,
     Path((project_id, run_id)): Path<(String, String)>,
 ) -> Result<Json<RunLogView>, ApiError> {
-    let project = project_id.trim().to_string();
-    require_project_read(&access, &project)?;
-    let app = project_lookup(&state.pool, &project).await?;
+    let app = super::farol_projects::resolve_scoped_project(
+        &state.pool,
+        &access,
+        project_id.trim(),
+        require_project_read,
+    )
+    .await?;
     workflows::apply_schema(&state.pool)
         .await
         .map_err(internal)?;
@@ -478,9 +487,13 @@ async fn rerun_handler(
     Extension(access): Extension<Access>,
     Path((project_id, run_id)): Path<(String, String)>,
 ) -> Result<Json<WorkflowRunView>, ApiError> {
-    let project = project_id.trim().to_string();
-    require_project_deploy(&access, &project)?;
-    let app = project_lookup(&state.pool, &project).await?;
+    let app = super::farol_projects::resolve_scoped_project(
+        &state.pool,
+        &access,
+        project_id.trim(),
+        require_project_deploy,
+    )
+    .await?;
     workflows::apply_schema(&state.pool)
         .await
         .map_err(internal)?;
@@ -534,9 +547,13 @@ async fn cancel_run_handler(
     Extension(access): Extension<Access>,
     Path((project_id, run_id)): Path<(String, String)>,
 ) -> Result<Json<CancelView>, ApiError> {
-    let project = project_id.trim().to_string();
-    require_project_deploy(&access, &project)?;
-    let app = project_lookup(&state.pool, &project).await?;
+    let app = super::farol_projects::resolve_scoped_project(
+        &state.pool,
+        &access,
+        project_id.trim(),
+        require_project_deploy,
+    )
+    .await?;
     workflows::apply_schema(&state.pool)
         .await
         .map_err(internal)?;
@@ -589,9 +606,13 @@ async fn run_statuses_handler(
     Extension(access): Extension<Access>,
     Path((project_id, run_id)): Path<(String, String)>,
 ) -> Result<Json<Vec<CommitStatusView>>, ApiError> {
-    let project = project_id.trim().to_string();
-    require_project_read(&access, &project)?;
-    let app = project_lookup(&state.pool, &project).await?;
+    let app = super::farol_projects::resolve_scoped_project(
+        &state.pool,
+        &access,
+        project_id.trim(),
+        require_project_read,
+    )
+    .await?;
     workflows::apply_schema(&state.pool)
         .await
         .map_err(internal)?;
@@ -626,9 +647,13 @@ async fn get_checks_handler(
     Extension(access): Extension<Access>,
     Path(project_id): Path<String>,
 ) -> Result<Json<RequiredChecksView>, ApiError> {
-    let project = project_id.trim().to_string();
-    require_project_read(&access, &project)?;
-    let app = project_lookup(&state.pool, &project).await?;
+    let app = super::farol_projects::resolve_scoped_project(
+        &state.pool,
+        &access,
+        project_id.trim(),
+        require_project_read,
+    )
+    .await?;
     workflows::apply_schema(&state.pool)
         .await
         .map_err(internal)?;
@@ -652,9 +677,13 @@ async fn set_checks_handler(
     Path(project_id): Path<String>,
     Json(body): Json<SetChecksBody>,
 ) -> Result<Json<RequiredChecksView>, ApiError> {
-    let project = project_id.trim().to_string();
-    require_project_deploy(&access, &project)?;
-    let app = project_lookup(&state.pool, &project).await?;
+    let app = super::farol_projects::resolve_scoped_project(
+        &state.pool,
+        &access,
+        project_id.trim(),
+        require_project_deploy,
+    )
+    .await?;
     workflows::apply_schema(&state.pool)
         .await
         .map_err(internal)?;
@@ -700,9 +729,13 @@ async fn migrate_handler(
     Path(project_id): Path<String>,
     Json(body): Json<MigrateBody>,
 ) -> Result<Json<MigrateView>, ApiError> {
-    let project = project_id.trim().to_string();
-    require_project_deploy(&access, &project)?;
-    let app = project_lookup(&state.pool, &project).await?;
+    let app = super::farol_projects::resolve_scoped_project(
+        &state.pool,
+        &access,
+        project_id.trim(),
+        require_project_deploy,
+    )
+    .await?;
     if body.workflow.len() > migrate::MAX_GHA_BYTES {
         return Err(ApiError::bad(format!(
             "workflow is {} bytes, max is {}",

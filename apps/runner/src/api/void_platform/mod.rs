@@ -36,7 +36,7 @@ pub(crate) mod operator_core;
 mod operator_extras;
 pub(crate) mod ops;
 mod project_admin;
-mod projects;
+pub(crate) mod projects;
 pub(crate) mod remotedb;
 pub(crate) mod requests;
 mod revalidate;

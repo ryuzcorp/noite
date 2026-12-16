@@ -366,10 +366,6 @@ pub(super) fn router(state: &AppState, origins: DashboardOrigins) -> Router<AppS
         .layer(middleware::from_fn(response_policy))
         .layer(dashboard_cors(&origins))
         .layer(middleware::from_fn_with_state(origins, check_origin))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            farol_projects::resolve_project_path,
-        ))
 }
 
 #[cfg(test)]

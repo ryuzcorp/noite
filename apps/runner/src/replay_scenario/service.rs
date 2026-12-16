@@ -227,9 +227,22 @@ pub async fn start_run(
     access: &Access,
     body: StartRunBody,
 ) -> Result<StartRunResult, ApiError> {
-    let project = body.project_id.trim().to_string();
-    require_replay(access, &project)?;
-    crate::service::apps::app_or_404(state, &project).await?;
+    let app = crate::api::farol_projects::resolve_scoped_project(
+        &state.pool,
+        access,
+        &body.project_id,
+        |access, canonical| {
+            if access.allows(Scope::ProjectReplay, Some(canonical), None) {
+                Ok(())
+            } else {
+                Err(ApiError::forbidden(
+                    "Grant does not allow replay on this project",
+                ))
+            }
+        },
+    )
+    .await?;
+    let project = app.id;
     if body.scenario.len() > MAX_SCENARIO_BYTES {
         return Err(ApiError::bad(format!(
             "scenario document is {} bytes, max is {MAX_SCENARIO_BYTES}",
@@ -485,8 +498,22 @@ pub async fn dump_schema(
     project_id: &str,
     database: &str,
 ) -> Result<SchemaDump, ApiError> {
-    require_data_read(access, project_id)?;
-    live_schema_dump(state, project_id, database).await
+    let app = crate::api::farol_projects::resolve_scoped_project(
+        &state.pool,
+        access,
+        project_id,
+        |access, canonical| {
+            if access.allows(Scope::ProjectDataRead, Some(canonical), None) {
+                Ok(())
+            } else {
+                Err(ApiError::forbidden(
+                    "Grant does not allow data reads on this project",
+                ))
+            }
+        },
+    )
+    .await?;
+    live_schema_dump(state, &app.id, database).await
 }
 
 /// The error→replay bridge: a production error's symbolicated stack,
@@ -814,16 +841,6 @@ fn require_replay(access: &Access, project: &str) -> Result<(), ApiError> {
     } else {
         Err(ApiError::forbidden(
             "Grant does not allow replay on this project",
-        ))
-    }
-}
-
-fn require_data_read(access: &Access, project: &str) -> Result<(), ApiError> {
-    if access.allows(Scope::ProjectDataRead, Some(project), None) {
-        Ok(())
-    } else {
-        Err(ApiError::forbidden(
-            "Grant does not allow data reads on this project",
         ))
     }
 }

@@ -1645,7 +1645,7 @@ pub async fn deployment_status(
         ResolvedDeployment::V1(row) => attempt_from_v1(&state.pool, &app.id, &row).await?,
     };
     let mut attempts = [attempt];
-    enrich_attempts(state, &app, &mut attempts).await?;
+    enrich_attempts(state, &app, access, &mut attempts).await?;
     attempt = attempts.into_iter().next().expect("single attempt");
     Ok(attempt)
 }
@@ -2053,7 +2053,7 @@ pub async fn trigger_deployment(
             {
                 let mut attempt = attempt_from_row(&app.id, "production", &row);
                 let mut attempts = [attempt];
-                enrich_attempts(state, &app, &mut attempts).await?;
+                enrich_attempts(state, &app, access, &mut attempts).await?;
                 attempt = attempts.into_iter().next().expect("single attempt");
                 return Ok(attempt);
             }
@@ -2147,9 +2147,20 @@ pub async fn trigger_deployment(
         outcome_word,
     )
     .await;
+    if outcome_word == "ok" {
+        if let Err(e) = crate::deployment_target::store::record_deployment_actor(
+            &state.pool,
+            &row.id,
+            &access.principal_id,
+        )
+        .await
+        {
+            tracing::warn!(error = %e, "deployment actor record failed");
+        }
+    }
     let mut attempt = attempt_from_row(&app.id, "production", &row);
     let mut attempts = [attempt];
-    enrich_attempts(state, &app, &mut attempts).await?;
+    enrich_attempts(state, &app, access, &mut attempts).await?;
     attempt = attempts.into_iter().next().expect("single attempt");
     Ok(attempt)
 }
@@ -2254,9 +2265,20 @@ pub async fn rollback_target(
         outcome_word,
     )
     .await;
+    if outcome_word == "ok" {
+        if let Err(e) = crate::deployment_target::store::record_deployment_actor(
+            &state.pool,
+            &row.id,
+            &access.principal_id,
+        )
+        .await
+        {
+            tracing::warn!(error = %e, "deployment actor record failed");
+        }
+    }
     let mut attempt = attempt_from_row(&app.id, "production", &row);
     let mut attempts = [attempt];
-    enrich_attempts(state, &app, &mut attempts).await?;
+    enrich_attempts(state, &app, access, &mut attempts).await?;
     attempt = attempts.into_iter().next().expect("single attempt");
     Ok(attempt)
 }
@@ -2405,45 +2427,6 @@ async fn project_lookup(pool: &sqlx::SqlitePool, id: &str) -> Result<ProjectRow,
     row.ok_or_else(|| ApiError::not_found("project not found"))
 }
 
-/// Middleware rewriting `/api/v1/projects/{id-or-slug}/...` to the canonical
-/// project id before a handler sees it, so every project-addressed v1 route
-/// accepts a slug through one resolver and keeps its existing scope ordering.
-pub(crate) async fn resolve_project_path(
-    axum::extract::State(state): axum::extract::State<crate::AppState>,
-    mut req: axum::http::Request<axum::body::Body>,
-    next: axum::middleware::Next,
-) -> axum::response::Response {
-    let path = req.uri().path();
-    if let Some(rest) = path.strip_prefix("/api/v1/projects/") {
-        let (seg, tail) = match rest.split_once('/') {
-            Some((seg, tail)) => (seg, Some(tail)),
-            None => (rest, None),
-        };
-        if !seg.is_empty() {
-            if let Ok(app) = resolve_project(&state.pool, seg).await {
-                if app.id != seg {
-                    let new_path = match tail {
-                        Some(tail) => format!("/api/v1/projects/{}/{tail}", app.id),
-                        None => format!("/api/v1/projects/{}", app.id),
-                    };
-                    let path_and_query = match req.uri().query() {
-                        Some(query) => format!("{new_path}?{query}"),
-                        None => new_path,
-                    };
-                    if let Ok(pq) = path_and_query.parse() {
-                        let mut parts = req.uri().clone().into_parts();
-                        parts.path_and_query = Some(pq);
-                        if let Ok(uri) = axum::http::Uri::from_parts(parts) {
-                            *req.uri_mut() = uri;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    next.run(req).await
-}
-
 /// Resolve a project for a scoped read/mutation: look up the row first so a
 /// slug is canonicalized to its project id, then enforce the scope against
 /// that canonical id. For project/target grants, an unknown key outside the
@@ -2471,52 +2454,72 @@ pub(crate) async fn resolve_scoped_project(
     }
 }
 
+/// Truncate to at most `max` bytes on a UTF-8 character boundary: commit
+/// subjects/authors are pusher-controlled and stay bounded in every read.
+fn truncate_utf8(value: &str, max: usize) -> String {
+    if value.len() <= max {
+        return value.to_string();
+    }
+    let mut end = max;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_string()
+}
+
 /// Commit metadata from the project's git mirror via the forge reads: the
-/// commit subject (first line) and author name, or `None` when the mirror or
-/// commit is unavailable.
+/// commit subject (first line) and author name, capped for transport, or
+/// `None` when the SHA is malformed or the mirror/commit is unavailable.
 async fn commit_meta_in(mirror: &std::path::Path, sha: &str) -> Option<(String, String)> {
     let sha = sha.trim();
-    if sha.is_empty() {
+    if sha.len() != 40 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return None;
     }
     let log = crate::host::forge::log_at(mirror, sha, None, 0, Some(1))
         .await
         .ok()?;
     let commit = log.commits.into_iter().next()?;
-    Some((commit.subject, commit.author_name))
+    Some((
+        truncate_utf8(&commit.subject, 256),
+        truncate_utf8(&commit.author_name, 128),
+    ))
 }
 
-/// The account display name that triggered an attempt: the newest successful
-/// deploy/rollback audit row for the project + SHA, resolved through its
-/// principal; falls back to the linked deploy row's actor.
-async fn actor_for_attempt(
-    pool: &sqlx::SqlitePool,
-    project_id: &str,
-    sha: &str,
-    deployment_id: &str,
-) -> Option<String> {
-    let row: Option<(String, Option<String>)> = sqlx::query_as(
-        "SELECT a.actor_id, p.display FROM audit_log a \
-         LEFT JOIN principal p ON p.id = a.actor_id \
-         WHERE a.project_id = ? AND a.sha = ? AND a.actor_id <> '' \
-         AND (a.action LIKE 'deploy.%' OR a.action = 'preview.create') \
-         AND a.outcome NOT IN ('refused','denied') \
-         ORDER BY a.id DESC LIMIT 1",
+/// A safe display name for an actor: emails lose their domain so no
+/// operator address rides the deployment shape.
+fn actor_display(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let name = raw.split_once('@').map_or(raw, |(local, _)| local.trim());
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// The account display name that triggered this exact attempt, recorded at
+/// creation, with the linked v1 deploy actor as the legacy fallback. Never
+/// reads a newest-per-SHA audit row (that misattributes coalesced retries).
+async fn actor_for_attempt(pool: &sqlx::SqlitePool, deployment_id: &str) -> Option<String> {
+    let recorded: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT da.principal_id, p.display FROM deployment_actor da \
+         LEFT JOIN principal p ON p.id = da.principal_id WHERE da.deployment_id = ? LIMIT 1",
     )
-    .bind(project_id)
-    .bind(sha)
+    .bind(deployment_id)
     .fetch_optional(pool)
     .await
     .ok()?;
-    if let Some((actor_id, display)) = row {
-        if let Some(display) = display
-            .map(|d| d.trim().to_string())
-            .filter(|d| !d.is_empty())
-        {
-            return Some(display);
-        }
-        if !actor_id.trim().is_empty() {
-            return Some(actor_id);
+    if let Some((principal_id, display)) = recorded {
+        return actor_display(display.as_deref().unwrap_or(&principal_id));
+    }
+    let direct: Option<Option<String>> =
+        sqlx::query_scalar("SELECT actor FROM deploy WHERE id = ? LIMIT 1")
+            .bind(deployment_id)
+            .fetch_optional(pool)
+            .await
+            .ok()?;
+    if let Some(Some(actor)) = direct {
+        if let Some(name) = actor_display(&actor) {
+            return Some(name);
         }
     }
     let linked: Option<Option<String>> = sqlx::query_scalar(
@@ -2527,9 +2530,8 @@ async fn actor_for_attempt(
     .fetch_optional(pool)
     .await
     .ok()?;
-    linked.flatten().filter(|s| !s.trim().is_empty())
+    linked.flatten().and_then(|actor| actor_display(&actor))
 }
-
 /// Whether an attempt's status string is terminal (target or v1 vocabulary).
 pub(crate) fn attempt_status_is_terminal(status: &str) -> bool {
     matches!(
@@ -2544,6 +2546,7 @@ pub(crate) fn attempt_status_is_terminal(status: &str) -> bool {
 pub(crate) async fn enrich_attempts(
     state: &crate::AppState,
     app: &crate::models::App,
+    access: &Access,
     attempts: &mut [TargetAttempt],
 ) -> Result<(), ApiError> {
     if attempts.is_empty() {
@@ -2573,9 +2576,8 @@ pub(crate) async fn enrich_attempts(
         if attempt.finished_at.is_none() && attempt_status_is_terminal(&attempt.status) {
             attempt.finished_at = Some(attempt.updated_at.clone());
         }
-        if attempt.actor.is_none() {
-            attempt.actor =
-                actor_for_attempt(&state.pool, &app.id, &attempt.sha, &attempt.id).await;
+        if attempt.actor.is_none() && matches!(access.resource, Resource::Instance) {
+            attempt.actor = actor_for_attempt(&state.pool, &attempt.id).await;
         }
     }
     Ok(())
@@ -2591,7 +2593,6 @@ pub(crate) async fn attach_project_extras(
         return Ok(());
     }
     let base = state.config.base_domain.trim().trim_end_matches('.');
-    let mut mirror: Option<Option<std::path::PathBuf>> = None;
     for project in projects.iter_mut() {
         let mut domains: Vec<String> = crate::db::list_domains_for(&state.pool, &project.id)
             .await
@@ -2609,7 +2610,8 @@ pub(crate) async fn attach_project_extras(
         let row: Option<(String, String, String, String, String)> = sqlx::query_as(
             "SELECT d.id, d.status, d.sha, d.created_at, d.updated_at \
              FROM target_deployment d JOIN deployment_target t ON t.id = d.target_id \
-             WHERE t.app_id = ? ORDER BY d.created_at DESC, d.id DESC LIMIT 1",
+             WHERE t.app_id = ? AND t.kind = 'production' \
+             ORDER BY d.created_at DESC, d.id DESC LIMIT 1",
         )
         .bind(&project.id)
         .fetch_optional(&state.pool)
@@ -2617,14 +2619,10 @@ pub(crate) async fn attach_project_extras(
         .map_err(internal)?;
         project.last_deployment = match row {
             Some((id, status, sha, created_at, updated_at)) => {
-                if mirror.is_none() {
-                    mirror = Some(
-                        crate::host::forge::read_mirror(state, &project.slug)
-                            .await
-                            .ok(),
-                    );
-                }
-                let commit_message = match mirror.as_ref().and_then(|m| m.as_deref()) {
+                let mirror = crate::host::forge::read_mirror(state, &project.slug)
+                    .await
+                    .ok();
+                let commit_message = match mirror.as_deref() {
                     Some(path) => commit_meta_in(path, &sha).await.map(|(m, _)| m),
                     None => None,
                 };
@@ -6718,5 +6716,31 @@ mod tests {
             .expect("embargo count");
         assert_eq!(guards.0, 0, "no embargo row without a project");
         harness.finish().await;
+    }
+
+    #[test]
+    fn commit_metadata_is_capped_on_char_boundaries() {
+        assert_eq!(truncate_utf8("abc", 10), "abc");
+        assert_eq!(truncate_utf8("a\u{2713}b", 2), "a");
+        let capped = truncate_utf8(&"\u{e9}".repeat(300), 256);
+        assert_eq!(capped.len(), 256);
+        assert!(capped.chars().all(|c| c == '\u{e9}'));
+    }
+
+    #[tokio::test]
+    async fn commit_meta_rejects_malformed_shas_before_git() {
+        let missing = std::path::Path::new("/nonexistent/noite-mirror");
+        assert!(commit_meta_in(missing, "").await.is_none());
+        assert!(commit_meta_in(missing, "short").await.is_none());
+        assert!(commit_meta_in(missing, &"A".repeat(40)).await.is_none());
+        assert!(commit_meta_in(missing, &"g".repeat(40)).await.is_none());
+    }
+
+    #[test]
+    fn actor_display_strips_email_domains() {
+        assert_eq!(actor_display("Ada"), Some("Ada".to_string()));
+        assert_eq!(actor_display("ada@example.com"), Some("ada".to_string()));
+        assert_eq!(actor_display("@example.com"), None);
+        assert_eq!(actor_display("  "), None);
     }
 }

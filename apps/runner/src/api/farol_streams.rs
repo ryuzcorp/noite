@@ -378,10 +378,20 @@ async fn events_stream(
     let Some(project_id) = non_empty(q.project_id.as_deref()) else {
         return ApiError::bad("project_id is required").into_response();
     };
-    if !access.allows(Scope::ProjectRead, Some(project_id.as_str()), None) {
-        return ApiError::forbidden("grant does not allow this project").into_response();
-    }
-    let app = match service::apps::app_or_404(&state, &project_id).await {
+    let app = match super::farol_projects::resolve_scoped_project(
+        &state.pool,
+        &access,
+        &project_id,
+        |access, canonical| {
+            if access.allows(Scope::ProjectRead, Some(canonical), None) {
+                Ok(())
+            } else {
+                Err(ApiError::forbidden("grant does not allow this project"))
+            }
+        },
+    )
+    .await
+    {
         Ok(app) => app,
         Err(e) => return e.into_response(),
     };
@@ -578,10 +588,19 @@ pub async fn read_events(
     project: &str,
     query: EventsQuery,
 ) -> Result<EventPage, ApiError> {
-    if !access.allows(Scope::ProjectRead, Some(project), None) {
-        return Err(ApiError::forbidden("grant does not allow this project"));
-    }
-    let app = service::apps::app_or_404(state, project).await?;
+    let app = super::farol_projects::resolve_scoped_project(
+        &state.pool,
+        access,
+        project,
+        |access, canonical| {
+            if access.allows(Scope::ProjectRead, Some(canonical), None) {
+                Ok(())
+            } else {
+                Err(ApiError::forbidden("grant does not allow this project"))
+            }
+        },
+    )
+    .await?;
     let after = parse_cursor(query.cursor.as_deref())?;
     let limit = query.limit.unwrap_or(100).clamp(1, 200);
     let channel = non_empty(query.channel.as_deref());
@@ -662,13 +681,24 @@ async fn logs_stream(
     headers: HeaderMap,
 ) -> Response {
     let target = non_empty(q.target_id.as_deref());
-    if !access.allows(
-        Scope::ProjectRead,
-        Some(project_id.as_str()),
-        target.as_deref(),
-    ) {
-        return ApiError::forbidden("grant does not allow this target").into_response();
-    }
+    let app = match super::farol_projects::resolve_scoped_project(
+        &state.pool,
+        &access,
+        &project_id,
+        |access, canonical| {
+            if access.allows(Scope::ProjectRead, Some(canonical), target.as_deref()) {
+                Ok(())
+            } else {
+                Err(ApiError::forbidden("grant does not allow this target"))
+            }
+        },
+    )
+    .await
+    {
+        Ok(app) => app,
+        Err(e) => return e.into_response(),
+    };
+    let project_id = app.id;
     let source = match service::observe::log_source(&state, &project_id, target.as_deref()).await {
         Ok(source) => source,
         Err(e) => return e.into_response(),
@@ -828,7 +858,7 @@ pub async fn deployment_stream(
     Path((project_id, deployment_id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    let app = match service::apps::app_or_404(&state, &project_id).await {
+    let app = match super::farol_projects::resolve_project(&state.pool, project_id.trim()).await {
         Ok(app) => app,
         Err(e) => return e.into_response(),
     };

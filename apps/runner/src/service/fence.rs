@@ -36,7 +36,6 @@ use crate::host::supervisor::{self, StopOutcome};
 use crate::models::{AppStatus, DesiredState, WriteGuard};
 use crate::AppState;
 
-use super::apps::app_or_404;
 use super::edge_state::state_hosts;
 
 /// The stable machine codes the fence routes answer with.
@@ -415,7 +414,7 @@ pub async fn quiesce(
     if key.is_empty() || key.len() > 200 {
         return Err(ApiError::bad("idempotencyKey must be 1..=200 chars"));
     }
-    let app = app_or_404(state, &project).await?;
+    let app = crate::api::farol_projects::resolve_project(&state.pool, &project).await?;
     if crate::service::apps::deleting(&app.id) {
         return Err(ApiError::conflict(
             "the project is being deleted; a fence cannot own its source",
@@ -876,7 +875,7 @@ pub async fn resume(
     if fence_id.is_empty() || fence_id.len() > 64 {
         return Err(ApiError::bad("fenceId is required"));
     }
-    let app = app_or_404(state, &project).await?;
+    let app = crate::api::farol_projects::resolve_project(&state.pool, &project).await?;
     let outcome = resume_inner(state, &app, fence_id).await;
     let word = if outcome.is_ok() { "ok" } else { "failed" };
     audit(state, access, "fence.resume", &app.id, word).await;

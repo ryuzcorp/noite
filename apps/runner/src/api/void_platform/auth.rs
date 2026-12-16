@@ -1429,9 +1429,53 @@ pub(crate) fn project_token_scopes_for(access: &Access) -> Vec<Scope> {
     }
 }
 
+/// Expiry for one minted project token, capped by the principal's standing
+/// holdings (entitlements and non-expiring grants) rather than the short
+/// OAuth access bearer that made the call. The caller's own expiry is only
+/// the fail-closed fallback when the principal has no standing holding for
+/// this project.
+pub(crate) async fn project_token_expiry(
+    state: &AppState,
+    access: &Access,
+    project_id: &str,
+    expires_in_days: Option<i64>,
+) -> Result<String, sqlx::Error> {
+    let standing = authority::held_refresh_access(&state.pool, &access.principal_id).await?;
+    let mut saw = false;
+    let mut unbounded = false;
+    let mut earliest: Option<String> = None;
+    for holding in standing {
+        if !holding.allows(Scope::ProjectDeploy, Some(project_id), None) {
+            continue;
+        }
+        saw = true;
+        match holding.expires_at {
+            Some(exp) => {
+                earliest = Some(match earliest {
+                    Some(current) if current <= exp => current,
+                    _ => exp,
+                });
+            }
+            None => unbounded = true,
+        }
+    }
+    let cap = if saw {
+        if unbounded {
+            None
+        } else {
+            earliest
+        }
+    } else {
+        access.expires_at.clone()
+    };
+    Ok(capped_expiry(expires_in_days, cap.as_deref()))
+}
+
 /// The shared mint behind the Void `void project token create` route and the
 /// `/api/v1` project-token route: one project-scoped bearer grant, capped by
-/// the caller's own expiry, handed back exactly once.
+/// the principal's standing holdings, handed back exactly once. The row is
+/// marked as a project token in the same transaction so listings return only
+/// minted tokens.
 pub(crate) async fn mint_project_token_grant(
     state: &AppState,
     access: &Access,
@@ -1439,6 +1483,7 @@ pub(crate) async fn mint_project_token_grant(
     name: Option<String>,
     expires_in_days: Option<i64>,
 ) -> Result<(authority::GrantMeta, String), sqlx::Error> {
+    let expires_at = project_token_expiry(state, access, project_id, expires_in_days).await?;
     let grant = authority::NewGrant {
         principal_id: access.principal_id.clone(),
         label: name.unwrap_or_else(|| "void cli".to_string()),
@@ -1446,9 +1491,13 @@ pub(crate) async fn mint_project_token_grant(
         resource: Resource::Project {
             project_id: project_id.to_string(),
         },
-        expires_at: Some(capped_expiry(expires_in_days, access.expires_at.as_deref())),
+        expires_at: Some(expires_at),
     };
-    authority::create_grant(&state.pool, &grant).await
+    let mut tx = authority::begin_immediate(&state.pool).await?;
+    let (meta, bearer) = authority::create_grant(&mut *tx, &grant).await?;
+    authority::mark_project_token(&mut tx, &meta.id).await?;
+    tx.commit().await?;
+    Ok((meta, bearer))
 }
 
 /// Refusal audit: denied token operations are recorded, like v2's
@@ -1555,17 +1604,30 @@ pub async fn list_tokens_handler(
         Err(res) => return res,
     };
     let project_id = app.id.clone();
+    let token_ids = match authority::project_token_ids(&state.pool, &access.principal_id).await {
+        Ok(ids) => ids,
+        Err(e) => {
+            tracing::error!(error = %e, "void token list markers failed");
+            return err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "authority unavailable".into(),
+            );
+        }
+    };
     match authority::list_grants(&state.pool, Some(&access.principal_id)).await {
         Ok(grants) => {
             // Revoked and expired rows are listed with their real state:
-            // nothing revoked reads as live.
+            // nothing revoked reads as live. Only tokens minted through the
+            // project-token route are listed, never every bearer.
             let rows: Vec<Value> = grants
                 .into_iter()
                 .filter(|g| {
-                    g.resource
-                        == Resource::Project {
-                            project_id: project_id.clone(),
-                        }
+                    token_ids.contains(&g.id)
+                        && g.resource
+                            == Resource::Project {
+                                project_id: project_id.clone(),
+                            }
                 })
                 .map(|g| {
                     serde_json::json!({
@@ -1625,16 +1687,28 @@ pub async fn revoke_token_handler(
         }
     };
     // The credential id can never address another principal's grant, the
-    // admin grant, or a token from another project (B1). Unknown and
-    // already-revoked ids read as not found either way.
-    let owned = target.as_ref().is_some_and(|t| {
-        t.resource
-            == Resource::Project {
-                project_id: project_id.clone(),
-            }
-            && t.revoked_at.is_none()
-            && may_administer(&access, t)
-    });
+    // admin grant, another project's token, or a non-token bearer (OAuth /
+    // login). Unknown and already-revoked ids read as not found either way.
+    let is_token = match authority::is_project_token(&state.pool, credential_id.trim()).await {
+        Ok(value) => value,
+        Err(e) => {
+            tracing::error!(error = %e, "void token revoke marker lookup failed");
+            return err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "authority unavailable".into(),
+            );
+        }
+    };
+    let owned = is_token
+        && target.as_ref().is_some_and(|t| {
+            t.resource
+                == Resource::Project {
+                    project_id: project_id.clone(),
+                }
+                && t.revoked_at.is_none()
+                && may_administer(&access, t)
+        });
     if !owned {
         audit_refused(&state.pool, &access, "void.token.revoke", &project_id).await;
         return err(
@@ -1747,14 +1821,26 @@ pub async fn renew_token_handler(
             );
         }
     };
-    let owned = target.as_ref().is_some_and(|t| {
-        t.resource
-            == Resource::Project {
-                project_id: project_id.clone(),
-            }
-            && t.revoked_at.is_none()
-            && may_administer(&access, t)
-    });
+    let is_token = match authority::is_project_token(&state.pool, credential_id.trim()).await {
+        Ok(value) => value,
+        Err(e) => {
+            tracing::error!(error = %e, "void token renew marker lookup failed");
+            return err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "authority unavailable".into(),
+            );
+        }
+    };
+    let owned = is_token
+        && target.as_ref().is_some_and(|t| {
+            t.resource
+                == Resource::Project {
+                    project_id: project_id.clone(),
+                }
+                && t.revoked_at.is_none()
+                && may_administer(&access, t)
+        });
     if !owned {
         audit_refused(&state.pool, &access, "void.token.renew", &project_id).await;
         return err(
@@ -1775,6 +1861,18 @@ pub async fn renew_token_handler(
             .copied()
             .collect()
     };
+    let expiry =
+        match project_token_expiry(&state, &access, &project_id, body.expires_in_days).await {
+            Ok(value) => value,
+            Err(e) => {
+                tracing::error!(error = %e, "void token renew expiry failed");
+                return err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "temporarily_unavailable",
+                    "authority unavailable".into(),
+                );
+            }
+        };
     let _guard = authority::ADMIN_MUTATE.lock().await;
     let mut tx = match authority::begin_immediate(&state.pool).await {
         Ok(tx) => tx,
@@ -1793,10 +1891,7 @@ pub async fn renew_token_handler(
         label,
         scopes,
         resource,
-        expires_at: Some(capped_expiry(
-            body.expires_in_days,
-            access.expires_at.as_deref(),
-        )),
+        expires_at: Some(expiry),
     };
     let minted = authority::create_grant(&mut *tx, &grant).await;
     let (meta, token) = match minted {
@@ -1810,6 +1905,14 @@ pub async fn renew_token_handler(
             );
         }
     };
+    if let Err(e) = authority::mark_project_token(&mut tx, &meta.id).await {
+        tracing::error!(error = %e, "void token renew marker failed");
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+            "authority unavailable".into(),
+        );
+    }
     let entry = authority::AuditEntry {
         actor_id: access.principal_id.clone(),
         grant_id: access.grant_id.clone(),
@@ -3339,6 +3442,55 @@ mod tests {
             &Resource::Instance,
             Scope::InstanceDomains
         ));
+    }
+
+    /// The project-token list shows only tokens minted through the token
+    /// route, never another project bearer the caller happens to hold.
+    #[tokio::test]
+    async fn token_list_shows_only_minted_project_tokens() {
+        let state = void_test_state().await;
+        insert_app(&state).await;
+        let (_, deploy) = mint_access(
+            &state,
+            "tester",
+            vec![Scope::ProjectDeploy, Scope::ProjectRead],
+            Resource::Instance,
+        )
+        .await;
+        let _ = authority::create_grant(
+            &state.pool,
+            &authority::NewGrant {
+                principal_id: "tester".to_string(),
+                label: "oauth access".to_string(),
+                scopes: vec![Scope::ProjectDeploy, Scope::ProjectRead],
+                resource: Resource::Project {
+                    project_id: "app_1".to_string(),
+                },
+                expires_at: None,
+            },
+        )
+        .await
+        .expect("plain project bearer");
+        let (status, created, _) = roundtrip(
+            router_app(&state),
+            post(
+                "/projects/app_1/tokens",
+                Some(&deploy),
+                serde_json::json!({"name": "ci"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let minted_id = created["id"].as_str().expect("minted id").to_string();
+        let (status, listed, _) = roundtrip(
+            router_app(&state),
+            get("/projects/app_1/tokens".to_string(), Some(&deploy), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        let rows = listed.as_array().expect("rows");
+        assert_eq!(rows.len(), 1, "{listed}");
+        assert_eq!(rows[0]["id"], minted_id.as_str());
     }
 
     /// Renew through the router rotates the bearer: the new token works,

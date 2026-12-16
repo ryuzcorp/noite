@@ -180,7 +180,7 @@ pub struct ResolveQuery {
 }
 /// Creation slug rules (Void slugs are DNS-ish; the app layer re-checks).
 /// UUID-shaped slugs are refused so a slug can never shadow a project id.
-pub fn valid_slug(slug: &str) -> bool {
+pub(crate) fn valid_slug(slug: &str) -> bool {
     !slug.is_empty()
         && slug.len() <= 63
         && slug

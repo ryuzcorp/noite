@@ -994,10 +994,7 @@ async fn export_inner(
     body: ExportBody,
 ) -> Result<ExportReceipt, ApiError> {
     let project = require_instance_state(&state.pool, access, project).await?;
-    let app = db::get_app(&state.pool, &project)
-        .await
-        .map_err(internal)?
-        .ok_or_else(|| ApiError::not_found("project not found"))?;
+    let app = crate::api::farol_projects::resolve_project(&state.pool, &project).await?;
     let Some(configured) = state.config.transfer_destination.as_ref() else {
         return Err(ApiError::bad(
             "transfer destination is not configured; set NOITE_TRANSFER_DEST_*",

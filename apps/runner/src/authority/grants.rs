@@ -188,6 +188,50 @@ where
     ))
 }
 
+/// Mark a freshly minted project CI token. The marker table separates the
+/// Void/Cello project-token family from every other bearer a principal holds
+/// (OAuth access, login/session, admin grants), so token listings only ever
+/// return minted tokens. Takes an executor so the marker commits atomically
+/// with the grant row.
+pub async fn mark_project_token(
+    conn: &mut SqliteConnection,
+    grant_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT OR IGNORE INTO project_token (grant_id, created_at) VALUES (?, ?)")
+        .bind(grant_id)
+        .bind(now_iso())
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// Whether one grant id is a minted project token.
+pub async fn is_project_token(pool: &SqlitePool, grant_id: &str) -> Result<bool, sqlx::Error> {
+    let found: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM project_token pt JOIN grant g ON g.id = pt.grant_id \
+         WHERE pt.grant_id = ?",
+    )
+    .bind(grant_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(found > 0)
+}
+
+/// Every minted project-token grant id held by one principal.
+pub async fn project_token_ids(
+    pool: &SqlitePool,
+    principal_id: &str,
+) -> Result<std::collections::HashSet<String>, sqlx::Error> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT pt.grant_id FROM project_token pt JOIN grant g ON g.id = pt.grant_id \
+         WHERE g.principal_id = ?",
+    )
+    .bind(principal_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(ids.into_iter().collect())
+}
+
 /// One grant row by id, without its digest. The Void token handlers load
 /// the target before revoking or renewing so a credential id can never
 /// address another principal's grant or another project's token.
