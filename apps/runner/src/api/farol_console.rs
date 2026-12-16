@@ -182,12 +182,11 @@ async fn me_response(
     scopes: Vec<String>,
     admin: bool,
 ) -> Result<Json<MeView>, ApiError> {
-    let display: Option<String> =
-        sqlx::query_scalar("SELECT display FROM principal WHERE id = ?")
-            .bind(principal_id)
-            .fetch_optional(&state.pool)
-            .await
-            .map_err(internal)?;
+    let display: Option<String> = sqlx::query_scalar("SELECT display FROM principal WHERE id = ?")
+        .bind(principal_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(internal)?;
     let name = display.and_then(|value| {
         let value = value.trim();
         (!value.is_empty()).then(|| value.to_string())
@@ -225,10 +224,7 @@ async fn me_response(
     ),
     security(("grant" = []))
 )]
-pub(crate) async fn me_handler(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Response {
+pub(crate) async fn me_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if headers.contains_key(header::AUTHORIZATION) {
         let Some(token) = super::farol::bearer(&headers) else {
             return unauthorized_me();
@@ -2325,6 +2321,164 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        h.finish().await;
+    }
+
+    async fn link_test_user(h: &Harness, principal: &str, email: &str, name: &str) -> String {
+        let user = crate::identity::store::create_user(&h.state.pool, email, true, "", name)
+            .await
+            .expect("identity user");
+        let mut conn = h.state.pool.acquire().await.expect("conn");
+        crate::authority::operator::link_identity(&mut conn, principal, &user.id)
+            .await
+            .expect("link identity");
+        user.id
+    }
+
+    async fn me_get(
+        h: &Harness,
+        bearer: Option<&str>,
+        cookie: Option<&str>,
+    ) -> (StatusCode, axum::http::HeaderMap, Value) {
+        let mut builder = Request::builder().method("GET").uri("/api/v1/me");
+        if let Some(token) = bearer {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        if let Some(cookie) = cookie {
+            builder = builder.header("cookie", cookie);
+        }
+        let res = h
+            .router
+            .clone()
+            .oneshot(builder.body(Body::empty()).expect("request"))
+            .await
+            .expect("router call");
+        let status = res.status();
+        let headers = res.headers().clone();
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, headers, value)
+    }
+
+    #[tokio::test]
+    async fn me_reports_principal_identity_and_scopes() {
+        let h = Harness::new().await;
+        let app = h.seed_app("meproj").await;
+
+        // Instance-scoped admin grant, linked Noite ID user.
+        let (admin, admin_bearer) = grant(
+            &h,
+            &[Scope::InstanceAdmin],
+            Resource::Instance,
+            "console",
+            "Ada Admin",
+        )
+        .await;
+        let admin_user = link_test_user(&h, &admin, "ada@example.com", "Ada").await;
+        let (status, headers, body) = me_get(&h, Some(&admin_bearer), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            headers
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(
+            body,
+            json!({
+                "principal": { "id": admin, "name": "Ada Admin", "admin": true },
+                "identity": {
+                    "sub": admin_user,
+                    "email": "ada@example.com",
+                    "name": "Ada"
+                },
+                "scopes": ["instance:admin"]
+            })
+        );
+
+        // Non-admin instance grant, unlinked principal: identity is null.
+        let (_member, member_bearer) = grant(
+            &h,
+            &[Scope::ProjectRead],
+            Resource::Instance,
+            "reader",
+            "Reader",
+        )
+        .await;
+        let (status, _, body) = me_get(&h, Some(&member_bearer), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["principal"]["admin"], false);
+        assert_eq!(body["principal"]["name"], "Reader");
+        assert_eq!(body["identity"], Value::Null);
+        assert_eq!(body["scopes"], json!(["project:read"]));
+
+        // Project-scoped grant / project token is human-only refused.
+        let (_project, project_bearer) = grant(
+            &h,
+            &[Scope::ProjectRead],
+            Resource::Project {
+                project_id: app.id.clone(),
+            },
+            "project token",
+            "Project",
+        )
+        .await;
+        let (status, _, body) = me_get(&h, Some(&project_bearer), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["code"], "forbidden");
+
+        // No credential: 401.
+        let (status, _, _) = me_get(&h, None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        h.finish().await;
+    }
+
+    #[tokio::test]
+    async fn me_accepts_runner_session_and_refuses_anonymous() {
+        let h = Harness::new().await;
+        let principal = crate::models::new_id();
+        authority::create_principal(&h.state.pool, &principal, "operator", "Session Op")
+            .await
+            .expect("principal");
+        let user_id = link_test_user(&h, &principal, "op@example.com", "Op Name").await;
+        authority::create_entitlement(
+            &h.state.pool,
+            &crate::authority::NewEntitlement {
+                principal_id: principal.clone(),
+                label: "standing".to_string(),
+                scopes: vec![Scope::InstanceAdmin],
+                resource: Resource::Instance,
+            },
+        )
+        .await
+        .expect("entitlement");
+        let (_session_id, session_token) =
+            crate::authority::create_session(&h.state.pool, &principal)
+                .await
+                .expect("session");
+        let cookie = format!("{}={session_token}", crate::authority::SESSION_COOKIE);
+        let (status, headers, body) = me_get(&h, None, Some(&cookie)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            headers
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(
+            body,
+            json!({
+                "principal": { "id": principal, "name": "Session Op", "admin": true },
+                "identity": { "sub": user_id, "email": "op@example.com", "name": "Op Name" },
+                "scopes": ["instance:admin"]
+            })
+        );
+        let (status, _, _) = me_get(&h, None, Some("__Host-noite_session=unknown")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = me_get(&h, None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
         h.finish().await;
     }
 }

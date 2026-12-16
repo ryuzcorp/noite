@@ -493,8 +493,13 @@ pub async fn login_page_handler(
             .path_and_query()
             .map(|p| p.as_str().to_string())
             .unwrap_or_else(|| "/auth/login".to_string());
-        return crate::api::farol_auth::start_operator_handoff(&state, &return_to, "cli_login", None)
-            .await;
+        return crate::api::farol_auth::start_operator_handoff(
+            &state,
+            &return_to,
+            "cli_login",
+            None,
+        )
+        .await;
     }
     if let Err(e) = apply_schema(&state.pool).await {
         tracing::error!(error = %e, "void schema failed");

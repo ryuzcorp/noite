@@ -12,6 +12,7 @@ Base: the runner listens on `127.0.0.1:8080` in-container; Caddy serves it at `a
 | `RUNNER_TOKEN` | `Authorization: Bearer <token>` (or `x-runner-token` / `x-host-token` / `x-agent-token` fallback) | Runner `/v1` operator API |
 | Grant bearer | Git Basic `git:<bearer>` | `git push` (needs `project:deploy`) / `git fetch` (needs `project:read`) on smart-HTTP remotes |
 | Grant bearer | `Authorization: Bearer <bearer>` | Runner `/api/v1` API (pairing, projects, storage, MCP) — scoped per grant |
+| Grant bearer (instance) or runner session cookie | `Authorization: Bearer <bearer>` or `__Host-noite_session` | `GET /api/v1/me` — principal, linked Noite ID identity and scopes; project tokens are refused `403` |
 
 ```bash
 curl -H "Authorization: Bearer $RUNNER_TOKEN" https://api.<domain>/v1/apps
@@ -24,6 +25,22 @@ A revoked grant stops working everywhere at once: git, `/api/v1`, and event inge
 Public (no credential): `/health`, `/ready`, `/v1/git/*`, `/v1/edge/*`.
 
 `/v1/edge/*` is internal edge plumbing (fallback page, TLS ask gate, wake hop) — public and credential-less by design; not a client API.
+
+## Identity
+
+`GET /api/v1/me` answers the authenticated human or instance grant:
+
+```json
+{
+  "principal": { "id": "<principal id>", "name": "<display name or null>", "admin": true },
+  "identity": { "sub": "<noite id user id>", "email": "<email or null>", "name": "<name or null>" },
+  "scopes": ["instance:admin"]
+}
+```
+
+It accepts any instance-scoped grant bearer (including an OAuth access token) or a live runner session cookie, and answers `Cache-Control: no-store`. `identity` is `null` when the principal has no linked Noite ID user; `admin` is true only when the credential holds `instance:admin`. Project tokens and project-scoped grants are refused `403`.
+
+The OAuth authorization endpoint accepts OIDC `max_age` (non-negative integer seconds; malformed values return `invalid_request`). When `max_age` is present, `/oauth/authorize` never mints silently from a runner session or stored consent: it sends the browser through the Noite ID operator hand-off carrying `max_age` in the signed state. Noite ID requires a passkey assertion no older than `max_age` seconds (email-code sessions never satisfy it, and `max_age=0` always forces a fresh passkey assertion) and carries `auth_time` into the OIDC ID token; the hand-off state's `max_age` and start time are HMAC-signed and tamper-proof.
 
 ## Service plane
 

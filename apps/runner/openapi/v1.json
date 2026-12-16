@@ -3154,6 +3154,78 @@
         ],
         "type": "object"
       },
+      "MeIdentityView": {
+        "properties": {
+          "email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sub": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sub"
+        ],
+        "type": "object"
+      },
+      "MePrincipalView": {
+        "properties": {
+          "admin": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "admin"
+        ],
+        "type": "object"
+      },
+      "MeView": {
+        "properties": {
+          "identity": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MeIdentityView"
+              }
+            ]
+          },
+          "principal": {
+            "$ref": "#/components/schemas/MePrincipalView"
+          },
+          "scopes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "principal",
+          "scopes"
+        ],
+        "type": "object"
+      },
       "MemberBody": {
         "properties": {
           "userId": {
@@ -8563,6 +8635,36 @@
           }
         ],
         "summary": "`DELETE /api/v1/invites/{id}`: kill an invite before it is redeemed. The\nconsumed marker doubles as the revocation marker: a redeemed invite is\nalready dead, so revoking one reads as done.",
+        "tags": []
+      }
+    },
+    "/api/v1/me": {
+      "get": {
+        "operationId": "me_handler",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MeView"
+                }
+              }
+            },
+            "description": "Authenticated principal identity"
+          },
+          "401": {
+            "description": "No live grant or runner session"
+          },
+          "403": {
+            "description": "Project token or project-scoped grant"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "summary": "`GET /api/v1/me`: the authenticated principal, its linked Noite ID user\nand the instance scopes of the presented credential. Accepts either an\ninstance grant bearer or a runner session cookie; project-scoped grants\nand project tokens are refused like other human-only routes.",
         "tags": []
       }
     },

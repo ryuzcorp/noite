@@ -26,16 +26,20 @@ async fn seed_session(h: &Harness, user_id: &str) -> String {
     token
 }
 
+async fn set_session_created_at(h: &Harness, token: &str, created_at: &str) {
+    sqlx::query("UPDATE identity_session SET created_at = ? WHERE token_digest = ?")
+        .bind(created_at)
+        .bind(store::digest(token))
+        .execute(&h.state.pool)
+        .await
+        .expect("backdate session");
+}
+
 fn signed_handoff_state(h: &Harness, return_to: &str, max_age: Option<u64>) -> String {
     let master = h.state.config.require_master_key().expect("master key");
-    crate::authority::operator::create_handoff_state(
-        master,
-        "signin",
-        return_to,
-        max_age,
-    )
-    .expect("handoff state")
-    .0
+    crate::authority::operator::create_handoff_state(master, "signin", return_to, max_age)
+        .expect("handoff state")
+        .0
 }
 
 /// Harness configured with the runner's shared SMTP transport pointing at a
@@ -3945,9 +3949,13 @@ async fn operator_handoff_is_single_use_expiring_origin_bound_and_state_checked(
     // another API origin is refused even with a valid code and nonce.
     let wrong_state_origin = "http://other-api.localhost:9080/auth/account";
     let master = h.state.config.require_master_key().expect("master key");
-    let (other_state, other_nonce, other_sid) =
-        crate::authority::operator::create_handoff_state(master, "signin", wrong_state_origin, None)
-            .unwrap();
+    let (other_state, other_nonce, other_sid) = crate::authority::operator::create_handoff_state(
+        master,
+        "signin",
+        wrong_state_origin,
+        None,
+    )
+    .unwrap();
     let other_cookie = format!(
         "{}{}={}",
         crate::authority::operator::HANDOFF_COOKIE_PREFIX,
@@ -4616,5 +4624,263 @@ async fn oauth_consent_and_void_login_issue_grants_after_handoff() {
         .unwrap()
         .expect("void login grant");
     assert_eq!(login_access.principal_id, principal_id);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn handoff_state_carries_tamper_proof_max_age() {
+    let master = crate::host::master_key::test_key();
+    let return_to = "https://api.example/auth/account";
+    let (state, _nonce, _sid) = crate::authority::operator::create_handoff_state(
+        &master,
+        "oauth_authorize",
+        return_to,
+        Some(0),
+    )
+    .expect("handoff state");
+    let verified =
+        crate::authority::operator::verify_handoff_state(&master, &state).expect("verifies");
+    assert_eq!(verified.max_age, Some(0));
+    assert_eq!(verified.return_to, return_to);
+
+    let (payload_part, mac) = state.split_once('.').expect("state shape");
+    let payload_bytes = URL_SAFE_NO_PAD.decode(payload_part).expect("payload");
+    let mut payload: Value = serde_json::from_slice(&payload_bytes).expect("json");
+    assert_eq!(payload["max_age"], json!(0));
+    payload["max_age"] = json!(3600);
+    let forged = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).expect("encode")),
+        mac
+    );
+    assert!(
+        crate::authority::operator::verify_handoff_state(&master, &forged).is_none(),
+        "tampered max_age must not verify"
+    );
+}
+
+#[tokio::test]
+async fn operator_authorize_enforces_max_age_freshness() {
+    let h = Harness::new().await;
+    let principal_id = "op-max-age";
+    crate::authority::create_principal(&h.state.pool, principal_id, "operator", "Max Age")
+        .await
+        .unwrap();
+    let user_id = seed_user(&h, "opmax@example.com", "Max Age").await;
+    let mut conn = h.state.pool.acquire().await.unwrap();
+    crate::authority::operator::link_identity(&mut conn, principal_id, &user_id)
+        .await
+        .unwrap();
+    drop(conn);
+    let return_to = format!("{API_ORIGIN}/auth/account");
+
+    // max_age=0 always demands a passkey assertion after the handoff started.
+    let existing = seed_session(&h, &user_id).await;
+    let state0 = signed_handoff_state(&h, &return_to, Some(0));
+    let path0 = format!(
+        "/operator/authorize?return_to={}&state={}",
+        urlencode(&return_to),
+        urlencode(&state0)
+    );
+    let refused = id_get(&h, &path0, Some(&existing)).await;
+    assert_eq!(refused.status, StatusCode::OK, "{}", refused.text());
+    assert!(
+        refused.text().contains("Verify with passkey"),
+        "{}",
+        refused.text()
+    );
+    let master = h.state.config.require_master_key().expect("master");
+    let handoff = crate::authority::operator::verify_handoff_state(master, &state0)
+        .expect("handoff verifies");
+    let stepped = seed_session(&h, &user_id).await;
+    let asserted_after = (handoff.issued_at + chrono::Duration::seconds(1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    set_session_created_at(&h, &stepped, &asserted_after).await;
+    let passed = id_get(&h, &path0, Some(&stepped)).await;
+    assert_eq!(passed.status, StatusCode::FOUND, "{}", passed.text());
+    assert!(
+        passed
+            .location()
+            .starts_with(&format!("{API_ORIGIN}/auth/callback?")),
+        "{}",
+        passed.location()
+    );
+
+    // Stale passkey session for max_age=60: refused, then a fresh assertion
+    // passes. An email-code session never passes, however new.
+    let state60 = signed_handoff_state(&h, &return_to, Some(60));
+    let path60 = format!(
+        "/operator/authorize?return_to={}&state={}",
+        urlencode(&return_to),
+        urlencode(&state60)
+    );
+    let stale = seed_session(&h, &user_id).await;
+    let old = (chrono::Utc::now() - chrono::Duration::seconds(120))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    set_session_created_at(&h, &stale, &old).await;
+    let stale_refused = id_get(&h, &path60, Some(&stale)).await;
+    assert_eq!(stale_refused.status, StatusCode::OK);
+    assert!(
+        stale_refused.text().contains("Verify with passkey"),
+        "{}",
+        stale_refused.text()
+    );
+    let fresh = seed_session(&h, &user_id).await;
+    let fresh_passed = id_get(&h, &path60, Some(&fresh)).await;
+    assert_eq!(
+        fresh_passed.status,
+        StatusCode::FOUND,
+        "{}",
+        fresh_passed.text()
+    );
+
+    let mut conn = h.state.pool.acquire().await.unwrap();
+    let (_, email_token) = store::create_session(&mut conn, &user_id, store::AUTH_EMAIL_CODE)
+        .await
+        .unwrap();
+    drop(conn);
+    let email_new = (chrono::Utc::now() + chrono::Duration::seconds(2))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    set_session_created_at(&h, &email_token, &email_new).await;
+    let email_refused = id_get(&h, &path60, Some(&email_token)).await;
+    assert_eq!(email_refused.status, StatusCode::OK);
+    assert!(
+        email_refused.text().contains("Verify with passkey"),
+        "{}",
+        email_refused.text()
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn oidc_max_age_requires_fresh_passkey_and_mints_auth_time() {
+    let h = Harness::new().await;
+    let user_id = seed_user(&h, "maxage@example.com", "Max Age").await;
+    let redirect = "https://app.example/callback";
+    let (client_id, secret) =
+        create_test_client(&h, "MaxAge App", false, vec![redirect], vec![], true).await;
+    let secret = secret.expect("secret");
+    let session = seed_session(&h, &user_id).await;
+    let created_at = (chrono::Utc::now() - chrono::Duration::seconds(20))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    set_session_created_at(&h, &session, &created_at).await;
+    let auth_time = crate::models::parse_time(&created_at)
+        .expect("parse")
+        .timestamp();
+    let query = authorize_query(
+        &client_id,
+        redirect,
+        "openid profile email",
+        &[("max_age", "60")],
+    );
+    let consent = authorize_for_code(&h, &session, &query).await;
+    assert_eq!(consent.status, StatusCode::FOUND, "{}", consent.text());
+    let (code, _) = code_from_location(&consent.location());
+    let basic = basic_header(&client_id, &secret);
+    let token = token_form(
+        &h,
+        &[("authorization", &basic)],
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", redirect),
+            ("code_verifier", PKCE_VERIFIER),
+        ],
+    )
+    .await;
+    assert_eq!(token.status, StatusCode::OK, "{}", token.text());
+    let id_token = token.json()["id_token"].as_str().unwrap().to_string();
+    let jwks = id_get(&h, "/jwks", None).await.json();
+    let claims = super::jwt::verify_jwt(&jwks, &id_token).expect("id token verifies");
+    assert_eq!(claims["auth_time"], json!(auth_time));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn oidc_max_age_refuses_stale_email_and_zero_sessions() {
+    let h = Harness::new().await;
+    let user_id = seed_user(&h, "maxage2@example.com", "Max Age Two").await;
+    let redirect = "https://maxage.example/callback";
+    let (client_id, _secret) =
+        create_test_client(&h, "MaxAge Two", true, vec![redirect], vec![], true).await;
+    let session = seed_session(&h, &user_id).await;
+    let query0 = authorize_query(&client_id, redirect, "openid", &[("max_age", "0")]);
+
+    // A fresh session still cannot satisfy max_age=0: step-up forced.
+    let zero = id_get(&h, &format!("/authorize?{query0}"), Some(&session)).await;
+    assert_eq!(zero.status, StatusCode::FOUND, "{}", zero.text());
+    let signin = zero.location();
+    assert!(
+        signin.starts_with(&format!("{ID_ORIGIN}/signin?next=")),
+        "{signin}"
+    );
+    let parsed = reqwest::Url::parse(&signin).expect("url");
+    let next = parsed
+        .query_pairs()
+        .find_map(|(k, v)| (k == "next").then(|| v.into_owned()))
+        .expect("next");
+    assert!(next.contains("max_age=0"), "{next}");
+    assert!(next.contains("auth_ref="), "{next}");
+    let stepped = seed_session(&h, &user_id).await;
+    let later = (chrono::Utc::now() + chrono::Duration::seconds(2))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    set_session_created_at(&h, &stepped, &later).await;
+    let continued = id_get(&h, &next, Some(&stepped)).await;
+    assert_eq!(continued.status, StatusCode::OK, "{}", continued.text());
+    assert!(
+        continued.text().contains("Authorize"),
+        "{}",
+        continued.text()
+    );
+
+    // Stale passkey session for max_age=60 bounces to sign-in; fresh passes.
+    let query60 = authorize_query(&client_id, redirect, "openid", &[("max_age", "60")]);
+    let stale = seed_session(&h, &user_id).await;
+    let old = (chrono::Utc::now() - chrono::Duration::seconds(120))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    set_session_created_at(&h, &stale, &old).await;
+    let stale_res = id_get(&h, &format!("/authorize?{query60}"), Some(&stale)).await;
+    assert_eq!(stale_res.status, StatusCode::FOUND, "{}", stale_res.text());
+    assert!(
+        stale_res
+            .location()
+            .starts_with(&format!("{ID_ORIGIN}/signin?next=")),
+        "{}",
+        stale_res.location()
+    );
+    let fresh = seed_session(&h, &user_id).await;
+    let fresh_res = id_get(&h, &format!("/authorize?{query60}"), Some(&fresh)).await;
+    assert_eq!(fresh_res.status, StatusCode::OK, "{}", fresh_res.text());
+    assert!(
+        fresh_res.text().contains("Authorize"),
+        "{}",
+        fresh_res.text()
+    );
+
+    // Email-code session never satisfies max_age, even when brand new.
+    let mut conn = h.state.pool.acquire().await.unwrap();
+    let (_, email_token) = store::create_session(&mut conn, &user_id, store::AUTH_EMAIL_CODE)
+        .await
+        .unwrap();
+    drop(conn);
+    let email_res = id_get(&h, &format!("/authorize?{query60}"), Some(&email_token)).await;
+    assert_eq!(email_res.status, StatusCode::FOUND, "{}", email_res.text());
+    assert!(
+        email_res
+            .location()
+            .starts_with(&format!("{ID_ORIGIN}/signin?next=")),
+        "{}",
+        email_res.location()
+    );
+
+    // Malformed max_age is an invalid_request redirect.
+    let bad_query = authorize_query(&client_id, redirect, "openid", &[("max_age", "-1")]);
+    let bad = id_get(&h, &format!("/authorize?{bad_query}"), Some(&session)).await;
+    assert_eq!(bad.status, StatusCode::FOUND);
+    assert!(
+        bad.location().starts_with(redirect) && bad.location().contains("error=invalid_request"),
+        "{}",
+        bad.location()
+    );
     h.finish().await;
 }

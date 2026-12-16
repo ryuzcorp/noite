@@ -783,7 +783,7 @@ async fn authorize_page(
                 Ok(master) => master,
                 Err(_) => return db_unavailable(),
             };
-            match crate::identity::add_fresh_ref(&master, &next, max_age) {
+            match crate::identity::add_fresh_ref(master, &next, max_age) {
                 Ok(with_ref) => next = with_ref,
                 Err(_) => return db_unavailable(),
             }
@@ -821,7 +821,7 @@ async fn authorize_page(
             Ok(master) => master,
             Err(_) => return db_unavailable(),
         };
-        let ref_start = crate::identity::verify_fresh_ref(&master, path_and_query, max_age);
+        let ref_start = crate::identity::verify_fresh_ref(master, path_and_query, max_age);
         let session_created = crate::models::parse_time(&access.created_at);
         fresh_handoff = match (ref_start, session_created) {
             (Some(start), Some(created)) => created > start,
@@ -837,7 +837,7 @@ async fn authorize_page(
                     valid.state.as_deref(),
                 );
             }
-            let next = match crate::identity::add_fresh_ref(&master, path_and_query, max_age) {
+            let next = match crate::identity::add_fresh_ref(master, path_and_query, max_age) {
                 Ok(next) => next,
                 Err(_) => return db_unavailable(),
             };
@@ -4617,5 +4617,234 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let listed: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
         assert_eq!(listed.as_array().map(|a| a.len()), Some(0));
+    }
+
+    #[tokio::test]
+    async fn authorize_max_age_handoffs_and_continues_after_fresh_passkey() {
+        let h = Harness::new().await;
+        let (principal, cookie) = seed_admin(&h).await;
+        let challenge = challenge_for(VERIFIER);
+        let client_id = oauth::FIRST_PARTY_CLIENT_ID;
+        let redirect = "https://app.noite.now/oauth/callback";
+        let authz = format!(
+            "/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}&code_challenge={}&code_challenge_method=S256&resource={}&max_age=0",
+            enc(client_id),
+            enc(redirect),
+            enc("project:read"),
+            enc("ma1"),
+            enc(&challenge),
+            enc("noite:instance"),
+        );
+        let (status, headers, body) =
+            req(&h, "GET", &authz, Some(&cookie), None, DASH_ORIGIN).await;
+        assert_eq!(
+            status,
+            StatusCode::FOUND,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        let loc = location(&headers);
+        assert!(
+            loc.starts_with("http://id.localhost:9080/operator/authorize?"),
+            "{loc}"
+        );
+        // The handoff state carries max_age=0 and the return URL carries the
+        // signed freshness reference.
+        let op_url = reqwest::Url::parse(&loc).expect("operator url");
+        let mut return_to = None;
+        let mut state = None;
+        for (k, v) in op_url.query_pairs() {
+            match k.as_ref() {
+                "return_to" => return_to = Some(v.into_owned()),
+                "state" => state = Some(v.into_owned()),
+                _ => {}
+            }
+        }
+        let return_to = return_to.expect("return_to");
+        let state = state.expect("state");
+        assert!(return_to.contains("max_age=0"), "{return_to}");
+        assert!(return_to.contains("auth_ref="), "{return_to}");
+        let master = h.state.config.require_master_key().expect("master");
+        let verified =
+            crate::authority::operator::verify_handoff_state(master, &state).expect("state");
+        assert_eq!(verified.max_age, Some(0));
+
+        // The hand-off nonce cookie binds the callback to this browser.
+        let handoff_cookie = headers
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .map(|value| value.split(';').next().unwrap_or_default().to_string())
+            .find(|pair| pair.starts_with(crate::authority::operator::HANDOFF_COOKIE_PREFIX))
+            .expect("handoff nonce cookie");
+
+        // A fresh passkey session asserted after the handoff started satisfies
+        // the id operator's max_age=0 check.
+        let linked_user: String = sqlx::query_scalar(
+            "SELECT identity_user_id FROM principal_identity WHERE principal_id = ?",
+        )
+        .bind(&principal)
+        .fetch_one(&h.state.pool)
+        .await
+        .expect("linked user");
+        let mut conn = h.state.pool.acquire().await.expect("conn");
+        let (_, id_token) = crate::identity::store::create_session(
+            &mut conn,
+            &linked_user,
+            crate::identity::store::AUTH_PASSKEY,
+        )
+        .await
+        .expect("identity session");
+        drop(conn);
+        let asserted_after = (verified.issued_at + chrono::Duration::seconds(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        sqlx::query("UPDATE identity_session SET created_at = ? WHERE token_digest = ?")
+            .bind(&asserted_after)
+            .bind(crate::identity::store::digest(&id_token))
+            .execute(&h.state.pool)
+            .await
+            .expect("session assertion time");
+
+        let op_path = format!(
+            "/operator/authorize?return_to={}&state={}",
+            enc(&return_to),
+            enc(&state)
+        );
+        let op_res = h
+            .router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(&op_path)
+                    .header("host", "id.localhost:9080")
+                    .header(
+                        "cookie",
+                        format!("{}={id_token}", crate::identity::store::SESSION_COOKIE),
+                    )
+                    .body(axum::body::Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(op_res.status(), StatusCode::FOUND, "{:?}", op_res.headers());
+        let callback_loc = op_res
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .expect("callback location")
+            .to_string();
+        let callback_url = reqwest::Url::parse(&callback_loc).expect("callback url");
+        let mut code = None;
+        let mut callback_state = None;
+        for (k, v) in callback_url.query_pairs() {
+            match k.as_ref() {
+                "code" => code = Some(v.into_owned()),
+                "state" => callback_state = Some(v.into_owned()),
+                _ => {}
+            }
+        }
+        let callback_path = format!(
+            "/auth/callback?code={}&state={}",
+            enc(code.as_deref().expect("code")),
+            enc(callback_state.as_deref().expect("state"))
+        );
+        let callback_res = h
+            .router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(&callback_path)
+                    .header("host", "api.localhost:9080")
+                    .header("cookie", &handoff_cookie)
+                    .body(axum::body::Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(
+            callback_res.status(),
+            StatusCode::FOUND,
+            "{:?}",
+            callback_res.headers()
+        );
+        let landed = callback_res
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .expect("landed")
+            .to_string();
+        let operator_cookie = callback_res
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .map(|value| value.split(';').next().unwrap_or_default().to_string())
+            .find(|pair| pair.starts_with("__Host-noite_session="))
+            .expect("operator session cookie");
+        let operator_token = operator_cookie
+            .strip_prefix("__Host-noite_session=")
+            .expect("operator token");
+        let created_after = (chrono::Utc::now() + chrono::Duration::seconds(2))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        sqlx::query("UPDATE auth_session SET created_at = ? WHERE token_digest = ?")
+            .bind(&created_after)
+            .bind(crate::authority::bearer_digest(operator_token))
+            .execute(&h.state.pool)
+            .await
+            .expect("operator session time");
+        let landed_path = {
+            let url = reqwest::Url::parse(&landed).expect("landed url");
+            format!(
+                "{}{}",
+                url.path(),
+                url.query().map(|q| format!("?{q}")).unwrap_or_default()
+            )
+        };
+        let continued = h
+            .router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(&landed_path)
+                    .header("host", "api.localhost:9080")
+                    .header("cookie", &operator_cookie)
+                    .body(axum::body::Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(
+            continued.status(),
+            StatusCode::OK,
+            "max_age continuation must not hand off again"
+        );
+        let body = axum::body::to_bytes(continued.into_body(), 1 << 20)
+            .await
+            .expect("body");
+        assert!(String::from_utf8_lossy(&body).contains("Authorize access"));
+        h.finish().await;
+    }
+
+    #[tokio::test]
+    async fn authorize_max_age_invalid_is_invalid_request() {
+        let h = Harness::new().await;
+        let (_principal, cookie) = seed_admin(&h).await;
+        let challenge = challenge_for(VERIFIER);
+        let redirect = "https://app.noite.now/oauth/callback";
+        let authz = format!(
+            "/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}&code_challenge={}&code_challenge_method=S256&resource={}&max_age=-1",
+            enc(oauth::FIRST_PARTY_CLIENT_ID),
+            enc(redirect),
+            enc("project:read"),
+            enc("ma2"),
+            enc(&challenge),
+            enc("noite:instance"),
+        );
+        let (status, headers, _) = req(&h, "GET", &authz, Some(&cookie), None, DASH_ORIGIN).await;
+        assert_eq!(status, StatusCode::FOUND);
+        let loc = location(&headers);
+        assert!(loc.starts_with(redirect), "{loc}");
+        assert!(loc.contains("error=invalid_request"), "{loc}");
+        h.finish().await;
     }
 }

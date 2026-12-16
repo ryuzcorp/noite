@@ -292,10 +292,7 @@ fn validate_authorize(
         ));
     }
     let max_age = super::parse_max_age(map.get("max_age").map(String::as_str)).map_err(|()| {
-        AuthzError::Redirect(
-            "invalid_request",
-            "max_age must be a non-negative integer",
-        )
+        AuthzError::Redirect("invalid_request", "max_age must be a non-negative integer")
     })?;
     let scopes = filter_scopes(map.get("scope").map(String::as_str));
     let _ = state;
@@ -541,18 +538,11 @@ async fn authorize(
                     .config
                     .require_master_key()
                     .ok()
-                    .and_then(|master| {
-                        super::verify_fresh_ref(&master, path_and_query, max_age)
-                    })
+                    .and_then(|master| super::verify_fresh_ref(master, path_and_query, max_age))
             } else {
                 None
             };
-            !super::session_satisfies_max_age(
-                session,
-                max_age,
-                chrono::Utc::now(),
-                flow_started,
-            )
+            !super::session_satisfies_max_age(session, max_age, chrono::Utc::now(), flow_started)
         }
         (Some(_), None) => true,
         (None, _) => false,
@@ -578,10 +568,10 @@ async fn authorize(
                     );
                 }
             };
-            if super::verify_fresh_ref(&master, path_and_query, 0).is_some() {
+            if super::verify_fresh_ref(master, path_and_query, 0).is_some() {
                 path_and_query.to_string()
             } else {
-                match super::add_fresh_ref(&master, &stripped, 0) {
+                match super::add_fresh_ref(master, &stripped, 0) {
                     Ok(next) => next,
                     Err(_) => {
                         return oauth_error(

@@ -87,7 +87,7 @@ pub(super) async fn authorize(
         Ok(master) => master,
         Err(_) => return text_error(StatusCode::SERVICE_UNAVAILABLE, "authority unavailable"),
     };
-    let Some(handoff) = links::verify_handoff_state(&master, &raw_state) else {
+    let Some(handoff) = links::verify_handoff_state(master, &raw_state) else {
         return text_error(
             StatusCode::BAD_REQUEST,
             "state is invalid or expired; start again",
