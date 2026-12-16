@@ -861,6 +861,9 @@ pub struct SessionUser {
     pub session_id: String,
     pub user: User,
     pub auth_method: String,
+    /// `identity_session.created_at`: the passkey assertion / email-code
+    /// login time that opened this session.
+    pub created_at: String,
 }
 
 type SessionLookupRow = (
@@ -873,6 +876,7 @@ type SessionLookupRow = (
     String,
     String,
     Option<String>,
+    String,
     String,
     String,
     String,
@@ -910,7 +914,8 @@ pub async fn load_session(
     }
     let row: Option<SessionLookupRow> = sqlx::query_as(
         "SELECT s.id, s.user_id, s.created_at, s.last_seen_at, s.revoked_at, \
-                u.email_verified, u.email, u.username, u.disabled_at, u.name, u.updated_at, s.auth_method \
+                u.email_verified, u.email, u.username, u.disabled_at, u.name, u.updated_at, s.auth_method, \
+                u.created_at \
          FROM identity_session s JOIN identity_user u ON u.id = s.user_id \
          WHERE s.token_digest = ?",
     )
@@ -933,6 +938,7 @@ pub async fn load_session(
         name,
         updated_at,
         auth_method,
+        user_created_at,
     ) = row;
     if revoked_at.is_some() || disabled_at.is_some() {
         return Ok(None);
@@ -956,6 +962,7 @@ pub async fn load_session(
     Ok(Some(SessionUser {
         session_id,
         auth_method,
+        created_at,
         user: User {
             id: user_id,
             email,
@@ -963,7 +970,7 @@ pub async fn load_session(
             username,
             name,
             disabled: false,
-            created_at,
+            created_at: user_created_at,
             updated_at,
         },
     }))

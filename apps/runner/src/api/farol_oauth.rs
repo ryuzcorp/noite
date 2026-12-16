@@ -113,6 +113,7 @@ async fn oauth_session(pool: &SqlitePool, headers: &HeaderMap) -> Option<Session
         principal_id: info.principal_id,
         principal_kind: info.principal_kind,
         principal_display: info.principal_display,
+        created_at: info.created_at,
     })
 }
 
@@ -433,6 +434,7 @@ struct AuthorizeQuery {
     code_challenge_method: Option<String>,
     resource: Option<String>,
     prompt: Option<String>,
+    max_age: Option<String>,
 }
 
 /// Split an OAuth space-delimited `scope` string: validated [`Scope`]s plus
@@ -611,6 +613,7 @@ struct ValidAuthorize {
     resource: Resource,
     state: Option<String>,
     challenge: String,
+    max_age: Option<u64>,
 }
 
 /// Validate the query WITHOUT deciding interaction: client, redirect,
@@ -688,6 +691,15 @@ fn validate_authorize(
             ));
         }
     }
+    let max_age = match crate::identity::parse_max_age(q.max_age.as_deref()) {
+        Ok(value) => value,
+        Err(()) => {
+            return Err(err(
+                "invalid_request",
+                "max_age must be a non-negative integer",
+            ));
+        }
+    };
     let allowed = grantable_subset(held, &scopes, &resource);
     if narrows_to_held(&client) {
         if allowed.is_empty() {
@@ -717,6 +729,7 @@ fn validate_authorize(
         resource,
         state: q.state.clone(),
         challenge,
+        max_age,
     })
 }
 
@@ -730,6 +743,10 @@ async fn authorize_page(
     // client's redirect (SPEC-V2 §4.4); an interactive request bounces to
     // the login page with the full authorize URL as `?next=`.
     let issuer = state.config.public_api_origin();
+    let path_and_query = uri
+        .path_and_query()
+        .map(|p| p.as_str())
+        .unwrap_or("/oauth/authorize");
     let Some(access) = oauth_session(&state.pool, &headers).await else {
         let client_id = q.client_id.clone().unwrap_or_default();
         let Some(client) = resolve_client(&state.pool, &state.config, &client_id).await else {
@@ -739,6 +756,18 @@ async fn authorize_page(
         if redirect_uri.is_empty() || !redirect_ok(&client, &redirect_uri) {
             return oauth_400("unknown redirect_uri for this client");
         }
+        let max_age = match crate::identity::parse_max_age(q.max_age.as_deref()) {
+            Ok(value) => value,
+            Err(()) => {
+                return error_redirect(
+                    &redirect_uri,
+                    &issuer,
+                    "invalid_request",
+                    "max_age must be a non-negative integer",
+                    q.state.as_deref(),
+                );
+            }
+        };
         if q.prompt.as_deref() == Some("none") {
             return error_redirect(
                 &redirect_uri,
@@ -748,12 +777,24 @@ async fn authorize_page(
                 q.state.as_deref(),
             );
         }
-        let next = uri
-            .path_and_query()
-            .map(|p| p.as_str())
-            .unwrap_or("/oauth/authorize");
-        return crate::api::farol_auth::start_operator_handoff(&state, next, "oauth_authorize")
-            .await;
+        let mut next = path_and_query.to_string();
+        if let Some(max_age) = max_age {
+            let master = match state.config.require_master_key() {
+                Ok(master) => master,
+                Err(_) => return db_unavailable(),
+            };
+            match crate::identity::add_fresh_ref(&master, &next, max_age) {
+                Ok(with_ref) => next = with_ref,
+                Err(_) => return db_unavailable(),
+            }
+        }
+        return crate::api::farol_auth::start_operator_handoff(
+            &state,
+            &next,
+            "oauth_authorize",
+            max_age,
+        )
+        .await;
     };
     let client_id = q.client_id.clone().unwrap_or_default();
     if client_id.is_empty() {
@@ -769,6 +810,50 @@ async fn authorize_page(
     let valid = match validate_authorize(&q, client, &held, &issuer) {
         Ok(valid) => valid,
         Err(res) => return *res,
+    };
+    // With max_age present the rotation must be backed by the operator
+    // hand-off. A signed freshness reference appended to the authorize URL
+    // proves this continuation came back from the hand-off with a runner
+    // session created after the request started; anything else re-handoffs.
+    let mut fresh_handoff = false;
+    if let Some(max_age) = valid.max_age {
+        let master = match state.config.require_master_key() {
+            Ok(master) => master,
+            Err(_) => return db_unavailable(),
+        };
+        let ref_start = crate::identity::verify_fresh_ref(&master, path_and_query, max_age);
+        let session_created = crate::models::parse_time(&access.created_at);
+        fresh_handoff = match (ref_start, session_created) {
+            (Some(start), Some(created)) => created > start,
+            _ => false,
+        };
+        if !fresh_handoff {
+            if q.prompt.as_deref() == Some("none") {
+                return error_redirect(
+                    &valid.redirect_uri,
+                    &issuer,
+                    "login_required",
+                    "max_age requires re-authentication",
+                    valid.state.as_deref(),
+                );
+            }
+            let next = match crate::identity::add_fresh_ref(&master, path_and_query, max_age) {
+                Ok(next) => next,
+                Err(_) => return db_unavailable(),
+            };
+            return crate::api::farol_auth::start_operator_handoff(
+                &state,
+                &next,
+                "oauth_authorize",
+                Some(max_age),
+            )
+            .await;
+        }
+    }
+    let prompt = if fresh_handoff {
+        None
+    } else {
+        q.prompt.as_deref()
     };
     // Silent paths: prompt=none with stored consent covering the request,
     // or a first-party client the principal already consented to (the
@@ -786,8 +871,8 @@ async fn authorize_page(
             }
             _ => false,
         };
-    let silent = q.prompt.as_deref() == Some("none")
-        || (q.prompt.is_none()
+    let silent = prompt == Some("none")
+        || (prompt.is_none()
             && (valid.client.id == oauth::FIRST_PARTY_CLIENT_ID
                 || valid.client.id == oauth::DEV_CLIENT_ID)
             && covered);
@@ -804,14 +889,16 @@ async fn authorize_page(
         }
         return mint_code_redirect(&state.pool, &access.principal_id, &valid, &issuer).await;
     }
-    if q.prompt.as_deref() == Some("login") {
+    if prompt == Some("login") {
         // Force re-authentication: bounce through the login page with the
         // full authorize URL as `next` (same-origin enforced there).
-        let next = uri
-            .path_and_query()
-            .map(|p| p.as_str())
-            .unwrap_or("/oauth/authorize");
-        return crate::api::farol_auth::start_operator_handoff(&state, next, "oauth_consent").await;
+        return crate::api::farol_auth::start_operator_handoff(
+            &state,
+            path_and_query,
+            "oauth_consent",
+            None,
+        )
+        .await;
     }
     render_consent(&valid)
 }
@@ -1069,6 +1156,7 @@ async fn consent_decision(
         code_challenge_method: Some(one("code_challenge_method")),
         resource: Some(one("resource")),
         prompt: None,
+        max_age: None,
     };
     let held = match held_access(&state.pool, &access.principal_id).await {
         Ok(held) => held,
@@ -3678,7 +3766,7 @@ mod tests {
             "{loc}"
         );
         assert!(loc.contains("return_to="), "{loc}");
-        assert!(loc.contains("state=eyJ2Ijox"), "{loc}");
+        assert!(loc.contains("state=eyJ2Ijoy"), "{loc}");
         let (status, _, _) = req(
             &h,
             "POST",

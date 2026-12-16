@@ -31,6 +31,7 @@ use super::store::{self, ChallengeKind};
 pub(super) struct OperatorAuthorizeQuery {
     return_to: Option<String>,
     state: Option<String>,
+    max_age: Option<String>,
 }
 
 fn api_return_to_ok(state: &AppState, raw: &str) -> bool {
@@ -78,6 +79,21 @@ pub(super) async fn authorize(
     else {
         return text_error(StatusCode::BAD_REQUEST, "state is required");
     };
+    let query_max_age = match super::parse_max_age(q.max_age.as_deref()) {
+        Ok(value) => value,
+        Err(()) => return text_error(StatusCode::BAD_REQUEST, "invalid max_age"),
+    };
+    let master = match state.config.require_master_key() {
+        Ok(master) => master,
+        Err(_) => return text_error(StatusCode::SERVICE_UNAVAILABLE, "authority unavailable"),
+    };
+    let Some(handoff) = links::verify_handoff_state(&master, &raw_state) else {
+        return text_error(
+            StatusCode::BAD_REQUEST,
+            "state is invalid or expired; start again",
+        );
+    };
+    let max_age = handoff.max_age.or(query_max_age);
     let Some(return_to) = q
         .return_to
         .filter(|s| !s.is_empty() && s.len() <= 2048)
@@ -107,11 +123,25 @@ pub(super) async fn authorize(
         }
         Err(res) => return res,
     };
-    if session.auth_method != store::AUTH_PASSKEY {
+    let needs_passkey = session.auth_method != store::AUTH_PASSKEY
+        || max_age.is_some_and(|max_age| {
+            !super::session_satisfies_max_age(
+                &session,
+                max_age,
+                chrono::Utc::now(),
+                Some(handoff.issued_at),
+            )
+        });
+    if needs_passkey {
+        let reason = if session.auth_method != store::AUTH_PASSKEY {
+            "Operator sign-in requires a passkey. This Noite ID session was authenticated with an email code; verify with a passkey to continue."
+        } else {
+            "This Noite ID session's passkey assertion is older than the requested max_age; verify with a passkey to continue."
+        };
         return pages::page(
             "Operator sign-in",
             "Verify with your passkey",
-            "<p>Operator sign-in requires a passkey. This Noite ID session was authenticated with an email code; verify with a passkey to continue.</p><button id=\"stepup\">Verify with passkey</button>",
+            &format!("<p>{reason}</p><button id=\"stepup\">Verify with passkey</button>"),
             OPERATOR_STEPUP_JS,
             "/account",
         );

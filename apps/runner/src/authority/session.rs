@@ -46,6 +46,7 @@ pub struct SessionInfo {
     pub principal_id: String,
     pub principal_kind: String,
     pub principal_display: String,
+    pub created_at: String,
 }
 
 /// A principal's standing, for the consent page.
@@ -134,6 +135,7 @@ pub async fn load_session(
         principal_id,
         principal_kind: kind,
         principal_display: display,
+        created_at,
     }))
 }
 

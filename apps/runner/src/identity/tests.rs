@@ -26,6 +26,18 @@ async fn seed_session(h: &Harness, user_id: &str) -> String {
     token
 }
 
+fn signed_handoff_state(h: &Harness, return_to: &str, max_age: Option<u64>) -> String {
+    let master = h.state.config.require_master_key().expect("master key");
+    crate::authority::operator::create_handoff_state(
+        master,
+        "signin",
+        return_to,
+        max_age,
+    )
+    .expect("handoff state")
+    .0
+}
+
 /// Harness configured with the runner's shared SMTP transport pointing at a
 /// loopback test sink (plaintext is allowed for loopback only).
 async fn smtp_harness(port: u16) -> Harness {
@@ -2966,9 +2978,11 @@ async fn email_code_session_requires_passkey_stepup_for_operator_handoff() {
         .expect("email session");
     assert_eq!(loaded.auth_method, store::AUTH_EMAIL_CODE);
     let return_to = format!("{API_ORIGIN}/auth/account");
+    let handoff_state = signed_handoff_state(&h, &return_to, None);
     let authorize_path = format!(
-        "/operator/authorize?return_to={}&state=stepup-state",
-        urlencode(&return_to)
+        "/operator/authorize?return_to={}&state={}",
+        urlencode(&return_to),
+        urlencode(&handoff_state)
     );
     let stepped = id_get(&h, &authorize_path, Some(&email_session)).await;
     assert_eq!(stepped.status, StatusCode::OK, "{}", stepped.text());
@@ -3769,8 +3783,9 @@ async fn operator_handoff_is_single_use_expiring_origin_bound_and_state_checked(
     let unlinked = id_get(
         &h,
         &format!(
-            "/operator/authorize?return_to={}&state=state-unlinked",
-            urlencode(&return_to)
+            "/operator/authorize?return_to={}&state={}",
+            urlencode(&return_to),
+            urlencode(&signed_handoff_state(&h, &return_to, None))
         ),
         Some(&other_session),
     )
@@ -3788,8 +3803,9 @@ async fn operator_handoff_is_single_use_expiring_origin_bound_and_state_checked(
     let anon = id_get(
         &h,
         &format!(
-            "/operator/authorize?return_to={}&state=state-anon",
-            urlencode(&return_to)
+            "/operator/authorize?return_to={}&state={}",
+            urlencode(&return_to),
+            urlencode(&signed_handoff_state(&h, &return_to, None))
         ),
         None,
     )
@@ -3803,8 +3819,9 @@ async fn operator_handoff_is_single_use_expiring_origin_bound_and_state_checked(
     let authorized = id_get(
         &h,
         &format!(
-            "/operator/authorize?return_to={}&state=state-1",
-            urlencode(&return_to)
+            "/operator/authorize?return_to={}&state={}",
+            urlencode(&return_to),
+            urlencode(&signed_handoff_state(&h, &return_to, None))
         ),
         Some(&session),
     )
@@ -3893,8 +3910,9 @@ async fn operator_handoff_is_single_use_expiring_origin_bound_and_state_checked(
     let authorized = id_get(
         &h,
         &format!(
-            "/operator/authorize?return_to={}&state=state-2",
-            urlencode(&return_to)
+            "/operator/authorize?return_to={}&state={}",
+            urlencode(&return_to),
+            urlencode(&signed_handoff_state(&h, &return_to, None))
         ),
         Some(&session),
     )
@@ -3928,7 +3946,7 @@ async fn operator_handoff_is_single_use_expiring_origin_bound_and_state_checked(
     let wrong_state_origin = "http://other-api.localhost:9080/auth/account";
     let master = h.state.config.require_master_key().expect("master key");
     let (other_state, other_nonce, other_sid) =
-        crate::authority::operator::create_handoff_state(master, "signin", wrong_state_origin)
+        crate::authority::operator::create_handoff_state(master, "signin", wrong_state_origin, None)
             .unwrap();
     let other_cookie = format!(
         "{}{}={}",
@@ -3959,8 +3977,9 @@ async fn operator_handoff_is_single_use_expiring_origin_bound_and_state_checked(
     let disabled = id_get(
         &h,
         &format!(
-            "/operator/authorize?return_to={}&state=state-disabled",
-            urlencode(&return_to)
+            "/operator/authorize?return_to={}&state={}",
+            urlencode(&return_to),
+            urlencode(&signed_handoff_state(&h, &return_to, None))
         ),
         Some(&session),
     )

@@ -143,6 +143,34 @@ pub async fn principal_for_identity(
     Ok(row.map(|r| r.0))
 }
 
+/// The Noite ID user linked to one principal, if any. Empty email/name
+/// fields read as `None`.
+#[derive(Debug, Clone)]
+pub struct LinkedIdentity {
+    pub sub: String,
+    pub email: Option<String>,
+    pub name: Option<String>,
+}
+
+pub async fn identity_for_principal(
+    pool: &SqlitePool,
+    principal_id: &str,
+) -> Result<Option<LinkedIdentity>, sqlx::Error> {
+    let row: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT u.id, u.email, u.name FROM principal_identity pi \
+         JOIN identity_user u ON u.id = pi.identity_user_id \
+         WHERE pi.principal_id = ?",
+    )
+    .bind(principal_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(sub, email, name)| LinkedIdentity {
+        sub,
+        email: (!email.is_empty()).then_some(email),
+        name: (!name.is_empty()).then_some(name),
+    }))
+}
+
 /// Whether a Noite ID user is linked to a principal (for passkey-change
 /// protection: linked users must verify with a passkey).
 pub async fn identity_is_linked(
@@ -402,6 +430,11 @@ struct HandoffPayload {
     nonce_digest: String,
     sid: String,
     exp: i64,
+    /// OIDC `max_age` requested on the originating authorize request, if any.
+    max_age: Option<u64>,
+    /// When the hand-off started (Unix milliseconds). `max_age = 0` requires
+    /// a passkey assertion after this instant.
+    iat: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -409,6 +442,8 @@ pub struct HandoffState {
     pub return_to: String,
     pub nonce_digest: String,
     pub sid: String,
+    pub max_age: Option<u64>,
+    pub issued_at: chrono::DateTime<Utc>,
 }
 
 fn handoff_mac(master: &MasterKey, payload: &[u8]) -> HandoffHmac {
@@ -427,17 +462,21 @@ pub fn create_handoff_state(
     master: &MasterKey,
     flow: &str,
     return_to: &str,
+    max_age: Option<u64>,
 ) -> anyhow::Result<(String, String, String)> {
     let nonce = random_token("noh_");
     let sid_bytes: [u8; 8] = rand::random();
     let sid: String = sid_bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let now = Utc::now();
     let payload = HandoffPayload {
-        v: 1,
+        v: 2,
         flow: flow.to_string(),
         return_to: return_to.to_string(),
         nonce_digest: digest(&nonce),
         sid: sid.clone(),
-        exp: (Utc::now() + Duration::seconds(STATE_TTL_SECS)).timestamp(),
+        exp: (now + Duration::seconds(STATE_TTL_SECS)).timestamp(),
+        max_age,
+        iat: now.timestamp_millis(),
     };
     let payload_bytes = serde_json::to_vec(&payload)?;
     let mac = handoff_mac(master, &payload_bytes).finalize().into_bytes();
@@ -466,10 +505,11 @@ pub fn verify_handoff_state(master: &MasterKey, state: &str) -> Option<HandoffSt
         .verify_slice(&mac_bytes)
         .ok()?;
     let payload: HandoffPayload = serde_json::from_slice(&payload_bytes).ok()?;
-    if payload.v != 1
+    if payload.v != 2
         || payload.flow.is_empty()
         || payload.sid.is_empty()
         || payload.return_to.len() > 2048
+        || payload.iat <= 0
         || payload.exp <= Utc::now().timestamp()
     {
         return None;
@@ -478,6 +518,8 @@ pub fn verify_handoff_state(master: &MasterKey, state: &str) -> Option<HandoffSt
         return_to: payload.return_to,
         nonce_digest: payload.nonce_digest,
         sid: payload.sid,
+        max_age: payload.max_age,
+        issued_at: chrono::DateTime::from_timestamp_millis(payload.iat)?,
     })
 }
 

@@ -188,6 +188,7 @@ struct AuthorizeRequest {
     code_challenge: Option<String>,
     code_challenge_method: Option<String>,
     prompts: Vec<String>,
+    max_age: Option<u64>,
 }
 
 enum AuthzError {
@@ -290,6 +291,12 @@ fn validate_authorize(
             "prompt=none cannot be combined",
         ));
     }
+    let max_age = super::parse_max_age(map.get("max_age").map(String::as_str)).map_err(|()| {
+        AuthzError::Redirect(
+            "invalid_request",
+            "max_age must be a non-negative integer",
+        )
+    })?;
     let scopes = filter_scopes(map.get("scope").map(String::as_str));
     let _ = state;
     Ok(AuthorizeRequest {
@@ -302,6 +309,7 @@ fn validate_authorize(
         code_challenge,
         code_challenge_method,
         prompts,
+        max_age,
     })
 }
 
@@ -500,6 +508,7 @@ async fn authorize(
                 code_challenge: None,
                 code_challenge_method: None,
                 prompts: Vec::new(),
+                max_age: None,
             };
             return error_redirect(&tmp, error, desc);
         }
@@ -521,18 +530,71 @@ async fn authorize(
         },
         None => None,
     };
-    let needs_login = session.is_none() || req.prompts.iter().any(|p| p == "login");
+    let path_and_query = uri
+        .path_and_query()
+        .map(|p| p.as_str())
+        .unwrap_or("/authorize");
+    let max_age_login = match (req.max_age, &session) {
+        (Some(max_age), Some(session)) => {
+            let flow_started = if max_age == 0 {
+                state
+                    .config
+                    .require_master_key()
+                    .ok()
+                    .and_then(|master| {
+                        super::verify_fresh_ref(&master, path_and_query, max_age)
+                    })
+            } else {
+                None
+            };
+            !super::session_satisfies_max_age(
+                session,
+                max_age,
+                chrono::Utc::now(),
+                flow_started,
+            )
+        }
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+    let needs_login =
+        session.is_none() || req.prompts.iter().any(|p| p == "login") || max_age_login;
     if needs_login {
         if req.prompts.iter().any(|p| p == "none") {
             return error_redirect(&req, "login_required", "Sign-in is required");
         }
         // Strip `prompt=login` from the return URL so the post-login
-        // authorize request does not loop.
-        let next = filter_prompt_login(
-            uri.path_and_query()
-                .map(|p| p.as_str())
-                .unwrap_or("/authorize"),
-        );
+        // authorize request does not loop, and bind max_age=0's step-up to
+        // this authorization request with a signed start-time reference.
+        let stripped = filter_prompt_login(path_and_query);
+        let next = if req.max_age == Some(0) {
+            let master = match state.config.require_master_key() {
+                Ok(master) => master,
+                Err(_) => {
+                    return oauth_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "server_error",
+                        "Identity authority unavailable",
+                    );
+                }
+            };
+            if super::verify_fresh_ref(&master, path_and_query, 0).is_some() {
+                path_and_query.to_string()
+            } else {
+                match super::add_fresh_ref(&master, &stripped, 0) {
+                    Ok(next) => next,
+                    Err(_) => {
+                        return oauth_error(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "server_error",
+                            "Identity authority unavailable",
+                        );
+                    }
+                }
+            }
+        } else {
+            stripped
+        };
         let origin = identity_origin(&state);
         let Ok(mut target) = reqwest::Url::parse(&origin) else {
             return oauth_error(
@@ -592,7 +654,7 @@ async fn authorize(
         }
         return consent_page(&state, &client, &session.user, &req);
     }
-    issue_code_redirect(&state, &client, &session.user, &req).await
+    issue_code_redirect(&state, &client, &session, &req).await
 }
 
 fn filter_prompt_login(path_and_query: &str) -> String {
@@ -640,10 +702,11 @@ fn url_component(raw: &str) -> String {
 async fn issue_code_redirect(
     state: &AppState,
     client: &Client,
-    user: &store::User,
+    session: &store::SessionUser,
     req: &AuthorizeRequest,
 ) -> Response {
-    let auth_time = chrono::Utc::now().timestamp();
+    let user = &session.user;
+    let auth_time = super::session_auth_time(session);
     let mut tx = match state.pool.begin_with("BEGIN IMMEDIATE").await {
         Ok(tx) => tx,
         Err(e) => {
@@ -801,7 +864,7 @@ async fn consent(
             "Identity authority unavailable",
         );
     }
-    let auth_time = chrono::Utc::now().timestamp();
+    let auth_time = super::session_auth_time(&session);
     let code = match store::mint_auth_code(
         &mut tx,
         &store::NewAuthCode {

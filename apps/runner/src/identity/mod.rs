@@ -23,6 +23,182 @@ pub use edge::EdgeIdentity;
 #[allow(unused_imports)]
 pub use store::{normalize_binding_host, SESSION_COOKIE};
 
+// ---------------------------------------------------------------------------
+// `max_age` freshness
+// ---------------------------------------------------------------------------
+
+/// Query parameter carrying a signed freshness reference through a
+/// re-authentication redirect.
+pub(crate) const FRESH_REF_PARAM: &str = "auth_ref";
+const FRESH_REF_TTL_MS: i64 = 10 * 60 * 1000;
+const FRESH_REF_INFO: &[u8] = b"noite-identity-auth-ref-v1";
+
+/// Parse an OIDC `max_age` query value: a non-negative integer number of
+/// seconds. Absent is `Ok(None)`; present-but-malformed is `Err(())`.
+pub(crate) fn parse_max_age(raw: Option<&str>) -> Result<Option<u64>, ()> {
+    match raw {
+        None => Ok(None),
+        Some(raw) => {
+            if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(());
+            }
+            raw.parse::<u64>().map(Some).map_err(|_| ())
+        }
+    }
+}
+
+/// The time of the session's last passkey assertion: the fresh passkey
+/// session row created by login or step-up. Email-code sessions have none
+/// and never satisfy `max_age`.
+pub(crate) fn passkey_asserted_at(
+    session: &store::SessionUser,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    if session.auth_method != store::AUTH_PASSKEY {
+        return None;
+    }
+    crate::models::parse_time(&session.created_at)
+}
+
+/// Authentication time for OIDC `auth_time`: the session row's creation
+/// time (passkey assertion or email-code login), in Unix seconds.
+pub(crate) fn session_auth_time(session: &store::SessionUser) -> i64 {
+    crate::models::parse_time(&session.created_at)
+        .map(|t| t.timestamp())
+        .unwrap_or_else(|| chrono::Utc::now().timestamp())
+}
+
+/// Whether `session`'s last passkey assertion satisfies `max_age`.
+///
+/// For `max_age > 0` the assertion must be at most that many seconds old at
+/// `now`. For `max_age == 0` (active re-authentication) it must have happened
+/// after `flow_started`, the start of the authorization request that is being
+/// checked: a pre-existing session never passes, while the fresh passkey
+/// session minted by the step-up flow does.
+pub(crate) fn session_satisfies_max_age(
+    session: &store::SessionUser,
+    max_age: u64,
+    now: chrono::DateTime<chrono::Utc>,
+    flow_started: Option<chrono::DateTime<chrono::Utc>>,
+) -> bool {
+    let Some(asserted) = passkey_asserted_at(session) else {
+        return false;
+    };
+    if max_age == 0 {
+        return flow_started.is_some_and(|start| asserted > start);
+    }
+    let elapsed = now.signed_duration_since(asserted);
+    elapsed <= chrono::Duration::seconds(max_age.min(i64::MAX as u64) as i64)
+}
+
+/// Canonical scope for a signed freshness reference: the request path and
+/// query with every `auth_ref` pair removed.
+fn fresh_ref_scope(path_and_query: &str) -> String {
+    let (path, query) = path_and_query
+        .split_once('?')
+        .map_or((path_and_query, None), |(p, q)| (p, Some(q)));
+    let Some(query) = query else {
+        return path.to_string();
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            let key = pair.split_once('=').map_or(*pair, |(k, _)| k);
+            key != FRESH_REF_PARAM
+        })
+        .filter(|pair| !pair.is_empty())
+        .collect();
+    if kept.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{}", kept.join("&"))
+    }
+}
+
+/// Append (or replace) a signed freshness reference on a same-origin
+/// path+query. The reference binds the request scope, `max_age` and start
+/// time with the instance master key.
+pub(crate) fn add_fresh_ref(
+    master: &crate::host::master_key::MasterKey,
+    path_and_query: &str,
+    max_age: u64,
+) -> anyhow::Result<String> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    use hkdf::Hkdf;
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+
+    let scope = fresh_ref_scope(path_and_query);
+    let now = chrono::Utc::now().timestamp_millis();
+    let payload = serde_json::json!({
+        "at": now,
+        "exp": now + FRESH_REF_TTL_MS,
+        "max_age": max_age,
+        "scope": crate::authority::bearer_digest(&scope),
+    });
+    let payload_bytes = serde_json::to_vec(&payload)?;
+    let mut key = [0u8; 32];
+    Hkdf::<Sha256>::new(None, master.as_bytes())
+        .expand(FRESH_REF_INFO, &mut key)
+        .map_err(|_| anyhow::anyhow!("HKDF expand failed"))?;
+    let mut mac = Hmac::<Sha256>::new_from_slice(&key).expect("HMAC accepts any key length");
+    mac.update(&payload_bytes);
+    let mac_bytes = mac.finalize().into_bytes();
+    let token = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(&payload_bytes),
+        URL_SAFE_NO_PAD.encode(mac_bytes)
+    );
+    let base = fresh_ref_scope(path_and_query);
+    let separator = if base.contains('?') { '&' } else { '?' };
+    Ok(format!("{base}{separator}{FRESH_REF_PARAM}={token}"))
+}
+
+/// Verify a signed freshness reference carried on `path_and_query` (which
+/// includes it), matching the request scope and `max_age`. Returns the
+/// request start time it attests.
+pub(crate) fn verify_fresh_ref(
+    master: &crate::host::master_key::MasterKey,
+    path_and_query: &str,
+    max_age: u64,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    use hkdf::Hkdf;
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+
+    let token = path_and_query
+        .split_once('?')?
+        .1
+        .split('&')
+        .find_map(|pair| pair.strip_prefix(&format!("{FRESH_REF_PARAM}=")))?;
+    if token.is_empty() || token.len() > 4096 {
+        return None;
+    }
+    let (payload_part, mac_part) = token.split_once('.')?;
+    let payload_bytes = URL_SAFE_NO_PAD.decode(payload_part).ok()?;
+    let mac_bytes = URL_SAFE_NO_PAD.decode(mac_part).ok()?;
+    let mut key = [0u8; 32];
+    Hkdf::<Sha256>::new(None, master.as_bytes())
+        .expand(FRESH_REF_INFO, &mut key)
+        .ok()?;
+    let mut mac = Hmac::<Sha256>::new_from_slice(&key).ok()?;
+    mac.update(&payload_bytes);
+    mac.verify_slice(&mac_bytes).ok()?;
+    let payload: serde_json::Value = serde_json::from_slice(&payload_bytes).ok()?;
+    let at = payload.get("at")?.as_i64()?;
+    let exp = payload.get("exp")?.as_i64()?;
+    let stored_max_age = payload.get("max_age")?.as_u64()?;
+    let stored_scope = payload.get("scope")?.as_str()?;
+    let scope = fresh_ref_scope(path_and_query);
+    if stored_max_age != max_age
+        || stored_scope != crate::authority::bearer_digest(&scope)
+        || exp <= chrono::Utc::now().timestamp_millis()
+    {
+        return None;
+    }
+    chrono::DateTime::from_timestamp_millis(at)
+}
+
 /// CSP `form-action` source for an already-validated redirect target. The
 /// consent/logout forms POST same-origin and then 302 to this target;
 /// Chromium enforces `form-action` on that redirect hop too. HTTP(S) targets

@@ -300,6 +300,8 @@ pub(crate) struct SessionAccess {
     pub principal_id: String,
     pub principal_kind: String,
     pub principal_display: String,
+    /// When this runner session row was created (the hand-off redemption).
+    pub created_at: String,
 }
 
 pub(crate) async fn require_session(
@@ -315,6 +317,7 @@ pub(crate) async fn require_session(
                     principal_id: info.principal_id,
                     principal_kind: info.principal_kind,
                     principal_display: info.principal_display,
+                    created_at: info.created_at,
                 });
                 no_store(next.run(req).await)
             }
@@ -445,6 +448,7 @@ pub(crate) async fn start_operator_handoff(
     state: &AppState,
     raw_return_to: &str,
     flow: &str,
+    max_age: Option<u64>,
 ) -> Response {
     let return_to = format!(
         "{}{}",
@@ -462,7 +466,7 @@ pub(crate) async fn start_operator_handoff(
         }
     };
     let (state_token, nonce, sid) =
-        match authority::operator::create_handoff_state(master, flow, &return_to) {
+        match authority::operator::create_handoff_state(master, flow, &return_to, max_age) {
             Ok(triple) => triple,
             Err(e) => {
                 tracing::error!(
@@ -498,7 +502,7 @@ async fn signin(
         return res;
     }
     let next = q.get("next").map(String::as_str).unwrap_or("/auth/account");
-    start_operator_handoff(&state, next, "signin").await
+    start_operator_handoff(&state, next, "signin", None).await
 }
 
 async fn callback(
@@ -699,7 +703,7 @@ async fn account_page(
         None => None,
     };
     let Some(session) = session else {
-        return start_operator_handoff(&state, "/auth/account", "account").await;
+        return start_operator_handoff(&state, "/auth/account", "account", None).await;
     };
     let id_logout = format!("{}/logout", state.config.public_identity_origin());
     let body = format!(

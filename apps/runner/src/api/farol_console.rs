@@ -7,11 +7,14 @@
 
 use axum::{
     extract::{Path, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
     routing::{delete, get},
     Extension, Json, Router,
 };
 use serde::{Deserialize, Serialize};
 
+use super::farol_auth::no_store;
 use crate::api_error::ApiError;
 use crate::authority::{self, Access, AuditEntry, Resource, Scope};
 use crate::models::now_iso;
@@ -124,6 +127,211 @@ pub async fn get_instance(state: &AppState) -> Result<InstanceView, ApiError> {
             issuer: state.config.public_identity_origin(),
         },
     })
+}
+
+// ---------------------------------------------------------------------------
+// GET /api/v1/me
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+pub struct MePrincipalView {
+    pub id: String,
+    pub name: Option<String>,
+    pub admin: bool,
+}
+
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+pub struct MeIdentityView {
+    pub sub: String,
+    pub email: Option<String>,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+pub struct MeView {
+    pub principal: MePrincipalView,
+    pub identity: Option<MeIdentityView>,
+    pub scopes: Vec<String>,
+}
+
+fn me_json(status: StatusCode, body: serde_json::Value) -> Response {
+    let mut res = (status, Json(body)).into_response();
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
+fn unauthorized_me() -> Response {
+    let mut res = me_json(
+        StatusCode::UNAUTHORIZED,
+        serde_json::json!({
+            "code": "unauthorized",
+            "message": "Valid runner grant required",
+        }),
+    );
+    res.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        HeaderValue::from_static("Bearer realm=\"noite\""),
+    );
+    res
+}
+
+async fn me_response(
+    state: &AppState,
+    principal_id: &str,
+    scopes: Vec<String>,
+    admin: bool,
+) -> Result<Json<MeView>, ApiError> {
+    let display: Option<String> =
+        sqlx::query_scalar("SELECT display FROM principal WHERE id = ?")
+            .bind(principal_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(internal)?;
+    let name = display.and_then(|value| {
+        let value = value.trim();
+        (!value.is_empty()).then(|| value.to_string())
+    });
+    let identity = authority::operator::identity_for_principal(&state.pool, principal_id)
+        .await
+        .map_err(internal)?
+        .map(|linked| MeIdentityView {
+            sub: linked.sub,
+            email: linked.email,
+            name: linked.name,
+        });
+    Ok(Json(MeView {
+        principal: MePrincipalView {
+            id: principal_id.to_string(),
+            name,
+            admin,
+        },
+        identity,
+        scopes,
+    }))
+}
+
+/// `GET /api/v1/me`: the authenticated principal, its linked Noite ID user
+/// and the instance scopes of the presented credential. Accepts either an
+/// instance grant bearer or a runner session cookie; project-scoped grants
+/// and project tokens are refused like other human-only routes.
+#[utoipa::path(
+    get,
+    path = "/api/v1/me",
+    responses(
+        (status = 200, description = "Authenticated principal identity", body = MeView),
+        (status = 401, description = "No live grant or runner session"),
+        (status = 403, description = "Project token or project-scoped grant")
+    ),
+    security(("grant" = []))
+)]
+pub(crate) async fn me_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if headers.contains_key(header::AUTHORIZATION) {
+        let Some(token) = super::farol::bearer(&headers) else {
+            return unauthorized_me();
+        };
+        let access = match authority::authenticate(&state.pool, token).await {
+            Ok(Some(access)) => access,
+            Ok(None) => return unauthorized_me(),
+            Err(e) => {
+                tracing::error!(error = %e, "runner grant lookup failed");
+                return me_json(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    serde_json::json!({
+                        "code": "authority_unavailable",
+                        "message": "Runner authority unavailable",
+                    }),
+                );
+            }
+        };
+        if access.resource != Resource::Instance {
+            return me_json(
+                StatusCode::FORBIDDEN,
+                serde_json::json!({
+                    "code": "forbidden",
+                    "message": "project tokens need a human login grant",
+                }),
+            );
+        }
+        match authority::is_project_token(&state.pool, &access.grant_id).await {
+            Ok(true) => {
+                return me_json(
+                    StatusCode::FORBIDDEN,
+                    serde_json::json!({
+                        "code": "forbidden",
+                        "message": "project tokens need a human login grant",
+                    }),
+                );
+            }
+            Ok(false) => {}
+            Err(e) => {
+                tracing::error!(error = %e, "project token lookup failed");
+                return me_json(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    serde_json::json!({
+                        "code": "authority_unavailable",
+                        "message": "Runner authority unavailable",
+                    }),
+                );
+            }
+        }
+        let admin = access.allows(Scope::InstanceAdmin, None, None);
+        let scopes = access
+            .scopes
+            .iter()
+            .map(|scope| scope.as_str().to_string())
+            .collect::<Vec<_>>();
+        return match me_response(&state, &access.principal_id, scopes, admin).await {
+            Ok(Json(view)) => no_store(Json(view).into_response()),
+            Err(error) => error.into_response(),
+        };
+    }
+    let Some(token) = crate::api::farol_auth::session_token_from(&headers) else {
+        return unauthorized_me();
+    };
+    let info = match authority::load_session(&state.pool, &token).await {
+        Ok(Some(info)) => info,
+        Ok(None) => return unauthorized_me(),
+        Err(e) => {
+            tracing::error!(error = %e, "runner session lookup failed");
+            return me_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({
+                    "code": "authority_unavailable",
+                    "message": "Runner authority unavailable",
+                }),
+            );
+        }
+    };
+    let held = match authority::held_access(&state.pool, &info.principal_id).await {
+        Ok(held) => held,
+        Err(e) => {
+            tracing::error!(error = %e, "held access lookup failed");
+            return me_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({
+                    "code": "authority_unavailable",
+                    "message": "Runner authority unavailable",
+                }),
+            );
+        }
+    };
+    let admin = held
+        .iter()
+        .any(|access| access.allows(Scope::InstanceAdmin, None, None));
+    let mut scopes: Vec<String> = held
+        .iter()
+        .flat_map(|access| access.scopes.iter().map(|scope| scope.as_str().to_string()))
+        .collect();
+    scopes.sort();
+    scopes.dedup();
+    match me_response(&state, &info.principal_id, scopes, admin).await {
+        Ok(Json(view)) => no_store(Json(view).into_response()),
+        Err(error) => error.into_response(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -819,6 +1027,7 @@ pub fn router() -> Router<AppState> {
 #[openapi(
     paths(
         instance_handler,
+        me_handler,
         members_handler,
         delete_member_handler,
         list_tokens_handler,
@@ -830,6 +1039,9 @@ pub fn router() -> Router<AppState> {
         InstanceAiView,
         InstanceEmailView,
         InstanceIdentityView,
+        MeView,
+        MePrincipalView,
+        MeIdentityView,
         MemberView,
         ProjectTokenView,
         CreatedProjectTokenView,
