@@ -6,6 +6,7 @@
 //! cohosted proxy uses, through a loopback Bun bridge bound to the runner
 //! with a per-request secret.
 
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -66,9 +67,31 @@ fn json_error(status: StatusCode, error: &str) -> Response {
 }
 
 struct BridgeChild {
-    _child: Child,
+    child: Option<Child>,
+    dir: PathBuf,
     port: u16,
     token: String,
+}
+
+impl Drop for BridgeChild {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            let _ = std::fs::remove_dir_all(&self.dir);
+            return;
+        };
+        let _ = child.start_kill();
+        let dir = self.dir.clone();
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = child.wait().await;
+                let _ = tokio::fs::remove_dir_all(&dir).await;
+            });
+        } else {
+            drop(child);
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
 }
 
 async fn launch_bridge(config: &VoidProxyConfig) -> Result<BridgeChild, String> {
@@ -82,16 +105,24 @@ async fn launch_bridge(config: &VoidProxyConfig) -> Result<BridgeChild, String> 
         use std::os::unix::fs::PermissionsExt;
         let _ = tokio::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).await;
     }
-    for source in crate::host::void_proxy::PROXY_SCRIPT.sources {
-        let path = dir.join(source.path);
-        if let Some(parent) = path.parent() {
-            tokio::fs::create_dir_all(parent)
+    let sources = async {
+        for source in crate::host::void_proxy::PROXY_SCRIPT.sources {
+            let path = dir.join(source.path);
+            if let Some(parent) = path.parent() {
+                tokio::fs::create_dir_all(parent)
+                    .await
+                    .map_err(|error| format!("create ai bridge source dir: {error}"))?;
+            }
+            tokio::fs::write(&path, source.contents)
                 .await
-                .map_err(|error| format!("create ai bridge source dir: {error}"))?;
+                .map_err(|error| format!("write ai bridge source: {error}"))?;
         }
-        tokio::fs::write(&path, source.contents)
-            .await
-            .map_err(|error| format!("write ai bridge source: {error}"))?;
+        Ok::<(), String>(())
+    }
+    .await;
+    if let Err(error) = sources {
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        return Err(error);
     }
 
     let mut command = Command::new("bun");
@@ -117,13 +148,19 @@ async fn launch_bridge(config: &VoidProxyConfig) -> Result<BridgeChild, String> 
         command.env("NOITE_AI_MODELS", &config.ai_models);
     }
 
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("spawn ai bridge: {error}"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "ai bridge stdout unavailable".to_string())?;
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+            return Err(format!("spawn ai bridge: {error}"));
+        }
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        return Err("ai bridge stdout unavailable".to_string());
+    };
     let mut lines = BufReader::new(stdout).lines();
     let started = tokio::time::timeout(Duration::from_secs(10), async {
         while let Ok(Some(line)) = lines.next_line().await {
@@ -146,6 +183,7 @@ async fn launch_bridge(config: &VoidProxyConfig) -> Result<BridgeChild, String> 
                 let _ = stderr.take(8192).read_to_end(&mut buf).await;
                 detail = String::from_utf8_lossy(&buf).trim().to_string();
             }
+            let _ = child.wait().await;
             let _ = tokio::fs::remove_dir_all(&dir).await;
             let reason = match other {
                 Ok(_) => "closed before reporting a port".to_string(),
@@ -170,13 +208,32 @@ async fn launch_bridge(config: &VoidProxyConfig) -> Result<BridgeChild, String> 
             }
         });
     }
-    let _ = tokio::fs::remove_dir_all(&dir).await;
-
     Ok(BridgeChild {
-        _child: child,
+        child: Some(child),
+        dir,
         port,
         token,
     })
+}
+
+fn bridge_body<S, E>(chunks: S, child: Option<BridgeChild>) -> Body
+where
+    S: futures::Stream<Item = Result<Bytes, E>> + Unpin + Send + 'static,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let stream = futures::stream::unfold(Some((chunks, child)), |state| async move {
+        let (mut chunks, child) = state?;
+        match chunks.next().await {
+            Some(Ok(chunk)) => Some((Ok::<Bytes, std::io::Error>(chunk), Some((chunks, child)))),
+            Some(Err(error)) => {
+                drop(child);
+                Some((Err(std::io::Error::other(error)), None))
+            }
+            None => None,
+        }
+    });
+
+    Body::from_stream(stream)
 }
 
 fn bridge_response(response: reqwest::Response, child: Option<BridgeChild>) -> Response {
@@ -195,24 +252,14 @@ fn bridge_response(response: reqwest::Response, child: Option<BridgeChild>) -> R
         }
     }
 
-    let chunks = response.bytes_stream();
-    let stream = futures::stream::unfold((chunks, child), |(mut chunks, child)| async move {
-        match chunks.next().await {
-            Some(Ok(chunk)) => Some((Ok::<Bytes, std::io::Error>(chunk), (chunks, child))),
-            Some(Err(error)) => Some((Err(std::io::Error::other(error)), (chunks, child))),
-            None => {
-                drop(child);
-                None
-            }
-        }
-    });
+    let body = bridge_body(response.bytes_stream(), child);
 
     let mut builder = Response::builder().status(status);
     for (name, value) in &headers {
         builder = builder.header(name, value);
     }
     builder
-        .body(Body::from_stream(stream))
+        .body(body)
         .unwrap_or_else(|_| json_error(StatusCode::BAD_GATEWAY, "ai proxy unavailable"))
 }
 
@@ -310,4 +357,95 @@ pub async fn provider_handler(
     body: Bytes,
 ) -> Response {
     forward(state, access, "provider", body).await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    use axum::body::Body;
+    use bytes::Bytes;
+    use futures::StreamExt as _;
+    use tokio::process::Command;
+
+    use super::{bridge_body, BridgeChild};
+
+    fn ai_test_child() -> (BridgeChild, PathBuf, u32) {
+        let dir = std::env::temp_dir().join(format!("noite-ai-test-{}", crate::models::new_id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let mut command = Command::new("sleep");
+        command.arg("60").kill_on_drop(true);
+        let child = command.spawn().expect("sleep child");
+        let pid = child.id().expect("child pid");
+
+        (
+            BridgeChild {
+                child: Some(child),
+                dir: dir.clone(),
+                port: 0,
+                token: String::new(),
+            },
+            dir,
+            pid,
+        )
+    }
+
+    async fn ai_wait_cleaned(dir: &Path, pid: u32) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+
+        loop {
+            let process_gone = !Path::new(&format!("/proc/{pid}")).exists();
+
+            if !dir.exists() && process_gone {
+                return;
+            }
+
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "bridge child {pid} or temp dir {} survived",
+                dir.display()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn ai_bridge_stream_error_emits_once_then_ends_and_kills_child() {
+        let (child, dir, pid) = ai_test_child();
+        assert!(dir.exists(), "temp dir must live while child lives");
+
+        let stream = futures::stream::unfold(0u8, |state| async move {
+            match state {
+                0 => Some((
+                    Err::<Bytes, std::io::Error>(std::io::Error::other("upstream reset")),
+                    1u8,
+                )),
+                _ => panic!("chunk stream polled after terminal error"),
+            }
+        })
+        .boxed();
+
+        let body = bridge_body(stream, Some(child));
+        let mut data = body.into_data_stream();
+        let first = data.next().await.expect("error frame");
+        assert!(first.is_err(), "chunk error is forwarded");
+        assert!(
+            data.next().await.is_none(),
+            "stream must end after one error without polling upstream again"
+        );
+        ai_wait_cleaned(&dir, pid).await;
+    }
+
+    #[tokio::test]
+    async fn ai_bridge_cancellation_kills_child_and_cleans_dir() {
+        let (child, dir, pid) = ai_test_child();
+        let stream = futures::stream::pending::<Result<Bytes, std::io::Error>>();
+        let body: Body = bridge_body(stream, Some(child));
+
+        assert!(dir.exists(), "temp dir must live while child lives");
+
+        drop(body);
+        ai_wait_cleaned(&dir, pid).await;
+    }
 }

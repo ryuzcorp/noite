@@ -770,23 +770,38 @@ describe("/ai/provider auth headers", () => {
 });
 
 describe("/ai/provider responses", () => {
-  test("upstream JSON errors map to {error} with the upstream status", async () => {
+  test("upstream 429 becomes the UsageLimit wire shape", async () => {
     const upstream = await startUpstream(() =>
-      Response.json({ error: { message: "slow down" } }, { status: 429 })
+      Response.json(
+        { error: { message: "slow down" } },
+        { headers: { "retry-after": "30" }, status: 429 }
+      )
     );
 
     try {
-      const { status, json } = await post(
-        "/ai/provider",
-        providerBody({}),
+      const res = await handleFetch(
+        new Request("https://proxy/ai/provider", {
+          body: JSON.stringify({
+            aiToken: "test-token-0123456789abcdef",
+            projectId: "proj_test123",
+            ...providerBody(),
+          }),
+          headers: { "content-type": "application/json" },
+          method: "POST",
+        }),
         aiEnv(),
-        {
-          fetchUpstream: localFetch(upstream.url),
-        }
+        { fetchUpstream: localFetch(upstream.url) }
       );
 
-      expect(status).toBe(429);
-      expect(json).toEqual({ error: "slow down" });
+      expect(res.status).toBe(429);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      expect(res.headers.get("retry-after")).toBe("30");
+      expect(await res.json()).toMatchObject({
+        code: "usage_limit",
+        message: "AI usage limit exceeded.",
+        reason: "rate_limit",
+        resource: "ai",
+      });
     } finally {
       upstream.close();
     }
@@ -1190,6 +1205,41 @@ describe("/ai/run", () => {
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toBe("text/event-stream");
     expect(await res.text()).toBe(frames.join(""));
+  });
+
+  test("unterminated Workers SSE line over 1 MiB emits void:error and cancels upstream", async () => {
+    const huge = `data: ${"x".repeat(1_048_576)}`;
+    let cancelled = false;
+
+    const res = await postRun(
+      aiEnv(),
+      {
+        inputs: { messages: [{ content: "hi", role: "user" }], stream: true },
+        model: WORKERS_CHAT,
+      },
+      {
+        fetchUpstream: () =>
+          Promise.resolve(
+            new Response(
+              new ReadableStream({
+                cancel() {
+                  cancelled = true;
+                },
+                start(controller) {
+                  controller.enqueue(new TextEncoder().encode(huge));
+                },
+              }),
+              { headers: { "content-type": "text/event-stream" } }
+            )
+          ),
+      }
+    );
+
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe(
+      'event: void:error\ndata: {"message":"Generation was interrupted. Please try again."}\n\n'
+    );
+    expect(cancelled).toBe(true);
   });
 
   test.each([
@@ -1620,4 +1670,52 @@ describe("/ai/toMarkdown", () => {
         "toMarkdown input x.txt has no readable text; send the document as a string, data URL or base64 payload",
     });
   });
+});
+
+describe("AI upstream redirects", () => {
+  test.each([
+    ["chat run", "/ai/run", { inputs: { messages: [] }, model: WORKERS_CHAT }],
+    [
+      "embeddings run",
+      "/ai/run",
+      { inputs: { text: "hi" }, model: "text-embedding-3-small" },
+    ],
+    [
+      "image run",
+      "/ai/run",
+      { inputs: { prompt: "a cat" }, model: "openai/dall-e-3" },
+    ],
+    ["models", "/ai/models", { inputs: {} }],
+    ["provider", "/ai/provider", providerBody()],
+  ])(
+    "%s refuses 3xx with a clear JSON error and manual redirect",
+    async (_name, path, body) => {
+      let redirect: RequestRedirect | undefined;
+
+      const { status, json } = await post(
+        path,
+        body,
+        aiEnv({ NOITE_AI_API_KEY: "operator-secret" }),
+        {
+          fetchUpstream: (_url, { redirect: value }) => {
+            redirect = value;
+
+            return Promise.resolve(
+              new Response(null, {
+                headers: { location: "https://attacker.example/steal" },
+                status: 302,
+              })
+            );
+          },
+        }
+      );
+
+      expect(redirect).toBe("manual");
+      expect(status).toBe(502);
+      expect(json).toEqual({
+        error: "upstream redirect refused",
+        message: expect.stringContaining("HTTP 302"),
+      });
+    }
+  );
 });
