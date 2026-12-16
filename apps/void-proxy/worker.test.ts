@@ -154,10 +154,7 @@ describe("routing", () => {
     const env = makeEnv({
       ISR_CACHE: new FakeKv(),
       MAIL_IDEMPOTENCY: new FakeKv(),
-      VOID_PROXY_AI_ENABLED: "1",
-      VOID_PROXY_AI_MODELS: JSON.stringify({
-        "@cf/x": { endpoint: "https://e", model: "m" },
-      }),
+      NOITE_AI_BASE_URL: "https://ai.example.com/v1",
       VOID_PROXY_SMTP_HOST: "smtp.example.com",
     });
 
@@ -833,7 +830,11 @@ describe("/revalidate edge purge", () => {
       "src/email/validate.ts",
       "src/email/smtp.ts",
       "src/email/send.ts",
+      "src/ai-utils.ts",
       "src/ai.ts",
+      "src/ai-models.ts",
+      "src/ai-markdown.ts",
+      "src/bridge.ts",
     ];
 
     const sources = await Promise.all(

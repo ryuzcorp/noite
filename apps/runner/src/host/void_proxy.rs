@@ -28,15 +28,15 @@
 //! rotation flips the content hash and redeploys the proxy.
 //!
 //! Proxy-only settings (`VOID_PROXY_SMTP_USERNAME`,
-//! `VOID_PROXY_SMTP_PASSWORD`, `VOID_PROXY_AI_API_KEY`) are ordinary
+//! `VOID_PROXY_SMTP_PASSWORD`) are ordinary
 //! Settings rows (served like any other setting — single-operator premise,
 //! the control worker redacts values for the UI — inheritable and
 //! per-environment overridable) that [`split_proxy_settings`] pulls out of
 //! the Worker-vars input before the merges — they only ever reach the
 //! proxy render, never the app's vars or any process env (the names are
 //! [`crate::host::worker_vars`]-reserved on Void apps and process-reserved
-//! everywhere). No operator-wide secret ever lands in proxy vars: SMTP/AI
-//! credentials are per-app by construction.
+//! everywhere). The operator AI base URL, key and alias map (`NOITE_AI_*`)
+//! are also proxy-only vars: the key never reaches app Worker vars.
 
 use serde_json::{json, Value};
 
@@ -55,7 +55,6 @@ pub const MAIL_IDEMPOTENCY_NAMESPACE_ID: &str = "noite-void-proxy-mail";
 /// deploy naming them.
 pub const SMTP_USERNAME_SETTING: &str = "VOID_PROXY_SMTP_USERNAME";
 pub const SMTP_PASSWORD_SETTING: &str = "VOID_PROXY_SMTP_PASSWORD";
-pub const AI_API_KEY_SETTING: &str = "VOID_PROXY_AI_API_KEY";
 
 /// Deploy order among cohosted scripts: the proxy deploys after the
 /// sandbox controller ([`super::void_sandbox::SANDBOX_ORDER`]) and before
@@ -68,7 +67,7 @@ const SECRET_VARS: &[&str] = &[
     void_deploy::PROXY_TOKEN_VAR,
     SMTP_USERNAME_SETTING,
     SMTP_PASSWORD_SETTING,
-    AI_API_KEY_SETTING,
+    "NOITE_AI_API_KEY",
 ];
 
 /// The embedded proxy worker: `worker.ts` plus the `src/` tree it
@@ -96,8 +95,24 @@ const PROXY_SOURCES: &[CohostSource] = &[
         contents: include_str!("../../../void-proxy/src/revalidate.ts"),
     },
     CohostSource {
+        path: "src/ai-utils.ts",
+        contents: include_str!("../../../void-proxy/src/ai-utils.ts"),
+    },
+    CohostSource {
         path: "src/ai.ts",
         contents: include_str!("../../../void-proxy/src/ai.ts"),
+    },
+    CohostSource {
+        path: "src/ai-models.ts",
+        contents: include_str!("../../../void-proxy/src/ai-models.ts"),
+    },
+    CohostSource {
+        path: "src/ai-markdown.ts",
+        contents: include_str!("../../../void-proxy/src/ai-markdown.ts"),
+    },
+    CohostSource {
+        path: "src/bridge.ts",
+        contents: include_str!("../../../void-proxy/src/bridge.ts"),
     },
     CohostSource {
         path: "src/email/validate.ts",
@@ -134,7 +149,6 @@ pub const PROXY_SCRIPT: CohostedScript = CohostedScript {
 pub struct ProxySettings {
     pub smtp_username: Option<String>,
     pub smtp_password: Option<String>,
-    pub ai_api_key: Option<String>,
 }
 
 /// Split the proxy-only settings out of the merged Worker settings (app
@@ -152,7 +166,6 @@ pub fn split_proxy_settings(
         match name.as_str() {
             SMTP_USERNAME_SETTING => proxy.smtp_username = some,
             SMTP_PASSWORD_SETTING => proxy.smtp_password = some,
-            AI_API_KEY_SETTING => proxy.ai_api_key = some,
             _ => rest.push((name, value)),
         }
     }
@@ -221,16 +234,9 @@ pub fn render_proxy(ctx: &ProxyRenderCtx<'_>) -> RenderedCohost {
             Value::String(operator.email_allowlist.join(",")),
         );
     }
-    if operator.ai_enabled {
-        vars.insert(
-            "VOID_PROXY_AI_ENABLED".to_string(),
-            Value::String("1".to_string()),
-        );
-    }
-    put(&mut vars, "VOID_PROXY_AI_MODELS", &operator.ai_models);
-    if let Some(key) = &ctx.settings.ai_api_key {
-        put(&mut vars, AI_API_KEY_SETTING, key);
-    }
+    put(&mut vars, "NOITE_AI_BASE_URL", &operator.ai_base_url);
+    put(&mut vars, "NOITE_AI_API_KEY", &operator.ai_api_key);
+    put(&mut vars, "NOITE_AI_MODELS", &operator.ai_models);
     RenderedCohost {
         script: &PROXY_SCRIPT,
         secret_vars: SECRET_VARS,
@@ -265,10 +271,9 @@ mod tests {
             smtp_mode: crate::config::VoidSmtpMode::Implicit,
             smtp_allow_plaintext: false,
             email_allowlist: vec!["ops@example.com".to_string(), "@example.com".to_string()],
-            ai_enabled: true,
-            ai_models: r#"{"@cf/m": {"endpoint": "https://ai.example.com/v1", "model": "m"}}"#
-                .to_string(),
-            ai_allow_plaintext: false,
+            ai_base_url: "https://ai.example.com/v1".to_string(),
+            ai_api_key: "operator-ai-key".to_string(),
+            ai_models: r#"{"@cf/m":"gpt-4o-mini"}"#.to_string(),
         }
     }
 
@@ -276,7 +281,6 @@ mod tests {
         ProxySettings {
             smtp_username: Some("app-a-smtp-user".to_string()),
             smtp_password: Some("app-a-smtp-pass".to_string()),
-            ai_api_key: Some("app-a-ai-key".to_string()),
         }
     }
 
@@ -295,7 +299,11 @@ mod tests {
                 "src/isr-keys.ts",
                 "src/auth.ts",
                 "src/revalidate.ts",
+                "src/ai-utils.ts",
                 "src/ai.ts",
+                "src/ai-models.ts",
+                "src/ai-markdown.ts",
+                "src/bridge.ts",
                 "src/email/validate.ts",
                 "src/email/smtp.ts",
                 "src/email/send.ts",
@@ -359,9 +367,9 @@ mod tests {
                     "VOID_PROXY_SMTP_USERNAME": "app-a-smtp-user",
                     "VOID_PROXY_SMTP_PASSWORD": "app-a-smtp-pass",
                     "VOID_PROXY_EMAIL_ALLOWLIST": "ops@example.com,@example.com",
-                    "VOID_PROXY_AI_ENABLED": "1",
-                    "VOID_PROXY_AI_MODELS": r#"{"@cf/m": {"endpoint": "https://ai.example.com/v1", "model": "m"}}"#,
-                    "VOID_PROXY_AI_API_KEY": "app-a-ai-key",
+                    "NOITE_AI_BASE_URL": "https://ai.example.com/v1",
+                    "NOITE_AI_API_KEY": "operator-ai-key",
+                    "NOITE_AI_MODELS": r#"{"@cf/m":"gpt-4o-mini"}"#,
                 },
             })
         );
@@ -419,7 +427,6 @@ mod tests {
             settings: &ProxySettings {
                 smtp_username: Some("smtp-user-a".to_string()),
                 smtp_password: Some("smtp-pass-a".to_string()),
-                ai_api_key: Some("ai-key-a".to_string()),
             },
         });
         let b = render_proxy(&ProxyRenderCtx {
@@ -430,19 +437,24 @@ mod tests {
             settings: &ProxySettings {
                 smtp_username: Some("smtp-user-b".to_string()),
                 smtp_password: Some("smtp-pass-b".to_string()),
-                ai_api_key: Some("ai-key-b".to_string()),
             },
         });
         let a_text = serde_json::to_string(&a.config).unwrap();
         let b_text = serde_json::to_string(&b.config).unwrap();
-        for secret in ["token-a", "smtp-user-a", "smtp-pass-a", "ai-key-a"] {
+        for secret in ["token-a", "smtp-user-a", "smtp-pass-a"] {
             assert!(!b_text.contains(secret), "B's render leaks {}", secret);
         }
-        for secret in ["token-b", "smtp-user-b", "smtp-pass-b", "ai-key-b"] {
+        for secret in ["token-b", "smtp-user-b", "smtp-pass-b"] {
             assert!(!a_text.contains(secret), "A's render leaks {}", secret);
         }
-        // …while the operator section is shared.
-        for shared in ["smtp.example.com", "ops@example.com", "ai.example.com"] {
+        // …while the operator section, including the proxy-only AI key,
+        // is shared by every fleet.
+        for shared in [
+            "smtp.example.com",
+            "ops@example.com",
+            "ai.example.com",
+            "operator-ai-key",
+        ] {
             assert!(a_text.contains(shared), "A lost {}", shared);
             assert!(b_text.contains(shared), "B lost {}", shared);
         }
@@ -458,14 +470,12 @@ mod tests {
             (SMTP_USERNAME_SETTING.to_string(), "u".to_string()),
             ("PORT".to_string(), "1".to_string()),
             (SMTP_PASSWORD_SETTING.to_string(), "p".to_string()),
-            (AI_API_KEY_SETTING.to_string(), "k".to_string()),
         ]);
         assert_eq!(
             proxy,
             ProxySettings {
                 smtp_username: Some("u".to_string()),
                 smtp_password: Some("p".to_string()),
-                ai_api_key: Some("k".to_string()),
             }
         );
         assert_eq!(

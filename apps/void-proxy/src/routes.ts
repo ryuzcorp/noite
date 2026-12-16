@@ -11,9 +11,10 @@
  *     [*] --> Removed: POST /email/relay (tombstone)
  *     [*] --> Revalidate: POST /revalidate
  *     [*] --> EmailSend: POST /email/send
+ *     [*] --> AiModels: POST /ai/models
  *     [*] --> AiProvider: POST /ai/provider
  *     [*] --> AiRun: POST /ai/run
- *     [*] --> AiUnavailable: POST /ai/models | /ai/toMarkdown
+ *     [*] --> AiToMarkdown: POST /ai/toMarkdown
  * ```
  *
  * `Removed` is a tombstone, not a handler: it answers 404 before
@@ -23,9 +24,10 @@
  */
 
 export type ProxyRoute =
+  | { readonly _tag: "AiModels" }
   | { readonly _tag: "AiProvider" }
   | { readonly _tag: "AiRun" }
-  | { readonly _tag: "AiUnavailable" }
+  | { readonly _tag: "AiToMarkdown" }
   | { readonly _tag: "EmailSend" }
   | { readonly _tag: "Health" }
   | { readonly _tag: "Removed" }
@@ -41,9 +43,12 @@ type PostRoute = Exclude<ProxyRoute, { _tag: "Health" }>;
 /** The POST route table: one case per path, `null` for anything else. */
 const postRoute = (path: string): PostRoute | null => {
   switch (path) {
-    case "/ai/models":
+    case "/ai/models": {
+      return { _tag: "AiModels" };
+    }
+
     case "/ai/toMarkdown": {
-      return { _tag: "AiUnavailable" };
+      return { _tag: "AiToMarkdown" };
     }
 
     case "/ai/provider": {

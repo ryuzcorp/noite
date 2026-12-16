@@ -57,18 +57,7 @@ pub(super) async fn get_principal(
 /// contract names explicitly present (Images stays off in Noite; the slice-1
 /// baseline advertises it as false).
 pub(crate) fn capabilities_json(state: &AppState) -> Value {
-    let mut map = serde_json::Map::new();
-    for (name, on) in crate::api::void_platform::discovery::CAPABILITIES {
-        let on = if *name == "sandbox" {
-            !state.config.sandbox_disabled
-        } else {
-            *on
-        };
-        map.insert((*name).to_string(), Value::Bool(on));
-    }
-    map.entry("images".to_string())
-        .or_insert(Value::Bool(false));
-    Value::Object(map)
+    crate::api::void_platform::discovery::capabilities_for(&state.config)
 }
 
 /// Whether a principal currently holds independent instance-admin standing: a
