@@ -70,6 +70,7 @@ pub struct UserView {
     pub name: String,
     pub disabled: bool,
     pub group_ids: Vec<String>,
+    pub passkey_count: i64,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -78,6 +79,12 @@ async fn user_view(pool: &sqlx::SqlitePool, user: &store::User) -> Result<UserVi
     let group_ids = store::user_group_ids(pool, &user.id)
         .await
         .map_err(|e| db_err("identity user groups lookup", e))?;
+    let passkey_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM identity_passkey WHERE user_id = ?")
+            .bind(&user.id)
+            .fetch_one(pool)
+            .await
+            .map_err(|e| db_err("identity user passkeys lookup", e))?;
     Ok(UserView {
         id: user.id.clone(),
         email: user.email.clone(),
@@ -86,6 +93,7 @@ async fn user_view(pool: &sqlx::SqlitePool, user: &store::User) -> Result<UserVi
         name: user.name.clone(),
         disabled: user.disabled,
         group_ids,
+        passkey_count,
         created_at: user.created_at.clone(),
         updated_at: user.updated_at.clone(),
     })

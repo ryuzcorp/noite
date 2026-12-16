@@ -2646,8 +2646,73 @@
         ],
         "type": "object"
       },
+      "InstanceAiView": {
+        "properties": {
+          "aliases": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "upstreamHost": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "enabled",
+          "upstreamHost",
+          "aliases"
+        ],
+        "type": "object"
+      },
+      "InstanceEmailView": {
+        "properties": {
+          "domain": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "minuteLimit": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "monthlyLimit": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "recipients": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "enabled",
+          "domain",
+          "recipients",
+          "monthlyLimit",
+          "minuteLimit"
+        ],
+        "type": "object"
+      },
+      "InstanceIdentityView": {
+        "properties": {
+          "issuer": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "issuer"
+        ],
+        "type": "object"
+      },
       "InstanceView": {
         "properties": {
+          "ai": {
+            "$ref": "#/components/schemas/InstanceAiView"
+          },
           "baseDomain": {
             "type": "string"
           },
@@ -2659,6 +2724,12 @@
               "string",
               "null"
             ]
+          },
+          "email": {
+            "$ref": "#/components/schemas/InstanceEmailView"
+          },
+          "identity": {
+            "$ref": "#/components/schemas/InstanceIdentityView"
           },
           "platformVersion": {
             "type": "string"
@@ -2689,7 +2760,10 @@
           "baseDomain",
           "startedAt",
           "projects",
-          "tenancy"
+          "tenancy",
+          "ai",
+          "email",
+          "identity"
         ],
         "type": "object"
       },
@@ -6761,6 +6835,10 @@
           "name": {
             "type": "string"
           },
+          "passkeyCount": {
+            "format": "int64",
+            "type": "integer"
+          },
           "updatedAt": {
             "type": "string"
           },
@@ -6776,6 +6854,7 @@
           "name",
           "disabled",
           "groupIds",
+          "passkeyCount",
           "createdAt",
           "updatedAt"
         ],

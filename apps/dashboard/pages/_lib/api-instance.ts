@@ -77,6 +77,24 @@ export function eventsStreamQuery(input: EventsStreamQuery): string {
 
 // --- Instance health ---------------------------------------------------------
 
+export interface InstanceAiStatus {
+  enabled: boolean;
+  upstreamHost: string;
+  aliases: number;
+}
+
+export interface InstanceEmailStatus {
+  enabled: boolean;
+  domain: string;
+  recipients: "verified" | "any";
+  monthlyLimit: number;
+  minuteLimit: number;
+}
+
+export interface InstanceIdentityStatus {
+  issuer: string;
+}
+
 export interface InstanceInfo {
   version: string;
   celloVersion: string;
@@ -87,6 +105,9 @@ export interface InstanceInfo {
   startedAt: string;
   projects: number;
   tenancy: string;
+  ai?: InstanceAiStatus;
+  email?: InstanceEmailStatus;
+  identity?: InstanceIdentityStatus;
 }
 
 export function getInstanceInfo(runnerUrl: string): Promise<InstanceInfo> {

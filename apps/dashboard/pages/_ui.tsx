@@ -110,6 +110,9 @@ const styles = stylex.create({
     height: "2.5rem",
     width: "100%",
   },
+  alertBody: {
+    gridColumn: "1 / -1",
+  },
 });
 
 export function PageHeader({
@@ -152,7 +155,7 @@ export function Note({
       class={alert({ variant: tone ?? "default" })}
       role={tone === "destructive" ? "alert" : "status"}
     >
-      <div>
+      <div class={stylex.attrs(styles.alertBody).class}>
         <p class={alertTitle()}>{title}</p>
         <div class={alertDescription()}>{children}</div>
       </div>

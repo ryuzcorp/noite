@@ -31,7 +31,7 @@ import {
   ScopeCheckList,
   ScopeChips,
 } from "../../_instance-kit.tsx";
-import { Blank, Muted, Panel, Section } from "../../_kit.tsx";
+import { Blank, Muted, Panel, Section, TableActionsHead } from "../../_kit.tsx";
 import {
   createInvite,
   initialInviteFlow,
@@ -338,7 +338,7 @@ function MembersBody({
                     <th class={tableHead()}>Kind</th>
                     <th class={tableHead()}>Scopes</th>
                     <th class={tableHead()}>Last seen</th>
-                    <th class={`${tableHead()} ${stylex.attrs(styles.actions).class}`}>Actions</th>
+                    <TableActionsHead />
                   </tr>
                 </thead>
                 <tbody class={tableBody()}>
@@ -581,7 +581,7 @@ function MembersBody({
                     <th class={tableHead()}>Resource</th>
                     <th class={tableHead()}>Scopes</th>
                     <th class={tableHead()}>Expires</th>
-                    <th class={`${tableHead()} ${stylex.attrs(styles.actions).class}`}>Actions</th>
+                    <TableActionsHead />
                   </tr>
                 </thead>
                 <tbody class={tableBody()}>

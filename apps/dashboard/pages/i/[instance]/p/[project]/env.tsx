@@ -33,7 +33,7 @@ import {
   Stack,
   TightStack,
 } from "../../../../_config-kit.tsx";
-import { Blank, Mono, Panel, Section } from "../../../../_kit.tsx";
+import { Blank, Mono, Panel, Section, TableActionsHead } from "../../../../_kit.tsx";
 import type { EnvVarView, TargetSummary } from "../../../../_lib/api.ts";
 import { hasScope, readSession } from "../../../../_lib/console.ts";
 import { absoluteTime, refLabel, timeAgo } from "../../../../_lib/format.ts";
@@ -553,7 +553,7 @@ export default function EnvPage() {
                       <th class={tableHead()}>Value</th>
                       <th class={tableHead()}>Scope</th>
                       <th class={tableHead()}>Updated</th>
-                      {canMutate ? <th class={tableHead()}>Actions</th> : null}
+                      {canMutate ? <TableActionsHead /> : null}
                     </tr>
                   </thead>
                   <tbody class={tableBody()}>

@@ -20,8 +20,9 @@ import {
   useInstanceInfo,
   type DetailItem,
 } from "../../_instance-kit.tsx";
-import { Mono, Panel, Section, Status } from "../../_kit.tsx";
+import { Mono, Muted, Panel, Section, Status } from "../../_kit.tsx";
 import { readConsoleState, loadConsole, type InstanceSummary } from "../../_lib/console.ts";
+import { instanceRecipientPolicyText } from "../../_lib/email.ts";
 import { absoluteTime, timeAgo } from "../../_lib/format.ts";
 import { useConsoleRoute } from "../../_lib/route.ts";
 import { LoadingRows, Note, PageHeader, Row, Unpaired } from "../../_ui.tsx";
@@ -45,6 +46,11 @@ const styles = stylex.create({
     padding: "0.75rem",
     fontSize: "0.875rem",
     color: colors.mutedForeground,
+  },
+  infoMono: {
+    fontFamily: "var(--font-mono)",
+    fontSize: "0.8125rem",
+    overflowWrap: "anywhere",
   },
 });
 
@@ -116,6 +122,53 @@ function SettingsBody({ instance, runnerUrl }: { instance: InstanceSummary; runn
           },
           { label: "Projects", value: String(info.projects) },
           { label: "Tenancy", value: info.tenancy },
+          {
+            label: "AI",
+            value:
+              info.ai?.enabled === true ? (
+                <span>
+                  OpenAI-compatible ·{" "}
+                  <span class={stylex.attrs(styles.infoMono).class}>{info.ai.upstreamHost}</span>
+                </span>
+              ) : (
+                <a
+                  href="https://noite.now/self-hosting/void-ai"
+                  target="_blank"
+                  rel="noopener"
+                  class={button({ variant: "link", size: "sm" })}
+                >
+                  Not configured
+                </a>
+              ),
+          },
+          {
+            label: "Email",
+            value:
+              info.email?.enabled === true ? (
+                <span>
+                  <span class={stylex.attrs(styles.infoMono).class}>{info.email.domain}</span> ·{" "}
+                  {instanceRecipientPolicyText(info.email.recipients)}
+                </span>
+              ) : (
+                <a
+                  href="https://noite.now/apps/email"
+                  target="_blank"
+                  rel="noopener"
+                  class={button({ variant: "link", size: "sm" })}
+                >
+                  Not configured
+                </a>
+              ),
+          },
+          {
+            label: "Noite ID",
+            value:
+              info.identity?.issuer === undefined || info.identity.issuer === "" ? (
+                <Muted>Unavailable</Muted>
+              ) : (
+                <span class={stylex.attrs(styles.infoMono).class}>{info.identity.issuer}</span>
+              ),
+          },
         ];
 
   const connectionItems: DetailItem[] = [

@@ -6,6 +6,7 @@ import {
   ChartColumn,
   Clock,
   Database,
+  Fingerprint,
   FlaskConical,
   Gauge,
   Globe,
@@ -13,6 +14,8 @@ import {
   KeyRound,
   LayoutDashboard,
   LayoutGrid,
+  Lock,
+  Mail,
   Rocket,
   ScrollText,
   Server,
@@ -41,6 +44,12 @@ export const INSTANCE_NAV: readonly NavItem[] = [
 ];
 
 export const INSTANCE_ADMIN_NAV: readonly NavItem[] = [
+  {
+    segment: "identity",
+    label: "Identity",
+    icon: Fingerprint,
+    scope: "instance:admin",
+  },
   { segment: "members", label: "Members", icon: Users, scope: "instance:admin" },
   { segment: "tokens", label: "Tokens", icon: ShieldCheck, scope: "instance:admin" },
   { segment: "audit", label: "Audit log", icon: ScrollText },
@@ -55,7 +64,9 @@ export const PROJECT_TABS: readonly NavItem[] = [
   { segment: "errors", label: "Errors", icon: TriangleAlert },
   { segment: "data", label: "Data", icon: Database },
   { segment: "env", label: "Environment", icon: KeyRound },
+  { segment: "access", label: "Access", icon: Lock },
   { segment: "domains", label: "Domains", icon: Globe },
+  { segment: "email", label: "Email", icon: Mail },
   { segment: "triggers", label: "Triggers", icon: Clock },
   { segment: "ci", label: "CI", icon: History },
   { segment: "settings", label: "Settings", icon: SlidersHorizontal },

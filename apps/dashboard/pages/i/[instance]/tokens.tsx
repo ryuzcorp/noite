@@ -31,7 +31,17 @@ import {
   ScopeChips,
   useProjects,
 } from "../../_instance-kit.tsx";
-import { Blank, Mono, Muted, Panel, RowLink, Rows, Section, Truncate } from "../../_kit.tsx";
+import {
+  Blank,
+  Mono,
+  Muted,
+  Panel,
+  RowLink,
+  Rows,
+  Section,
+  TableActionsHead,
+  Truncate,
+} from "../../_kit.tsx";
 import {
   addOidcTrust,
   deleteOidcTrust,
@@ -336,7 +346,7 @@ function TokensBody({
                     <th class={tableHead()}>Scopes</th>
                     <th class={tableHead()}>Patterns</th>
                     <th class={tableHead()}>Created</th>
-                    <th class={`${tableHead()} ${stylex.attrs(styles.actions).class}`}>Actions</th>
+                    <TableActionsHead />
                   </tr>
                 </thead>
                 <tbody class={tableBody()}>
