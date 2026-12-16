@@ -299,6 +299,19 @@ struct Line {
     trace: Option<(String, RequestCtx)>,
 }
 
+/// Whether forwarded `Cf-*` headers on this access-log line may be believed:
+/// the loopback forwarding path, or a peer inside the configured Cloudflare
+/// trusted-proxy ranges. A public peer may send arbitrary CF-* headers.
+pub(crate) fn remote_ip_trusted(cfg: &Config, v: &serde_json::Value) -> bool {
+    v.pointer("/request/remote_ip")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|raw| raw.parse::<std::net::IpAddr>().ok())
+        .is_some_and(|peer| {
+            ((cfg.tunnel_ingress || cfg.external_ingress) && peer.is_loopback())
+                || (cfg.edge.trusted_proxies.cloudflare && cfg.edge.trusted_proxies.trusts(peer))
+        })
+}
+
 /// Whether the line's response came from the fleet's own `reverse_proxy`.
 ///
 /// The static edge config appends three fields to every serving-site line
@@ -314,7 +327,7 @@ struct Line {
 /// (no proxy ran), a fallback answer and the starting page do not — otherwise
 /// one unauthenticated request per sleep window could keep any idle app awake
 /// and inflate its counters.
-fn served_by_fleet(v: &serde_json::Value, cfg: &Config) -> bool {
+pub(crate) fn served_by_fleet(v: &serde_json::Value, cfg: &Config) -> bool {
     let field = |name: &str| {
         v.pointer(&format!("/{name}"))
             .and_then(|x| x.as_str())
@@ -399,15 +412,9 @@ fn parse_line(
     };
     // A public peer may send arbitrary CF-* headers. Only attribute the
     // country on the loopback forwarding path or from a trusted CF proxy.
-    let country = v
-        .pointer("/request/remote_ip")
-        .and_then(serde_json::Value::as_str)
-        .and_then(|raw| raw.parse::<std::net::IpAddr>().ok())
-        .filter(|peer| {
-            ((cfg.tunnel_ingress || cfg.external_ingress) && peer.is_loopback())
-                || (cfg.edge.trusted_proxies.cloudflare && cfg.edge.trusted_proxies.trusts(*peer))
-        })
-        .and_then(|_| header_opt("Cf-Ipcountry"));
+    let country = remote_ip_trusted(cfg, &v)
+        .then(|| header_opt("Cf-Ipcountry"))
+        .flatten();
     let pageview = db::traffic::classify_pageview(
         method,
         uri,

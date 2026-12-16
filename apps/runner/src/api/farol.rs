@@ -22,8 +22,9 @@ use crate::{authority, AppState};
 
 use super::{
     farol_audit, farol_builds, farol_commits, farol_data, farol_fence, farol_grants, farol_hosted,
-    farol_mcp, farol_ops, farol_pairing, farol_previews, farol_projects, farol_replay,
-    farol_sandbox, farol_snapshots, farol_streams, farol_transfer, farol_usage, farol_workflows,
+    farol_kv, farol_mcp, farol_observe, farol_ops, farol_pairing, farol_previews, farol_projects,
+    farol_replay, farol_sandbox, farol_snapshots, farol_streams, farol_transfer, farol_usage,
+    farol_workflows,
 };
 
 #[derive(Serialize, ToSchema)]
@@ -266,6 +267,8 @@ fn build_openapi() -> utoipa::openapi::OpenApi {
     api.merge(farol_usage::UsageApi::openapi());
     api.merge(farol_workflows::WorkflowsApi::openapi());
     api.merge(farol_data::DataApi::openapi());
+    api.merge(farol_kv::KvApi::openapi());
+    api.merge(farol_observe::ObserveApi::openapi());
     api.merge(super::farol_auth::AuthApi::openapi());
     api.merge(super::farol_oauth::OAuthApi::openapi());
     api.components
@@ -336,6 +339,8 @@ pub(super) fn router(state: &AppState, origins: DashboardOrigins) -> Router<AppS
         .merge(farol_usage::router())
         .merge(farol_workflows::router())
         .merge(farol_data::router())
+        .merge(farol_kv::router())
+        .merge(farol_observe::router())
         .merge(farol_pairing::authenticated_router().route_layer(refuse()))
         // Invites mint human access: operator-only over loopback on hosted
         // installs, untouched elsewhere.
