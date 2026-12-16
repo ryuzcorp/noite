@@ -159,6 +159,13 @@ type Route struct {
 	// rate down per 10 s window, widening it below 6/min), IPv6 /64 collapse.
 	ClientRPM  uint32 `json:"client_rpm,omitempty"`
 	ClientZone string `json:"client_zone,omitempty"`
+	// Upload per-client zone (0 = off): on an API route, PUT requests
+	// under /void-upload/ spend this budget instead of ClientRPM so a
+	// deploy's asset burst never exhausts the API's own budget. Built with
+	// the same window rounding and IPv6 /64 collapse as ClientRPM. Only
+	// KindAPI may set it.
+	UploadRPM  uint32 `json:"upload_rpm,omitempty"`
+	UploadZone string `json:"upload_zone,omitempty"`
 	// Shared per-app zone (0 = off).
 	AppRPM  uint32 `json:"app_rpm,omitempty"`
 	AppZone string `json:"app_zone,omitempty"`
@@ -338,7 +345,7 @@ func (r Route) validate() error {
 		if r.Asleep || r.Gated {
 			return fmt.Errorf("deny route must not sleep or gate")
 		}
-		if r.ClientRPM > 0 || r.AppRPM > 0 {
+		if r.ClientRPM > 0 || r.AppRPM > 0 || r.UploadRPM > 0 || r.UploadZone != "" {
 			return fmt.Errorf("deny route must not set rate limits")
 		}
 		if len(r.LookTokens) > 0 {
@@ -359,7 +366,7 @@ func (r Route) validate() error {
 		if r.Asleep || r.Gated {
 			return fmt.Errorf("report route must not sleep or gate")
 		}
-		if r.ClientRPM > 0 || r.ClientZone != "" || r.AppRPM > 0 || r.AppZone != "" {
+		if r.ClientRPM > 0 || r.ClientZone != "" || r.AppRPM > 0 || r.AppZone != "" || r.UploadRPM > 0 || r.UploadZone != "" {
 			return fmt.Errorf("report route must not set rate limits")
 		}
 		if r.State != "" || r.NoIndex || r.MonthlyCap > 0 || r.MonthUsed > 0 || r.MonthWindow != "" || r.Isolate || r.BrowserTelemetry || r.EnvironmentID != "" || r.VoidAccess {
@@ -376,7 +383,7 @@ func (r Route) validate() error {
 	if !validUpstream(r.Upstream) {
 		return fmt.Errorf("upstream %q must be 127.0.0.1:<port>", r.Upstream)
 	}
-	if r.ClientRPM > maxRPM || r.AppRPM > maxRPM {
+	if r.ClientRPM > maxRPM || r.AppRPM > maxRPM || r.UploadRPM > maxRPM {
 		return fmt.Errorf("rpm out of range")
 	}
 	if r.ClientRPM > 0 && r.ClientZone == "" {
@@ -384,6 +391,12 @@ func (r Route) validate() error {
 	}
 	if r.AppRPM > 0 && r.AppZone == "" {
 		return fmt.Errorf("app_rpm without app_zone")
+	}
+	if (r.UploadRPM > 0 || r.UploadZone != "") && r.Kind != KindAPI {
+		return fmt.Errorf("kind %q must not set upload limits", r.Kind)
+	}
+	if r.UploadRPM > 0 && r.UploadZone == "" {
+		return fmt.Errorf("upload_rpm without upload_zone")
 	}
 	if r.Asleep && !(shape == ShapeFleet || shape == ShapeEnv || shape == ShapeParked) {
 		return fmt.Errorf("kind %q must not be asleep", r.Kind)

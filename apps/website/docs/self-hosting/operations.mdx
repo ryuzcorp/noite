@@ -177,7 +177,7 @@ Image rules follow the platform's container rules, with two sandbox additions. A
 - **A deploy fails with `cello deploy does not support these config keys`**: a Wrangler key Cello does not accept. Noite strips the keys it consumes (`release`, `build`) before deploying; anything else must go.
 - **A deploy fails with `nothing to deploy`**: the tree has no Wrangler config, no `index.html` in `dist/`, `build/` or `out/`, and no `package.json` `main`. See [No config at all](/apps/build#no-config-at-all).
 - **A deploy fails with `starts a Node HTTP server`**: `package.json` `main` calls `.listen()`. Noite runs Workers; see [Frameworks and Node servers](/apps/build#frameworks-and-node-servers).
-- **Many `429` responses**: the edge rate limits. Behind a proxy, check `NOITE_TRUSTED_PROXIES`; otherwise raise `NOITE_EDGE_RPM` or the app's own limit ([Edge protection](/self-hosting/protection)).
+- **Many `429` responses**: the edge rate limits. Behind a proxy, check `NOITE_TRUSTED_PROXIES`; otherwise raise `NOITE_EDGE_RPM` (or `NOITE_EDGE_UPLOAD_RPM` for deploy uploads) or the app's own limit ([Edge protection](/self-hosting/protection)).
 - **Metrics, logs or errors are missing for a period**: the ingest now holds its watermark on a failed pass and catches up hour by hour, so most gaps fill themselves in within a flush interval or two. If a gap persists, replay the window by hand (idempotent, bounded by retention):
 
   ```bash

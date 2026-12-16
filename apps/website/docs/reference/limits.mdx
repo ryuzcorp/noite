@@ -44,11 +44,12 @@ The edge (Caddy) limits every site before a request reaches a worker. Requests p
 | Layer | Var | Default | Scope | Over-limit |
 | --- | --- | --- | --- | --- |
 | Edge, per visitor | `NOITE_EDGE_RPM` | `1800` | Per client IP, per site: the API, the fallback page, each app across all its hostnames | `429` + `Retry-After` |
+| Edge, deploy upload | `NOITE_EDGE_UPLOAD_RPM` | `12000` | Per client IP on `PUT /void-upload/*` on the API host; `0` falls back to the API limit | `429` + `Retry-After` |
 | Edge, git | `NOITE_EDGE_GIT_RPM` | `120` | Per client IP on `git.` | `429` + `Retry-After` |
 | Edge, whole app | `NOITE_EDGE_APP_RPM` | `0` (none) | Per app, across every client | `429` + `Retry-After` |
 | Runner login | built in | `30` login requests per 10 min | Per client IP on the Void login flow | `429` |
 
-An app admin can override both app limits (per visitor and whole app) in the app's **Settings → Limits**. The edge counts over a sliding window whose whole-event budget never exceeds the configured rate: 1800/min lets 300 requests through in any 10 seconds, and below 6/min the window widens so a small limit stays small (1/min is one request per 60 s). `Retry-After` carries the real remaining time of the limit that refused. Per-visitor limits group IPv6 addresses by `/64`. Behind a proxy, see [Edge protection](/self-hosting/protection).
+An app admin can override both app limits (per visitor and whole app) in the app's **Settings → Limits**. Deploy asset uploads (`PUT /void-upload/*`) on the API host count against their own per-visitor budget so a deploy's burst of hundreds of files does not exhaust the API's limit; every other API path keeps `NOITE_EDGE_RPM`. The edge counts over a sliding window whose whole-event budget never exceeds the configured rate: 1800/min lets 300 requests through in any 10 seconds, and below 6/min the window widens so a small limit stays small (1/min is one request per 60 s). `Retry-After` carries the real remaining time of the limit that refused. Per-visitor limits group IPv6 addresses by `/64`. Behind a proxy, see [Edge protection](/self-hosting/protection).
 
 The edge also bounds each request before a worker sees it: request headers past 16 KiB answer `431`, header fields whose names contain `_` or `.` are dropped (a backend that maps `-`, `_` and `.` to one name would read them as another header), and a body upload or response write that makes no progress for a minute closes the connection. A pause between writes, like a quiet event stream, does not count.
 

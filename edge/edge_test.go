@@ -156,6 +156,9 @@ func TestValidate(t *testing.T) {
 		{Exact: map[string]Route{"a": {Kind: KindTenant}}},
 		{Exact: map[string]Route{"a": {Kind: KindDeny, Upstream: "127.0.0.1:1"}}},
 		{Exact: map[string]Route{"a": {Kind: KindTenant, Upstream: "127.0.0.1:1", ClientRPM: 1}}},
+		{Exact: map[string]Route{"a": {Kind: KindTenant, Upstream: "127.0.0.1:1", UploadRPM: 60, UploadZone: "u"}}},
+		{Exact: map[string]Route{"a": {Kind: KindGit, Upstream: "127.0.0.1:1", UploadRPM: 60, UploadZone: "u"}}},
+		{Exact: map[string]Route{"a": {Kind: KindAPI, Upstream: "127.0.0.1:1", UploadRPM: 60}}},
 		{Exact: map[string]Route{"B.test": {Kind: KindTenant, Upstream: "127.0.0.1:1"}}},
 		{Exact: map[string]Route{"a": {Kind: KindTenant, Upstream: "10.0.0.1:1"}}},
 		{Exact: map[string]Route{"a": {Kind: KindTenant, Upstream: "127.0.0.1:0"}}},
@@ -193,7 +196,8 @@ func TestValidate(t *testing.T) {
 		}
 	}
 	good := &Table{Exact: map[string]Route{
-		"a": {Kind: KindTenant, Upstream: "127.0.0.1:1", ClientRPM: 60, ClientZone: "c", AppRPM: 6, AppZone: "a"},
+		"a":   {Kind: KindTenant, Upstream: "127.0.0.1:1", ClientRPM: 60, ClientZone: "c", AppRPM: 6, AppZone: "a"},
+		"api": {Kind: KindAPI, Upstream: "127.0.0.1:1", ClientRPM: 1800, ClientZone: "c", UploadRPM: 12000, UploadZone: "u"},
 	}, Wildcards: []Wildcard{{Suffix: ".b", Route: Route{Kind: KindDeny}}}}
 	if err := good.Validate(); err != nil {
 		t.Errorf("good table rejected: %v", err)
@@ -568,6 +572,61 @@ func TestSweepKeepsLiveThrottle(t *testing.T) {
 	l.Sweep(keep, time.Second)
 	if got := stampCount(l, "z", "k"); got != 0 {
 		t.Fatalf("sweep kept an idle key: %d stamps left", got)
+	}
+}
+
+// TestAPIUploadBudgetIsSeparateFromAPI checks the deploy-sized upload zone
+// admits a deploy's burst on the API host while the API's own per-client
+// budget still limits another path from the same client.
+func TestAPIUploadBudgetIsSeparateFromAPI(t *testing.T) {
+	const clientIP = "10.9.9.9"
+	up := "127.0.0.1:1"
+	h := testHandler(t, &Table{Generation: 1, Exact: map[string]Route{
+		"api.test": {
+			Kind:       KindAPI,
+			Upstream:   up,
+			ClientRPM:  1800,
+			ClientZone: "platform:client:api",
+			UploadRPM:  12000,
+			UploadZone: "platform:client:upload",
+		},
+	}})
+	// Freeze the limiter clock: every request is inside one 10 s window.
+	shared.mu.Lock()
+	shared.st.lim = NewLimiter(func() time.Time { return time.Unix(0, 0) })
+	shared.publishLocked()
+	shared.mu.Unlock()
+	next, _ := nextOK(map[string]string{VarRoute: KindAPI, VarUpstream: up})
+	req := func(method, path string) *http.Request {
+		r := httptest.NewRequest(method, "http://api.test"+path, nil)
+		ctx := context.WithValue(r.Context(), caddyhttp.VarsCtxKey,
+			map[string]any{caddyhttp.ClientIPVarKey: clientIP})
+		return r.WithContext(ctx)
+	}
+	serve := func(method, path string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		if err := h.ServeHTTP(w, req(method, path), next); err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		return w
+	}
+	for i := range 1000 {
+		if w := serve(http.MethodPut, "/void-upload/asset/x"); w.Code != http.StatusOK {
+			t.Fatalf("upload %d: status %d, want 200", i+1, w.Code)
+		}
+	}
+	// 1800/min rounds to 300 per 10 s window on the API's own path.
+	for i := range 300 {
+		if w := serve(http.MethodGet, "/api/v1/instance"); w.Code != http.StatusOK {
+			t.Fatalf("API request %d: status %d, want 200", i+1, w.Code)
+		}
+	}
+	w := serve(http.MethodGet, "/api/v1/instance")
+	if w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") == "" {
+		t.Fatalf("API request 301: status %d Retry-After %q, want 429", w.Code, w.Header().Get("Retry-After"))
+	}
+	if w := serve(http.MethodPut, "/void-upload/asset/x"); w.Code != http.StatusOK {
+		t.Fatalf("upload after API refusal: status %d, want 200", w.Code)
 	}
 }
 
@@ -1249,6 +1308,9 @@ func TestValidateRefusesImpossibleModes(t *testing.T) {
 		// Deny answers before every hop and limit.
 		{Kind: KindDeny, Asleep: true},
 		{Kind: KindDeny, ClientRPM: 1, ClientZone: "c"},
+		// Upload budgets belong to the API route's /void-upload/ prefix only.
+		{Kind: KindTenant, Upstream: up, UploadRPM: 60, UploadZone: "u"},
+		{Kind: KindAPI, Upstream: up, UploadRPM: 60},
 	}
 	for i, r := range bad {
 		if err := r.validate(); err == nil {
@@ -1264,6 +1326,7 @@ func TestValidateRefusesImpossibleModes(t *testing.T) {
 		{Kind: KindEnvPark, Upstream: up, Rewrite: "/v1/edge/fallback", Asleep: true},
 		{Kind: KindEnvPark, Upstream: up, Rewrite: "/v1/edge/fallback", Gated: true},
 		{Kind: KindGit, Upstream: up, Rewrite: "/v1/git{uri}"},
+		{Kind: KindAPI, Upstream: up, UploadRPM: 12000, UploadZone: "u"},
 	}
 	for i, r := range good {
 		if err := r.validate(); err != nil {

@@ -51,6 +51,7 @@ services:
       # loads die with 429. Production bundles; dev turns the per-client
       # limit off, as e2e does.
       NOITE_EDGE_RPM: ${NOITE_EDGE_RPM:-0}
+      NOITE_EDGE_UPLOAD_RPM: ${NOITE_EDGE_UPLOAD_RPM:-0}
     healthcheck:
       # The first boot compiles the runner: minutes.
       start_period: 900s

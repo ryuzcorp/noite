@@ -1520,6 +1520,11 @@ pub struct EdgeLimits {
     /// Per client IP on `git.` (`NOITE_EDGE_GIT_RPM`): a clone or push is a
     /// handful of requests, so this is far tighter than `client_rpm`.
     pub git_rpm: u32,
+    /// Per client IP on the API host's deploy upload path
+    /// (`NOITE_EDGE_UPLOAD_RPM`): PUT `/void-upload/*` requests spend this
+    /// deploy-sized budget instead of `client_rpm`, so a deploy's asset
+    /// burst never exhausts the API's own per-client budget.
+    pub upload_rpm: u32,
     /// Per app, across every client (`NOITE_EDGE_APP_RPM`): the ceiling that
     /// stops a flood from many addresses taking the host's CPU from the other
     /// apps. Off by default; an app can set its own in Settings.
@@ -1535,6 +1540,7 @@ impl Default for EdgeLimits {
         Self {
             client_rpm: 1800,
             git_rpm: 120,
+            upload_rpm: 12000,
             app_rpm: 0,
             trusted_proxies: TrustedProxies::default(),
             wake_concurrency: 4,
@@ -1563,6 +1569,12 @@ impl EdgeLimits {
             git_rpm: env_num(
                 "NOITE_EDGE_GIT_RPM",
                 d.git_rpm,
+                "a non-negative integer",
+                problems,
+            ),
+            upload_rpm: env_num(
+                "NOITE_EDGE_UPLOAD_RPM",
+                d.upload_rpm,
                 "a non-negative integer",
                 problems,
             ),
@@ -5197,6 +5209,7 @@ mod tests {
         "NOITE_FLEET_PORTS",
         "NOITE_EDGE_RPM",
         "NOITE_EDGE_GIT_RPM",
+        "NOITE_EDGE_UPLOAD_RPM",
         "NOITE_EDGE_APP_RPM",
         "RUNNER_WAKE_CONCURRENCY",
         "RUNNER_DEPLOY_PROBE_TIMEOUT_S",
@@ -5473,6 +5486,7 @@ mod tests {
                 ("RUNNER_TELEMETRY_RETENTION_DAYS", "thirty"),
                 ("NOITE_FLEET_PORTS", "banana"),
                 ("NOITE_EDGE_RPM", "lots"),
+                ("NOITE_EDGE_UPLOAD_RPM", "lots"),
                 ("RUNNER_BUILD_UID_BASE", "nope"),
                 ("RUNNER_WAKE_CONCURRENCY", "4.5"),
                 ("RUNNER_FLEET_MEMORY_MAX_MB", "lots"),
@@ -5487,6 +5501,7 @@ mod tests {
                     ("RUNNER_TELEMETRY_RETENTION_DAYS", "thirty"),
                     ("NOITE_FLEET_PORTS", "banana"),
                     ("NOITE_EDGE_RPM", "lots"),
+                    ("NOITE_EDGE_UPLOAD_RPM", "lots"),
                     ("RUNNER_BUILD_UID_BASE", "nope"),
                     ("RUNNER_WAKE_CONCURRENCY", "4.5"),
                     ("RUNNER_FLEET_MEMORY_MAX_MB", "lots"),
@@ -5546,9 +5561,31 @@ mod tests {
             assert_eq!(cfg.fleet_gid, Some(10020));
             assert_eq!(cfg.edge.client_rpm, 1800);
             assert_eq!(cfg.edge.git_rpm, 120);
+            assert_eq!(cfg.edge.upload_rpm, 12000);
             assert_eq!(cfg.edge.app_rpm, 0);
             assert_eq!(cfg.edge.wake_concurrency, 4);
         });
+    }
+
+    #[test]
+    fn edge_upload_rpm_defaults_overrides_and_zero_disables() {
+        with_env(&[("NOITE_EDGE_UPLOAD_RPM", "24000")], || {
+            let cfg = Config::from_env().expect("a valid upload rpm must boot");
+            assert_eq!(cfg.edge.upload_rpm, 24000);
+        });
+        with_env(&[("NOITE_EDGE_UPLOAD_RPM", "0")], || {
+            let cfg = Config::from_env().expect("zero must turn the upload limit off");
+            assert_eq!(cfg.edge.upload_rpm, 0);
+        });
+        for bad in ["lots", "-1"] {
+            with_env(&[("NOITE_EDGE_UPLOAD_RPM", bad)], || {
+                let err = Config::from_env().expect_err("a malformed upload rpm must fail boot");
+                assert!(
+                    format!("{err:#}").contains("NOITE_EDGE_UPLOAD_RPM"),
+                    "names the var: {err:#}"
+                );
+            });
+        }
     }
 
     #[test]
@@ -5575,6 +5612,7 @@ mod tests {
                 ("RUNNER_TELEMETRY_RETENTION_DAYS", " 7 "),
                 ("NOITE_FLEET_PORTS", "21000-21999"),
                 ("NOITE_EDGE_RPM", "60"),
+                ("NOITE_EDGE_UPLOAD_RPM", "24000"),
                 ("RUNNER_WAKE_CONCURRENCY", "2"),
                 ("RUNNER_BUILD_UID_BASE", "20000"),
                 ("RUNNER_FLEET_UID", "10020"),
@@ -5589,6 +5627,7 @@ mod tests {
                 assert_eq!(cfg.telemetry_retention_days, 7);
                 assert_eq!((cfg.fleet_port_min, cfg.fleet_port_max), (21000, 21999));
                 assert_eq!(cfg.edge.client_rpm, 60);
+                assert_eq!(cfg.edge.upload_rpm, 24000);
                 assert_eq!(cfg.edge.wake_concurrency, 2);
                 assert_eq!(cfg.build_uid_base, Some(20000));
                 assert_eq!(cfg.fleet_uid, Some(10020));

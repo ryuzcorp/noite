@@ -348,6 +348,8 @@ func routesEqual(a, b Route) bool {
 		a.Rewrite == b.Rewrite &&
 		a.ClientRPM == b.ClientRPM &&
 		a.ClientZone == b.ClientZone &&
+		a.UploadRPM == b.UploadRPM &&
+		a.UploadZone == b.UploadZone &&
 		a.AppRPM == b.AppRPM &&
 		a.AppZone == b.AppZone &&
 		a.Asleep == b.Asleep &&
@@ -415,6 +417,9 @@ func (s *sharedState) reconcileLocked(t *Table) {
 		m := r.mode()
 		if r.ClientZone != "" {
 			keep[r.ClientZone] = true
+		}
+		if r.UploadZone != "" {
+			keep[r.UploadZone] = true
 		}
 		if r.AppZone != "" {
 			keep[r.AppZone] = true
@@ -946,15 +951,32 @@ func serveReport(w http.ResponseWriter, r *http.Request, route Route, authz *aut
 	writeReportOutcome(w, out)
 }
 
+// voidUploadPrefix is the Void CLI's deploy-upload path on the API host.
+// PUT requests under it spend the route's upload client budget instead of
+// its ordinary API client budget.
+const voidUploadPrefix = "/void-upload/"
+
+// clientLimitFor picks the per-client budget a request spends: the upload
+// zone for a PUT deploy asset upload on an API route that carries one, else
+// the route's ordinary client zone. Every other API path, method and route
+// keeps ClientRPM/ClientZone unchanged.
+func clientLimitFor(route Route, r *http.Request) RateLimit {
+	if route.Kind == KindAPI && route.UploadRPM > 0 && r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, voidUploadPrefix) {
+		return RateLimit{Zone: route.UploadZone, RPM: route.UploadRPM}
+	}
+	return RateLimit{Zone: route.ClientZone, RPM: route.ClientRPM}
+}
+
 // admitLimits applies the per-client and per-app minute budgets and the
 // monthly cap, spending nothing on refusal. It is shared by the ordinary
 // app path and the hook-owned challenge dispatch, so a challenge cannot
 // skip the edge's budgets.
 func (s *sharedState) admitLimits(w http.ResponseWriter, r *http.Request, route Route, snap *edgeSnapshot) bool {
 	var client, app RateLimit
-	if route.ClientRPM > 0 {
+	client = clientLimitFor(route, r)
+	if client.RPM > 0 {
 		clientIP, _ := caddyhttp.GetVar(r.Context(), caddyhttp.ClientIPVarKey).(string)
-		client = RateLimit{Zone: route.ClientZone, RPM: route.ClientRPM, Key: ClientKey(clientIP)}
+		client.Key = ClientKey(clientIP)
 	}
 	if route.AppRPM > 0 {
 		app = RateLimit{Zone: route.AppZone, RPM: route.AppRPM, Key: "all"}

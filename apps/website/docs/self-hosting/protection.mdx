@@ -13,9 +13,10 @@ Caddy, Noite's edge, limits every public site before a request reaches a worker.
 | --- | --- | --- |
 | `NOITE_EDGE_RPM` | 1800 per minute | Each visitor (client IP) on each site: the API, the not-found page, and each app across all its hostnames |
 | `NOITE_EDGE_GIT_RPM` | 120 per minute | Each visitor on `git.` |
+| `NOITE_EDGE_UPLOAD_RPM` | 12000 per minute | Each visitor on the API host's `PUT /void-upload/*` deploy uploads, separate from the API budget (`0` falls back to the API limit) |
 | `NOITE_EDGE_APP_RPM` | none | Each app, across all visitors together |
 
-Set any of them to `0` to turn it off. The edge counts over a sliding window whose whole-event budget never exceeds the configured rate: 1800 per minute means at most 300 requests in any 10 seconds, and 100 per minute means 16 per 10 seconds, because the budget rounds down. Below 6 per minute the window widens so a small limit stays small: 1 per minute is one request per 60 seconds, not one per 10 (which would be six a minute). IPv6 visitors are counted per `/64`, the block one subscriber usually holds.
+Set any of them to `0` to turn it off. A deploy uploads hundreds of assets in one burst, so `PUT /void-upload/*` on the API host gets its own per-visitor budget (`NOITE_EDGE_UPLOAD_RPM`, default 2000 per 10-second window) instead of spending the API's `NOITE_EDGE_RPM`; setting it to `0` removes the separate zone and uploads use the API limit. The edge counts over a sliding window whose whole-event budget never exceeds the configured rate: 1800 per minute means at most 300 requests in any 10 seconds, and 100 per minute means 16 per 10 seconds, because the budget rounds down. Below 6 per minute the window widens so a small limit stays small: 1 per minute is one request per 60 seconds, not one per 10 (which would be six a minute). IPv6 visitors are counted per `/64`, the block one subscriber usually holds.
 
 A refused request gets `Retry-After` with the real remaining time of the limit that refused it, in whole seconds and never less than 1, so a client that honours the header can retry once instead of looping on `429`s. The per-visitor limit and the whole-app ceiling of a request are checked together and only spent when both admit it, so a refusal caused by the app ceiling does not also use up the visitor's own budget.
 

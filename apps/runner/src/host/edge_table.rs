@@ -62,6 +62,13 @@ pub struct EdgeRoute {
     pub client_rpm: u32,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub client_zone: String,
+    /// Upload per-client zone for `PUT /void-upload/*` on an API route
+    /// (mirrors `edge.Route.UploadRPM/UploadZone`). Zero/empty leaves the
+    /// prefix on the API's own client budget.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub upload_rpm: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub upload_zone: String,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub app_rpm: u32,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -311,6 +318,8 @@ fn fleet_route(
         } else {
             String::new()
         },
+        upload_rpm: 0,
+        upload_zone: String::new(),
         app_rpm,
         app_zone: if app_rpm > 0 || monthly_cap > 0 {
             app_zone(&ctx.app.slug, "all")
@@ -343,6 +352,8 @@ fn client_zoned(cfg: &Config, kind: EdgeKind, upstream: String, zone: &str, rpm:
         rewrite: None,
         client_rpm: rpm,
         client_zone: if rpm > 0 { zone.into() } else { String::new() },
+        upload_rpm: 0,
+        upload_zone: String::new(),
         app_rpm: 0,
         app_zone: String::new(),
         asleep: false,
@@ -385,6 +396,8 @@ fn report_route(project_id: &str) -> EdgeRoute {
         rewrite: None,
         client_rpm: 0,
         client_zone: String::new(),
+        upload_rpm: 0,
+        upload_zone: String::new(),
         app_rpm: 0,
         app_zone: String::new(),
         asleep: false,
@@ -497,16 +510,21 @@ fn upstream(cfg: &Config, port: i64) -> String {
 pub fn platform_routes(cfg: &Config) -> Vec<(String, EdgeRoute)> {
     let mut out: Vec<(String, EdgeRoute)> = Vec::new();
     for base in cfg.tenant_bases() {
-        out.push((
-            format!("api.{base}").to_lowercase(),
-            client_zoned(
-                cfg,
-                EdgeKind::Api,
-                cfg.caddy_api_upstream.clone(),
-                &platform_client_zone("api"),
-                cfg.edge.client_rpm,
-            ),
-        ));
+        let upload_rpm = per_client_rpm(cfg, cfg.edge.upload_rpm);
+        let mut api = client_zoned(
+            cfg,
+            EdgeKind::Api,
+            cfg.caddy_api_upstream.clone(),
+            &platform_client_zone("api"),
+            cfg.edge.client_rpm,
+        );
+        api.upload_rpm = upload_rpm;
+        api.upload_zone = if upload_rpm > 0 {
+            platform_client_zone("upload")
+        } else {
+            String::new()
+        };
+        out.push((format!("api.{base}").to_lowercase(), api));
         out.push((
             format!("git.{base}").to_lowercase(),
             EdgeRoute {
@@ -1423,7 +1441,9 @@ pub fn warn_if_blind(cfg: &Config, limits: &[AppLimit]) {
     use std::sync::atomic::AtomicBool;
     static WARNED: AtomicBool = AtomicBool::new(false);
     if !cfg.edge_sees_clients()
-        && (cfg.edge.client_rpm > 0 || limits.iter().any(|l| l.client_rpm.is_some_and(|v| v > 0)))
+        && (cfg.edge.client_rpm > 0
+            || cfg.edge.upload_rpm > 0
+            || limits.iter().any(|l| l.client_rpm.is_some_and(|v| v > 0)))
         && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
     {
         tracing::warn!(
@@ -2460,6 +2480,13 @@ mod tests {
         assert!(raw["exact"]["api.localhost"]
             .get("browser_telemetry")
             .is_none());
+        assert_eq!(raw["exact"]["api.localhost"]["upload_rpm"], 12000);
+        assert_eq!(
+            raw["exact"]["api.localhost"]["upload_zone"],
+            "platform:client:upload"
+        );
+        assert!(raw["exact"]["id.localhost"].get("upload_rpm").is_none());
+        assert!(raw["exact"]["myapp.localhost"].get("upload_zone").is_none());
         assert!(raw.get("api_upstream").is_none());
         // Wildcards serialize nested ({suffix, route}), never flattened:
         // the Go module decodes that exact shape (a flat route would fail
@@ -2470,6 +2497,27 @@ mod tests {
         // Longest-suffix wins on the Go side too; order here is stable.
         let suffixes: Vec<&str> = t.wildcards.iter().map(|w| w.suffix.as_str()).collect();
         assert!(suffixes.contains(&".localhost"));
+    }
+
+    #[test]
+    fn api_upload_zone_uses_its_own_budget_and_zero_omits_it() {
+        let cfg = config_for_tests();
+        let t = table(&cfg);
+        let api = &t.exact["api.localhost"];
+        assert_eq!(api.client_zone, "platform:client:api");
+        assert_eq!(api.upload_rpm, 12000);
+        assert_eq!(api.upload_zone, "platform:client:upload");
+        assert_ne!(api.upload_zone, api.client_zone);
+        assert_eq!(t.exact["id.localhost"].upload_rpm, 0);
+        assert!(t.exact["id.localhost"].upload_zone.is_empty());
+
+        let mut off = config_for_tests();
+        off.edge.upload_rpm = 0;
+        let t = table(&off);
+        let api = &t.exact["api.localhost"];
+        assert_eq!(api.upload_rpm, 0);
+        assert!(api.upload_zone.is_empty());
+        assert_eq!(api.client_zone, "platform:client:api");
     }
 
     fn telemetry_config() -> Config {

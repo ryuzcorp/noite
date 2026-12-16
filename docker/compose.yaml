@@ -112,6 +112,7 @@ services:
       # NOITE_TRUSTED_PROXIES so limits key on the visitor, not the proxy.
       NOITE_EDGE_RPM: ${NOITE_EDGE_RPM:-1800}
       NOITE_EDGE_GIT_RPM: ${NOITE_EDGE_GIT_RPM:-120}
+      NOITE_EDGE_UPLOAD_RPM: ${NOITE_EDGE_UPLOAD_RPM:-12000}
       NOITE_EDGE_APP_RPM: ${NOITE_EDGE_APP_RPM:-0}
       NOITE_TRUSTED_PROXIES: ${NOITE_TRUSTED_PROXIES:-}
       # External edge-authorization hook (hosted): absolute Unix socket in a
