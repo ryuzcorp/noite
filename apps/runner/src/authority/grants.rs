@@ -146,6 +146,10 @@ fn check_scopes_fit_resource(scopes: &[Scope], resource: &Resource) -> Result<()
 /// the only moment the bearer exists outside the caller's hands. Takes any
 /// executor so callers can mint inside their own `BEGIN IMMEDIATE`
 /// transaction (with the audit row) instead of autocommit.
+///
+/// Production mint sites pass an explicit origin via
+/// [`create_grant_with_origin`]; tests still use this manual-origin wrapper.
+#[cfg(test)]
 pub async fn create_grant<'e, E>(
     executor: E,
     grant: &NewGrant,
@@ -157,7 +161,8 @@ where
 }
 
 /// Mint a grant tagged with its origin (`oauth`, `cli_login`,
-/// `operator_session`, `project_token`, `pairing`, `oidc`, `manual`, …).
+/// `operator_session`, `project_token`, `pairing`, `oidc`, `manual`,
+/// `derived`, …).
 /// Human-account revocation kills every non-manual origin.
 pub async fn create_grant_with_origin<'e, E>(
     executor: E,

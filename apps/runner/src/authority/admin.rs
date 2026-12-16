@@ -33,7 +33,7 @@ use super::approve::{
 };
 use super::operator::{self, NewInvitation, BOOTSTRAP_TTL_SECS, INVITATION_TTL_SECS};
 use super::{
-    begin_immediate, consume_approval, create_entitlement, create_grant, create_grant_with_origin,
+    begin_immediate, consume_approval, create_entitlement, create_grant_with_origin,
     create_principal, disable_principal, enable_principal, list_grants, revoke_grant_match,
     write_audit, AuditEntry, GrantMeta, NewEntitlement, NewGrant, Resource, RevokeResolution,
     Scope, ADMIN_MUTATE,
@@ -1668,6 +1668,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use crate::authority::authenticate;
+    use crate::authority::create_grant;
     use crate::db::connect;
 
     async fn pool() -> (SqlitePool, crate::testutil::TempDir) {

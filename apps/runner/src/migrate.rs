@@ -63,6 +63,10 @@ pub async fn run(conn: &mut SqliteConnection, from: i64, latest: i64) -> anyhow:
                 step_307_to_308(conn).await?;
                 version = 308;
             }
+            308 => {
+                step_308_to_309(conn).await?;
+                version = 309;
+            }
             other => bail!("no migration step from schema version {other}"),
         }
     }
@@ -505,6 +509,190 @@ pub(crate) async fn step_307_to_308(conn: &mut SqliteConnection) -> anyhow::Resu
         .context("heal Void CAS GC tables")?;
     tracing::info!("migrated to schema 308 (Void CAS GC tables)");
     Ok(())
+}
+
+/// 308 → 309: add `grant.origin` for human-account revocation, and change
+/// `identity_session.auth_method`'s default to `email_code`. Both changes
+/// are guarded so a crash before the stamp re-runs cleanly and databases
+/// without the tables (or already carrying the new shape) skip cleanly.
+pub(crate) async fn step_308_to_309(conn: &mut SqliteConnection) -> anyhow::Result<()> {
+    let grant_present: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM main.sqlite_master WHERE type = 'table' AND name = 'grant'",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .context("probe grant for schema 309")?;
+    if grant_present > 0 {
+        let origin_exists: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('grant') WHERE name = 'origin'",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .context("probe grant.origin")?;
+        if origin_exists == 0 {
+            sqlx::query("ALTER TABLE grant ADD COLUMN origin TEXT NOT NULL DEFAULT 'manual'")
+                .execute(&mut *conn)
+                .await
+                .context("add grant.origin")?;
+        }
+    }
+
+    let session_present: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM main.sqlite_master WHERE type = 'table' AND name = 'identity_session'",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .context("probe identity_session for schema 309")?;
+    if session_present > 0 {
+        // SQLite cannot ALTER a column default; rebuild only when the
+        // existing auth_method column is missing or still defaults to
+        // `passkey`.
+        let auth_default: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT dflt_value FROM pragma_table_info('identity_session') \
+             WHERE name = 'auth_method'",
+        )
+        .fetch_optional(&mut *conn)
+        .await
+        .context("probe identity_session.auth_method")?;
+        let default_ok = auth_default
+            .as_ref()
+            .and_then(|value| value.as_deref())
+            .is_some_and(|value| value.trim_matches('\'') == "email_code");
+        if !default_ok {
+            sqlx::query("PRAGMA foreign_keys = OFF")
+                .execute(&mut *conn)
+                .await
+                .context("disable foreign keys for the identity_session rebuild")?;
+            let out = rebuild_identity_session_308_to_309(&mut *conn).await;
+            sqlx::query("PRAGMA foreign_keys = ON")
+                .execute(&mut *conn)
+                .await
+                .context("restore foreign keys after the identity_session rebuild")?;
+            out?;
+        }
+    }
+    tracing::info!("migrated to schema 309 (grant.origin, identity_session auth_method default)");
+    Ok(())
+}
+
+async fn rebuild_identity_session_308_to_309(conn: &mut SqliteConnection) -> anyhow::Result<()> {
+    let has_auth_method: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('identity_session') \
+         WHERE name = 'auth_method'",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .context("probe identity_session.auth_method column")?;
+    let rows_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM identity_session")
+        .fetch_one(&mut *conn)
+        .await
+        .context("count identity sessions before the rebuild")?;
+    let extras: Vec<String> = sqlx::query_scalar(
+        "SELECT sql FROM main.sqlite_master WHERE tbl_name = 'identity_session' \
+         AND type IN ('index', 'trigger') AND sql IS NOT NULL",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .context("capture identity_session indexes and triggers")?;
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *conn)
+        .await
+        .context("begin the identity_session rebuild")?;
+    let rebuilt = async {
+        sqlx::query("DROP TABLE IF EXISTS identity_session_new")
+            .execute(&mut *conn)
+            .await
+            .context("drop a crashed run's identity_session_new")?;
+        sqlx::query(
+            "CREATE TABLE identity_session_new ( \
+               id TEXT PRIMARY KEY NOT NULL, \
+               user_id TEXT NOT NULL REFERENCES identity_user(id) ON DELETE CASCADE, \
+               token_digest TEXT NOT NULL UNIQUE, \
+               auth_method TEXT NOT NULL DEFAULT 'email_code' \
+                 CHECK (auth_method IN ('passkey', 'email_code')), \
+               created_at TEXT NOT NULL, \
+               last_seen_at TEXT NOT NULL, \
+               revoked_at TEXT \
+             )",
+        )
+        .execute(&mut *conn)
+        .await
+        .context("create identity_session_new")?;
+        let copy_sql = if has_auth_method > 0 {
+            "INSERT INTO identity_session_new \
+             (id, user_id, token_digest, auth_method, created_at, last_seen_at, revoked_at) \
+             SELECT id, user_id, token_digest, COALESCE(auth_method, 'email_code'), \
+                    created_at, last_seen_at, revoked_at FROM identity_session"
+        } else {
+            // Pre-auth_method sessions were not tagged; treat them as
+            // email-code sessions so the passkey-only protections stay
+            // conservative.
+            "INSERT INTO identity_session_new \
+             (id, user_id, token_digest, auth_method, created_at, last_seen_at, revoked_at) \
+             SELECT id, user_id, token_digest, 'email_code', \
+                    created_at, last_seen_at, revoked_at FROM identity_session"
+        };
+        sqlx::query(copy_sql)
+            .execute(&mut *conn)
+            .await
+            .context("copy identity sessions")?;
+        sqlx::query("DROP TABLE identity_session")
+            .execute(&mut *conn)
+            .await
+            .context("drop the old identity_session table")?;
+        sqlx::query("ALTER TABLE identity_session_new RENAME TO identity_session")
+            .execute(&mut *conn)
+            .await
+            .context("rename identity_session_new into place")?;
+        for ddl in &extras {
+            sqlx::query(sqlx::AssertSqlSafe(ddl.clone()))
+                .execute(&mut *conn)
+                .await
+                .with_context(|| format!("replay identity_session DDL: {ddl}"))?;
+        }
+        sqlx::raw_sql(
+            "CREATE INDEX IF NOT EXISTS idx_identity_session_user \
+               ON identity_session(user_id); \
+             CREATE INDEX IF NOT EXISTS idx_identity_session_digest \
+               ON identity_session(token_digest);",
+        )
+        .execute(&mut *conn)
+        .await
+        .context("recreate identity_session indexes")?;
+        let violations: Vec<(String, i64, String, i64)> =
+            sqlx::query_as("PRAGMA foreign_key_check")
+                .fetch_all(&mut *conn)
+                .await
+                .context("check foreign keys after the identity_session rebuild")?;
+        if !violations.is_empty() {
+            bail!("foreign key violations after the identity_session rebuild: {violations:?}");
+        }
+        let rows_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM identity_session")
+            .fetch_one(&mut *conn)
+            .await
+            .context("count identity sessions after the rebuild")?;
+        if rows_after != rows_before {
+            bail!("identity_session rebuild lost rows: {rows_before} -> {rows_after}");
+        }
+        anyhow::Result::<()>::Ok(())
+    }
+    .await;
+    match rebuilt {
+        Ok(()) => {
+            sqlx::query("COMMIT")
+                .execute(&mut *conn)
+                .await
+                .context("commit the identity_session rebuild")?;
+            Ok(())
+        }
+        Err(e) => {
+            sqlx::query("ROLLBACK")
+                .execute(&mut *conn)
+                .await
+                .context("roll back the failed identity_session rebuild")?;
+            Err(e)
+        }
+    }
 }
 
 /// Repair databases first stamped 308 by commit 670a2b9b, whose
@@ -954,11 +1142,292 @@ mod tests {
     #[tokio::test]
     async fn migrate_rejects_a_newer_version_with_no_step() {
         let mut conn = memory_300().await;
-        let err = run(&mut conn, 308, 309)
+        let err = run(&mut conn, 309, 310)
             .await
-            .expect_err("no 308->309 step");
+            .expect_err("no 309->310 step");
         assert!(err.to_string().contains("no migration step"), "{err:#}");
         assert_eq!(counts(&mut conn).await.4, 300);
+    }
+
+    #[tokio::test]
+    async fn migrate_308_to_309_runs_new_column_paths_from_origin_main_schema() {
+        let mut conn = SqliteConnection::connect("sqlite::memory:")
+            .await
+            .expect("memory db");
+        sqlx::raw_sql(include_str!("../tests/fixtures/schema-308-origin-main.sql"))
+            .execute(&mut conn)
+            .await
+            .expect("origin/main schema 308");
+        sqlx::raw_sql(
+            "INSERT INTO principal (id, kind, display, created_at) \
+             VALUES ('op-migrate', 'operator', 'Migrated', '2026-01-01T00:00:00.000Z'); \
+             INSERT INTO `grant` (id, principal_id, label, token_digest, scopes, resource_type, created_at) \
+             VALUES ('g-old', 'op-migrate', 'old manual', 'digest-old', '[\"project:read\"]', \
+                     'instance', '2026-01-01T00:00:00.000Z'); \
+             INSERT INTO app (id, slug, name, subdomain, git_prefix, fleet_bucket, created_at, updated_at) \
+             VALUES ('app-migrate', 'app-migrate', 'App', 'app-migrate', 'git-prefix', 'bucket', \
+                     '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'); \
+             PRAGMA main.user_version = 308;",
+        )
+        .execute(&mut conn)
+        .await
+        .expect("seed 308 rows");
+        crate::schema_version::apply(
+            &mut conn,
+            include_str!("../schema.sql"),
+            crate::schema_version::SCHEMA_VERSION,
+        )
+        .await
+        .expect("migrate 308 -> 309");
+        let version: i64 = sqlx::query_scalar("PRAGMA main.user_version")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(version, crate::schema_version::SCHEMA_VERSION);
+        let origin: String = sqlx::query_scalar("SELECT origin FROM `grant` WHERE id = 'g-old'")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(origin, "manual", "legacy grants default to manual");
+        let app_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app WHERE id = 'app-migrate'")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(app_rows, 1);
+
+        for (origin, label) in [
+            ("oauth", "oauth test"),
+            ("cli_login", "void cli login"),
+            ("operator_session", "void operator session"),
+        ] {
+            let (meta, _bearer) = crate::authority::create_grant_with_origin(
+                &mut conn,
+                &crate::authority::NewGrant {
+                    principal_id: "op-migrate".to_string(),
+                    label: label.to_string(),
+                    scopes: vec![crate::authority::Scope::ProjectRead],
+                    resource: crate::authority::Resource::Instance,
+                    expires_at: None,
+                },
+                origin,
+            )
+            .await
+            .expect("mint migrated grant");
+            let stored: String = sqlx::query_scalar("SELECT origin FROM `grant` WHERE id = ?")
+                .bind(&meta.id)
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+            assert_eq!(stored, origin);
+        }
+        let revoked =
+            crate::authority::operator::revoke_linked_human_grants(&mut conn, "op-migrate")
+                .await
+                .expect("revoke migrated non-manual grants");
+        assert_eq!(revoked, 3);
+        let manual_revoked: Option<String> =
+            sqlx::query_scalar("SELECT revoked_at FROM `grant` WHERE id = 'g-old'")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert!(manual_revoked.is_none(), "manual grant survives revocation");
+
+        sqlx::raw_sql(
+            "INSERT INTO identity_user (id, email, email_verified, username, name, created_at, updated_at) \
+             VALUES ('u-migrate', 'migrated@example.com', 1, '', 'Migrated', \
+                     '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let (_sid, _token) = crate::identity::store::create_session(
+            &mut conn,
+            "u-migrate",
+            crate::identity::store::AUTH_PASSKEY,
+        )
+        .await
+        .expect("create Noite ID session");
+        sqlx::query(
+            "INSERT INTO identity_session (id, user_id, token_digest, created_at, last_seen_at) \
+             VALUES ('s-default', 'u-migrate', 'digest-default', \
+                     '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+        )
+        .execute(&mut conn)
+        .await
+        .expect("insert session relying on default");
+        let method: String =
+            sqlx::query_scalar("SELECT auth_method FROM identity_session WHERE id = 's-default'")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(method, "email_code", "schema default is email_code");
+    }
+
+    #[tokio::test]
+    async fn migrate_308_to_309_rebuilds_legacy_identity_session_shapes() {
+        let mut conn = SqliteConnection::connect("sqlite::memory:")
+            .await
+            .expect("memory db");
+        sqlx::raw_sql(
+            "CREATE TABLE principal (
+               id TEXT PRIMARY KEY NOT NULL,
+               kind TEXT NOT NULL DEFAULT 'operator',
+               display TEXT NOT NULL DEFAULT '',
+               created_at TEXT NOT NULL,
+               disabled_at TEXT
+             );
+             CREATE TABLE `grant` (
+               id TEXT PRIMARY KEY NOT NULL,
+               principal_id TEXT NOT NULL REFERENCES principal(id) ON DELETE CASCADE,
+               label TEXT NOT NULL DEFAULT '',
+               token_digest TEXT NOT NULL UNIQUE,
+               scopes TEXT NOT NULL,
+               resource_type TEXT NOT NULL,
+               project_id TEXT,
+               target_id TEXT,
+               expires_at TEXT,
+               revoked_at TEXT,
+               created_at TEXT NOT NULL
+             );
+             CREATE TABLE identity_user (
+               id TEXT PRIMARY KEY NOT NULL,
+               email TEXT NOT NULL DEFAULT '',
+               email_verified INTEGER NOT NULL DEFAULT 0,
+               username TEXT NOT NULL DEFAULT '',
+               name TEXT NOT NULL DEFAULT '',
+               disabled_at TEXT,
+               created_at TEXT NOT NULL,
+               updated_at TEXT NOT NULL
+             );
+             CREATE TABLE identity_session (
+               id TEXT PRIMARY KEY NOT NULL,
+               user_id TEXT NOT NULL REFERENCES identity_user(id) ON DELETE CASCADE,
+               token_digest TEXT NOT NULL UNIQUE,
+               created_at TEXT NOT NULL,
+               last_seen_at TEXT NOT NULL,
+               revoked_at TEXT
+             );
+             CREATE INDEX idx_identity_session_user ON identity_session(user_id);
+             INSERT INTO principal (id, kind, display, created_at) \
+               VALUES ('op-legacy', 'operator', 'Legacy', '2026-01-01T00:00:00.000Z');
+             INSERT INTO `grant` (id, principal_id, label, token_digest, scopes, resource_type, created_at) \
+               VALUES ('g-legacy', 'op-legacy', 'legacy', 'digest-legacy', '[]', 'instance', \
+                       '2026-01-01T00:00:00.000Z');
+             INSERT INTO identity_user (id, email, email_verified, username, name, created_at, updated_at) \
+               VALUES ('u-legacy', 'legacy@example.com', 1, '', 'Legacy', \
+                       '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+             INSERT INTO identity_session (id, user_id, token_digest, created_at, last_seen_at) \
+               VALUES ('s-legacy', 'u-legacy', 'digest-session', \
+                       '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+             PRAGMA main.user_version = 308;",
+        )
+        .execute(&mut conn)
+        .await
+        .expect("legacy 308 fixture");
+        step_308_to_309(&mut conn).await.expect("first step");
+        step_308_to_309(&mut conn)
+            .await
+            .expect("re-run after a crash before the stamp");
+        let default: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT dflt_value FROM pragma_table_info('identity_session') \
+             WHERE name = 'auth_method'",
+        )
+        .fetch_optional(&mut conn)
+        .await
+        .unwrap();
+        assert!(
+            default
+                .as_ref()
+                .and_then(|value| value.as_deref())
+                .is_some_and(|value| value.trim_matches('\'') == "email_code"),
+            "{default:?}"
+        );
+        let method: String =
+            sqlx::query_scalar("SELECT auth_method FROM identity_session WHERE id = 's-legacy'")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(method, "email_code");
+        let index: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM main.sqlite_master \
+             WHERE type = 'index' AND name = 'idx_identity_session_user'",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(index, 1);
+        let origin: String = sqlx::query_scalar("SELECT origin FROM `grant` WHERE id = 'g-legacy'")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(origin, "manual");
+        let fks: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(fks, 1, "foreign keys restored after the rebuild");
+
+        // An existing auth_method column defaulting to `passkey` is rebuilt
+        // without changing stored passkey values.
+        let mut conn2 = SqliteConnection::connect("sqlite::memory:")
+            .await
+            .expect("memory db 2");
+        sqlx::raw_sql(
+            "CREATE TABLE identity_user (
+               id TEXT PRIMARY KEY NOT NULL,
+               email TEXT NOT NULL DEFAULT '',
+               email_verified INTEGER NOT NULL DEFAULT 0,
+               username TEXT NOT NULL DEFAULT '',
+               name TEXT NOT NULL DEFAULT '',
+               disabled_at TEXT,
+               created_at TEXT NOT NULL,
+               updated_at TEXT NOT NULL
+             );
+             CREATE TABLE identity_session (
+               id TEXT PRIMARY KEY NOT NULL,
+               user_id TEXT NOT NULL REFERENCES identity_user(id) ON DELETE CASCADE,
+               token_digest TEXT NOT NULL UNIQUE,
+               auth_method TEXT NOT NULL DEFAULT 'passkey'
+                 CHECK (auth_method IN ('passkey', 'email_code')),
+               created_at TEXT NOT NULL,
+               last_seen_at TEXT NOT NULL,
+               revoked_at TEXT
+             );
+             INSERT INTO identity_user (id, email, email_verified, username, name, created_at, updated_at) \
+               VALUES ('u-old', 'old@example.com', 1, '', 'Old', \
+                       '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+             INSERT INTO identity_session (id, user_id, token_digest, auth_method, created_at, last_seen_at) \
+               VALUES ('s-old', 'u-old', 'digest-old-session', 'passkey', \
+                       '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+             PRAGMA main.user_version = 308;",
+        )
+        .execute(&mut conn2)
+        .await
+        .expect("old passkey-default fixture");
+        step_308_to_309(&mut conn2).await.expect("step old default");
+        step_308_to_309(&mut conn2)
+            .await
+            .expect("re-run old default step");
+        let preserved: String =
+            sqlx::query_scalar("SELECT auth_method FROM identity_session WHERE id = 's-old'")
+                .fetch_one(&mut conn2)
+                .await
+                .unwrap();
+        assert_eq!(preserved, "passkey");
+        let default2: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT dflt_value FROM pragma_table_info('identity_session') \
+             WHERE name = 'auth_method'",
+        )
+        .fetch_optional(&mut conn2)
+        .await
+        .unwrap();
+        assert!(
+            default2
+                .as_ref()
+                .and_then(|value| value.as_deref())
+                .is_some_and(|value| value.trim_matches('\'') == "email_code"),
+            "{default2:?}"
+        );
     }
 
     #[tokio::test]

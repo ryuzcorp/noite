@@ -965,7 +965,7 @@ mod tests {
         authority::create_principal(&h.state.pool, &principal, "operator", display)
             .await
             .expect("seed principal");
-        let (_, bearer) = grants::create_grant(
+        let (_, bearer) = grants::create_grant_with_origin(
             &h.state.pool,
             &NewGrant {
                 principal_id: principal.clone(),
@@ -974,6 +974,7 @@ mod tests {
                 resource,
                 expires_at: None,
             },
+            "oauth",
         )
         .await
         .expect("mint grant");

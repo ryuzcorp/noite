@@ -1062,8 +1062,10 @@ const runDashboardGates = (ctx: SectionContext): void => {
       [sh, installer, "--cwd", "apps/dashboard"],
       tmp,
     ],
-    ["dashboard test", [tools.bun, "run", "test"], dashboard],
+    // Void generates `.void/tsconfig.json` during the build; tests load
+    // that tsconfig via test-setup.ts, so the build must run first.
     ["dashboard build", [tools.bun, "run", "build"], dashboard],
+    ["dashboard test", [tools.bun, "run", "test"], dashboard],
     ["dashboard typecheck", [bunx, "tsc", "--noEmit"], dashboard],
   ];
 

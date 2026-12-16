@@ -2702,7 +2702,7 @@ mod tests {
             .await
             .expect("user_version");
         assert_eq!(version, crate::schema_version::SCHEMA_VERSION);
-        assert_eq!(version, 308);
+        assert_eq!(version, 309);
 
         let bearer = seed_void_app_with_grant(&state).await;
         let app = router_app(&state);

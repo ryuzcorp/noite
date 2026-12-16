@@ -11,6 +11,7 @@
 use base64::Engine as _;
 use chrono::{Duration, Utc};
 use constant_time_eq::constant_time_eq;
+use hkdf::Hkdf;
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -30,8 +31,8 @@ pub const STATE_TTL_SECS: i64 = 600;
 /// Per-flow browser-bound nonce cookie prefix. Each flow gets its own cookie
 /// (`__Host-noite_handoff_<sid>`) so two tabs do not overwrite each other.
 pub const HANDOFF_COOKIE_PREFIX: &str = "__Host-noite_handoff_";
-/// HMAC domain separator for the stateless operator hand-off state.
-const HANDOFF_STATE_DOMAIN: &[u8] = b"noite-operator-handoff-v1\n";
+/// HKDF info for the stateless operator hand-off MAC key.
+const HANDOFF_KEY_INFO: &[u8] = b"noite-operator-handoff-v1";
 type HandoffHmac = Hmac<Sha256>;
 /// Bootstrap pairing link lifetime.
 pub const BOOTSTRAP_TTL_SECS: i64 = 30 * 60;
@@ -411,9 +412,11 @@ pub struct HandoffState {
 }
 
 fn handoff_mac(master: &MasterKey, payload: &[u8]) -> HandoffHmac {
-    let mut mac =
-        HandoffHmac::new_from_slice(master.as_bytes()).expect("HMAC accepts any key length");
-    mac.update(HANDOFF_STATE_DOMAIN);
+    let mut key = [0u8; 32];
+    Hkdf::<Sha256>::new(None, master.as_bytes())
+        .expand(HANDOFF_KEY_INFO, &mut key)
+        .expect("32-byte HKDF output fits SHA-256");
+    let mut mac = HandoffHmac::new_from_slice(&key).expect("HMAC accepts any key length");
     mac.update(payload);
     mac
 }

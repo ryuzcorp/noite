@@ -21,11 +21,19 @@
 # `createProjectFromSlug` on non-TTY).
 #
 # Hermetic on a clean machine: no stored `void` credential is needed (a fake
-# `xdg-open` performs the operator approval through the runner API), every
-# CLI home/registry path is redirected into $WORK, the keychain entry is
-# origin-scoped and deleted again in the last step, and the script asserts
-# the real ~/.void is byte-identical afterwards.
+# `xdg-open` drives headless Chromium through the real Noite ID passkey
+# sign-up, operator handoff and terminal approval), every CLI home/registry
+# path is redirected into $WORK, the keychain entry is origin-scoped and
+# deleted again in the last step, and the script asserts the real ~/.void is
+# byte-identical afterwards.
 set -eu
+
+REPO_ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
+PLAYWRIGHT_MODULE="$REPO_ROOT/e2e/node_modules/@playwright/test/index.mjs"
+if [ ! -f "$PLAYWRIGHT_MODULE" ]; then
+  echo "missing Playwright at $PLAYWRIGHT_MODULE; run \`bun install --frozen-lockfile\` first" >&2
+  exit 1
+fi
 
 RUNNER="${RUNNER:-http://localhost:${RUNNER_PORT:-9173}}"
 APP="${APP:-x}"
@@ -61,6 +69,9 @@ mkdir -p "$WORK"
 # it again and proves the real registry is untouched. (The CLI reads no
 # VOID_HOME; HOME is the isolation that matters.)
 REAL_HOME="$HOME"
+# Playwright installs into the real HOME's cache; keep that path while the
+# CLI itself runs under the scratch HOME above.
+export PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-$REAL_HOME/.cache/ms-playwright}"
 export HOME="$WORK/home" && mkdir -p "$HOME"
 export VOID_PLATFORM_REGISTRY_DIR="$WORK/platforms" && mkdir -p "$VOID_PLATFORM_REGISTRY_DIR"
 REAL_REG="$REAL_HOME/.void/platforms/registry.json"
@@ -72,80 +83,117 @@ git config --global user.name "void-conformance"
 if [ -f "$REAL_REG" ]; then REAL_REG_SUM="$(sha256sum "$REAL_REG" | cut -d' ' -f1)"; else REAL_REG_SUM="absent"; fi
 if [ -f "$REAL_CFG" ]; then REAL_CFG_SUM="$(sha256sum "$REAL_CFG" | cut -d' ' -f1)"; else REAL_CFG_SUM="absent"; fi
 
-# Fake browser: performs the operator approval instead of opening a window.
-# The stock CLI opens the runner's /auth/login page with xdg-open (it honors
-# no BROWSER variable) and parks a localhost callback; this script approves
-# the request through the runner API, polls for the code, then completes the
-# callback exactly like an approved browser would. Any failure is delivered
-# to the callback as ?error=, so the CLI exits at once instead of waiting
-# out its 5-minute login timeout.
+# Fake browser: performs the real operator sign-in instead of opening a
+# visible window. The stock CLI opens /auth/login with xdg-open (it honors no
+# BROWSER variable) and parks a localhost callback; this script mints a
+# one-time operator invitation with the CI grant, drives headless Chromium
+# through passkey sign-up on id.<base>, follows the handoff back to the API,
+# approves the terminal login, and lets the page deliver the code to the
+# CLI's localhost callback. Any failure is delivered to the callback as
+# ?error=, so the CLI exits at once instead of waiting out its 5-minute login
+# timeout.
 mkdir -p "$WORK/bin"
+cat > "$WORK/browser-login.mjs" <<'FAKE'
+import { appendFileSync } from 'node:fs';
+const { chromium } = await import('file://' + process.env.CONFORMANCE_PLAYWRIGHT_MODULE);
+
+const logPath = process.env.CONFORMANCE_BROWSER_LOG;
+const log = (...args) => {
+  if (logPath) appendFileSync(logPath, args.map(String).join(' ') + '\n');
+};
+const loginUrl = process.argv[2];
+let redirect = '';
+try {
+  redirect = new URL(loginUrl).searchParams.get('redirect') || '';
+} catch {}
+const failCallback = async () => {
+  if (!redirect) return;
+  const sep = redirect.includes('?') ? '&' : '?';
+  try {
+    await fetch(redirect + sep + 'error=harness_failed');
+  } catch {}
+};
+let browser;
+try {
+  if (!loginUrl) throw new Error('missing login URL');
+  const runner = process.env.RUNNER;
+  const approveToken = process.env.APPROVE_TOKEN;
+  if (!runner || !approveToken) throw new Error('RUNNER and APPROVE_TOKEN are required');
+  const inviteRes = await fetch(`${runner}/api/v1/invites`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${approveToken}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      label: `void-conformance-browser-${Date.now()}`,
+      resource: { type: 'instance' },
+      scopes: ['instance:admin'],
+    }),
+  });
+  const inviteText = await inviteRes.text();
+  if (!inviteRes.ok) throw new Error(`invite create HTTP ${inviteRes.status}: ${inviteText.slice(0, 300)}`);
+  const invite = JSON.parse(inviteText);
+  if (!invite.invite_url) throw new Error(`invite create returned no invite_url: ${inviteText.slice(0, 300)}`);
+
+  browser = await chromium.launch({ headless: true });
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const cdp = await context.newCDPSession(page);
+  await cdp.send('WebAuthn.enable', { enableUI: false });
+  const { authenticatorId } = await cdp.send('WebAuthn.addVirtualAuthenticator', {
+    options: {
+      hasResidentKey: true,
+      hasUserVerification: true,
+      automaticPresenceSimulation: true,
+      isUserVerified: true,
+      protocol: 'ctap2',
+      transport: 'internal',
+    },
+  });
+
+  await page.goto(invite.invite_url);
+  await page.locator('#invite').waitFor({ state: 'visible', timeout: 30000 });
+  await page.locator('#signup').click();
+  await page.waitForURL('**/auth/account', { timeout: 30000 });
+  const apiOrigin = new URL(page.url()).origin;
+  log('signed up through invite at', page.url());
+
+  // The stock CLI is pointed at the raw loopback RUNNER and therefore opens
+  // the login page on localhost; serve that page from the public API origin
+  // so the browser's handoff cookie and session land on the same host.
+  const publicLogin = new URL(loginUrl);
+  const api = new URL(apiOrigin);
+  publicLogin.protocol = api.protocol;
+  publicLogin.host = api.host;
+  await page.goto(publicLogin.toString());
+  await page.locator('#approve').waitFor({ state: 'visible', timeout: 30000 });
+  log('approval page at', page.url());
+  await page.locator('#approve').click();
+  await page.waitForURL(
+    (url) => url.hostname === 'localhost' && url.pathname === '/callback',
+    { timeout: 30000 }
+  );
+  await page.waitForLoadState('load').catch(() => {});
+  log('delivered callback', page.url());
+  await cdp.send('WebAuthn.removeVirtualAuthenticator', { authenticatorId }).catch(() => {});
+} catch (error) {
+  log('ERROR', error && error.stack ? error.stack : String(error));
+  await failCallback();
+  process.exitCode = 1;
+} finally {
+  if (browser) await browser.close().catch(() => {});
+}
+FAKE
 cat > "$WORK/bin/xdg-open" <<'FAKE'
 #!/bin/sh
-# usage: xdg-open <login-url>
-exec python3 - "$@" <<'PY'
-import json, os, re, sys, time, urllib.error, urllib.parse, urllib.request
-url = sys.argv[-1]
-parts = urllib.parse.urlsplit(url)
-q = dict(urllib.parse.parse_qsl(parts.query))
-redirect = q.get("redirect", "")
-
-def die(msg):
-    print("fake-browser: " + msg, file=sys.stderr)
-    if redirect:
-        sep = "&" if "?" in redirect else "?"
-        try:
-            urllib.request.urlopen(redirect + sep + "error=harness_failed", timeout=15).read()
-        except Exception as e:
-            print("fake-browser error callback failed: %r" % (e,), file=sys.stderr)
-    sys.exit(1)
-
-if not redirect:
-    die("login url carries no redirect: " + url[:160])
-try:
-    page = urllib.request.urlopen(url, timeout=30).read().decode()
-except Exception as e:
-    die("GET login page failed: %r" % (e,))
-m = re.search(r"Request <code>(vlr_[0-9a-f]+)</code>", page)
-if not m:
-    die("no request id in login page; first 200 chars: %r" % page[:200])
-request_id = m.group(1)
-origin = "{u.scheme}://{u.netloc}".format(u=parts)
-approve_token = os.environ.get("APPROVE_TOKEN", "")
-if not approve_token:
-    die("APPROVE_TOKEN is empty")
-body = json.dumps({"request_id": request_id}).encode()
-req = urllib.request.Request(origin + "/auth/cli/approve", data=body,
-                             headers={"Content-Type": "application/json",
-                                      "Authorization": "Bearer " + approve_token})
-try:
-    print("approve:", urllib.request.urlopen(req, timeout=30).read().decode()[:120])
-except urllib.error.HTTPError as e:
-    die("approve HTTP %s: %s" % (e.code, e.read().decode()[:200]))
-except Exception as e:
-    die("approve failed: %r" % (e,))
-code = None
-for _ in range(60):
-    try:
-        st = json.load(urllib.request.urlopen(origin + "/auth/cli/status?request_id=" + request_id, timeout=30))
-    except Exception as e:
-        die("status failed: %r" % (e,))
-    if st.get("approved") and st.get("code"):
-        code = st["code"]
-        break
-    time.sleep(1.5)
-if not code:
-    die("approval never completed")
-sep = "&" if "?" in redirect else "?"
-try:
-    urllib.request.urlopen(redirect + sep + "code=" + urllib.parse.quote(code), timeout=30).read()
-except Exception as e:
-    die("callback failed: %r" % (e,))
-print("callback: ok")
-PY
+export CONFORMANCE_PLAYWRIGHT_MODULE="$PLAYWRIGHT_MODULE"
+export CONFORMANCE_BROWSER_LOG="$WORK/browser-login.log"
+export PLAYWRIGHT_BROWSERS_PATH
+exec node "$WORK/browser-login.mjs" "$@" >>"$WORK/browser-login.log" 2>&1
 FAKE
 chmod +x "$WORK/bin/xdg-open"
-export PATH="$WORK/bin:$PATH"
+export PATH="$WORK/bin:$PATH" WORK PLAYWRIGHT_MODULE
 
 # IDs and the app URL come from the API (the CLI status table is human-only).
 proj_field() {
@@ -215,10 +263,11 @@ print('deploy capabilities: originalSources ok')
 # stack skips it with an explicit line instead of failing the gate.
 SBX_PLANE=$(python3 -c "import json; print('1' if json.load(open('$WORK/discovery.json'))['capabilities']['sandbox'] else '')")
 
-log "2. connect + browser login (fake browser completes approval)"
+log "2. connect + browser login (headless Chromium passkey handoff)"
 # The CLI only attempts the browser flow on a TTY (otherwise it bails with
 # a --no-login hint), so this step runs under a pty; the fake xdg-open on
-# PATH performs the approval, exactly like an operator would.
+# PATH runs headless Chromium through the real Noite ID handoff and approval,
+# exactly like an operator would.
 script -qfec "$VOID_BIN connect $RUNNER" /dev/null >"$WORK/connect.log" 2>&1
 tail -2 "$WORK/connect.log"
 grep -q "Connected to" "$WORK/connect.log" || { echo "connect failed"; cat "$WORK/connect.log"; exit 1; }
@@ -770,7 +819,7 @@ flat domain list | grep -q "No custom domains configured" \
   && echo "domain list: ok" || { echo "FAIL: domain list"; exit 1; }
 flat project team list | grep -q "project token" \
   && echo "team list: ok" || { echo "FAIL: team list"; exit 1; }
-flat project zero-trust status | grep -q "Zero Trust (HTTP 501)" \
+flat project zero-trust status | grep -q "Zero Trust status" \
   && echo "zero-trust status: ok" || { echo "FAIL: zero-trust status"; exit 1; }
 # Email is optional: without NOITE_SMTP_HOST (this stack's default) it
 # refuses as the `email` capability; when configured, usage works and

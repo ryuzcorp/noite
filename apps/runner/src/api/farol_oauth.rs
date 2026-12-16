@@ -3678,7 +3678,7 @@ mod tests {
             "{loc}"
         );
         assert!(loc.contains("return_to="), "{loc}");
-        assert!(loc.contains("state=nos_"), "{loc}");
+        assert!(loc.contains("state=eyJ2Ijox"), "{loc}");
         let (status, _, _) = req(
             &h,
             "POST",

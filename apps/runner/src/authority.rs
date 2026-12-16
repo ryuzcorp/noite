@@ -31,11 +31,13 @@ pub use approve::{
 #[cfg(test)]
 pub use approve::{create_approval, NewApproval};
 pub use audit::{write_audit, write_audit_with_extra_scopes, AuditEntry};
+#[cfg(test)]
+pub use grants::create_grant;
 pub use grants::{
-    create_entitlement, create_grant, create_grant_with_origin, get_grant, held_access,
-    held_refresh_access, is_project_token, list_grants, mark_project_token, project_token_ids,
-    revoke_grant, revoke_grant_by_digest, revoke_grant_match, revoke_principal_grants, GrantMeta,
-    NewEntitlement, NewGrant, RevokeResolution,
+    create_entitlement, create_grant_with_origin, get_grant, held_access, held_refresh_access,
+    is_project_token, list_grants, mark_project_token, project_token_ids, revoke_grant,
+    revoke_grant_by_digest, revoke_grant_match, revoke_principal_grants, GrantMeta, NewEntitlement,
+    NewGrant, RevokeResolution,
 };
 // Session types stay path-addressable through `authority::session`; only
 // names used outside `authority` today are re-exported here.

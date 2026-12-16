@@ -8,7 +8,9 @@
 //! (the current steps: 300 → 301 widens `principal.kind` for the `service`
 //! principal; 301 → 302 adds `app_limit.cpu_max_percent` and
 //! `app_limit.pids_max`; 305 → 306 adds `void_upload.store`, 306 → 307 adds
-//! `project_build.log_seq_base`); boot runs every
+//! `project_build.log_seq_base`, 307 → 308 adds the Void CAS GC tables, 308 →
+//! 309 adds `grant.origin` and changes `identity_session.auth_method`'s
+//! default to `email_code`); boot runs every
 //! step from the stored stamp up to
 //! this build's stamp, then applies `schema.sql` and stamps the new version. A
 //! database stamped by a newer build is refused with a distinct message:
@@ -31,10 +33,11 @@ use sqlx::{sqlite::SqliteConnectOptions, ConnectOptions, SqliteConnection};
 /// fingerprint to `target_deployment`, 305 adds the transfer write-embargo
 /// row, 306 adds the `void_upload.store` flag, 307 adds
 /// `project_build.log_seq_base` for stable build-log seqs across tail
-/// truncation, and 308 adds the Void CAS GC tables (`void_deployment_blob`,
-/// `void_cas_pin`, `void_cas_usage`, `void_cas_gc_hour`, `void_cas_gc_state`)
-/// (see `migrate.rs`).
-pub const SCHEMA_VERSION: i64 = 308;
+/// truncation, 308 adds the Void CAS GC tables (`void_deployment_blob`,
+/// `void_cas_pin`, `void_cas_usage`, `void_cas_gc_hour`, `void_cas_gc_state`),
+/// and 309 adds `grant.origin` and changes `identity_session.auth_method`'s
+/// default to `email_code` (see `migrate.rs`).
+pub const SCHEMA_VERSION: i64 = 309;
 
 /// The first stamp with a forward step: anything populated at or above it
 /// (but below this build) migrates; anything populated below it is pre-0.3

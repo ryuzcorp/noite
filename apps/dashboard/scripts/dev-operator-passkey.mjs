@@ -50,16 +50,30 @@ const setCookies = (res) => {
 };
 
 const cookies = new Map();
-const cookieHeader = (url) => cookies.get(url.host) ?? "";
+const cookieHeader = (url) => {
+  const jar = cookies.get(url.host);
+  if (!jar || jar.size === 0) return "";
+  return [...jar.entries()].map(([name, value]) => `${name}=${value}`).join("; ");
+};
 const storeCookies = (url, res) => {
+  let jar = cookies.get(url.host);
+  if (!jar) {
+    jar = new Map();
+    cookies.set(url.host, jar);
+  }
   for (const raw of setCookies(res)) {
-    const pair = raw.split(";", 1)[0];
+    const [pair, ...attributes] = raw.split(";").map((part) => part.trim());
     const eq = pair.indexOf("=");
     if (eq <= 0) continue;
     const name = pair.slice(0, eq).trim();
-    if (name === "__Host-noite_id_session" || name === "__Host-noite_session") {
-      cookies.set(url.host, pair);
-    }
+    const value = pair.slice(eq + 1);
+    const expired = attributes.some(
+      (attribute) =>
+        /^max-age=0$/i.test(attribute) ||
+        /^expires=thu, 01 jan 1970/i.test(attribute)
+    );
+    if (expired) jar.delete(name);
+    else jar.set(name, value);
   }
 };
 
@@ -167,11 +181,11 @@ try {
       throw new Error(`hand-off ended at ${res.status} ${url}: ${text.slice(0, 200)}`);
     }
     const apiHost = new URL(apiOrigin).host;
-    const session = cookies.get(apiHost);
-    if (!session || !session.startsWith("__Host-noite_session=")) {
+    const token = cookies.get(apiHost)?.get("__Host-noite_session");
+    if (!token) {
       throw new Error(`hand-off landed on ${apiOrigin} without __Host-noite_session`);
     }
-    process.stdout.write(session);
+    process.stdout.write(`__Host-noite_session=${token}`);
     process.exit(0);
   }
   throw new Error("hand-off redirect chain did not terminate");

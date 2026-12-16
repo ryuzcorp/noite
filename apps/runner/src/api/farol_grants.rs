@@ -253,7 +253,7 @@ pub async fn mint_grant(
                 },
                 expires_at: Some(expires_at.clone()),
             },
-            "manual",
+            "derived",
         )
         .await?;
         authority::write_audit(
@@ -403,6 +403,12 @@ mod tests {
         assert!(minted_access.allows(Scope::ProjectDeploy, Some(&app.id), None));
         assert!(!minted_access.allows(Scope::ProjectDeploy, Some("other"), None));
         assert!(!minted_access.allows(Scope::ProjectSandbox, Some(&app.id), None));
+        let origin: String = sqlx::query_scalar("SELECT origin FROM `grant` WHERE id = ?")
+            .bind(&minted.grant_id)
+            .fetch_one(&harness.state.pool)
+            .await
+            .expect("grant origin");
+        assert_eq!(origin, "derived");
         let expires = crate::models::parse_time(&minted.expires_at).expect("expires_at parses");
         let skew = (expires - chrono::Utc::now()).num_seconds();
         assert!(skew > 800 && skew <= 900, "ttl capped at 900s, got {skew}");
