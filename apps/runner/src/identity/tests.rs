@@ -1389,21 +1389,13 @@ async fn admin_api_manages_directory_clients_setting_and_signing_keys() {
 #[tokio::test]
 async fn email_login_code_round_trips_through_configured_smtp() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let _lock = crate::config::ENV_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let keys = [
-        "NOITE_SMTP_HOST",
-        "NOITE_SMTP_PORT",
-        "NOITE_SMTP_SECURITY",
-        "NOITE_SMTP_USERNAME",
-        "NOITE_SMTP_PASSWORD",
-        "NOITE_EMAIL_DOMAIN",
-    ];
-    let saved: Vec<(String, Option<String>)> = keys
-        .iter()
-        .map(|k| ((*k).to_string(), std::env::var(k).ok()))
-        .collect();
+    struct SmtpGuard;
+    impl Drop for SmtpGuard {
+        fn drop(&mut self) {
+            super::email::set_test_smtp(None);
+        }
+    }
+    let _guard = SmtpGuard;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -1445,12 +1437,14 @@ async fn email_login_code_round_trips_through_configured_smtp() {
             wr.flush().await.unwrap();
         }
     });
-    std::env::set_var("NOITE_SMTP_HOST", "127.0.0.1");
-    std::env::set_var("NOITE_SMTP_PORT", port.to_string());
-    std::env::set_var("NOITE_SMTP_SECURITY", "none");
-    std::env::remove_var("NOITE_SMTP_USERNAME");
-    std::env::remove_var("NOITE_SMTP_PASSWORD");
-    std::env::set_var("NOITE_EMAIL_DOMAIN", "mail.example.com");
+    super::email::set_test_smtp(Some(super::email::SmtpSettings {
+        host: "127.0.0.1".to_string(),
+        port,
+        security: super::email::SmtpSecurity::None,
+        username: None,
+        password: None,
+        from: "noreply@mail.example.com".to_string(),
+    }));
 
     let h = Harness::new().await;
     let user_id = seed_user(&h, "code@example.com", "Code User").await;
@@ -1474,8 +1468,7 @@ async fn email_login_code_round_trips_through_configured_smtp() {
     assert!(message.contains("To: code@example.com"), "{message}");
     let code = message
         .split(|c: char| !c.is_ascii_digit())
-        .filter(|digits| digits.len() == 6)
-        .next()
+        .find(|digits| digits.len() == 6)
         .expect("six-digit login code in email")
         .to_string();
 
@@ -1509,10 +1502,4 @@ async fn email_login_code_round_trips_through_configured_smtp() {
     .await;
     assert_eq!(replay.status, StatusCode::UNAUTHORIZED);
     h.finish().await;
-    for (k, v) in saved {
-        match v {
-            Some(v) => std::env::set_var(k, v),
-            None => std::env::remove_var(k),
-        }
-    }
 }

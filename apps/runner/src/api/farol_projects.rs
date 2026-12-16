@@ -6875,10 +6875,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["protected"], serde_json::json!(true));
         assert_eq!(body["allowedGroups"], serde_json::json!(["staff", "ops"]));
-        assert_eq!(
-            protection::get(pool, &app.id).await.unwrap().protected,
-            true
-        );
+        assert!(protection::get(pool, &app.id).await.unwrap().protected);
 
         // Changing only the flag keeps the stored group restriction.
         let (status, body) = http(

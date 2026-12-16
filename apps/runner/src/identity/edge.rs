@@ -247,6 +247,7 @@ pub async fn revoke_session(pool: &SqlitePool, token: &str) -> Result<(), sqlx::
 
 /// Group names of one active user, sorted (the edge checks a project's
 /// allowed groups against this).
+#[allow(dead_code)]
 pub async fn user_groups(pool: &SqlitePool, user_id: &str) -> Result<Vec<String>, sqlx::Error> {
     user_group_names(pool, user_id).await
 }

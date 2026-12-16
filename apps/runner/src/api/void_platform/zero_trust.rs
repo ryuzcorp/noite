@@ -109,6 +109,7 @@ async fn push_after_change(state: &AppState, app_id: &str) {
     }
 }
 
+#[allow(clippy::result_large_err)]
 fn parse_project_body(body: &Value) -> Result<(bool, Option<Vec<String>>), Response> {
     let protected = body
         .get("protected")

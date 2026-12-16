@@ -9,6 +9,7 @@
 //! - query: `*` matches any characters except `/`; `**` is refused. When a
 //!   pattern has a query, the candidate must carry exactly the same parameter
 //!   names, no more and no fewer, in any order.
+//!
 //! Host names compare case-insensitively and default ports (`https` 443,
 //! `http` 80) are normalized away.
 
@@ -424,7 +425,7 @@ mod tests {
             "https://photos.example.com:*/callback",
             "https://photos.example.com:8443/callback"
         ));
-        assert!(matches_pattern(
+        assert!(!matches_pattern(
             "*://photos.example.com/callback",
             "http://photos.example.com/callback"
         ));

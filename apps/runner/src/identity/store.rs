@@ -892,6 +892,7 @@ pub async fn peek_challenge(
 }
 
 /// Atomically claim a challenge. A replay reads as `Invalid`.
+#[allow(clippy::type_complexity)]
 pub async fn consume_challenge(
     conn: &mut SqliteConnection,
     id: &str,
@@ -1685,6 +1686,7 @@ pub struct SigningKeyRow {
     pub retired_at: Option<String>,
 }
 
+#[allow(clippy::type_complexity)]
 pub async fn active_signing_key(pool: &SqlitePool) -> Result<Option<SigningKeyRow>, sqlx::Error> {
     let row: Option<(String, String, Vec<u8>, Vec<u8>, String, String, Option<String>)> =
         sqlx::query_as(
@@ -1718,6 +1720,7 @@ fn signing_row(
     }
 }
 
+#[allow(clippy::type_complexity)]
 pub async fn list_signing_keys(pool: &SqlitePool) -> Result<Vec<SigningKeyRow>, sqlx::Error> {
     let rows: Vec<(
         String,

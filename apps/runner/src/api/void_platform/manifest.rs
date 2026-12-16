@@ -384,12 +384,9 @@ pub fn validate_manifest(
             message: "This Void platform does not enable email.".into(),
         });
     }
-    if obj.get("auth") == Some(&Value::Bool(true)) {
-        return Err(Refusal::Capability {
-            capability: "email",
-            message: "This Void platform does not enable email.".into(),
-        });
-    }
+    // `auth: true` only means the app imports `void/auth` (or uses a
+    // provider); Void's no-config platform sign-in is served by the edge's
+    // Noite ID dispatch headers (`__VOID_ACCESS_IDENTITY`), not email.
     let bindings = obj.get("bindings").and_then(Value::as_object);
     let binding_names = |key: &str| -> Vec<String> {
         bindings
@@ -1914,7 +1911,7 @@ mod tests {
     }
 
     #[test]
-    fn ai_and_email_refused_as_capabilities() {
+    fn ai_and_email_refused_while_void_auth_is_accepted() {
         let ai = validate_manifest(
             &json!({ "version": 7, "bindings": { "ai": true } }),
             false,
@@ -1924,12 +1921,20 @@ mod tests {
         assert_eq!(ai.status(), axum::http::StatusCode::NOT_IMPLEMENTED);
         assert_eq!(ai.body().get("capability"), Some(&Value::from("ai")));
         let email = validate_manifest(
-            &json!({ "version": 7, "auth": true, "bindings": {} }),
+            &json!({ "version": 7, "emailProtocolVersion": 1, "bindings": {} }),
             false,
             true,
         )
         .unwrap_err();
         assert_eq!(email.body().get("capability"), Some(&Value::from("email")));
+        // Void auth with no email handlers is served by platform dispatch
+        // (Noite ID); its manifest must not be refused as an email app.
+        validate_manifest(
+            &json!({ "version": 7, "auth": true, "bindings": {} }),
+            false,
+            true,
+        )
+        .expect("auth: true is platform-dispatch sign-in, not email");
     }
 
     #[test]

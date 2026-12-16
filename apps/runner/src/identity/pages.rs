@@ -116,6 +116,7 @@ pub(crate) fn identity_cookie(headers: &HeaderMap) -> Option<String> {
     })
 }
 
+#[allow(clippy::result_large_err)]
 async fn current_session(
     state: &AppState,
     headers: &HeaderMap,
@@ -136,6 +137,7 @@ async fn current_session(
     }
 }
 
+#[allow(clippy::result_large_err)]
 async fn require_session(state: &AppState, headers: &HeaderMap) -> Result<SessionUser, Response> {
     match current_session(state, headers).await? {
         Some(session) => Ok(session),
