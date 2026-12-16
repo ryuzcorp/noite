@@ -38,9 +38,10 @@ Browser --HttpOnly cookie + x-noite-console--> app.noite.now (Void Worker)
   (`connected` | `managed`), display name, API origin, issuer, endpoints,
   granted scope, status (`ok` | `needs_reconnect` | `unreachable`), and the
   encrypted access/refresh tokens. Tokens are AES-GCM encrypted with WebCrypto
-  using the secret `CONSOLE_VAULT_KEY` (base64 of 32 bytes); the instance id is
-  the GCM AAD. Token columns never leave the server and are never returned by
-  an API response.
+  using the secret `CONSOLE_VAULT_KEY` (base64 of 32 bytes); the GCM AAD is
+  `<instanceId>:access` or `<instanceId>:refresh` (legacy instance-id-only
+  blobs still decrypt and are re-encrypted on the next write). Token columns
+  never leave the server and are never returned by an API response.
 - **Connect flow.** `POST /api/instances` validates/normalizes the origin,
   runs the production SSRF guard (public DNS resolution via DNS-over-HTTPS;
   private, loopback, link-local and reserved targets refused), fetches
@@ -49,22 +50,32 @@ Browser --HttpOnly cookie + x-noite-console--> app.noite.now (Void Worker)
   with PKCE verifier and browser-binding nonce cookie. The server (not the
   browser) exchanges the code at `POST <issuer>/oauth/token` and stores the
   tokens. `GET /oauth/callback` validates state, owner, nonce cookie, expiry
-  and `iss`, stores the tokens, marks the instance `ok`, and redirects to
-  `/instances?connected=1`. Reconnect re-runs the same flow for an owned
+  and requires `iss` to match the pending issuer, stores the tokens, marks the
+  instance `ok`, and redirects to `/instances?connected=1`. Reconnect re-runs the same flow for an owned
   instance. Disconnect revokes the refresh token at the runner (best effort),
   clears the vault and marks the instance `needs_reconnect`.
 - **Proxy.** `/api/i/<instanceId>/*` forwards to `<api origin>/api/v1/*` with
-  `Authorization: Bearer <access token>`, strips cookies and hop-by-hop
-  headers, enforces ownership and CSRF, and streams request/response bodies so
-  SSE log/event streams pass through unbuffered. Access tokens within 60 s of
+  `Authorization: Bearer <access token>`, forwards only an allowlist of
+  request and response headers (no cookies, CORS, or hop-by-hop headers),
+  always sets a `sandbox; default-src 'none'` CSP on proxied responses, requires
+  the `x-noite-console` header or a same-origin fetch marker on every method,
+  enforces ownership and CSRF, and streams request/response bodies so SSE
+  log/event streams pass through unbuffered. Access tokens within 60 s of
   expiry are refreshed first. On a 401 the server refreshes once and retries
   only if the request body is replayable (GET/HEAD or buffered up to 1 MiB).
-  Refresh is single-flight across isolates through a D1 compare-and-swap lease
-  so a rotating refresh token is never presented twice; `invalid_grant` or a
+  Destructive runner routes (`DELETE /projects/:id`, `DELETE /members/:id`,
+  `POST /projects/:id/tokens`, `DELETE /oidc-trust/:id`, `POST /invites`)
+  require fresh passkey auth (`fresh_auth_required`). Refresh is single-flight
+  across isolates through a D1 compare-and-swap lease (30 s TTL with the HTTP
+  deadline bounded by the remaining lease) so a rotating refresh token is
+  never presented twice; `invalid_grant` or a
   lost response clears the vault and marks the instance `needs_reconnect`.
 - **CSRF.** Every state-changing `/api/*` request (including proxied non-GET
   and Better Auth POSTs) requires an exact `Origin` match with the console
-  origin plus `x-noite-console: 1`. The browser uses the single
+  origin plus `x-noite-console: 1`; every proxied GET/SSE also requires
+  `x-noite-console: 1` or `Sec-Fetch-Site: same-origin`. When `CONSOLE_ORIGIN`
+  is set, that pinned origin replaces `request.url` for these checks and for
+  OAuth redirect URIs/nonce cookies. The browser uses the single
   `consoleFetch()` wrapper (`pages/_lib/console.ts`), which adds the header and
   same-origin credentials.
 
@@ -92,6 +103,8 @@ Declared in `void.config.ts` / `env.ts`:
 | `CONSOLE_SETUP_TOKEN` | **Secret (required)**                                              | One-time token for the first passkey account at `/setup?token=...`. Rotate/remove it after setup; setup is permanently closed by then.                                                                                                                                                                 |
 | `CONSOLE_VAULT_KEY`   | **Secret (required)**                                              | Base64-encoded 32-byte AES-GCM key for the token vault, e.g. `openssl rand -base64 32`. Rotating it invalidates stored tokens (users reconnect instances).                                                                                                                                             |
 | `BETTER_AUTH_SECRET`  | **Secret (used by Better Auth)**                                   | Signing secret for session/WebAuthn cookies. Local development has a fixed dev fallback. `void deploy` automatically provisions and reuses this secret when missing; set it explicitly if you deploy outside Void's auth provisioning. Declared optional in `env.ts` so local dev does not require it. |
+| `CONSOLE_ORIGIN`      | Optional server value (e.g. `https://app.noite.now`)               | Pins the public console origin used for CSRF Origin checks, OAuth redirect URIs, and nonce cookies instead of trusting `request.url`. Set it in production so forwarded-host headers cannot change the origin.                                                                                         |
+| `CONSOLE_DEV`         | Optional server value (`1`)                                        | Set to `1` only in local development to allow loopback instance targets (e.g. `http://localhost:9080`). Loopback targets are refused when unset, even on a localhost console origin.                                                                                                                   |
 
 Operator steps for a deployment:
 
@@ -116,6 +129,7 @@ sh .github/scripts/bun-install.sh --cwd apps/dashboard
 cd apps/dashboard
 export CONSOLE_SETUP_TOKEN="$(openssl rand -base64 24)"
 export CONSOLE_VAULT_KEY="$(openssl rand -base64 32)"
+export CONSOLE_DEV=1   # allow the local runner over loopback
 vp dev
 ```
 
@@ -123,7 +137,9 @@ vp dev
 `http://localhost:5173/setup?token=<CONSOLE_SETUP_TOKEN>` to bootstrap the
 first passkey account (WebAuthn requires a real browser/authenticator), then
 use `/instances` to connect a local runner (`http://localhost:9080` is accepted
-for loopback dev). `BETTER_AUTH_SECRET` is optional locally.
+only with `CONSOLE_DEV=1`). Set `CONSOLE_ORIGIN=https://app.noite.now` in
+production to pin CSRF and redirect URIs to the canonical origin instead of
+the request URL. `BETTER_AUTH_SECRET` is optional locally.
 
 Checks (CI runs the same):
 

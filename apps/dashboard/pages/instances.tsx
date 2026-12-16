@@ -11,6 +11,7 @@ import { label } from "coatx/label";
 import { atom, watch } from "ilha";
 
 import { stepUpWithPasskey } from "./_lib/auth-client.ts";
+import { connectErrorMessage } from "./_lib/connect-errors.ts";
 import {
   consoleFetch,
   loadConsole,
@@ -74,27 +75,19 @@ export default function Instances() {
   const working = atom(false);
   const problem = atom<string | null>(null);
   const notice = atom<string | null>(null);
-  const retry = atom<
-    { kind: "url"; url: string; name: string } | { kind: "instance"; instanceId: string } | null
-  >(null);
+  const retry = atom<{ instanceId: string } | null>(null);
 
   watch.once(() => {
     if (typeof location === "undefined") {
       return;
     }
     const query = new URLSearchParams(location.search);
-    const message = query.get("connect_message");
     const error = query.get("connect_error");
     if (error !== null) {
-      problem.set(message !== null && message !== "" ? message : error);
+      problem.set(connectErrorMessage(error));
       const retryInstance = query.get("retry_instance");
-      const retryUrl = query.get("retry_url");
       if (retryInstance !== null && retryInstance !== "") {
-        retry.set({ kind: "instance", instanceId: retryInstance });
-      } else if (retryUrl !== null && retryUrl !== "") {
-        urlInput.set(retryUrl);
-        nameInput.set(query.get("retry_name") ?? "");
-        retry.set({ kind: "url", url: retryUrl, name: query.get("retry_name") ?? "" });
+        retry.set({ instanceId: retryInstance });
       }
     } else if (query.get("connected") === "1") {
       notice.set("Instance connected.");
@@ -210,13 +203,7 @@ export default function Instances() {
                 type="button"
                 class={button({ variant: "outline", size: "sm" })}
                 disabled={working()}
-                onclick={() => {
-                  if (pendingRetry.kind === "instance") {
-                    void reconnect(pendingRetry.instanceId);
-                  } else {
-                    void connect(pendingRetry.url, pendingRetry.name);
-                  }
-                }}
+                onclick={() => void reconnect(pendingRetry.instanceId)}
               >
                 Retry
               </button>

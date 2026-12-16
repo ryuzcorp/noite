@@ -349,10 +349,14 @@ describe("pending connect flow", () => {
     expect(row.access_token_enc).not.toContain("nt_access_token");
     expect(row.refresh_token_enc).not.toContain("rt_refresh_token");
     if (row.access_token_enc !== null) {
-      expect(await decryptToken(vaultKey, row.access_token_enc, row.id)).toBe("nt_access_token");
+      expect(await decryptToken(vaultKey, row.access_token_enc, row.id, "access")).toBe(
+        "nt_access_token",
+      );
     }
     if (row.refresh_token_enc !== null) {
-      expect(await decryptToken(vaultKey, row.refresh_token_enc, row.id)).toBe("rt_refresh_token");
+      expect(await decryptToken(vaultKey, row.refresh_token_enc, row.id, "refresh")).toBe(
+        "rt_refresh_token",
+      );
     }
     expect(await getPending(db, started.state)).toBeNull();
   });
@@ -488,7 +492,7 @@ describe("pending connect flow", () => {
       capture(() =>
         validateCallbackQuery({
           pending,
-          query: new URLSearchParams({ state: "s1" }),
+          query: new URLSearchParams({ state: "s1", iss: API_ORIGIN }),
           userId: "u1",
           nonceCookie: "n1",
           nowMs: NOW,
@@ -508,11 +512,16 @@ describe("pending connect flow", () => {
         fetchImpl: fakeFetch({
           token: { access_token: "nt_only_access", token_type: "Bearer", expires_in: 900 },
         }),
+        resolveHost: publicResolver,
       },
       {
         userId: "user-1",
         consoleOrigin: CONSOLE_ORIGIN,
-        query: new URLSearchParams({ code: "code-123", state: started.state }),
+        query: new URLSearchParams({
+          code: "code-123",
+          state: started.state,
+          iss: API_ORIGIN,
+        }),
         nonceCookie: started.nonce,
       },
     ).catch((caught: unknown) => caught);
@@ -524,5 +533,171 @@ describe("pending connect flow", () => {
     }
     expect(await instanceCount()).toBe(0);
     expect(await getPending(db, started.state)).toBeNull();
+  });
+  test("rejects a callback without iss even when state and nonce match", async () => {
+    const started = await startedFlow();
+    await expect(
+      completeConnect(
+        { db, vaultKey, allowLoopback: false, now: () => NOW + 1000, fetchImpl: fakeFetch() },
+        {
+          userId: "user-1",
+          consoleOrigin: CONSOLE_ORIGIN,
+          query: new URLSearchParams({ code: "code-123", state: started.state }),
+          nonceCookie: started.nonce,
+        },
+      ),
+    ).rejects.toMatchObject({ code: "iss_mismatch" });
+    expect(await instanceCount()).toBe(0);
+    expect(await getPending(db, started.state)).toBeNull();
+  });
+
+  test("authorize URL appends parameters onto an endpoint that already has a query", async () => {
+    const calls: string[] = [];
+    const started = await startConnect(
+      {
+        db,
+        allowLoopback: false,
+        now: () => NOW,
+        fetchImpl: fakeFetch({
+          calls,
+          discovery: {
+            ...DISCOVERY,
+            authorization_endpoint: `${API_ORIGIN}/oauth/authorize?tenant=acme`,
+          },
+        }),
+        resolveHost: publicResolver,
+      },
+      { userId: "user-1", consoleOrigin: CONSOLE_ORIGIN, rawUrl: API_ORIGIN },
+    );
+    const url = new URL(started.authorizeUrl);
+    expect(url.origin + url.pathname).toBe(`${API_ORIGIN}/oauth/authorize`);
+    expect(url.searchParams.get("tenant")).toBe("acme");
+    expect(url.searchParams.get("state")).toBe(started.state);
+    expect(url.searchParams.get("response_type")).toBe("code");
+    expect(started.authorizeUrl.match(/\?/gu)?.length).toBe(1);
+  });
+
+  test("caps discovery and token JSON bodies at 64 KiB", async () => {
+    const huge = "x".repeat(64 * 1024 + 1);
+    const discoveryFetch = (async (input: string | URL | Request) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.endsWith("/.well-known/oauth-authorization-server")) {
+        return new Response(JSON.stringify({ ...DISCOVERY, padding: huge }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    }) as typeof fetch;
+    await expect(
+      startConnect(
+        {
+          db,
+          allowLoopback: false,
+          now: () => NOW,
+          fetchImpl: discoveryFetch,
+          resolveHost: publicResolver,
+        },
+        { userId: "user-1", consoleOrigin: CONSOLE_ORIGIN, rawUrl: API_ORIGIN },
+      ),
+    ).rejects.toMatchObject({ code: "discovery_invalid" });
+
+    const started = await startedFlow();
+    const hugeTokenFetch = (async (input: string | URL | Request) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.endsWith("/oauth/token")) {
+        return new Response(
+          JSON.stringify({
+            access_token: "nt_access",
+            refresh_token: "rt_refresh",
+            padding: huge,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    }) as typeof fetch;
+    await expect(
+      completeConnect(
+        {
+          db,
+          vaultKey,
+          allowLoopback: false,
+          now: () => NOW + 1000,
+          fetchImpl: hugeTokenFetch,
+          resolveHost: publicResolver,
+        },
+        {
+          userId: "user-1",
+          consoleOrigin: CONSOLE_ORIGIN,
+          query: new URLSearchParams({
+            code: "code-123",
+            state: started.state,
+            iss: API_ORIGIN,
+          }),
+          nonceCookie: started.nonce,
+        },
+      ),
+    ).rejects.toMatchObject({ code: "token_exchange_invalid" });
+    expect(await instanceCount()).toBe(0);
+  });
+
+  test("returns fixed messages for unreachable fetch errors without leaking details", async () => {
+    const secret = "connect ECONNREFUSED 10.0.0.5:9999";
+    await expect(
+      startConnect(
+        {
+          db,
+          allowLoopback: false,
+          now: () => NOW,
+          fetchImpl: (async () => {
+            throw new Error(secret);
+          }) as unknown as typeof fetch,
+          resolveHost: publicResolver,
+        },
+        { userId: "user-1", consoleOrigin: CONSOLE_ORIGIN, rawUrl: API_ORIGIN },
+      ),
+    ).rejects.toMatchObject({
+      code: "discovery_unreachable",
+      message: "Cannot reach the instance.",
+    });
+  });
+
+  test("re-runs the public-target check before the token exchange", async () => {
+    const started = await startConnect(
+      {
+        db,
+        allowLoopback: false,
+        now: () => NOW,
+        fetchImpl: fakeFetch(),
+        resolveHost: publicResolver,
+      },
+      { userId: "user-1", consoleOrigin: CONSOLE_ORIGIN, rawUrl: API_ORIGIN },
+    );
+    const tokenCalls: string[] = [];
+    await expect(
+      completeConnect(
+        {
+          db,
+          vaultKey,
+          allowLoopback: false,
+          now: () => NOW + 1000,
+          fetchImpl: fakeFetch({ calls: tokenCalls }),
+          resolveHost: async () => ["10.0.0.8"],
+        },
+        {
+          userId: "user-1",
+          consoleOrigin: CONSOLE_ORIGIN,
+          query: new URLSearchParams({
+            code: "code-123",
+            state: started.state,
+            iss: API_ORIGIN,
+          }),
+          nonceCookie: started.nonce,
+        },
+      ),
+    ).rejects.toMatchObject({ code: "private_target" });
+    expect(tokenCalls).toEqual([]);
+    expect(await instanceCount()).toBe(0);
   });
 });

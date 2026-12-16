@@ -883,8 +883,9 @@ export function objectPreview(
   );
 }
 
-/** Raw bytes as a `Blob`: the bearer never reaches the browser or the URL —
- * the console proxy injects it server-side. */
+/** Raw bytes as an opaque `application/octet-stream` Blob: the bearer never
+ * reaches the browser or the URL, and stored object types can never execute
+ * on the console origin through a blob URL. */
 export async function downloadObject(
   runnerUrl: string,
   projectId: string,
@@ -918,7 +919,7 @@ export async function downloadObject(
   if (!res.ok) {
     throw await readError(res);
   }
-  return await res.blob();
+  return new Blob([await res.arrayBuffer()], { type: "application/octet-stream" });
 }
 
 export interface UploadInput {

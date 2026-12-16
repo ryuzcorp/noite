@@ -7,15 +7,16 @@
 
 import { RESOURCE } from "./connect.ts";
 import { ConsoleError } from "./errors.ts";
-import { fetchNoRedirect } from "./http.ts";
+import { fetchNoRedirect, readJsonLimited } from "./http.ts";
 import { getInstance, type InstanceRow } from "./store.ts";
 import { decryptToken, encryptToken, randomBase64Url } from "./vault.ts";
 
 export const ACCESS_REFRESH_SKEW_MS = 60_000;
-export const DEFAULT_LEASE_TTL_MS = 10_000;
+export const DEFAULT_LEASE_TTL_MS = 30_000;
 export const DEFAULT_LEASE_WAIT_MS = 12_000;
 export const DEFAULT_POLL_MS = 50;
-const REFRESH_HTTP_TIMEOUT_MS = 8_000; // strictly below the default lease TTL
+const REFRESH_HTTP_TIMEOUT_MS = 8_000;
+const REFRESH_LEASE_SAFETY_MARGIN_MS = 1_000;
 
 export interface RefreshOptions {
   db: D1Database;
@@ -84,7 +85,7 @@ async function decryptStoredAccess(vaultKey: CryptoKey, row: InstanceRow): Promi
     return null;
   }
   try {
-    return await decryptToken(vaultKey, row.access_token_enc, row.id);
+    return await decryptToken(vaultKey, row.access_token_enc, row.id, "access");
   } catch {
     return null;
   }
@@ -94,12 +95,12 @@ async function refreshAsLeader(
   options: RefreshOptions,
   instanceId: string,
   leaseOwner: string,
+  leaseUntil: number,
   staleAccessToken?: string,
 ): Promise<AccessTokenResult> {
   const { db, vaultKey } = options;
   const now = options.now ?? Date.now;
   const fetchImpl = options.fetchImpl ?? fetch;
-  const leaseTtl = options.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS;
   let cleared = false;
 
   try {
@@ -143,7 +144,7 @@ async function refreshAsLeader(
 
     let refreshToken: string;
     try {
-      refreshToken = await decryptToken(vaultKey, row.refresh_token_enc, instanceId);
+      refreshToken = await decryptToken(vaultKey, row.refresh_token_enc, instanceId, "refresh");
     } catch {
       await markNeedsReconnect(
         db,
@@ -156,7 +157,8 @@ async function refreshAsLeader(
       throw new ConsoleError(409, "needs_reconnect", "This instance needs to be reconnected.");
     }
 
-    const timeoutMs = Math.max(50, Math.min(REFRESH_HTTP_TIMEOUT_MS, leaseTtl - 50));
+    const remainingMs = leaseUntil - REFRESH_LEASE_SAFETY_MARGIN_MS - now();
+    const timeoutMs = Math.max(50, Math.min(REFRESH_HTTP_TIMEOUT_MS, remainingMs));
     let response: Response;
     try {
       response = await fetchNoRedirect(fetchImpl, row.token_endpoint, {
@@ -175,14 +177,11 @@ async function refreshAsLeader(
         cache: "no-store",
         signal: AbortSignal.timeout(timeoutMs),
       });
-    } catch (error) {
+    } catch {
       // The request may have reached the runner and rotated the refresh
       // token: never reuse the stored token. Clear the vault and require a
       // fresh passkey reconnect.
-      const message =
-        error instanceof Error && error.message !== ""
-          ? `Connection lost during token refresh (${error.message}). Reconnect the instance.`
-          : "Connection lost during token refresh. Reconnect the instance.";
+      const message = "Connection lost during token refresh. Reconnect the instance.";
       await markNeedsReconnect(db, instanceId, message, now(), leaseOwner);
       cleared = true;
       throw new ConsoleError(409, "needs_reconnect", message);
@@ -191,19 +190,19 @@ async function refreshAsLeader(
     if (!response.ok) {
       let oauthError = "";
       try {
-        const body = (await response.json()) as { error?: unknown };
+        const body = (await readJsonLimited(response)) as { error?: unknown };
         if (typeof body.error === "string") {
           oauthError = body.error;
         }
       } catch {
-        // Non-JSON error body.
+        // Non-JSON or oversized error body.
       }
       // Never retry with the same refresh token: a token-endpoint failure
       // clears the vault and asks for a reconnect.
       const message =
         oauthError === "invalid_grant"
           ? "Refresh token was rejected. Reconnect the instance."
-          : `Token refresh answered ${response.status}. Reconnect the instance.`;
+          : "Token refresh was rejected. Reconnect the instance.";
       await markNeedsReconnect(db, instanceId, message, now(), leaseOwner);
       cleared = true;
       throw new ConsoleError(409, "needs_reconnect", message);
@@ -217,7 +216,7 @@ async function refreshAsLeader(
     };
     let parseFailed = false;
     try {
-      token = (await response.json()) as typeof token;
+      token = (await readJsonLimited(response)) as typeof token;
     } catch {
       parseFailed = true;
       token = {};
@@ -248,9 +247,10 @@ async function refreshAsLeader(
         ? token.expires_in
         : 900;
     const nowMs = now();
-    const accessTokenEnc = await encryptToken(vaultKey, token.access_token, instanceId);
-    const refreshTokenEnc = await encryptToken(vaultKey, nextRefreshToken, instanceId);
+    const accessTokenEnc = await encryptToken(vaultKey, token.access_token, instanceId, "access");
+    const refreshTokenEnc = await encryptToken(vaultKey, nextRefreshToken, instanceId, "refresh");
     const scope = typeof token.scope === "string" ? token.scope.trim() : "";
+    const updateNow = now();
     const updated = await db
       .prepare(
         `UPDATE instance SET
@@ -259,7 +259,7 @@ async function refreshAsLeader(
            status = 'ok', status_message = NULL,
            refresh_lease_until = NULL, refresh_lease_owner = NULL,
            updated_at = ?
-         WHERE id = ? AND refresh_lease_owner = ?`,
+         WHERE id = ? AND refresh_lease_owner = ? AND refresh_lease_until > ?`,
       )
       .bind(
         accessTokenEnc,
@@ -267,9 +267,10 @@ async function refreshAsLeader(
         refreshTokenEnc,
         scope,
         scope,
-        nowMs,
+        updateNow,
         instanceId,
         leaseOwner,
+        updateNow,
       )
       .run();
     if ((updated.meta.changes ?? 0) !== 1) {
@@ -292,7 +293,7 @@ async function refreshAsLeader(
         status_message: null,
         refresh_lease_until: null,
         refresh_lease_owner: null,
-        updated_at: nowMs,
+        updated_at: updateNow,
       },
     };
   } finally {
@@ -339,7 +340,7 @@ export async function ensureAccessToken(
       row.access_expires_at - now() > ACCESS_REFRESH_SKEW_MS
     ) {
       try {
-        const current = await decryptToken(vaultKey, row.access_token_enc, instanceId);
+        const current = await decryptToken(vaultKey, row.access_token_enc, instanceId, "access");
         if (stale === undefined || current !== stale) {
           return { accessToken: current, instance: row };
         }
@@ -351,16 +352,17 @@ export async function ensureAccessToken(
 
     const leaseOwner = randomBase64Url(18);
     const nowMs = now();
+    const leaseUntil = nowMs + leaseTtl;
     const claimed = await db
       .prepare(
         `UPDATE instance SET refresh_lease_until = ?, refresh_lease_owner = ?
          WHERE id = ? AND status IN ('ok', 'unreachable') AND refresh_token_enc IS NOT NULL
            AND (refresh_lease_until IS NULL OR refresh_lease_until < ?)`,
       )
-      .bind(nowMs + leaseTtl, leaseOwner, instanceId, nowMs)
+      .bind(leaseUntil, leaseOwner, instanceId, nowMs)
       .run();
     if ((claimed.meta.changes ?? 0) === 1) {
-      return refreshAsLeader(options, instanceId, leaseOwner, stale);
+      return refreshAsLeader(options, instanceId, leaseOwner, leaseUntil, stale);
     }
 
     if (now() >= deadline) {

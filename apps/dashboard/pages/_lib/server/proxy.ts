@@ -4,10 +4,12 @@
 // vaulted bearer; refreshes once on 401 when the body is replayable; streams
 // request and response bodies (SSE must pass through unbuffered).
 
-import { assertSameOriginCsrf, isStateChangingMethod } from "./csrf.ts";
+import { isFreshAuthRequired } from "../destructive-routes.ts";
+import { assertConsoleRequestHeader, assertSameOriginCsrf, isStateChangingMethod } from "./csrf.ts";
 import { ConsoleError, errorResponse } from "./errors.ts";
 import { fetchNoRedirect } from "./http.ts";
 import { ensureAccessToken } from "./refresh.ts";
+import { requireFreshAuth } from "./session.ts";
 import { getInstance, touchInstanceUsed, type InstanceRow } from "./store.ts";
 
 export const MAX_REPLAYABLE_BODY_BYTES = 1_048_576;
@@ -29,35 +31,37 @@ export interface ProxyInput {
   consoleOrigin?: string;
 }
 
-const REQUEST_STRIP_HEADERS: Record<string, true> = {
-  authorization: true,
-  connection: true,
+/** Request headers forwarded to the runner. Everything else (cookies,
+ * authorization, origin, forwarded-*, x-noite-console, etc.) is dropped. */
+const REQUEST_HEADER_ALLOWLIST: Record<string, true> = {
+  accept: true,
+  "accept-encoding": true,
+  "content-type": true,
   "content-length": true,
-  cookie: true,
-  host: true,
-  "keep-alive": true,
-  origin: true,
-  "proxy-authenticate": true,
-  "proxy-authorization": true,
-  referer: true,
-  te: true,
-  trailer: true,
-  "transfer-encoding": true,
-  upgrade: true,
-  "x-noite-console": true,
+  "if-none-match": true,
+  "if-match": true,
+  "idempotency-key": true,
+  "last-event-id": true,
+  range: true,
+  "user-agent": true,
 };
 
-const RESPONSE_STRIP_HEADERS: Record<string, true> = {
-  connection: true,
-  "keep-alive": true,
-  "proxy-authenticate": true,
-  "proxy-authorization": true,
-  "set-cookie": true,
-  te: true,
-  trailer: true,
-  "transfer-encoding": true,
-  upgrade: true,
+/** Response headers forwarded from the runner, plus the SSE streaming
+ * header. Set-Cookie, CORS, Clear-Site-Data, etc. never pass through. */
+const RESPONSE_HEADER_ALLOWLIST: Record<string, true> = {
+  "cache-control": true,
+  "content-disposition": true,
+  "content-length": true,
+  "content-type": true,
+  etag: true,
+  "last-modified": true,
+  "retry-after": true,
+  "x-accel-buffering": true,
+  "x-noite-truncated": true,
+  "x-request-id": true,
 };
+
+const PROXY_CSP = "sandbox; default-src 'none'";
 
 interface BodyPlan {
   replayable: boolean;
@@ -141,16 +145,21 @@ function normalizeSuffix(suffix: string): string {
     } catch {
       throw new ConsoleError(400, "invalid_path", "Invalid request path.");
     }
-    if (decoded === "." || decoded === ".." || decoded.includes("\\")) {
+    if (
+      decoded === "." ||
+      decoded === ".." ||
+      decoded.includes("/") ||
+      decoded.includes("\\") ||
+      decoded.includes("%")
+    ) {
       throw new ConsoleError(400, "invalid_path", "Invalid request path.");
     }
   }
   return raw;
 }
 
-function targetUrl(instance: InstanceRow, suffix: string, requestUrl: URL): string {
+function targetUrl(instance: InstanceRow, clean: string, requestUrl: URL): string {
   const target = new URL(instance.api_origin);
-  const clean = normalizeSuffix(suffix);
   target.pathname = clean === "" ? "/api/v1" : `/api/v1/${clean}`;
   target.search = requestUrl.search;
   return target.toString();
@@ -159,7 +168,7 @@ function targetUrl(instance: InstanceRow, suffix: string, requestUrl: URL): stri
 function upstreamHeaders(request: Request, accessToken: string): Headers {
   const headers = new Headers();
   for (const [name, value] of request.headers) {
-    if (REQUEST_STRIP_HEADERS[name.toLowerCase()] === true) {
+    if (REQUEST_HEADER_ALLOWLIST[name.toLowerCase()] !== true) {
       continue;
     }
     headers.append(name, value);
@@ -171,11 +180,12 @@ function upstreamHeaders(request: Request, accessToken: string): Headers {
 function responseFromUpstream(upstream: Response): Response {
   const headers = new Headers();
   for (const [name, value] of upstream.headers) {
-    if (RESPONSE_STRIP_HEADERS[name.toLowerCase()] === true) {
+    if (RESPONSE_HEADER_ALLOWLIST[name.toLowerCase()] !== true) {
       continue;
     }
     headers.append(name, value);
   }
+  headers.set("content-security-policy", PROXY_CSP);
   const body =
     upstream.status === 204 || upstream.status === 205 || upstream.status === 304
       ? null
@@ -193,9 +203,11 @@ export async function handleProxyRequest(
 ): Promise<Response> {
   try {
     const request = input.request;
+    assertConsoleRequestHeader(request);
     if (isStateChangingMethod(request.method)) {
       assertSameOriginCsrf(request, input.consoleOrigin);
     }
+    const suffix = normalizeSuffix(input.suffix);
     const instance = await getInstance(runtime.db, input.instanceId);
     if (instance === null) {
       throw new ConsoleError(404, "instance_not_found", "Instance not found.");
@@ -207,8 +219,11 @@ export async function handleProxyRequest(
         "This instance belongs to another account.",
       );
     }
+    if (isFreshAuthRequired(request.method, suffix)) {
+      requireFreshAuth();
+    }
     const requestUrl = new URL(request.url);
-    const url = targetUrl(instance, input.suffix, requestUrl);
+    const url = targetUrl(instance, suffix, requestUrl);
     const plan = await planRequestBody(request);
     const fetchImpl = runtime.fetchImpl ?? fetch;
     const now = runtime.now ?? Date.now;
@@ -237,26 +252,16 @@ export async function handleProxyRequest(
     let upstream: Response;
     try {
       upstream = await send(token);
-    } catch (error) {
+    } catch {
       await touchInstanceUsed(runtime.db, instance.id, now()).catch(() => {});
       await runtime.db
         .prepare(
           "UPDATE instance SET status = 'unreachable', status_message = ?, updated_at = ? WHERE id = ? AND status = 'ok'",
         )
-        .bind(
-          error instanceof Error ? error.message : "Instance request failed.",
-          now(),
-          instance.id,
-        )
+        .bind("Instance request failed.", now(), instance.id)
         .run()
         .catch(() => {});
-      throw new ConsoleError(
-        502,
-        "runner_unreachable",
-        error instanceof Error
-          ? `Cannot reach the instance: ${error.message}`
-          : "Cannot reach the instance.",
-      );
+      throw new ConsoleError(502, "runner_unreachable", "Cannot reach the instance.");
     }
 
     if (upstream.status === 401 && plan.replayable) {

@@ -6,7 +6,9 @@ import { defineMiddleware } from "void";
 // app's own assets and auth flow must keep working.
 export default defineMiddleware(async (c, next) => {
   await next();
-  c.res.headers.set("Content-Security-Policy", "frame-ancestors 'self'");
+  if (!c.res.headers.has("Content-Security-Policy")) {
+    c.res.headers.set("Content-Security-Policy", "frame-ancestors 'self'");
+  }
   c.res.headers.set("Referrer-Policy", "no-referrer");
   c.res.headers.set("X-Content-Type-Options", "nosniff");
 });

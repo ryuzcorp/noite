@@ -1,8 +1,10 @@
 // Server-side AES-GCM vault: refresh and access tokens are encrypted with
 // WebCrypto before they touch D1. The key is CONSOLE_VAULT_KEY (base64 of
-// exactly 32 bytes) and every blob is bound to its instance id through the
-// GCM additional authenticated data (AAD), so a ciphertext copied to another
-// instance row fails to decrypt.
+// exactly 32 bytes) and every blob is bound to its instance id and field
+// (`<instanceId>:access` or `<instanceId>:refresh`) through the GCM additional
+// authenticated data (AAD), so a ciphertext copied to another instance row or
+// swapped between fields fails to decrypt. Legacy blobs bound only to the
+// instance id still decrypt and are re-encrypted on the next write.
 
 const VERSION = "v1";
 const IV_BYTES = 12;
@@ -52,17 +54,34 @@ export async function importVaultKey(base64Key: string): Promise<CryptoKey> {
   return crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
 }
 
+export type TokenField = "access" | "refresh";
+
+async function decryptWithAad(
+  key: CryptoKey,
+  iv: Uint8Array<ArrayBuffer>,
+  ciphertext: Uint8Array<ArrayBuffer>,
+  aad: string,
+): Promise<string> {
+  const plaintext = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv, additionalData: new TextEncoder().encode(aad) },
+    key,
+    ciphertext,
+  );
+  return new TextDecoder().decode(plaintext);
+}
+
 export async function encryptToken(
   key: CryptoKey,
   plaintext: string,
   instanceId: string,
+  field: TokenField,
 ): Promise<string> {
   const iv = crypto.getRandomValues(new Uint8Array(IV_BYTES));
   const ciphertext = await crypto.subtle.encrypt(
     {
       name: "AES-GCM",
       iv,
-      additionalData: new TextEncoder().encode(instanceId),
+      additionalData: new TextEncoder().encode(`${instanceId}:${field}`),
     },
     key,
     new TextEncoder().encode(plaintext),
@@ -74,6 +93,7 @@ export async function decryptToken(
   key: CryptoKey,
   blob: string,
   instanceId: string,
+  field: TokenField,
 ): Promise<string> {
   const parts = blob.split(".");
   if (parts.length !== 3 || parts[0] !== VERSION) {
@@ -85,18 +105,14 @@ export async function decryptToken(
     throw new VaultError("Malformed token blob.");
   }
   try {
-    const plaintext = await crypto.subtle.decrypt(
-      {
-        name: "AES-GCM",
-        iv,
-        additionalData: new TextEncoder().encode(instanceId),
-      },
-      key,
-      ciphertext,
-    );
-    return new TextDecoder().decode(plaintext);
+    return await decryptWithAad(key, iv, ciphertext, `${instanceId}:${field}`);
   } catch {
-    throw new VaultError("Token decryption failed.");
+    try {
+      // Legacy rows bound only to the instance id.
+      return await decryptWithAad(key, iv, ciphertext, instanceId);
+    } catch {
+      throw new VaultError("Token decryption failed.");
+    }
   }
 }
 

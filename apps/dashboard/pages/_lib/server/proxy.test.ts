@@ -77,9 +77,9 @@ async function seed(
     revocationEndpoint: `${API_ORIGIN}/oauth/revoke`,
     clientId: CONSOLE_ORIGIN,
     scope: options.scope ?? "project:read",
-    accessTokenEnc: await encryptToken(vaultKey, accessToken, INSTANCE_ID),
+    accessTokenEnc: await encryptToken(vaultKey, accessToken, INSTANCE_ID, "access"),
     accessExpiresAt: options.accessExpiresAt ?? NOW + 10 * 60_000,
-    refreshTokenEnc: await encryptToken(vaultKey, refreshToken, INSTANCE_ID),
+    refreshTokenEnc: await encryptToken(vaultKey, refreshToken, INSTANCE_ID, "refresh"),
     now: NOW,
   });
 }
@@ -96,7 +96,17 @@ interface UpstreamCall {
 }
 
 function proxyRequest(path = "/projects?limit=1", init: RequestInit = {}): Request {
-  return new Request(`${CONSOLE_ORIGIN}/api/i/${INSTANCE_ID}${path}`, init);
+  const headers = new Headers(init.headers);
+  const method = (init.method ?? "GET").toUpperCase();
+  if (
+    (method === "GET" || method === "HEAD") &&
+    !headers.has("x-noite-console") &&
+    !headers.has("sec-fetch-site")
+  ) {
+    // Every proxy method needs the console header or a same-origin fetch marker.
+    headers.set("x-noite-console", "1");
+  }
+  return new Request(`${CONSOLE_ORIGIN}/api/i/${INSTANCE_ID}${path}`, { ...init, headers });
 }
 
 test("forwards to /api/v1, injects the bearer, strips cookies/hop-by-hop, and streams", async () => {
@@ -115,7 +125,11 @@ test("forwards to /api/v1, injects the bearer, strips cookies/hop-by-hop, and st
       status: 200,
       headers: {
         "content-type": "application/json",
-        "x-trace": "kept",
+        "cache-control": "max-age=1",
+        "x-request-id": "req-1",
+        "x-trace": "dropped",
+        "access-control-allow-origin": "*",
+        "clear-site-data": '"cache"',
         connection: "close",
         "set-cookie": "runner_cookie=leak",
       },
@@ -126,7 +140,10 @@ test("forwards to /api/v1, injects the bearer, strips cookies/hop-by-hop, and st
       accept: "application/json",
       connection: "keep-alive",
       cookie: "better-auth.session_token=session-secret",
+      "idempotency-key": "idem-1",
+      "x-forwarded-for": "203.0.113.5",
       "x-noite-console": "1",
+      "x-runner-token": "secret",
     },
   });
   const response = await handleProxyRequest(runtimeWith(fetchImpl), {
@@ -138,15 +155,24 @@ test("forwards to /api/v1, injects the bearer, strips cookies/hop-by-hop, and st
   });
   expect(response.status).toBe(200);
   expect(await response.json()).toEqual({ projects: [] });
-  expect(response.headers.get("x-trace")).toBe("kept");
+  expect(response.headers.get("cache-control")).toBe("max-age=1");
+  expect(response.headers.get("x-request-id")).toBe("req-1");
+  expect(response.headers.get("content-security-policy")).toBe("sandbox; default-src 'none'");
+  expect(response.headers.get("x-trace")).toBeNull();
+  expect(response.headers.get("access-control-allow-origin")).toBeNull();
+  expect(response.headers.get("clear-site-data")).toBeNull();
   expect(response.headers.get("set-cookie")).toBeNull();
   expect(response.headers.get("connection")).toBeNull();
   expect(calls).toHaveLength(1);
   expect(calls[0]?.url).toBe("https://api.example.com/api/v1/projects?limit=1");
   expect(calls[0]?.headers.get("authorization")).toBe("Bearer nt_old");
+  expect(calls[0]?.headers.get("accept")).toBe("application/json");
+  expect(calls[0]?.headers.get("idempotency-key")).toBe("idem-1");
   expect(calls[0]?.headers.get("cookie")).toBeNull();
   expect(calls[0]?.headers.get("connection")).toBeNull();
   expect(calls[0]?.headers.get("x-noite-console")).toBeNull();
+  expect(calls[0]?.headers.get("x-forwarded-for")).toBeNull();
+  expect(calls[0]?.headers.get("x-runner-token")).toBeNull();
 });
 
 test("a 401 triggers one refresh and one retry with the rotated access token", async () => {
@@ -481,5 +507,152 @@ test("malformed traversal paths are refused before any upstream call", async () 
   });
   expect(response.status).toBe(400);
   expect(await response.json()).toMatchObject({ code: "invalid_path" });
+  expect(upstreamCalls).toBe(0);
+});
+
+test("proxy GET and all methods require the console header or same-origin fetch marker", async () => {
+  await seed();
+  let upstreamCalls = 0;
+  const fetchImpl = (async () => {
+    upstreamCalls += 1;
+    return Response.json({ ok: true });
+  }) as unknown as typeof fetch;
+  const request = new Request(`${CONSOLE_ORIGIN}/api/i/${INSTANCE_ID}/projects`);
+  const rejected = await handleProxyRequest(runtimeWith(fetchImpl), {
+    userId: "user-1",
+    instanceId: INSTANCE_ID,
+    request,
+    suffix: "projects",
+    consoleOrigin: CONSOLE_ORIGIN,
+  });
+  expect(rejected.status).toBe(403);
+  expect(await rejected.json()).toMatchObject({ code: "csrf_failed" });
+  expect(upstreamCalls).toBe(0);
+
+  const sameOrigin = withHeaders(new Request(`${CONSOLE_ORIGIN}/api/i/${INSTANCE_ID}/projects`), {
+    "sec-fetch-site": "same-origin",
+  });
+  const accepted = await handleProxyRequest(runtimeWith(fetchImpl), {
+    userId: "user-1",
+    instanceId: INSTANCE_ID,
+    request: sameOrigin,
+    suffix: "projects",
+    consoleOrigin: CONSOLE_ORIGIN,
+  });
+  expect(accepted.status).toBe(200);
+  expect(upstreamCalls).toBe(1);
+});
+
+test("destructive runner routes require fresh passkey auth", async () => {
+  await seed();
+  const gated: Array<{ method: string; suffix: string }> = [
+    { method: "DELETE", suffix: "projects/p1" },
+    { method: "DELETE", suffix: "members/m1" },
+    { method: "POST", suffix: "projects/p1/tokens" },
+    { method: "DELETE", suffix: "oidc-trust/t1" },
+    { method: "POST", suffix: "invites" },
+  ];
+  const now = Date.now();
+  const session = (createdAt: number) => ({
+    user: { id: "user-1", email: "ada@example.com", name: "Ada" },
+    session: {
+      id: "s1",
+      token: "tok",
+      userId: "user-1",
+      createdAt: new Date(createdAt).toISOString(),
+      updatedAt: new Date(createdAt).toISOString(),
+      expiresAt: new Date(createdAt + 7 * 24 * 60 * 60_000).toISOString(),
+    },
+  });
+  for (const route of gated) {
+    let upstreamCalls = 0;
+    const fetchImpl = (async () => {
+      upstreamCalls += 1;
+      return Response.json({ ok: true });
+    }) as unknown as typeof fetch;
+    const request = withHeaders(
+      proxyRequest(`/${route.suffix}`, {
+        method: route.method,
+        headers: { "content-type": "application/json" },
+        body: route.method === "POST" ? "{}" : undefined,
+      }),
+      { origin: CONSOLE_ORIGIN, "x-noite-console": "1" },
+    );
+    const stale = await t.run(
+      () =>
+        handleProxyRequest(runtimeWith(fetchImpl), {
+          userId: "user-1",
+          instanceId: INSTANCE_ID,
+          request,
+          suffix: route.suffix,
+          consoleOrigin: CONSOLE_ORIGIN,
+        }),
+      { session: session(now - 10 * 60_000) } as never,
+    );
+    expect(stale.status).toBe(403);
+    expect(await stale.json()).toMatchObject({ code: "fresh_auth_required" });
+    expect(upstreamCalls).toBe(0);
+
+    const fresh = await t.run(
+      () =>
+        handleProxyRequest(runtimeWith(fetchImpl), {
+          userId: "user-1",
+          instanceId: INSTANCE_ID,
+          request,
+          suffix: route.suffix,
+          consoleOrigin: CONSOLE_ORIGIN,
+        }),
+      { session: session(now) } as never,
+    );
+    expect(fresh.status).toBe(200);
+    expect(upstreamCalls).toBe(1);
+  }
+});
+
+test("a fetch failure returns a fixed message without leaking host or port details", async () => {
+  await seed();
+  const fetchImpl = (async () => {
+    throw new Error("connect ECONNREFUSED 10.0.0.5:9999");
+  }) as unknown as typeof fetch;
+  const response = await handleProxyRequest(runtimeWith(fetchImpl), {
+    userId: "user-1",
+    instanceId: INSTANCE_ID,
+    request: proxyRequest("/projects"),
+    suffix: "projects",
+    consoleOrigin: CONSOLE_ORIGIN,
+  });
+  expect(response.status).toBe(502);
+  const body = (await response.json()) as { code: string; message: string };
+  expect(body.code).toBe("runner_unreachable");
+  expect(body.message).toBe("Cannot reach the instance.");
+  expect(body.message).not.toContain("ECONNREFUSED");
+  expect(body.message).not.toContain("10.0.0.5");
+  const row = await getInstance(db, INSTANCE_ID);
+  expect(row?.status).toBe("unreachable");
+  expect(row?.status_message).toBe("Instance request failed.");
+});
+
+test("encoded slash and double-encoded segments are refused before any upstream call", async () => {
+  await seed();
+  let upstreamCalls = 0;
+  const fetchImpl = (async () => {
+    upstreamCalls += 1;
+    return Response.json({});
+  }) as unknown as typeof fetch;
+  for (const suffix of [
+    "projects/a%2F..%2F..%2Foauth",
+    "projects/%252e%252e/secret",
+    "projects/a%5C..%5Csecret",
+  ]) {
+    const response = await handleProxyRequest(runtimeWith(fetchImpl), {
+      userId: "user-1",
+      instanceId: INSTANCE_ID,
+      request: proxyRequest(`/${suffix}`),
+      suffix,
+      consoleOrigin: CONSOLE_ORIGIN,
+    });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ code: "invalid_path" });
+  }
   expect(upstreamCalls).toBe(0);
 });
