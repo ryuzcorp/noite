@@ -156,6 +156,7 @@ function fakeFetch(
           token_type: "Bearer",
           expires_in: 900,
           scope: "project:read project:deploy",
+          auth_time: Math.floor(NOW / 1000),
         },
       );
     }
@@ -827,6 +828,14 @@ describe("instance sign-in flows", () => {
         now: () => NOW + 5000,
         fetchImpl: fakeFetch({
           calls,
+          token: {
+            access_token: "nt_access_token",
+            refresh_token: "rt_refresh_token",
+            token_type: "Bearer",
+            expires_in: 900,
+            scope: "project:read project:deploy",
+            auth_time: Math.floor((NOW - 60_000) / 1000),
+          },
           onMe: (init) => {
             meAuth = new Headers(init?.headers).get("authorization");
           },
@@ -863,9 +872,57 @@ describe("instance sign-in flows", () => {
       .prepare("SELECT * FROM console_session WHERE user_id = ?")
       .bind(result.userId)
       .first<{ fresh_auth_at: number; token_hash: string }>();
-    expect(session?.fresh_auth_at).toBe(NOW + 5000);
+    expect(session?.fresh_auth_at).toBe(NOW - 60_000);
     expect(session?.token_hash).not.toBe(result.session.token);
     expect(session?.token_hash).toBe(await hashSessionToken(result.session.token));
+  });
+
+  test("sign-in refuses a token response without auth_time", async () => {
+    const started = await startSignin(
+      {
+        db,
+        allowLoopback: false,
+        now: () => NOW,
+        fetchImpl: fakeFetch(),
+        resolveHost: publicResolver,
+      },
+      { consoleOrigin: CONSOLE_ORIGIN, rawUrl: API_ORIGIN },
+    );
+    await expect(
+      completeConnect(
+        {
+          db,
+          vaultKey,
+          allowLoopback: false,
+          now: () => NOW + 5000,
+          fetchImpl: fakeFetch({
+            token: {
+              access_token: "nt_access_token",
+              refresh_token: "rt_refresh_token",
+              token_type: "Bearer",
+              expires_in: 900,
+            },
+          }),
+          resolveHost: publicResolver,
+        },
+        {
+          userId: null,
+          consoleOrigin: CONSOLE_ORIGIN,
+          query: new URLSearchParams({ code: "code-1", state: started.state, iss: API_ORIGIN }),
+          nonceCookie: started.nonce,
+        },
+      ),
+    ).rejects.toMatchObject({ code: "token_exchange_invalid" });
+    expect(await getPending(db, started.state)).toBeNull();
+    const counts = await db
+      .prepare(
+        `SELECT
+           (SELECT COUNT(*) FROM console_user) AS users,
+           (SELECT COUNT(*) FROM console_session) AS sessions,
+           (SELECT COUNT(*) FROM instance) AS instances`,
+      )
+      .first<{ users: number; sessions: number; instances: number }>();
+    expect(counts).toEqual({ users: 0, sessions: 0, instances: 0 });
   });
 
   test("sign-in for an existing principal reuses its owner and rotates the tokens", async () => {
@@ -909,6 +966,7 @@ describe("instance sign-in flows", () => {
             token_type: "Bearer",
             expires_in: 900,
             scope: "project:read project:deploy",
+            auth_time: Math.floor((NOW + 60_000) / 1000),
           },
         }),
         resolveHost: publicResolver,
@@ -928,6 +986,7 @@ describe("instance sign-in flows", () => {
             token_type: "Bearer",
             expires_in: 900,
             scope: "project:read project:deploy",
+            auth_time: Math.floor((NOW + 60_000) / 1000),
           },
         }),
         resolveHost: publicResolver,
@@ -1077,6 +1136,7 @@ describe("instance sign-in flows", () => {
             refresh_token: "rt_step_refresh",
             token_type: "Bearer",
             expires_in: 900,
+            auth_time: Math.floor(NOW / 1000),
           },
         }),
         resolveHost: publicResolver,
@@ -1101,6 +1161,64 @@ describe("instance sign-in flows", () => {
       expect(await decryptToken(vaultKey, row.access_token_enc, row.id, "access")).toBe(
         "nt_step_access",
       );
+    }
+  });
+
+  test("step-up refuses stale or missing auth_time with stale_auth", async () => {
+    const seeded = await seedUserAndSession("user-1", { freshAuthAt: NOW });
+    await seedInstanceFor("user-1", { id: "inst-step", principal_id: "principal-1" });
+
+    async function runStepup(authTime: number | null) {
+      const started = await startStepup(
+        {
+          db,
+          allowLoopback: false,
+          now: () => NOW,
+          fetchImpl: fakeFetch(),
+          resolveHost: publicResolver,
+        },
+        { userId: "user-1", consoleOrigin: CONSOLE_ORIGIN, instanceId: "inst-step" },
+      );
+      return completeConnect(
+        {
+          db,
+          vaultKey,
+          allowLoopback: false,
+          now: () => NOW + 5000,
+          fetchImpl: fakeFetch({
+            token: {
+              access_token: "nt_step_access",
+              refresh_token: "rt_step_refresh",
+              token_type: "Bearer",
+              expires_in: 900,
+              ...(authTime === null ? {} : { auth_time: authTime }),
+            },
+          }),
+          resolveHost: publicResolver,
+        },
+        {
+          userId: "user-1",
+          sessionId: seeded.sessionId,
+          consoleOrigin: CONSOLE_ORIGIN,
+          query: new URLSearchParams({ code: "code-step", state: started.state, iss: API_ORIGIN }),
+          nonceCookie: started.nonce,
+        },
+      );
+    }
+
+    await expect(runStepup(Math.floor(NOW / 1000) - 1)).rejects.toMatchObject({
+      code: "stale_auth",
+    });
+    await expect(runStepup(null)).rejects.toMatchObject({ code: "stale_auth" });
+
+    const session = await db
+      .prepare("SELECT fresh_auth_at FROM console_session WHERE id = ?")
+      .bind(seeded.sessionId)
+      .first<{ fresh_auth_at: number }>();
+    expect(session?.fresh_auth_at).toBe(NOW);
+    const row = await getInstance(db, "inst-step");
+    if (row?.refresh_token_enc !== null && row?.refresh_token_enc !== undefined) {
+      expect(await decryptToken(vaultKey, row.refresh_token_enc, row.id, "refresh")).toBe("rt_old");
     }
   });
 

@@ -22,6 +22,7 @@ const CONNECT_ERROR_MESSAGES: Record<string, string> = {
   private_target: "This instance address is not a public destination.",
   rate_limited: "Too many sign-in attempts. Try again later.",
   state_binding_mismatch: "The connect reply is not bound to this browser. Start again.",
+  stale_auth: "This verification is stale. Verify with your passkey again.",
   state_mismatch: "The connect reply was not for this request. Start again.",
   token_exchange_failed: "The instance rejected the token exchange.",
   token_exchange_invalid: "The instance returned an invalid token response.",

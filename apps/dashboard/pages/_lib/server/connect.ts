@@ -682,6 +682,10 @@ export interface CompleteConnectResult {
   session: CreatedConsoleSession | null;
 }
 
+function parseAuthTimeSeconds(value: unknown): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : null;
+}
+
 function displayNameFor(me: RunnerMe, fallback: string): string {
   const principalName = me.principal.name?.trim() ?? "";
   if (principalName !== "") {
@@ -775,6 +779,7 @@ export async function completeConnect(
     refresh_token?: unknown;
     expires_in?: unknown;
     scope?: unknown;
+    auth_time?: unknown;
   };
   try {
     token = (await readJsonLimited(response)) as typeof token;
@@ -818,6 +823,15 @@ export async function completeConnect(
   const accessExpiresAt = nowMs + Math.floor(expiresIn * 1000);
 
   if (row.mode === "signin") {
+    const authTime = parseAuthTimeSeconds(token.auth_time);
+    if (authTime === null) {
+      await deletePending(options.db, row.state);
+      throw new ConsoleError(
+        502,
+        "token_exchange_invalid",
+        "Token exchange returned no auth_time.",
+      );
+    }
     const existing = await getInstanceByOriginPrincipal(
       options.db,
       row.api_origin,
@@ -887,7 +901,9 @@ export async function completeConnect(
         now: nowMs,
       });
     }
-    const session = await createConsoleSession(options.db, ownerUserId, nowMs);
+    const session = await createConsoleSession(options.db, ownerUserId, nowMs, {
+      freshAuthAt: authTime * 1000,
+    });
     await deletePending(options.db, row.state);
     return {
       mode: "signin",
@@ -1000,6 +1016,16 @@ export async function completeConnect(
   }
 
   if (row.mode === "stepup") {
+    const authTime = parseAuthTimeSeconds(token.auth_time);
+    const pendingCreatedAtSeconds = Math.floor(row.created_at / 1000);
+    if (authTime === null || authTime < pendingCreatedAtSeconds) {
+      await deletePending(options.db, row.state);
+      throw new ConsoleError(
+        400,
+        "stale_auth",
+        "This verification is stale. Verify with your passkey again.",
+      );
+    }
     if (input.sessionId === null || input.sessionId === undefined || input.sessionId === "") {
       await deletePending(options.db, row.state);
       throw new ConsoleError(401, "unauthenticated", "Sign in to the console first.");
