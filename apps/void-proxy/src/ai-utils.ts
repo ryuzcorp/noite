@@ -23,19 +23,15 @@ export const aiUnavailable = (): Response =>
  * response the worker returns before any handler runs.
  */
 export const aiGate = (config: AiConfig): Response | null => {
-  switch (config._tag) {
-    case "Off": {
-      return aiUnavailable();
-    }
-
-    case "Misconfigured": {
-      return json({ error: config.detail }, 502);
-    }
-
-    case "Ready": {
-      return null;
-    }
+  if (config._tag === "Off") {
+    return aiUnavailable();
   }
+
+  if (config._tag === "Misconfigured") {
+    return json({ error: config.detail }, 502);
+  }
+
+  return null;
 };
 
 /** The alias-resolved upstream model name; unmapped names pass through. */
@@ -129,6 +125,52 @@ export const upstreamUrl = (baseUrl: string, path: string): string => {
   return `${base}/${relative}`;
 };
 
+/** An upstream `3xx`; never followed, so operator/provider credentials stay on the configured endpoint. */
+export class UpstreamRedirectError extends Error {
+  readonly status: number;
+
+  constructor(status: number) {
+    super(
+      `Upstream AI endpoint responded with HTTP ${status} redirect; redirects are refused to keep credentials on the configured endpoint.`
+    );
+    this.name = "UpstreamRedirectError";
+    this.status = status;
+  }
+
+  toResponse(): Response {
+    return json(
+      { error: "upstream redirect refused", message: this.message },
+      502
+    );
+  }
+}
+
+type UpstreamFetcher =
+  | ((url: string, init: RequestInit) => Promise<Response>)
+  | undefined;
+
+/**
+ * Every upstream AI request goes through here: `redirect: "manual"` so fetch
+ * never follows a redirect with the operator key, and any `3xx` answers a
+ * clear JSON refusal instead of being treated as a response.
+ */
+export const fetchAiUpstream = async (
+  fetcher: UpstreamFetcher,
+  url: string,
+  init: RequestInit = {}
+): Promise<Response> => {
+  const response = await (fetcher ?? fetch)(url, {
+    ...init,
+    redirect: "manual",
+  });
+
+  if (response.status >= 300 && response.status < 400) {
+    throw new UpstreamRedirectError(response.status);
+  }
+
+  return response;
+};
+
 export const upstreamHeaders = (
   apiKey: string | null,
   withJsonBody = true
@@ -194,13 +236,16 @@ export const usageLimitResponse = (
 ): Response => {
   const retryAt = retryAtFromHeader(retryAfter);
 
-  const body = {
+  const body: Record<string, unknown> = {
     code: "usage_limit",
     message: "AI usage limit exceeded.",
     reason: "rate_limit",
     resource: "ai",
-    ...(retryAt ? { retryAt } : {}),
   };
+
+  if (retryAt) {
+    body.retryAt = retryAt;
+  }
 
   const headers = new Headers({
     "cache-control": "no-store",
@@ -214,7 +259,7 @@ export const usageLimitResponse = (
     );
   }
 
-  return new Response(JSON.stringify(body), { headers, status: 429 });
+  return Response.json(body, { headers, status: 429 });
 };
 
 /** `429` from an upstream becomes Void's UsageLimit; every other error passes through unchanged. */
@@ -236,6 +281,9 @@ export const readJsonBody = async (response: Response): Promise<unknown> => {
 };
 
 export const encoder = new TextEncoder();
+
+/** Matches the runtime stream boundary limit (`maxPendingBytes`). */
+export const MAX_SSE_BUFFER_BYTES = 1_048_576;
 
 /** The terminal SSE event Void's client/runtime expects for an interrupted stream. */
 export const TERMINAL_ERROR_MESSAGE =
@@ -324,8 +372,13 @@ export const transformOpenAiSseToWorkersAi = (
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let bufferedBytes = 0;
   let finished = false;
   let sawDone = false;
+
+  const cancelUpstream = async (): Promise<void> => {
+    await reader.cancel().catch(() => null);
+  };
 
   const processLine = (
     rawLine: string,
@@ -407,16 +460,21 @@ export const transformOpenAiSseToWorkersAi = (
             let emittedAny = false;
 
             while (newline >= 0) {
+              const lineBytes = encoder.encode(
+                buffer.slice(0, newline + 1)
+              ).length;
+
               const line = buffer.slice(0, newline);
               buffer = buffer.slice(newline + 1);
+              bufferedBytes = Math.max(0, bufferedBytes - lineBytes);
               const outcome = processLine(line, controller);
 
               if (outcome === "error" || outcome === "done") {
                 finished = true;
-                await reader.cancel().catch(() => null);
+                const cancelled = cancelUpstream();
                 controller.close();
 
-                return;
+                return cancelled;
               }
 
               if (outcome === "emit") {
@@ -433,15 +491,34 @@ export const transformOpenAiSseToWorkersAi = (
             continue;
           }
 
+          if (bufferedBytes > MAX_SSE_BUFFER_BYTES) {
+            finished = true;
+            controller.enqueue(terminalErrorEvent());
+            controller.close();
+
+            return cancelUpstream();
+          }
+
           // oxlint-disable-next-line eslint/no-await-in-loop -- one SSE event may span chunks and lines until an emit
           const { done, value } = await reader.read();
 
           if (done) {
-            buffer += decoder.decode();
+            const tail = decoder.decode();
+            buffer += tail;
+            bufferedBytes += encoder.encode(tail).length;
+
+            if (bufferedBytes > MAX_SSE_BUFFER_BYTES) {
+              finished = true;
+              controller.enqueue(terminalErrorEvent());
+              controller.close();
+
+              return cancelUpstream();
+            }
 
             if (buffer.length > 0) {
               const outcome = processLine(buffer, controller);
               buffer = "";
+              bufferedBytes = 0;
 
               if (outcome === "error") {
                 finished = true;
@@ -461,7 +538,9 @@ export const transformOpenAiSseToWorkersAi = (
             return;
           }
 
-          buffer += decoder.decode(value, { stream: true });
+          const decoded = decoder.decode(value, { stream: true });
+          buffer += decoded;
+          bufferedBytes += encoder.encode(decoded).length;
         }
       } catch (error) {
         if (finished) {

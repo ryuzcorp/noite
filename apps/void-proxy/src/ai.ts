@@ -11,6 +11,7 @@
 /* oxlint-disable anti-slop/no-shape-in-symbol-names -- Workers AI embeddings wire response field is literally `shape` */
 
 import {
+  fetchAiUpstream,
   filteredResponseHeaders,
   isEmbeddingInputs,
   isImageModel,
@@ -21,6 +22,8 @@ import {
   upstreamErrorResponse,
   upstreamHeaders,
   upstreamUrl,
+  UpstreamRedirectError,
+  usageLimitResponse,
   wrapSseWithTerminalError,
 } from "./ai-utils.ts";
 import { asRecord, asString, isRecord, json } from "./auth.ts";
@@ -361,6 +364,34 @@ const applyProviderHeaders = ({
   return headers;
 };
 
+const providerErrorResponse = async (
+  response: Response
+): Promise<{ error: string; status: number }> => {
+  const text = await response.text();
+  let error: string;
+
+  try {
+    const parsed: unknown = JSON.parse(text);
+    error =
+      isRecord(parsed) &&
+      isRecord(parsed.error) &&
+      typeof parsed.error.message === "string"
+        ? parsed.error.message
+        : text;
+  } catch {
+    error = text;
+  }
+
+  const status =
+    Number.isInteger(response.status) &&
+    response.status >= 400 &&
+    response.status <= 599
+      ? response.status
+      : 502;
+
+  return { error, status };
+};
+
 export const handleAiProvider = async (
   body: Record<string, unknown>,
   deps: ProxyDeps
@@ -408,34 +439,22 @@ export const handleAiProvider = async (
 
     const upstream = deps.fetchUpstream ?? fetch;
 
-    const response = await upstream(providerEndpointUrl(baseUrl, path), {
-      body: requestBody.body,
-      headers,
-      method,
-    });
+    const response = await fetchAiUpstream(
+      upstream,
+      providerEndpointUrl(baseUrl, path),
+      {
+        body: requestBody.body,
+        headers,
+        method,
+      }
+    );
+
+    if (response.status === 429) {
+      return usageLimitResponse(response.headers.get("retry-after"));
+    }
 
     if (!response.ok) {
-      const text = await response.text();
-      let error: string;
-
-      try {
-        const parsed: unknown = JSON.parse(text);
-        error =
-          isRecord(parsed) &&
-          isRecord(parsed.error) &&
-          typeof parsed.error.message === "string"
-            ? parsed.error.message
-            : text;
-      } catch {
-        error = text;
-      }
-
-      const status =
-        Number.isInteger(response.status) &&
-        response.status >= 400 &&
-        response.status <= 599
-          ? response.status
-          : 502;
+      const { error, status } = await providerErrorResponse(response);
 
       return json({ error }, status);
     }
@@ -448,6 +467,10 @@ export const handleAiProvider = async (
   } catch (error) {
     if (error instanceof BadRequestError) {
       return json({ error: error.message }, 400);
+    }
+
+    if (error instanceof UpstreamRedirectError) {
+      return error.toResponse();
     }
 
     const message = error instanceof Error ? error.message : String(error);
@@ -727,11 +750,15 @@ const handleChatRun = async (
 
   const upstream = deps.fetchUpstream ?? fetch;
 
-  const response = await upstream(upstreamUrl(ai.baseUrl, "chat/completions"), {
-    body: JSON.stringify(openAiBody),
-    headers: upstreamHeaders(ai.apiKey),
-    method: "POST",
-  });
+  const response = await fetchAiUpstream(
+    upstream,
+    upstreamUrl(ai.baseUrl, "chat/completions"),
+    {
+      body: JSON.stringify(openAiBody),
+      headers: upstreamHeaders(ai.apiKey),
+      method: "POST",
+    }
+  );
 
   if (!response.ok) {
     return upstreamErrorResponse(response);
@@ -824,11 +851,15 @@ const handleEmbeddingRun = async (
 
   const upstream = deps.fetchUpstream ?? fetch;
 
-  const response = await upstream(upstreamUrl(ai.baseUrl, "embeddings"), {
-    body: JSON.stringify(openAiBody),
-    headers: upstreamHeaders(ai.apiKey),
-    method: "POST",
-  });
+  const response = await fetchAiUpstream(
+    upstream,
+    upstreamUrl(ai.baseUrl, "embeddings"),
+    {
+      body: JSON.stringify(openAiBody),
+      headers: upstreamHeaders(ai.apiKey),
+      method: "POST",
+    }
+  );
 
   if (!response.ok) {
     return upstreamErrorResponse(response);
@@ -937,7 +968,8 @@ const handleImageRun = async (
 
   const upstream = deps.fetchUpstream ?? fetch;
 
-  const response = await upstream(
+  const response = await fetchAiUpstream(
+    upstream,
     upstreamUrl(ai.baseUrl, "images/generations"),
     {
       body: JSON.stringify(openAiBody),
@@ -987,6 +1019,10 @@ export const handleAiRun = async (
 
     return await handleChatRun(ai, resolved, inputs, deps);
   } catch (error) {
+    if (error instanceof UpstreamRedirectError) {
+      return error.toResponse();
+    }
+
     const message = error instanceof Error ? error.message : String(error);
     console.error("AI run error:", message);
 
