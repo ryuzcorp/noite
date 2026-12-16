@@ -345,5 +345,9 @@ pub fn router_with_github(
                     api::farol_hosted::loopback_only,
                 )),
         )
+        // Noite ID (`id.<base>`): hosted pages, passkey ceremonies and the
+        // OIDC provider. Public navigations; the module's own host guard
+        // refuses any request whose Host is not the configured identity host.
+        .merge(crate::identity::router::router(&state))
         .with_state(state)
 }

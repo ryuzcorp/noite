@@ -256,6 +256,7 @@ mod tests {
         // The API and Git hosts exist under every tenant base.
         assert!(!slug_ok(&cfg, "api"));
         assert!(!slug_ok(&cfg, "git"));
+        assert!(!slug_ok(&cfg, "id"));
         // No control host is served (prod subdomains like `app` were never
         // platform hosts), so `app` is a free tenant label.
         assert!(slug_ok(&cfg, "app"));
@@ -288,6 +289,7 @@ mod tests {
         // Tenant bases still carry API and Git hosts.
         assert!(!slug_ok(&cfg, "git"));
         assert!(!slug_ok(&cfg, "api"));
+        assert!(!slug_ok(&cfg, "id"));
         // A dotted base domain is canonicalized before both sides compare.
         let mut dotted = config_for_tests();
         dotted.base_domain = "example.com.".into();
