@@ -122,9 +122,31 @@ pub(crate) const SERVER_HEADER: &str = "header >Server noite";
 /// the visitor. The header timeout sits above the runner's own wake budget,
 /// so Caddy never gives up first.
 fn forward_auth_for(matcher: &str, uri: &str, cfg: &Config) -> Vec<String> {
-    vec![
+    let mut lines = vec![
         format!("forward_auth {matcher} {} {{", cfg.caddy_api_upstream),
         format!("\turi {uri}"),
+    ];
+    lines.extend(forward_auth_tail(cfg));
+    lines
+}
+
+/// The Void access hop: the runner decides public/protected per request and
+/// answers 200 with the verified `Void-Access-*` headers to copy onto the
+/// Worker request, or a complete redirect / 401 JSON / 403 page. Caddy's
+/// forward_auth deletes every copied header on the original request first,
+/// so a client copy can never survive into the Worker.
+fn forward_auth_void_access(cfg: &Config) -> Vec<String> {
+    let mut lines = vec![
+        format!("forward_auth @void_access {} {{", cfg.caddy_api_upstream),
+        "\turi /v1/edge/void-access".into(),
+        "\tcopy_headers Void-Access-Project Void-Access-Email Void-Access-Name Void-Access-Sub Void-Access-Audience".into(),
+    ];
+    lines.extend(forward_auth_tail(cfg));
+    lines
+}
+
+fn forward_auth_tail(cfg: &Config) -> Vec<String> {
+    vec![
         "\ttransport http {".into(),
         format!(
             "\t\tresponse_header_timeout {}s",
@@ -251,6 +273,9 @@ fn matchers() -> Vec<String> {
         "@gitrewrite {".into(),
         "\texpression {http.vars.edge_route} == 'git'".into(),
         "}".into(),
+        "@void_access {".into(),
+        format!("\texpression {{http.vars.{}}} == '1'", crate::host::edge_table::VOID_ACCESS_VAR),
+        "}".into(),
         "@fallbackrewrite {".into(),
         "\texpression {http.vars.edge_route} == 'fallback' || {http.vars.edge_route} == 'env-parked'".into(),
         "}".into(),
@@ -321,6 +346,9 @@ fn route_block(cfg: &Config, tunnel_api_guard: bool) -> Vec<String> {
         out.push(format!("\t{line}"));
     }
     out.push("\t}".into());
+    for line in forward_auth_void_access(cfg) {
+        out.push(format!("\t{line}"));
+    }
     for line in forward_auth_for("@is_gated", "/v1/edge/env-gate", cfg) {
         out.push(format!("\t{line}"));
     }

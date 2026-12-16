@@ -49,6 +49,7 @@ use serde::{Deserialize, Serialize};
 use crate::api_error::ApiError;
 use crate::authority::{Access, Resource, Scope};
 use crate::db::labels as project_labels;
+use crate::protection::{self, ProjectProtection};
 use crate::deployment_target::TargetDeployStatus;
 use crate::models::{AppStatus, DesiredState};
 use crate::AppState;
@@ -366,6 +367,10 @@ pub fn router() -> Router<AppState> {
             patch(patch_project_labels_handler),
         )
         .farol_route(
+            "/projects/{project_id}/protection",
+            get(get_protection_handler).put(put_protection_handler),
+        )
+        .farol_route(
             "/projects/{project_id}/deployments/{deployment_id}",
             get(deployment_status_handler),
         )
@@ -408,10 +413,14 @@ pub fn router() -> Router<AppState> {
         cancel_deployment_handler,
         trigger_deployment_handler,
         rollback_target_handler,
-        project_sync_status_handler
+        project_sync_status_handler,
+        get_protection_handler,
+        put_protection_handler
     ),
     components(schemas(
         Project,
+        ProjectProtection,
+        PutProtectionBody,
         ProjectPage,
         CreateProjectBody,
         PatchLabelsBody,
@@ -2465,6 +2474,93 @@ fn truncate_utf8(value: &str, max: usize) -> String {
         end -= 1;
     }
     value[..end].to_string()
+}
+
+/// `PUT /api/v1/projects/{project_id}/protection` body. Both fields are
+/// optional: a present field replaces that setting, an absent one leaves it
+/// unchanged (so `{"protected": false}` does not wipe the allowed groups).
+#[derive(Debug, Clone, Default, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PutProtectionBody {
+    /// Whether project hosts require a Noite ID session before reaching the
+    /// Worker.
+    #[serde(default)]
+    pub protected: Option<bool>,
+    /// Noite ID group ids allowed to enter; an empty list (or absent on a
+    /// new project) admits every active Noite ID user. `allowed_groups` is
+    /// accepted as an alias on the wire.
+    #[serde(default, alias = "allowed_groups")]
+    pub allowed_groups: Option<Vec<String>>,
+}
+
+/// `GET /api/v1/projects/{project_id}/protection`: the project's Void access
+/// protection settings (`project:read`).
+#[utoipa::path(
+    get,
+    path = "/api/v1/projects/{project_id}/protection",
+    params(("project_id" = String, Path, description = "Project id")),
+    responses((status = 200, description = "Per-project Void access protection settings", body = ProjectProtection)),
+    security(("grant" = []))
+)]
+pub(crate) async fn get_protection_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(project_id): Path<String>,
+) -> Result<Json<ProjectProtection>, ApiError> {
+    let app = resolve_scoped_project(&state.pool, &access, &project_id, require_project_read).await?;
+    protection::apply_schema(&state.pool).await.map_err(internal)?;
+    protection::get(&state.pool, &app.id)
+        .await
+        .map(Json)
+        .map_err(internal)
+}
+
+/// `PUT /api/v1/projects/{project_id}/protection`: change the project's
+/// Void access protection (`project:deploy`, the highest project-scoped
+/// mutation scope). Applies without a redeploy — the edge asks the runner
+/// on every request to a Void project host.
+#[utoipa::path(
+    put,
+    path = "/api/v1/projects/{project_id}/protection",
+    params(("project_id" = String, Path, description = "Project id")),
+    request_body = PutProtectionBody,
+    responses((status = 200, description = "Updated protection settings", body = ProjectProtection)),
+    security(("grant" = []))
+)]
+pub(crate) async fn put_protection_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(project_id): Path<String>,
+    Json(body): Json<PutProtectionBody>,
+) -> Result<Json<ProjectProtection>, ApiError> {
+    let app = resolve_scoped_project(&state.pool, &access, &project_id, require_project_deploy).await?;
+    protection::apply_schema(&state.pool).await.map_err(internal)?;
+    let mut current = protection::get(&state.pool, &app.id)
+        .await
+        .map_err(internal)?;
+    if let Some(protected) = body.protected {
+        current.protected = protected;
+    }
+    if let Some(groups) = body.allowed_groups {
+        current.allowed_groups = protection::normalize_groups(&groups).map_err(ApiError::bad)?;
+    }
+    protection::set(&state.pool, &app.id, &current)
+        .await
+        .map_err(internal)?;
+    audit_mutation(
+        &state.pool,
+        &access,
+        "project.protection",
+        &app.id,
+        None,
+        None,
+        "ok",
+    )
+    .await;
+    if let Err(error) = crate::host::edge_table::push_routes(&state.pool, &state.config).await {
+        tracing::warn!(error = %error, project = %app.id, "edge route push after protection change failed");
+    }
+    Ok(Json(current))
 }
 
 /// Commit metadata from the project's git mirror via the forge reads: the
@@ -6734,6 +6830,90 @@ mod tests {
         assert!(commit_meta_in(missing, "short").await.is_none());
         assert!(commit_meta_in(missing, &"A".repeat(40)).await.is_none());
         assert!(commit_meta_in(missing, &"g".repeat(40)).await.is_none());
+    }
+
+    /// `/api/v1/projects/{id}/protection`: GET/PUT round-trips, accepts
+    /// the snake_case `allowed_groups` alias, preserves groups when only
+    /// `protected` changes, and gates writes on the project deploy scope.
+    #[tokio::test]
+    async fn project_protection_round_trip_and_scopes() {
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let app = seed_app(pool, "prot", 30190).await;
+        let deployer = scope_bearer(pool, &[Scope::ProjectRead, Scope::ProjectDeploy]).await;
+        let reader = scope_bearer(pool, &[Scope::ProjectRead]).await;
+
+        let (status, body) = http(
+            &harness,
+            "GET",
+            &format!("/api/v1/projects/{}/protection", app.id),
+            Some(&reader),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["protected"], serde_json::json!(false));
+        assert_eq!(body["allowedGroups"], serde_json::json!([]));
+
+        let (status, body) = http(
+            &harness,
+            "PUT",
+            &format!("/api/v1/projects/{}/protection", app.id),
+            Some(&deployer),
+            Some(serde_json::json!({
+                "protected": true,
+                "allowed_groups": [" staff ", "ops", "staff"]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["protected"], serde_json::json!(true));
+        assert_eq!(
+            body["allowedGroups"],
+            serde_json::json!(["staff", "ops"])
+        );
+        assert_eq!(
+            protection::get(pool, &app.id).await.unwrap().protected,
+            true
+        );
+
+        // Changing only the flag keeps the stored group restriction.
+        let (status, body) = http(
+            &harness,
+            "PUT",
+            &format!("/api/v1/projects/{}/protection", app.id),
+            Some(&deployer),
+            Some(serde_json::json!({ "protected": false })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["protected"], serde_json::json!(false));
+        assert_eq!(
+            body["allowedGroups"],
+            serde_json::json!(["staff", "ops"])
+        );
+
+        // A read-only grant cannot change protection; an invalid group id
+        // is refused before writing.
+        let (status, _) = http(
+            &harness,
+            "PUT",
+            &format!("/api/v1/projects/{}/protection", app.id),
+            Some(&reader),
+            Some(serde_json::json!({ "protected": true })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = http(
+            &harness,
+            "PUT",
+            &format!("/api/v1/projects/{}/protection", app.id),
+            Some(&deployer),
+            Some(serde_json::json!({ "allowedGroups": ["   "] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        harness.finish().await;
     }
 
     #[test]

@@ -51,6 +51,9 @@ const (
 	// fleet upstream's readiness probe. EdgeHold reads it; the static
 	// config never does, so the hold decision is made once.
 	VarHold = "edge_hold"
+	// VarVoidAccess is "1" when the route runs the Void access gate
+	// (forward_auth /v1/edge/void-access); the static config branches on it.
+	VarVoidAccess = "edge_void_access"
 )
 
 // Hold timing mirrors the old TENANT_PROXY: 20 s cap, 250 ms backstop.
@@ -574,6 +577,12 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 	// Header.Get returns only the first value, which would let a second
 	// `Cookie:` line smuggle a reserved auth cookie past the strip.
 	mergeCookieHeaders(r)
+	// Void platform identity headers belong to the dispatch alone: strip
+	// client copies and neutralize Cloudflare Access artifacts on every
+	// app request, public or protected.
+	if mode.appShape() {
+		stripVoidAccessHeaders(r)
+	}
 	// The report path is carried to the product authority before any state
 	// page, wake, budget or fleet forwarding. An expired project stays
 	// blocked exactly as it is today. Only tenant and verified custom hosts
@@ -810,7 +819,13 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 	if mode.Hold() {
 		caddyhttp.SetVar(r.Context(), VarHold, "1")
 	}
+	if route.VoidAccess {
+		caddyhttp.SetVar(r.Context(), VarVoidAccess, "1")
+	}
 	var out http.ResponseWriter = w
+	if route.VoidAccess {
+		out = &identityCacheWriter{ResponseWriter: out, req: r}
+	}
 	var lw *lookWriter
 	if recorder {
 		lw = &lookWriter{ResponseWriter: out}

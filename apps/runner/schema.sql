@@ -892,6 +892,17 @@ CREATE TABLE IF NOT EXISTS void_project (
   created_at TEXT NOT NULL
 );
 
+-- Per-project Void access protection (Noite ID). Absent means public. When
+-- protected, project hosts require a Noite ID session and the Worker
+-- receives the Void-Access-* identity headers; allowed_groups_json is a
+-- JSON array of Noite ID group ids (empty = every active Noite ID user).
+CREATE TABLE IF NOT EXISTS project_protection (
+  app_id TEXT PRIMARY KEY NOT NULL,
+  protected INTEGER NOT NULL DEFAULT 0,
+  allowed_groups_json TEXT NOT NULL DEFAULT '[]',
+  updated_at TEXT NOT NULL
+);
+
 -- Uploaded-deployment metadata the target row cannot carry: the
 -- client-reported SHA (null when the tree was dirty), the canonical
 -- manifest, its digest, and the asset manifest for preflight dedupe.

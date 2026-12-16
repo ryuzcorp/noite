@@ -20,6 +20,10 @@ use crate::host::edge;
 use crate::host::preview_auth;
 use crate::models::{App, AppDomain, AppLimit};
 
+/// Caddy variable the Go edge sets when a route carries `void_access`; the
+/// static Caddyfile branches its Void access `forward_auth` on it.
+pub const VOID_ACCESS_VAR: &str = "edge_void_access";
+
 fn is_zero(v: &u32) -> bool {
     *v == 0
 }
@@ -100,6 +104,13 @@ pub struct EdgeRoute {
     /// previews record into their own scope.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub environment_id: String,
+    /// Run the Void access gate (`forward_auth /v1/edge/void-access`) on
+    /// this host (mirrors `edge.Route.VoidAccess`). Set for tenant and
+    /// custom routes of Void projects (and any protected project): the
+    /// runner decides per request, so changing protection needs no
+    /// redeploy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub void_access: bool,
 }
 
 /// One one-time admission hash (mirrors `edge.LookToken`): the SHA-256
@@ -216,6 +227,9 @@ struct AppRoutes<'a> {
     /// `app_id -> browser-telemetry switch` (`project_browser_telemetry`;
     /// absent = ON).
     telemetry: &'a std::collections::HashMap<String, bool>,
+    /// Project ids the Void access gate serves (Void projects, plus any
+    /// project with protection switched on).
+    void_access: bool,
 }
 
 /// The per-visitor zone name of a platform host. Platform zones live under
@@ -314,6 +328,7 @@ fn fleet_route(
         look_tokens: ctx.tokens.get(&ctx.app.id).cloned().unwrap_or_default(),
         browser_telemetry,
         environment_id,
+        void_access: ctx.void_access && matches!(kind, EdgeKind::Tenant | EdgeKind::Custom),
     }
 }
 
@@ -339,6 +354,7 @@ fn client_zoned(cfg: &Config, kind: EdgeKind, upstream: String, zone: &str, rpm:
         look_tokens: Vec::new(),
         browser_telemetry: false,
         environment_id: String::new(),
+        void_access: false,
     }
 }
 
@@ -380,6 +396,7 @@ fn report_route(project_id: &str) -> EdgeRoute {
         look_tokens: Vec::new(),
         browser_telemetry: false,
         environment_id: String::new(),
+        void_access: false,
     }
 }
 
@@ -596,6 +613,7 @@ pub fn build_table_with(
     policies: &std::collections::HashMap<String, crate::models::ProjectEdge>,
     tokens: &std::collections::HashMap<String, Vec<EdgeLookToken>>,
     telemetry: &std::collections::HashMap<String, bool>,
+    void_access: &std::collections::HashSet<String>,
 ) -> EdgeTable {
     // First-wins: `platform_routes` are inserted before any app route, so a
     // tenant slug or custom claim that spells one is dropped below instead
@@ -626,6 +644,7 @@ pub fn build_table_with(
                 policies,
                 tokens,
                 telemetry,
+                void_access: void_access.contains(&app.id),
             };
             insert_app_route(
                 &mut exact,
@@ -665,6 +684,7 @@ pub fn build_table_with(
             policies,
             tokens,
             telemetry,
+            void_access: void_access.contains(&app.id),
         };
         insert_app_route(
             &mut exact,
@@ -710,6 +730,7 @@ pub fn build_table_with(
                 policies,
                 tokens,
                 telemetry,
+                void_access: void_access.contains(&app.id),
             };
             let route = if edge::env_live(env) {
                 // A gate that admits an asleep environment wakes it, so a
@@ -862,6 +883,7 @@ pub fn build_table(
         &std::collections::HashMap::new(),
         &std::collections::HashMap::new(),
         &std::collections::HashMap::new(),
+        &std::collections::HashSet::new(),
     )
 }
 
@@ -1323,8 +1345,24 @@ async fn push_routes_inner(pool: &sqlx::SqlitePool, cfg: &Config) -> anyhow::Res
     } else {
         HashMap::new()
     };
+    let mut void_access: std::collections::HashSet<String> =
+        sqlx::query_scalar::<_, String>("SELECT app_id FROM void_project")
+            .fetch_all(pool)
+            .await?
+            .into_iter()
+            .collect();
+    void_access.extend(crate::protection::protected_ids(pool).await?);
     let mut fresh = build_table_with(
-        cfg, &apps, &domains, &limits, &envs, &states, &policies, &tokens, &telemetry,
+        cfg,
+        &apps,
+        &domains,
+        &limits,
+        &envs,
+        &states,
+        &policies,
+        &tokens,
+        &telemetry,
+        &void_access,
     );
     add_held_report_identities(cfg, &mut fresh, &held_apps, &domains, &states);
     let prev_table = std::fs::read_to_string(&cfg.routes_path)
@@ -1766,6 +1804,7 @@ mod tests {
             &std::collections::HashMap::new(),
             &std::collections::HashMap::new(),
             &std::collections::HashMap::new(),
+            &std::collections::HashSet::new(),
         );
         assert!(!t.exact.contains_key("expired.localhost"));
         assert!(!t.exact.contains_key("expired.example"));
@@ -2317,6 +2356,7 @@ mod tests {
             &std::collections::HashMap::new(),
             &std::collections::HashMap::new(),
             &telemetry,
+            &std::collections::HashSet::new(),
         );
         let tenant = &t.exact["myapp.localhost"];
         assert!(!tenant.browser_telemetry);
@@ -2340,6 +2380,7 @@ mod tests {
             &std::collections::HashMap::new(),
             &std::collections::HashMap::new(),
             &std::collections::HashMap::new(),
+            &std::collections::HashSet::new(),
         );
         let parked = &t.exact["feat.myapp.localhost"];
         assert_eq!(parked.kind, EdgeKind::EnvParked);

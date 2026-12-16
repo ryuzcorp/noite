@@ -1,0 +1,207 @@
+//! Per-project Void access protection (`void project zero-trust` and the
+//! `/api/v1/projects/{id}/protection` surface).
+//!
+//! ProjectProtection is a Noite-hosted replacement for Cloudflare Access on a
+//! project's hostnames: when on, every request on the project's hosts goes
+//! through Noite ID (`id.<base>`) before reaching the Worker, and the Worker
+//! receives the dispatch identity headers (`Void-Access-*`). `allowed_groups`
+//! narrows who may enter: empty means every active Noite ID user; otherwise
+//! the visitor must belong to at least one listed Noite ID group.
+//!
+//! Storage is one row per project in `project_protection`; absent means
+//! public with no group restriction. The edge route table carries a live
+//! `void_access` flag for Void projects so the runner decides per request
+//! from these rows — toggling protection never redeploys a Worker.
+
+use std::collections::HashSet;
+
+use serde::{Deserialize, Serialize};
+use sqlx::SqlitePool;
+
+/// Maximum number of group ids one project may require.
+pub const MAX_ALLOWED_GROUPS: usize = 64;
+/// Maximum length of one Noite ID group id.
+pub const MAX_GROUP_ID_LEN: usize = 128;
+
+/// The project's protection settings. `allowed_groups` empty admits every
+/// active Noite ID user.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectProtection {
+    pub protected: bool,
+    #[serde(default, alias = "allowed_groups")]
+    pub allowed_groups: Vec<String>,
+}
+
+/// Validate and normalize group ids for storage: trimmed non-empty ids, no
+/// duplicates, bounded count and length. Order is preserved.
+pub fn normalize_groups(raw: &[String]) -> Result<Vec<String>, String> {
+    if raw.len() > MAX_ALLOWED_GROUPS {
+        return Err(format!(
+            "at most {MAX_ALLOWED_GROUPS} allowed groups may be listed"
+        ));
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(raw.len());
+    for value in raw {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return Err("allowedGroups entries must be non-empty group ids".to_string());
+        }
+        if trimmed.len() > MAX_GROUP_ID_LEN {
+            return Err(format!(
+                "allowedGroups entries must be at most {MAX_GROUP_ID_LEN} characters"
+            ));
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err("allowedGroups entries must not contain control characters".to_string());
+        }
+        if seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn parse_groups(raw: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()
+}
+
+fn serialize_groups(groups: &[String]) -> String {
+    serde_json::to_string(groups).unwrap_or_else(|_| "[]".to_string())
+}
+
+/// Read a project's protection settings; an absent row is public with no
+/// group restriction.
+pub async fn get(pool: &SqlitePool, app_id: &str) -> sqlx::Result<ProjectProtection> {
+    let row: Option<(i64, String)> = sqlx::query_as(
+        "SELECT protected, allowed_groups_json FROM project_protection WHERE app_id = ?",
+    )
+    .bind(app_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(match row {
+        Some((protected, groups)) => ProjectProtection {
+            protected: protected != 0,
+            allowed_groups: parse_groups(&groups),
+        },
+        None => ProjectProtection::default(),
+    })
+}
+
+/// Whether access protection is on for this project.
+pub async fn is_protected(pool: &SqlitePool, app_id: &str) -> sqlx::Result<bool> {
+    let row: Option<(i64,)> =
+        sqlx::query_as("SELECT protected FROM project_protection WHERE app_id = ?")
+            .bind(app_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.is_some_and(|(protected,)| protected != 0))
+}
+
+/// Store a project's protection settings (upsert). `groups` must already be
+/// normalized by [`normalize_groups`].
+pub async fn set(pool: &SqlitePool, app_id: &str, settings: &ProjectProtection) -> sqlx::Result<()> {
+    let now = crate::models::now_iso();
+    sqlx::query(
+        "INSERT INTO project_protection (app_id, protected, allowed_groups_json, updated_at) \
+         VALUES (?, ?, ?, ?) \
+         ON CONFLICT(app_id) DO UPDATE SET \
+         protected = excluded.protected, \
+         allowed_groups_json = excluded.allowed_groups_json, \
+         updated_at = excluded.updated_at",
+    )
+    .bind(app_id)
+    .bind(i64::from(settings.protected))
+    .bind(serialize_groups(&settings.allowed_groups))
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Every project id whose protection is switched on (including a stale row
+/// that carries group ids while public — only `protected = 1` counts).
+pub async fn protected_ids(pool: &SqlitePool) -> sqlx::Result<Vec<String>> {
+    let rows: Vec<(String,)> =
+        sqlx::query_as("SELECT app_id FROM project_protection WHERE protected != 0")
+            .fetch_all(pool)
+            .await?;
+    Ok(rows.into_iter().map(|(id,)| id).collect())
+}
+
+/// Idempotent schema for request paths and tests that do not apply
+/// `schema.sql` first.
+pub async fn apply_schema(pool: &SqlitePool) -> sqlx::Result<()> {
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS project_protection (
+            app_id TEXT PRIMARY KEY NOT NULL,
+            protected INTEGER NOT NULL DEFAULT 0,
+            allowed_groups_json TEXT NOT NULL DEFAULT '[]',
+            updated_at TEXT NOT NULL
+        )",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_normalization_trims_dedupes_and_bounds() {
+        assert_eq!(
+            normalize_groups(&["  g1 ".into(), "g2".into(), "g1".into()]).unwrap(),
+            vec!["g1".to_string(), "g2".to_string()]
+        );
+        assert!(normalize_groups(&["".into()]).is_err());
+        assert!(normalize_groups(&["   ".into()]).is_err());
+        assert!(normalize_groups(&["a\nb".into()]).is_err());
+        assert!(normalize_groups(&vec!["g".to_string(); MAX_ALLOWED_GROUPS + 1]).is_err());
+        assert!(normalize_groups(&["x".repeat(MAX_GROUP_ID_LEN + 1)]).is_err());
+    }
+
+    #[tokio::test]
+    async fn absent_row_reads_public_and_set_upserts() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("pool");
+        apply_schema(&pool).await.expect("schema");
+        assert_eq!(get(&pool, "app_1").await.unwrap(), ProjectProtection::default());
+        assert!(!is_protected(&pool, "app_1").await.unwrap());
+        set(
+            &pool,
+            "app_1",
+            &ProjectProtection {
+                protected: true,
+                allowed_groups: vec!["staff".into()],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            get(&pool, "app_1").await.unwrap(),
+            ProjectProtection {
+                protected: true,
+                allowed_groups: vec!["staff".into()]
+            }
+        );
+        assert_eq!(protected_ids(&pool).await.unwrap(), vec!["app_1".to_string()]);
+        set(
+            &pool,
+            "app_1",
+            &ProjectProtection {
+                protected: false,
+                allowed_groups: vec!["staff".into()],
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!is_protected(&pool, "app_1").await.unwrap());
+        assert!(protected_ids(&pool).await.unwrap().is_empty());
+    }
+}

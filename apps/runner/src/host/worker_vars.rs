@@ -8,7 +8,8 @@
 //!
 //! Reserved names (shared contract): a setting or a config `vars` entry with
 //! a runner-owned name fails the deploy with the name in the log —
-//! `__VOID_PROXY`, `__PROJECT_ID`, `__VOID_PROXY_TOKEN`,
+//! `__VOID_PROXY`, `__PROJECT_ID`, `__VOID_ACCESS_IDENTITY`,
+//! `__VOID_PROXY_TOKEN`,
 //! `__VOID_PROJECT_SLUG`, `__VOID_EMAIL_DOMAIN`, `__VOID_EMAIL_DEPLOYMENT_ID`,
 //! `__VOID_SANDBOX`, `__VOID_SANDBOX_ADMISSION`,
 //! `__VOID_SANDBOX_ADMISSION_NAME`, `__VOID_SANDBOX_MAX_CONCURRENT`,
@@ -43,6 +44,7 @@ use serde_json::Value;
 const RESERVED_WORKER_VARS: &[&str] = &[
     "__VOID_PROXY",
     "__PROJECT_ID",
+    "__VOID_ACCESS_IDENTITY",
     "__VOID_PROXY_TOKEN",
     "__VOID_PROJECT_SLUG",
     "__VOID_EMAIL_DOMAIN",
@@ -107,6 +109,7 @@ pub fn provisioned_names(void_app: bool, email_domain: bool, sandbox: bool) -> H
     }
     let mut names: HashSet<String> = [
         "__PROJECT_ID",
+        "__VOID_ACCESS_IDENTITY",
         "__VOID_PROJECT_SLUG",
         "__VOID_PROXY_TOKEN",
         "__VOID_PROXY",
@@ -522,6 +525,7 @@ mod tests {
             provisioned_names(true, false, false),
             [
                 "__PROJECT_ID",
+                "__VOID_ACCESS_IDENTITY",
                 "__VOID_PROJECT_SLUG",
                 "__VOID_PROXY_TOKEN",
                 "__VOID_PROXY"
