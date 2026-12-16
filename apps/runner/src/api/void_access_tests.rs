@@ -1,8 +1,9 @@
 use axum::{
-    extract::State,
+    extract::{ConnectInfo, State},
     http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::Response,
 };
+use std::net::SocketAddr;
 use tower::ServiceExt;
 
 use crate::{
@@ -14,12 +15,12 @@ use crate::{
 
 use super::void_access::{void_access, SESSION_COOKIE, STATE_COOKIE};
 
-fn headers(slug: &str, uri: &str, accept: &str, extra: &[(&str, &str)]) -> HeaderMap {
+const LOOPBACK_PEER: SocketAddr =
+    SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 45000);
+
+fn headers_for_host(host: &str, uri: &str, accept: &str, extra: &[(&str, &str)]) -> HeaderMap {
     let mut map = HeaderMap::new();
-    map.insert(
-        header::HOST,
-        HeaderValue::from_str(&format!("{slug}.localhost:9080")).unwrap(),
-    );
+    map.insert(header::HOST, HeaderValue::from_str(host).unwrap());
     map.insert(
         HeaderName::from_static("x-forwarded-uri"),
         HeaderValue::from_str(uri).unwrap(),
@@ -34,7 +35,11 @@ fn headers(slug: &str, uri: &str, accept: &str, extra: &[(&str, &str)]) -> Heade
     map
 }
 
-async fn call(h: &Harness, mut req: HeaderMap) -> Response {
+fn headers(slug: &str, uri: &str, accept: &str, extra: &[(&str, &str)]) -> HeaderMap {
+    headers_for_host(&format!("{slug}.localhost:9080"), uri, accept, extra)
+}
+
+async fn call_from(h: &Harness, peer: SocketAddr, mut req: HeaderMap) -> Response {
     // Mirror Caddy forward_auth: the edge resolves the route's project id
     // from its table and passes it in X-Noite-Project. Tests keep the short
     // `headers(slug, ...)` helper by resolving the slug here.
@@ -61,7 +66,158 @@ async fn call(h: &Harness, mut req: HeaderMap) -> Response {
             }
         }
     }
-    void_access(State(h.state.clone()), req).await
+    void_access(State(h.state.clone()), ConnectInfo(peer), req).await
+}
+
+async fn call(h: &Harness, req: HeaderMap) -> Response {
+    call_from(h, LOOPBACK_PEER, req).await
+}
+
+async fn seed_preview_env(
+    h: &Harness,
+    app: &crate::models::App,
+    label: &str,
+    public: bool,
+) -> crate::db::EnvironmentRoute {
+    let id = format!("env-{label}-{}", crate::models::new_id());
+    let now = crate::models::now_iso();
+    let git_ref = format!("refs/heads/{label}");
+    sqlx::query(
+        "INSERT INTO environment (id, app_id, label, kind, git_ref, created_by, fleet_bucket, \
+         listen_port, internal_port, status, desired_state, last_deployed_at, public, \
+         created_at, updated_at) \
+         VALUES (?, ?, ?, 'branch', ?, '', 'bucket', 20021, 20022, 'running', 'running', ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(&app.id)
+    .bind(label)
+    .bind(&git_ref)
+    .bind(&now)
+    .bind(i64::from(public))
+    .bind(&now)
+    .bind(&now)
+    .execute(&h.state.pool)
+    .await
+    .expect("seed preview environment");
+    crate::db::environment_route(&h.state.pool, &app.slug, label)
+        .await
+        .expect("environment route")
+        .expect("environment row")
+}
+
+/// Drive a browser through the full Noite ID edge sign-in for `host`,
+/// including the real `/edge/authorize` handler, and return the host-bound
+/// access session cookie value.
+async fn preview_sign_in(
+    h: &Harness,
+    app: &crate::models::App,
+    host: &str,
+    identity_session: &str,
+) -> String {
+    let start = call(
+        h,
+        headers_for_host(
+            host,
+            "/portal?tab=1",
+            "text/html,application/xhtml+xml",
+            &[("x-noite-project", &app.id)],
+        ),
+    )
+    .await;
+    assert_eq!(start.status(), StatusCode::FOUND);
+    let authorize_url = reqwest::Url::parse(
+        start
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    )
+    .expect("authorize url");
+    assert_eq!(authorize_url.host_str(), Some("id.localhost"));
+    let state_param = authorize_url
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .map(|(_, v)| v.into_owned())
+        .expect("state param");
+    let state_value = set_cookie_values(start.headers())
+        .iter()
+        .find_map(|cookie| {
+            let (name, value) = cookie_pair(cookie);
+            (name == STATE_COOKIE).then_some(value)
+        })
+        .expect("state cookie");
+
+    let authorize_uri = format!(
+        "{}?{}",
+        authorize_url.path(),
+        authorize_url.query().unwrap_or("")
+    );
+    let authorize_req = axum::http::Request::builder()
+        .method("GET")
+        .uri(authorize_uri)
+        .header("host", "id.localhost:9080")
+        .header(
+            "cookie",
+            format!("{}={}", identity_store::SESSION_COOKIE, identity_session),
+        )
+        .body(axum::body::Body::empty())
+        .expect("authorize request");
+    let authorized = h
+        .router
+        .clone()
+        .oneshot(authorize_req)
+        .await
+        .expect("authorize handler");
+    assert_eq!(authorized.status(), StatusCode::FOUND);
+    let callback_url = reqwest::Url::parse(
+        authorized
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    )
+    .expect("callback url");
+    assert!(callback_url.path().starts_with("/__noite/auth/callback"));
+    let callback_uri = format!(
+        "{}?{}",
+        callback_url.path(),
+        callback_url.query().unwrap_or("")
+    );
+    let callback = call(
+        h,
+        headers_for_host(
+            host,
+            &callback_uri,
+            "text/html",
+            &[
+                ("x-noite-project", &app.id),
+                ("cookie", &format!("{STATE_COOKIE}={state_value}")),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(callback.status(), StatusCode::FOUND);
+    let location = callback
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert_eq!(location, format!("http://{host}/portal?tab=1"));
+    assert_eq!(
+        callback_url
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .map(|(_, v)| v.into_owned()),
+        Some(state_param)
+    );
+    let session_cookie = set_cookie_values(callback.headers())
+        .into_iter()
+        .find(|cookie| cookie.starts_with(&format!("{SESSION_COOKIE}=")))
+        .expect("access session cookie");
+    cookie_pair(&session_cookie).1
 }
 
 async fn body_text(response: Response) -> (StatusCode, HeaderMap, String) {
@@ -448,6 +604,7 @@ async fn callback_state_mismatch_and_foreign_return_to_are_rejected() {
         &authority::bearer_digest(foreign_state),
         &app.id,
         "mismatch.localhost",
+        "203.0.113.5",
         "http://evil.example/dashboard",
         &(chrono::Utc::now() + chrono::Duration::minutes(5))
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
@@ -737,8 +894,18 @@ async fn project_resolution_uses_only_the_edge_project_header() {
 
     // A missing header is refused rather than falling back to a Host lookup.
     let bare = headers("publicapp", "/", "application/json", &[]);
-    let missing = void_access(State(h.state.clone()), bare).await;
+    let missing = void_access(State(h.state.clone()), ConnectInfo(LOOPBACK_PEER), bare).await;
     assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+
+    // Non-loopback peers are refused before the project lookup, so the
+    // endpoint cannot be used as a project-existence/protection oracle.
+    let forged = call_from(
+        &h,
+        SocketAddr::from(([203, 0, 113, 5], 12345)),
+        headers("publicapp", "/", "application/json", &[]),
+    )
+    .await;
+    assert_eq!(forged.status(), StatusCode::FORBIDDEN);
 
     // Unknown edge project ids are refused.
     let mut unknown = headers("publicapp", "/", "application/json", &[]);
@@ -791,8 +958,8 @@ async fn route_is_public_for_caddy_forward_auth() {
     let response = h
         .router
         .clone()
-        .oneshot(
-            axum::http::Request::builder()
+        .oneshot({
+            let mut request = axum::http::Request::builder()
                 .method("GET")
                 .uri("/v1/edge/void-access")
                 .header("host", "routeapp.localhost:9080")
@@ -800,9 +967,189 @@ async fn route_is_public_for_caddy_forward_auth() {
                 .header("x-forwarded-uri", "/")
                 .header("accept", "application/json")
                 .body(axum::body::Body::empty())
-                .unwrap(),
-        )
+                .unwrap();
+            request
+                .extensions_mut()
+                .insert(axum::extract::connect_info::MockConnectInfo(LOOPBACK_PEER));
+            request
+        })
         .await
         .expect("router");
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn protected_project_preview_hosts_sign_in_through_noite_id() {
+    let h = Harness::new().await;
+    let app = h.seed_app("previewapp").await;
+    protect(&h, &app.id, vec![]).await;
+    let _env = seed_preview_env(&h, &app, "feat", true).await;
+    let user = identity_store::create_user(
+        &h.state.pool,
+        "ada@example.com",
+        true,
+        "ada",
+        "Ada Lovelace",
+    )
+    .await
+    .unwrap();
+    let identity_session = {
+        let mut conn = h.state.pool.acquire().await.unwrap();
+        let (_, token) = identity_store::create_session(&mut conn, &user.id)
+            .await
+            .unwrap();
+        identity_store::save_edge_consent(&mut conn, &user.id, &app.id, "previewapp.localhost")
+            .await
+            .unwrap();
+        token
+    };
+    let flat = crate::host::preview_auth::flat_preview_hostname(
+        &app.slug,
+        &app.id,
+        "refs/heads/feat",
+        "localhost",
+    );
+    for host in [
+        "feat.previewapp.localhost:9080".to_string(),
+        format!("{flat}:9080"),
+    ] {
+        let access = preview_sign_in(&h, &app, &host, &identity_session).await;
+        let ok = call(
+            &h,
+            headers_for_host(
+                &host,
+                "/portal?tab=1",
+                "text/html",
+                &[
+                    ("x-noite-project", &app.id),
+                    ("cookie", &format!("{SESSION_COOKIE}={access}")),
+                ],
+            ),
+        )
+        .await;
+        assert_eq!(ok.status(), StatusCode::OK, "host {host}");
+        let headers = ok.headers();
+        assert_eq!(headers.get("void-access-project").unwrap(), app.id.as_str());
+        assert_eq!(
+            headers.get("void-access-audience").unwrap(),
+            app.id.as_str()
+        );
+        assert_eq!(headers.get("void-access-email").unwrap(), "ada@example.com");
+        assert_eq!(headers.get("void-access-sub").unwrap(), user.id.as_str());
+        assert_eq!(headers.get("void-access-name").unwrap(), "Ada%20Lovelace");
+        assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
+    }
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn members_only_preview_of_protected_project_requires_both_gates() {
+    let h = Harness::new().await;
+    let app = h.seed_app("membersapp").await;
+    protect(&h, &app.id, vec![]).await;
+    let env = seed_preview_env(&h, &app, "secret", false).await;
+    let user = identity_store::create_user(
+        &h.state.pool,
+        "ada@example.com",
+        true,
+        "ada",
+        "Ada Lovelace",
+    )
+    .await
+    .unwrap();
+    let identity_session = {
+        let mut conn = h.state.pool.acquire().await.unwrap();
+        let (_, token) = identity_store::create_session(&mut conn, &user.id)
+            .await
+            .unwrap();
+        identity_store::save_edge_consent(&mut conn, &user.id, &app.id, "membersapp.localhost")
+            .await
+            .unwrap();
+        token
+    };
+    let host = "secret.membersapp.localhost:9080";
+    let access = preview_sign_in(&h, &app, host, &identity_session).await;
+
+    // Noite ID passes the Void access gate, but the members-only env gate
+    // still challenges for its own preview session.
+    let with_access = headers_for_host(
+        host,
+        "/secret",
+        "text/html",
+        &[
+            ("x-noite-project", &app.id),
+            ("cookie", &format!("{SESSION_COOKIE}={access}")),
+        ],
+    );
+    let void_ok = call(&h, with_access.clone()).await;
+    assert_eq!(void_ok.status(), StatusCode::OK);
+    assert_eq!(
+        void_ok.headers().get("void-access-email").unwrap(),
+        "ada@example.com"
+    );
+    let gate = crate::host::env_gate::env_gate(State(h.state.clone()), with_access).await;
+    assert_eq!(gate.status(), StatusCode::FOUND);
+    let expected_prefix = format!(
+        "{}{}",
+        h.state.config.public_api_origin(),
+        crate::host::preview_auth::PREVIEW_AUTH_PATH
+    );
+    assert!(
+        gate.headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with(&expected_prefix),
+        "{:?}",
+        gate.headers().get(header::LOCATION)
+    );
+
+    // The env-gate cookie alone admits the environment gate but not Void
+    // access on the protected project.
+    let env_cookie = format!(
+        "{}={}",
+        crate::host::env_gate::COOKIE_NAME,
+        crate::host::env_gate::mint_cookie(&h.state.config, &env.id)
+    );
+    let gate_only = headers_for_host(
+        host,
+        "/secret",
+        "text/html",
+        &[("x-noite-project", &app.id), ("cookie", &env_cookie)],
+    );
+    let gate_ok = crate::host::env_gate::env_gate(State(h.state.clone()), gate_only.clone()).await;
+    assert_eq!(gate_ok.status(), StatusCode::OK);
+    let void_redirect = call(&h, gate_only).await;
+    assert_eq!(void_redirect.status(), StatusCode::FOUND);
+    assert!(void_redirect
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("http://id.localhost:9080/edge/authorize?"));
+
+    // Both cookies: both gates pass and the Worker receives the identity.
+    let both = headers_for_host(
+        host,
+        "/secret",
+        "text/html",
+        &[
+            ("x-noite-project", &app.id),
+            (
+                "cookie",
+                &format!("{SESSION_COOKIE}={access}; {env_cookie}"),
+            ),
+        ],
+    );
+    let void_both = call(&h, both.clone()).await;
+    assert_eq!(void_both.status(), StatusCode::OK);
+    assert_eq!(
+        void_both.headers().get("void-access-email").unwrap(),
+        "ada@example.com"
+    );
+    let gate_both = crate::host::env_gate::env_gate(State(h.state.clone()), both).await;
+    assert_eq!(gate_both.status(), StatusCode::OK);
+    h.finish().await;
 }

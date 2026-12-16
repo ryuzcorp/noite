@@ -2082,7 +2082,9 @@ fn next_path(uri: &axum::http::Uri) -> String {
 }
 
 /// Whether `host` is a host the app is served on: its tenant slug host
-/// under any base, or a verified custom domain.
+/// under any base, a live environment/preview host (legacy
+/// `<label>.<slug>.<base>` or flat `<slug>-p-<hash>.<base>`), or a verified
+/// custom domain.
 pub(crate) async fn app_serves_host(
     pool: &sqlx::SqlitePool,
     cfg: &crate::config::Config,
@@ -2090,12 +2092,19 @@ pub(crate) async fn app_serves_host(
     host: &str,
 ) -> Result<bool, sqlx::Error> {
     let host = normalize_binding_host(host);
-    if cfg
-        .tenant_bases()
+    let bases = cfg.tenant_bases();
+    if bases
         .iter()
         .any(|base| format!("{}.{}", app.slug, base).eq_ignore_ascii_case(&host))
     {
         return Ok(true);
+    }
+    if let Some(route) =
+        crate::host::preview_auth::resolve_environment_route(pool, &bases, &host).await
+    {
+        if route.app_id == app.id {
+            return Ok(true);
+        }
     }
     let row: Option<(i64,)> = sqlx::query_as(
         "SELECT 1 FROM app_domain WHERE app_id = ? AND lower(hostname) = ? AND status = 'verified'",
