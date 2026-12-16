@@ -33,7 +33,7 @@ curl -sS -X POST "https://api.example.com/api/v1/identity/clients" \
   -H "Content-Type: application/json" \
   -d '{
     "name": "My app",
-    "redirectUris": ["https://app.example.com/api/auth/oauth2/callback/noite-id"],
+    "redirectUris": ["https://app.example.com/api/auth/callback/noite-id"],
     "postLogoutRedirectUris": ["https://app.example.com/"],
     "allowedGroups": ["<group-id>"]
   }'
@@ -98,7 +98,7 @@ export default defineAuth(({ defaults, env }) => ({
 }));
 ```
 
-Set `NOITE_ID_ISSUER=https://id.<base>`, `NOITE_ID_CLIENT_ID`, `NOITE_ID_CLIENT_SECRET` (omit the secret for a public client), and register `https://<app host>/api/auth/oauth2/callback/noite-id` as the client's redirect URI (Better Auth derives the callback from the app's base URL). Start the flow from the app:
+Set `NOITE_ID_ISSUER=https://id.<base>`, `NOITE_ID_CLIENT_ID`, `NOITE_ID_CLIENT_SECRET` (omit the secret for a public client), and register `https://<app host>/api/auth/callback/noite-id` as the client's redirect URI (Better Auth derives the callback from the app's base URL). Start the flow from the app:
 
 ```ts
 await authClient.signIn.social({ provider: "noite-id", callbackURL: "/" });

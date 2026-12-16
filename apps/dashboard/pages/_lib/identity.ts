@@ -298,7 +298,7 @@ export function buildNoiteIdEnvSnippet(input: NoiteIdSnippetInput): string {
 
 /** Callback path Better Auth derives from the app's base URL for the
  * `noite-id` genericOAuth provider. */
-export const NOITE_ID_CALLBACK_PATH = "/api/auth/oauth2/callback/noite-id";
+export const NOITE_ID_CALLBACK_PATH = "/api/auth/callback/noite-id";
 
 /** Better Auth `genericOAuth` config from the Noite ID docs. */
 export const NOITE_ID_AUTH_SNIPPET = `// auth.ts
