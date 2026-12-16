@@ -11,7 +11,10 @@
 //! - identity vars: `__PROJECT_ID` (the Noite app id, environments included —
 //!   Void scopes it per project, and the proxy pins the caller's `projectId`
 //!   against its own copy, so both scripts in a fleet must agree),
-//!   `__VOID_PROJECT_SLUG` (the app slug, same scoping), and
+//!   `__VOID_ACCESS_IDENTITY` (presence tells `@void/edge` and `void/auth`
+//!   that this dispatch owns the `Void-Access-*` headers; the edge sends
+//!   the real identity per request), `__VOID_PROJECT_SLUG` (the app slug,
+//!   same scoping), and
 //!   `__VOID_PROXY_TOKEN` (a random per-fleet token, minted once and stored
 //!   as a runner-provisioned setting: the app's row for production, one row
 //!   per environment for previews — never inherited, so each fleet's token
@@ -73,6 +76,11 @@ pub const PROXY_BINDING: &str = "__VOID_PROXY";
 
 /// Identity vars the runner-owned merge writes for Void apps.
 pub const PROJECT_ID_VAR: &str = "__PROJECT_ID";
+/// Presence tells `@void/edge` and `void/auth` that a dispatch owns the
+/// `Void-Access-*` request headers (the marker value is not inspected).
+pub const VOID_ACCESS_IDENTITY_VAR: &str = "__VOID_ACCESS_IDENTITY";
+/// Fixed marker stored in [`VOID_ACCESS_IDENTITY_VAR`].
+pub const VOID_ACCESS_IDENTITY_MARKER: &str = "noite";
 pub const PROJECT_SLUG_VAR: &str = "__VOID_PROJECT_SLUG";
 pub const PROXY_TOKEN_VAR: &str = "__VOID_PROXY_TOKEN";
 /// The operator's sender domain, injected into Void apps (and the proxy)
@@ -475,6 +483,10 @@ pub fn merge_runner_owned(
         Value::String(owned.project_id.clone()),
     );
     vars.insert(
+        VOID_ACCESS_IDENTITY_VAR.to_string(),
+        Value::String(VOID_ACCESS_IDENTITY_MARKER.to_string()),
+    );
+    vars.insert(
         PROJECT_SLUG_VAR.to_string(),
         Value::String(owned.project_slug.clone()),
     );
@@ -482,7 +494,7 @@ pub fn merge_runner_owned(
         PROXY_TOKEN_VAR.to_string(),
         Value::String(owned.proxy_token.clone()),
     );
-    let mut vars_injected = 3;
+    let mut vars_injected = 4;
     if let Some(domain) = owned.email_domain.as_deref().filter(|d| !d.is_empty()) {
         vars.insert(
             EMAIL_DOMAIN_VAR.to_string(),
@@ -684,13 +696,14 @@ mod tests {
         assert_eq!(
             stats,
             RunnerOwnedStats {
-                vars_injected: 3,
+                vars_injected: 4,
                 services_added: 1,
                 isr_cache_added: true,
                 token_minted: false,
             }
         );
         assert_eq!(config["vars"]["__PROJECT_ID"], "app-1");
+        assert_eq!(config["vars"]["__VOID_ACCESS_IDENTITY"], "noite");
         assert_eq!(config["vars"]["__VOID_PROJECT_SLUG"], "blog");
         assert_eq!(config["vars"]["__VOID_PROXY_TOKEN"], "tok");
         assert_eq!(config["vars"]["MODE"], "prod");
@@ -764,12 +777,12 @@ mod tests {
         with.email_domain = Some("mail.example.com".to_string());
         let mut config = json!({"name": "blog"});
         let stats = merge_runner_owned(&mut config, &[], &with, "Settings").unwrap();
-        assert_eq!(stats.vars_injected, 4);
+        assert_eq!(stats.vars_injected, 5);
         assert_eq!(config["vars"]["__VOID_EMAIL_DOMAIN"], "mail.example.com");
 
         let mut config = json!({"name": "blog"});
         let stats = merge_runner_owned(&mut config, &[], &owned(), "Settings").unwrap();
-        assert_eq!(stats.vars_injected, 3);
+        assert_eq!(stats.vars_injected, 4);
         assert!(config["vars"]
             .as_object()
             .is_some_and(|vars| !vars.contains_key("__VOID_EMAIL_DOMAIN")));

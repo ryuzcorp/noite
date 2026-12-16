@@ -201,6 +201,12 @@ type Route struct {
 	// stamped onto the beacon hand-back so previews record into their own
 	// scope. Env shape only; absent on older tables.
 	EnvironmentID string `json:"environment_id,omitempty"`
+	// VoidAccess runs the Void access gate (forward_auth
+	// /v1/edge/void-access) before the Worker on this host. Tenant, custom
+	// and preview (env) routes of Void or protected projects carry it; the
+	// runner decides per request whether protection is on, so toggling
+	// needs no redeploy.
+	VoidAccess bool `json:"void_access,omitempty"`
 }
 
 // LookToken is one one-time admission hash: the SHA-256 hex of the raw
@@ -338,8 +344,8 @@ func (r Route) validate() error {
 		if len(r.LookTokens) > 0 {
 			return fmt.Errorf("deny route must not set look tokens")
 		}
-		if r.State != "" || r.NoIndex || r.MonthlyCap > 0 || r.MonthUsed > 0 || r.MonthWindow != "" || r.Isolate || r.ProjectID != "" || r.BrowserTelemetry || r.EnvironmentID != "" {
-			return fmt.Errorf("deny route must not set state, indexing, caps, isolation, telemetry or a project id")
+		if r.State != "" || r.NoIndex || r.MonthlyCap > 0 || r.MonthUsed > 0 || r.MonthWindow != "" || r.Isolate || r.ProjectID != "" || r.BrowserTelemetry || r.EnvironmentID != "" || r.VoidAccess {
+			return fmt.Errorf("deny route must not set state, indexing, caps, isolation, telemetry, void access or a project id")
 		}
 		return nil
 	}
@@ -356,8 +362,8 @@ func (r Route) validate() error {
 		if r.ClientRPM > 0 || r.ClientZone != "" || r.AppRPM > 0 || r.AppZone != "" {
 			return fmt.Errorf("report route must not set rate limits")
 		}
-		if r.State != "" || r.NoIndex || r.MonthlyCap > 0 || r.MonthUsed > 0 || r.MonthWindow != "" || r.Isolate || r.BrowserTelemetry || r.EnvironmentID != "" {
-			return fmt.Errorf("report route must not set state, indexing, caps, isolation or telemetry")
+		if r.State != "" || r.NoIndex || r.MonthlyCap > 0 || r.MonthUsed > 0 || r.MonthWindow != "" || r.Isolate || r.BrowserTelemetry || r.EnvironmentID != "" || r.VoidAccess {
+			return fmt.Errorf("report route must not set state, indexing, caps, isolation, telemetry or void access")
 		}
 		if len(r.LookTokens) > 0 {
 			return fmt.Errorf("report route must not set look tokens")
@@ -394,6 +400,12 @@ func (r Route) validate() error {
 	}
 	if r.EnvironmentID != "" && shape != ShapeEnv {
 		return fmt.Errorf("kind %q must not set environment_id", r.Kind)
+	}
+	if r.VoidAccess && !(shape == ShapeFleet || shape == ShapeEnv || shape == ShapeParked) {
+		return fmt.Errorf("kind %q must not set void_access", r.Kind)
+	}
+	if r.VoidAccess && r.ProjectID == "" {
+		return fmt.Errorf("void_access needs a project_id")
 	}
 	if strings.ContainsAny(r.EnvironmentID, " \t\r\n") {
 		return fmt.Errorf("environment_id must not contain whitespace")

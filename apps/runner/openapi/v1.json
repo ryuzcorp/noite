@@ -3722,6 +3722,24 @@
         ],
         "type": "object"
       },
+      "ProjectProtection": {
+        "description": "The project's protection settings. `allowed_groups` empty admits every\nactive Noite ID user.",
+        "properties": {
+          "allowedGroups": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "protected": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "protected"
+        ],
+        "type": "object"
+      },
       "ProjectSettings": {
         "description": "Project settings as v2 serves them: safe identity fields plus the\ndomains and limits the settings panel edits. Buckets, prefixes, ports,\nkeys, configs, and import sources are never projected.",
         "properties": {
@@ -4003,6 +4021,29 @@
             "format": "int64",
             "type": [
               "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "PutProtectionBody": {
+        "description": "`PUT /api/v1/projects/{project_id}/protection` body. Both fields are\noptional: a present field replaces that setting, an absent one leaves it\nunchanged (so `{\"protected\": false}` does not wipe the allowed groups).",
+        "properties": {
+          "allowedGroups": {
+            "description": "Noite ID group ids allowed to enter; an empty list (or absent on a\nnew project) admits every active Noite ID user. `allowed_groups` is\naccepted as an alias on the wire.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "protected": {
+            "description": "Whether project hosts require a Noite ID session before reaching the\nWorker.",
+            "type": [
+              "boolean",
               "null"
             ]
           }
@@ -13163,6 +13204,84 @@
             "grant": []
           }
         ],
+        "tags": []
+      }
+    },
+    "/api/v1/projects/{project_id}/protection": {
+      "get": {
+        "operationId": "get_protection_handler",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectProtection"
+                }
+              }
+            },
+            "description": "Per-project Void access protection settings"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "summary": "`GET /api/v1/projects/{project_id}/protection`: the project's Void access\nprotection settings (`project:read`).",
+        "tags": []
+      },
+      "put": {
+        "operationId": "put_protection_handler",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PutProtectionBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectProtection"
+                }
+              }
+            },
+            "description": "Updated protection settings"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "summary": "`PUT /api/v1/projects/{project_id}/protection`: change the project's\nVoid access protection (`project:deploy`, the highest project-scoped\nmutation scope). Applies without a redeploy — the edge asks the runner\non every request to a Void project host.",
         "tags": []
       }
     },

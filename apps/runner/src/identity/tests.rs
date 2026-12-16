@@ -41,6 +41,31 @@ async fn smtp_harness(port: u16) -> Harness {
     .await
 }
 
+/// Extract the login/verification code from the identity message body line.
+/// Never scan the whole MIME document: the shared transport's random UUID
+/// `Message-ID` can contain a six-digit run and race the real code.
+fn smtp_code_from_body(message: &str) -> String {
+    const MARKER: &str = "Your Noite ID sign-in code is ";
+    let line = message
+        .lines()
+        .find(|line| line.contains(MARKER))
+        .unwrap_or_else(|| panic!("code line missing in mail: {message}"));
+    let tail = line.split_once(MARKER).map(|(_, tail)| tail).unwrap_or("");
+    let code: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+    assert_eq!(code.len(), 6, "malformed code line: {line}");
+    code
+}
+
+#[test]
+fn smtp_code_extraction_ignores_random_message_id_digits() {
+    let message = "From: noreply@mail.example.com\r\n\
+Message-ID: <123456789012@mail.example.com>\r\n\
+Subject: Your Noite ID sign-in code\r\n\
+\r\n\
+Your Noite ID sign-in code is 654321.\r\n";
+    assert_eq!(smtp_code_from_body(message), "654321");
+}
+
 #[tokio::test]
 async fn edge_code_is_single_use_expiring_and_bound() {
     let h = Harness::new().await;
@@ -1517,11 +1542,7 @@ async fn email_login_code_round_trips_through_configured_smtp() {
         .unwrap();
     assert_eq!(project_mail_log.0, 0);
     assert_eq!(project_mail_limit.0, 0);
-    let code = message
-        .split(|c: char| !c.is_ascii_digit())
-        .find(|digits| digits.len() == 6)
-        .expect("six-digit login code in email")
-        .to_string();
+    let code = smtp_code_from_body(&message);
 
     let finished = id_post_json(
         &h,
@@ -2370,11 +2391,7 @@ async fn open_signup_with_smtp_sends_verification_code_for_typed_email() {
         .expect("verification smtp timed out")
         .expect("verification email captured");
     assert!(message.contains("To: signup@example.com"), "{message}");
-    let code = message
-        .split(|c: char| !c.is_ascii_digit())
-        .find(|digits| digits.len() == 6)
-        .expect("six-digit verification code")
-        .to_string();
+    let code = smtp_code_from_body(&message);
     let verify = id_post_json(
         &h,
         "/identity/email/verify",

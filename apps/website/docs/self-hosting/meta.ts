@@ -11,6 +11,7 @@ export default defineMeta({
     "platforms",
     "protection",
     "noite-id",
+    "void-access",
     "ci-oidc",
     "operations",
     "void-ai",

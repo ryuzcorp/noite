@@ -43,6 +43,7 @@ pub fn router_with_github(
         .route("/v1/edge/wake", get(host::edge::wake))
         .route("/v1/edge/env-gate", get(host::env_gate::env_gate))
         .route("/v1/edge/env-auth", get(host::env_gate::env_auth))
+        .route("/v1/edge/void-access", get(api::void_access::void_access))
         .route(
             "/v1/edge/beacon",
             // 16 KiB at the route layer: the `Bytes` extractor can never

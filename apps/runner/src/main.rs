@@ -20,6 +20,7 @@ mod identity;
 mod lifecycle;
 mod migrate;
 mod models;
+mod protection;
 mod replay_scenario;
 mod schema_version;
 mod service;

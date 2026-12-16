@@ -122,9 +122,32 @@ pub(crate) const SERVER_HEADER: &str = "header >Server noite";
 /// the visitor. The header timeout sits above the runner's own wake budget,
 /// so Caddy never gives up first.
 fn forward_auth_for(matcher: &str, uri: &str, cfg: &Config) -> Vec<String> {
-    vec![
+    let mut lines = vec![
         format!("forward_auth {matcher} {} {{", cfg.caddy_api_upstream),
         format!("\turi {uri}"),
+    ];
+    lines.extend(forward_auth_tail(cfg));
+    lines
+}
+
+/// The Void access hop: the runner decides public/protected per request and
+/// answers 200 with the verified `Void-Access-*` headers to copy onto the
+/// Worker request, or a complete redirect / 401 JSON / 403 page. Caddy's
+/// forward_auth deletes every copied header on the original request first,
+/// so a client copy can never survive into the Worker.
+fn forward_auth_void_access(cfg: &Config) -> Vec<String> {
+    let mut lines = vec![
+        format!("forward_auth @void_access {} {{", cfg.caddy_api_upstream),
+        "\turi /v1/edge/void-access".into(),
+        "\theader_up X-Noite-Project {http.vars.edge_project}".into(),
+        "\tcopy_headers Void-Access-Project Void-Access-Email Void-Access-Name Void-Access-Sub Void-Access-Audience".into(),
+    ];
+    lines.extend(forward_auth_tail(cfg));
+    lines
+}
+
+fn forward_auth_tail(cfg: &Config) -> Vec<String> {
+    vec![
         "\ttransport http {".into(),
         format!(
             "\t\tresponse_header_timeout {}s",
@@ -148,9 +171,23 @@ pub(crate) const COOKIE_STRIP_MAP: &[&str] = &[
     "\t~^(.*);\\s*__noite_preview=[^;]*$ ${1}",
     "\tdefault {http.request.header.Cookie}",
     "}",
+    "map {noite_preview_cookie} {noite_access_cookie} {",
+    "\t~^__Host-noite_access=[^;]*;?\\s*(.*)$ ${1}",
+    "\t~^(.*)__Host-noite_access=[^;]*;\\s*(.*)$ ${1}${2}",
+    "\t~^(.*);\\s*__Host-noite_access=[^;]*$ ${1}",
+    "\tdefault {noite_preview_cookie}",
+    "}",
+    "map {noite_access_cookie} {noite_clean_cookie} {",
+    "\t~^__Host-noite_access_state=[^;]*;?\\s*(.*)$ ${1}",
+    "\t~^(.*)__Host-noite_access_state=[^;]*;\\s*(.*)$ ${1}${2}",
+    "\t~^(.*);\\s*__Host-noite_access_state=[^;]*$ ${1}",
+    "\tdefault {noite_access_cookie}",
+    "}",
 ];
 pub(crate) const COOKIE_STRIP_HEADER: &str =
     "request_header @is_gated Cookie {noite_preview_cookie}";
+pub(crate) const VOID_COOKIE_STRIP_HEADER: &str =
+    "request_header @void_access Cookie {noite_clean_cookie}";
 
 /// Per-response headers for environment sites: the Code mode page is
 /// cross-origin-isolated, so it can only frame a document that opted in.
@@ -251,6 +288,9 @@ fn matchers() -> Vec<String> {
         "@gitrewrite {".into(),
         "\texpression {http.vars.edge_route} == 'git'".into(),
         "}".into(),
+        "@void_access {".into(),
+        format!("\texpression {{http.vars.{}}} == '1'", crate::host::edge_table::VOID_ACCESS_VAR),
+        "}".into(),
         "@fallbackrewrite {".into(),
         "\texpression {http.vars.edge_route} == 'fallback' || {http.vars.edge_route} == 'env-parked'".into(),
         "}".into(),
@@ -321,6 +361,9 @@ fn route_block(cfg: &Config, tunnel_api_guard: bool) -> Vec<String> {
         out.push(format!("\t{line}"));
     }
     out.push("\t}".into());
+    for line in forward_auth_void_access(cfg) {
+        out.push(format!("\t{line}"));
+    }
     for line in forward_auth_for("@is_gated", "/v1/edge/env-gate", cfg) {
         out.push(format!("\t{line}"));
     }
@@ -331,6 +374,7 @@ fn route_block(cfg: &Config, tunnel_api_guard: bool) -> Vec<String> {
         out.push(format!("\t{line}"));
     }
     out.push(format!("\t{COOKIE_STRIP_HEADER}"));
+    out.push(format!("\t{VOID_COOKIE_STRIP_HEADER}"));
     out.push(format!("\trequest_header @fleetish {TRACE_HEADER}"));
     for line in PRODUCTION_FRAME {
         out.push(format!("\t{line}"));
@@ -767,6 +811,39 @@ mod tests {
     }
 
     #[test]
+    fn void_access_hop_runs_before_gate_wake_and_proxy() {
+        let out = static_caddyfile(&prod_config());
+        assert!(out.contains("@void_access {"), "{out}");
+        assert!(
+            out.contains("expression {http.vars.edge_void_access} == '1'"),
+            "{out}"
+        );
+        assert!(out.contains("forward_auth @void_access"), "{out}");
+        assert!(out.contains("uri /v1/edge/void-access"), "{out}");
+        assert!(
+            out.contains("header_up X-Noite-Project {http.vars.edge_project}"),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "copy_headers Void-Access-Project Void-Access-Email Void-Access-Name Void-Access-Sub Void-Access-Audience"
+            ),
+            "{out}"
+        );
+        let edge_routes = out.find("edge_routes {").expect("edge_routes");
+        let void_access = out
+            .find("forward_auth @void_access")
+            .expect("void access hop");
+        let gate = out.find("forward_auth @is_gated").expect("gate hop");
+        let wake = out.find("forward_auth @is_asleep").expect("wake hop");
+        let hold = out.find("\tedge_hold").expect("hold");
+        assert!(edge_routes < void_access, "{out}");
+        assert!(void_access < gate, "{out}");
+        assert!(gate < wake, "{out}");
+        assert!(wake < hold, "{out}");
+    }
+
+    #[test]
     fn deny_runs_before_the_auth_path() {
         let cfg = prod_config();
         let out = static_caddyfile(&cfg);
@@ -853,6 +930,12 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("__noite_preview=[^;]*"), "{out}");
+        assert!(out.contains("__Host-noite_access=[^;]*"), "{out}");
+        assert!(out.contains("__Host-noite_access_state=[^;]*"), "{out}");
+        assert!(
+            out.contains("request_header @void_access Cookie {noite_clean_cookie}"),
+            "{out}"
+        );
         assert!(out.contains("rewrite @gitrewrite /v1/git{uri}"), "{out}");
         assert!(
             out.contains("rewrite @fallbackrewrite /v1/edge/fallback"),

@@ -229,6 +229,7 @@ jobs:
           preview_session
           principal
           principal_identity
+          project_access_state
           project_browser_telemetry
           project_build
           project_create_idempotency
@@ -237,6 +238,7 @@ jobs:
           project_edge
           project_fence
           project_label
+          project_protection
           project_retention
           project_state
           project_token
