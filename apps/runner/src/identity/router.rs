@@ -26,12 +26,8 @@ async fn require_identity_host(
     req: Request,
     next: Next,
 ) -> Response {
-    let host = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default();
-    if !is_identity_host(&state, host) {
+    let host = request_host(&req).unwrap_or_default();
+    if !is_identity_host(&state, &host) {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     }
     next.run(req).await
@@ -48,11 +44,19 @@ fn is_operator_path(path: &str) -> bool {
         || path == "/.well-known/oauth-protected-resource"
 }
 
-/// Operator routes (`/api/v1`, `/oauth`, `/auth`, operator well-knowns) answer
-/// only on `api.<base>`. A request with no Host/authority (in-process tests or
-/// HTTP/1.0 tooling) is left to the existing auth gates; any present host
-/// must be one of the configured API hosts, so `id.<base>` and tenant hosts
-/// can never reach them.
+fn request_host(req: &Request) -> Option<String> {
+    req.headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .or_else(|| req.uri().host().map(str::to_string))
+        .filter(|h| !h.is_empty())
+}
+
+/// Operator routes (`/api/v1`, `/oauth`, `/auth`, operator well-knowns) are
+/// served on `api.<base>`, loopback/tunnel hosts and arbitrary Hosts — but
+/// never on `id.<base>`. Identity paths are separately guarded by
+/// [`require_identity_host`], so the two surfaces never overlap.
 pub async fn guard_operator_host(
     State(state): State<AppState>,
     req: Request,
@@ -61,25 +65,14 @@ pub async fn guard_operator_host(
     if !is_operator_path(req.uri().path()) {
         return next.run(req).await;
     }
-    let host = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
-        .or_else(|| req.uri().host().map(str::to_string));
-    let Some(host) = host.filter(|h| !h.is_empty()) else {
+    let Some(host) = request_host(&req) else {
         return next.run(req).await;
     };
     let host = super::normalize_binding_host(&host);
-    if state
-        .config
-        .api_hosts()
-        .iter()
-        .any(|allowed| allowed == &host)
-    {
-        return next.run(req).await;
+    if is_identity_host(&state, &host) {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
     }
-    (StatusCode::NOT_FOUND, "not found").into_response()
+    next.run(req).await
 }
 
 /// Public identity-host routes. Mounted outside the runner bearer/grant
@@ -94,7 +87,7 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .route("/signup", get(pages::signup))
         .route("/invite", get(pages::signup))
         .route("/account", get(pages::account))
-        .route("/logout", get(pages::logout_get))
+        .route("/logout", get(pages::logout_get).post(pages::logout_post))
         .route("/identity/config", get(pages::config_info))
         .route("/identity/login/options", post(pages::login_options))
         .route("/identity/login/complete", post(pages::login_complete))

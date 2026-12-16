@@ -771,6 +771,34 @@ pub async fn consume_email_code(
     Ok(false)
 }
 
+/// Claim an unverified account by verified email ownership (Void takeover):
+/// remove every enrolled passkey and revoke every identity/access/refresh/
+/// edge session, inside the caller's transaction. Runs only on the first
+/// email-code verification of an account whose email was still unverified.
+pub async fn take_over_unverified_account(
+    conn: &mut SqliteConnection,
+    user_id: &str,
+) -> Result<(), sqlx::Error> {
+    let now = now_iso();
+    sqlx::query("DELETE FROM identity_passkey WHERE user_id = ?")
+        .bind(user_id)
+        .execute(&mut *conn)
+        .await?;
+    for sql in [
+        "UPDATE identity_session SET revoked_at = COALESCE(revoked_at, ?) WHERE user_id = ?",
+        "UPDATE identity_access_token SET revoked_at = COALESCE(revoked_at, ?) WHERE user_id = ?",
+        "UPDATE identity_refresh_token SET revoked_at = COALESCE(revoked_at, ?) WHERE user_id = ?",
+        "UPDATE identity_edge_session SET revoked_at = COALESCE(revoked_at, ?) WHERE user_id = ?",
+    ] {
+        sqlx::query(sql)
+            .bind(&now)
+            .bind(user_id)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
 /// Mark a user's stored email as verified (after a code proves possession or
 /// an admin invitation names the address). A user with no email stays false.
 pub async fn mark_email_verified(

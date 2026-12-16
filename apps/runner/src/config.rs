@@ -3878,16 +3878,6 @@ impl Config {
             .collect()
     }
 
-    /// Every hostname the operator API is served on (one `api.<base>` per
-    /// tenant base, lowercase, no port).
-    pub fn api_hosts(&self) -> Vec<String> {
-        self.tenant_bases()
-            .into_iter()
-            .filter(|b| !b.is_empty())
-            .map(|b| format!("api.{b}").to_lowercase())
-            .collect()
-    }
-
     /// Whether the runner's public API origin is loopback: the local dev
     /// stack on the `localhost` family. Dev-only credentials (the pre-known
     /// `http://localhost` OAuth client's refresh tokens) gate on this.

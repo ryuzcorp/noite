@@ -2378,3 +2378,331 @@ async fn open_signup_with_smtp_sends_verification_code_for_typed_email() {
     assert_eq!(verify.json()["user"]["email_verified"], true);
     h.finish().await;
 }
+
+#[tokio::test]
+async fn email_code_login_on_unverified_account_drops_squatter_passkey_and_session() {
+    let h = Harness::new().await;
+    seed_admin(&h).await;
+    let (status, _) = h
+        .rest(
+            "PUT",
+            "/api/v1/identity/settings/signup",
+            Some(json!({ "open": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Attacker registers the victim's email with their own passkey.
+    let opts = id_post_json(
+        &h,
+        "/identity/register/options",
+        None,
+        json!({ "email": "alice@corp.example", "name": "Squatter" }),
+    )
+    .await;
+    assert_eq!(opts.status, StatusCode::OK, "{}", opts.text());
+    let opts = opts.json();
+    let challenge_id = opts["challenge_id"].as_str().unwrap().to_string();
+    let challenge = URL_SAFE_NO_PAD
+        .decode(opts["publicKey"]["challenge"].as_str().unwrap())
+        .unwrap();
+    let auth = SoftAuth::p256();
+    let (client_data, attestation) = auth.register("id.localhost", ID_ORIGIN, &challenge, None);
+    let complete = id_post_json(
+        &h,
+        "/identity/register/complete",
+        None,
+        json!({
+            "challenge_id": challenge_id,
+            "email": "alice@corp.example",
+            "name": "Squatter",
+            "username": "",
+            "credential": {
+                "id": crate::authority::encode_cred_id(&auth.cred_id),
+                "type": "public-key",
+                "response": {
+                    "clientDataJSON": URL_SAFE_NO_PAD.encode(&client_data),
+                    "attestationObject": URL_SAFE_NO_PAD.encode(&attestation),
+                    "transports": ["internal"],
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(complete.status, StatusCode::OK, "{}", complete.text());
+    let attacker_cookie = complete
+        .set_cookie()
+        .split(';')
+        .next()
+        .unwrap()
+        .strip_prefix("__Host-noite_id_session=")
+        .unwrap()
+        .to_string();
+    let user_id = complete.json()["user"]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        store::list_passkeys(&h.state.pool, &user_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let attacker_me = id_get(&h, "/identity/me", Some(&attacker_cookie)).await;
+    assert_eq!(attacker_me.status, StatusCode::OK);
+
+    // Alice proves the address with an email code. First verification claims
+    // the account: the attacker's passkey and session disappear.
+    let code = store::issue_email_code(&h.state.pool, &user_id)
+        .await
+        .unwrap();
+    let login = id_post_json(
+        &h,
+        "/identity/email/complete",
+        None,
+        json!({ "email": "alice@corp.example", "code": code }),
+    )
+    .await;
+    assert_eq!(login.status, StatusCode::OK, "{}", login.text());
+    assert_eq!(login.json()["user"]["email_verified"], true);
+    assert!(
+        store::list_passkeys(&h.state.pool, &user_id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "takeover must remove the squatter passkey"
+    );
+    let attacker_me = id_get(&h, "/identity/me", Some(&attacker_cookie)).await;
+    assert_eq!(attacker_me.status, StatusCode::UNAUTHORIZED);
+    let alice_cookie = login
+        .set_cookie()
+        .split(';')
+        .next()
+        .unwrap()
+        .strip_prefix("__Host-noite_id_session=")
+        .unwrap()
+        .to_string();
+    let alice_me = id_get(&h, "/identity/me", Some(&alice_cookie)).await;
+    assert_eq!(alice_me.status, StatusCode::OK);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn operator_routes_allow_loopback_hosts_and_refuse_identity_host() {
+    let h = Harness::new().await;
+    for host in ["localhost:8080", "127.0.0.1:18080"] {
+        let projects = req(&h, "GET", "/api/v1/projects", Some(host), &[], None).await;
+        assert_eq!(
+            projects.status,
+            StatusCode::UNAUTHORIZED,
+            "{host}: {}",
+            projects.text()
+        );
+        let signin = req(&h, "GET", "/auth/signin", Some(host), &[], None).await;
+        assert_eq!(signin.status, StatusCode::OK, "{host}: {}", signin.text());
+    }
+    for path in ["/api/v1/projects", "/auth/signin"] {
+        let res = req(&h, "GET", path, Some(ID_HOST), &[], None).await;
+        assert_eq!(
+            res.status,
+            StatusCode::NOT_FOUND,
+            "{path} on identity host: {}",
+            res.text()
+        );
+    }
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn logout_confirmation_form_posts_to_logout_route() {
+    let h = Harness::new().await;
+    let user_id = seed_user(&h, "formlogout@example.com", "Form Logout").await;
+    let session = seed_session(&h, &user_id).await;
+    let cookie_header = format!("{}={session}", store::SESSION_COOKIE);
+
+    let page = id_get(&h, "/logout", Some(&session)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(
+        page.text().contains("action=\"/logout\""),
+        "{}",
+        page.text()
+    );
+
+    let res = req(
+        &h,
+        "POST",
+        "/logout",
+        Some(ID_HOST),
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("origin", ID_ORIGIN),
+            ("cookie", &cookie_header),
+        ],
+        Some("confirm=1"),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::FOUND, "{}", res.text());
+    assert!(res.location().ends_with("/signin"), "{}", res.location());
+    assert!(res.set_cookie().contains("Max-Age=0"));
+    let me = id_get(&h, "/identity/me", Some(&session)).await;
+    assert_eq!(me.status, StatusCode::UNAUTHORIZED);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn consent_pages_carry_redirect_origin_in_form_action_csp() {
+    let h = Harness::new().await;
+    let user_id = seed_user(&h, "csp@example.com", "CSP User").await;
+    let session = seed_session(&h, &user_id).await;
+    let (client_id, _) = create_test_client(
+        &h,
+        "CSP App",
+        true,
+        vec!["https://app.example/cb"],
+        vec![],
+        true,
+    )
+    .await;
+
+    // OIDC consent page includes the client redirect origin.
+    let q = authorize_query(&client_id, "https://app.example/cb", "openid", &[]);
+    let consent = id_get(&h, &format!("/authorize?{q}"), Some(&session)).await;
+    assert_eq!(consent.status, StatusCode::OK);
+    let csp = consent.header("content-security-policy");
+    assert!(
+        csp.contains("form-action 'self' https://app.example"),
+        "{csp}"
+    );
+
+    // Edge consent page includes the project return_to origin.
+    let app = h.seed_app("cspapp").await;
+    let return_to = "http://cspapp.localhost:9080/after";
+    let path = format!(
+        "/edge/authorize?project={}&return_to={}&state=s",
+        app.id,
+        urlencode(return_to)
+    );
+    let edge = id_get(&h, &path, Some(&session)).await;
+    assert_eq!(edge.status, StatusCode::OK);
+    let csp = edge.header("content-security-policy");
+    assert!(
+        csp.contains("form-action 'self' http://cspapp.localhost:9080"),
+        "{csp}"
+    );
+
+    // end_session confirmation page includes the registered post-logout origin.
+    seed_admin(&h).await;
+    let (status, client) = admin_post(
+        &h,
+        "/identity/clients",
+        json!({
+            "name": "CSP Logout App",
+            "public": true,
+            "redirectUris": ["https://app.example/cb"],
+            "postLogoutRedirectUris": ["https://logout.example/done"],
+            "allowedGroups": [],
+            "openToAll": true,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{client}");
+    let logout_client = client["id"].as_str().unwrap().to_string();
+    let confirm = id_get(
+        &h,
+        &format!(
+            "/end_session?client_id={logout_client}&post_logout_redirect_uri={}&state=s",
+            urlencode("https://logout.example/done")
+        ),
+        Some(&session),
+    )
+    .await;
+    assert_eq!(confirm.status, StatusCode::OK, "{}", confirm.text());
+    let csp = confirm.header("content-security-policy");
+    assert!(
+        csp.contains("form-action 'self' https://logout.example"),
+        "{csp}"
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn open_signup_verification_mail_shares_per_target_budget() {
+    struct SmtpGuard;
+    impl Drop for SmtpGuard {
+        fn drop(&mut self) {
+            super::email::set_test_smtp(None);
+        }
+    }
+    let _guard = SmtpGuard;
+    // Enabled configuration; port 1 is never dialled because no mail is sent.
+    super::email::set_test_smtp(Some(super::email::SmtpSettings {
+        host: "127.0.0.1".to_string(),
+        port: 1,
+        security: super::email::SmtpSecurity::None,
+        username: None,
+        password: None,
+        from: "noreply@mail.example.com".to_string(),
+    }));
+
+    let h = Harness::new().await;
+    seed_admin(&h).await;
+    let (status, _) = h
+        .rest(
+            "PUT",
+            "/api/v1/identity/settings/signup",
+            Some(json!({ "open": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Exhaust the shared per-target budget (3 / 15 min) for the address.
+    for _ in 0..3 {
+        let res = id_post_json_as(
+            &h,
+            "/identity/email/request",
+            None,
+            "203.0.113.50",
+            json!({ "email": "limited-signup@example.com" }),
+        )
+        .await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.text());
+    }
+
+    let opts = id_post_json(
+        &h,
+        "/identity/register/options",
+        None,
+        json!({ "email": "limited-signup@example.com", "name": "Limited" }),
+    )
+    .await;
+    assert_eq!(opts.status, StatusCode::OK, "{}", opts.text());
+    let opts = opts.json();
+    let challenge_id = opts["challenge_id"].as_str().unwrap().to_string();
+    let challenge = URL_SAFE_NO_PAD
+        .decode(opts["publicKey"]["challenge"].as_str().unwrap())
+        .unwrap();
+    let auth = SoftAuth::p256();
+    let (client_data, attestation) = auth.register("id.localhost", ID_ORIGIN, &challenge, None);
+    let complete = id_post_json(
+        &h,
+        "/identity/register/complete",
+        None,
+        json!({
+            "challenge_id": challenge_id,
+            "email": "limited-signup@example.com",
+            "name": "Limited",
+            "username": "",
+            "credential": {
+                "id": crate::authority::encode_cred_id(&auth.cred_id),
+                "type": "public-key",
+                "response": {
+                    "clientDataJSON": URL_SAFE_NO_PAD.encode(&client_data),
+                    "attestationObject": URL_SAFE_NO_PAD.encode(&attestation),
+                    "transports": ["internal"],
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(complete.status, StatusCode::OK, "{}", complete.text());
+    assert_eq!(complete.json()["email_verification_sent"], false);
+    h.finish().await;
+}

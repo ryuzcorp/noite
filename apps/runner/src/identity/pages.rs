@@ -440,6 +440,19 @@ const CSS: &str = "body{font-family:system-ui,sans-serif;max-width:34rem;margin:
 const HELPERS: &str = r#"const $=id=>document.getElementById(id);const err=m=>{const e=$('err');if(e)e.textContent=m||''};const b64enc=b=>btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g,'-').split('/').join('_').replace(/=+$/,'');const b64dec=s=>{s=s.replace(/-/g,'+').replace(/_/g,'/');while(s.length%4)s+='=';const bin=atob(s);const b=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)b[i]=bin.charCodeAt(i);return b.buffer;};async function postJSON(path,body){const r=await fetch(path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});const j=await r.json();if(!r.ok)throw new Error(j.error_description||j.error||('HTTP '+r.status));return j;}function safeNext(){const h=$('next');const n=h?h.value:'/account';try{const u=new URL(n,location.origin);if(u.origin!==location.origin)return '/account';if(!u.pathname.startsWith('/')||u.pathname.startsWith('//'))return '/account';return u.pathname+u.search+u.hash;}catch(e){return '/account';}}function go(){location.href=safeNext();}"#;
 
 fn page(title: &str, heading: &str, body: &str, script: &str, next: &str) -> Response {
+    page_with_form_action(title, heading, body, script, next, "")
+}
+
+/// [`page`] with an extra `form-action` source for a validated redirect
+/// target (consent POSTs 302-bounce there, and Chromium checks the hop).
+fn page_with_form_action(
+    title: &str,
+    heading: &str,
+    body: &str,
+    script: &str,
+    next: &str,
+    extra_form_action: &str,
+) -> Response {
     let nonce = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 16]>());
     let html = format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
@@ -463,7 +476,7 @@ fn page(title: &str, heading: &str, body: &str, script: &str, next: &str) -> Res
                 &format!(
                     "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; \
                      img-src 'none'; font-src 'none'; connect-src 'self'; \
-                     frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+                     frame-ancestors 'none'; base-uri 'none'; form-action 'self'{extra_form_action}"
                 ),
             ),
         ],
@@ -1302,8 +1315,14 @@ pub(super) async fn register_complete(
     let mut email_verification_sent = false;
     if let Some(user) = &user {
         if !user.email.is_empty() && !user.email_verified && super::email::email_login_enabled() {
-            spawn_email_code_for_user(state.pool.clone(), user.id.clone(), user.email.clone());
-            email_verification_sent = true;
+            // Share the per-target verification-mail budget with the
+            // email-code request endpoint so open sign-up cannot be used to
+            // mail-bomb an address.
+            let target_key = format!("email-request-target:{}", user.email.to_ascii_lowercase());
+            if limited(&EMAIL_REQUEST_TARGET, &target_key).is_none() {
+                spawn_email_code_for_user(state.pool.clone(), user.id.clone(), user.email.clone());
+                email_verification_sent = true;
+            }
         }
     }
     let body = match user {
@@ -1465,8 +1484,12 @@ pub(super) async fn email_complete(
             );
         }
     }
-    // Possession of the code proves control of the stored address.
+    // Possession of the code proves control of the stored address. On the
+    // first verification of an unverified account, claim it like Void's
+    // takeover: drop every passkey/session/token the account carried, so a
+    // squatter who registered someone else's email cannot retain access.
     if !user.email.is_empty() {
+        let first_verification = !user.email_verified;
         if let Err(e) = store::mark_email_verified(&mut tx, &user.id).await {
             tracing::error!(
                 error = format!("{e:#}"),
@@ -1477,6 +1500,19 @@ pub(super) async fn email_complete(
                 "authority_unavailable",
                 "Identity authority unavailable",
             );
+        }
+        if first_verification {
+            if let Err(e) = store::take_over_unverified_account(&mut tx, &user.id).await {
+                tracing::error!(
+                    error = format!("{e:#}"),
+                    "identity account takeover revoke failed"
+                );
+                return json_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "authority_unavailable",
+                    "Identity authority unavailable",
+                );
+            }
         }
         user.email_verified = true;
     }
@@ -2158,12 +2194,16 @@ fn edge_consent_page(target: &EdgeTarget) -> Response {
         escape_html(target.url.as_str()),
         escape_html(&target.state_param),
     );
-    page(
+    let extra = super::validated_form_origin(target.url.as_str())
+        .map(|origin| format!(" {origin}"))
+        .unwrap_or_default();
+    page_with_form_action(
         "Authorize project",
         &format!("Authorize {}", target.app.name),
         &body,
         "",
         "/account",
+        &extra,
     )
 }
 
