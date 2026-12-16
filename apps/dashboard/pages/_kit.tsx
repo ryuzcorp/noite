@@ -250,7 +250,13 @@ export function statusLabel(status: string | null | undefined): string {
 export function Dot({ status }: { status: string | null | undefined }) {
   const tone = toneOf(status);
   const toneStyle =
-    tone === "ok" ? styles.ok : tone === "busy" ? styles.busy : tone === "bad" ? styles.bad : styles.idle;
+    tone === "ok"
+      ? styles.ok
+      : tone === "busy"
+        ? styles.busy
+        : tone === "bad"
+          ? styles.bad
+          : styles.idle;
   return <span aria-hidden="true" class={stylex.attrs(styles.dot, toneStyle).class} />;
 }
 
@@ -278,7 +284,9 @@ export function Section({
     <section class={stylex.attrs(styles.section).class} aria-label={title}>
       <div class={stylex.attrs(styles.sectionHead).class}>
         <h2 class={stylex.attrs(styles.sectionTitle).class}>{title}</h2>
-        {aside === undefined ? null : <div class={stylex.attrs(styles.sectionAside).class}>{aside}</div>}
+        {aside === undefined ? null : (
+          <div class={stylex.attrs(styles.sectionAside).class}>{aside}</div>
+        )}
       </div>
       {children}
     </section>
@@ -329,7 +337,9 @@ export function Sparkline({ values, height = 28 }: { values: readonly number[]; 
   const width = 120;
   const max = Math.max(1, ...values);
   const step = values.length > 1 ? width / (values.length - 1) : width;
-  const points = values.map((v, i) => `${(i * step).toFixed(1)},${(height - (v / max) * (height - 2) - 1).toFixed(1)}`);
+  const points = values.map(
+    (v, i) => `${(i * step).toFixed(1)},${(height - (v / max) * (height - 2) - 1).toFixed(1)}`,
+  );
   const line = points.join(" ");
   const area = `0,${height} ${line} ${width},${height}`;
   return (
@@ -341,7 +351,13 @@ export function Sparkline({ values, height = 28 }: { values: readonly number[]; 
       height={String(height)}
     >
       <polygon points={area} fill="currentColor" fill-opacity="0.12" />
-      <polyline points={line} fill="none" stroke="currentColor" stroke-width="1.5" vector-effect="non-scaling-stroke" />
+      <polyline
+        points={line}
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.5"
+        vector-effect="non-scaling-stroke"
+      />
     </svg>
   );
 }
@@ -362,7 +378,11 @@ export function RowLink({
 }) {
   return (
     <li class={stylex.attrs(styles.rowItem).class}>
-      <Link href={href} class={stylex.attrs(styles.rowLink).class} style={`grid-template-columns:${columns}`}>
+      <Link
+        href={href}
+        class={stylex.attrs(styles.rowLink).class}
+        style={`grid-template-columns:${columns}`}
+      >
         {children}
       </Link>
     </li>
