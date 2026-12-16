@@ -6084,6 +6084,13 @@
           "access_token": {
             "type": "string"
           },
+          "auth_time": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "expires_in": {
             "format": "int64",
             "type": "integer"

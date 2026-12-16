@@ -315,10 +315,14 @@ pub(crate) async fn me_handler(State(state): State<AppState>, headers: HeaderMap
             );
         }
     };
-    let admin = held
+    let instance_held: Vec<&Access> = held
+        .iter()
+        .filter(|access| matches!(access.resource, Resource::Instance))
+        .collect();
+    let admin = instance_held
         .iter()
         .any(|access| access.allows(Scope::InstanceAdmin, None, None));
-    let mut scopes: Vec<String> = held
+    let mut scopes: Vec<String> = instance_held
         .iter()
         .flat_map(|access| access.scopes.iter().map(|scope| scope.as_str().to_string()))
         .collect();
@@ -2414,6 +2418,18 @@ mod tests {
         assert_eq!(body["identity"], Value::Null);
         assert_eq!(body["scopes"], json!(["project:read"]));
 
+        // A disabled Noite ID user is no longer reported as the linked
+        // identity even though the principal link row remains.
+        sqlx::query("UPDATE identity_user SET disabled_at = ? WHERE id = ?")
+            .bind(crate::models::now_iso())
+            .bind(&admin_user)
+            .execute(&h.state.pool)
+            .await
+            .expect("disable identity user");
+        let (status, _, body) = me_get(&h, Some(&admin_bearer), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["identity"], Value::Null);
+
         // Project-scoped grant / project token is human-only refused.
         let (_project, project_bearer) = grant(
             &h,
@@ -2454,8 +2470,26 @@ mod tests {
         )
         .await
         .expect("entitlement");
+        let project = h.seed_app("mesessionproj").await;
+        authority::create_entitlement(
+            &h.state.pool,
+            &crate::authority::NewEntitlement {
+                principal_id: principal.clone(),
+                label: "project standing".to_string(),
+                scopes: vec![Scope::ProjectRead],
+                resource: Resource::Project {
+                    project_id: project.id.clone(),
+                },
+            },
+        )
+        .await
+        .expect("project entitlement");
         let (_session_id, session_token) =
-            crate::authority::create_session(&h.state.pool, &principal)
+            crate::authority::create_session(
+                &h.state.pool,
+                &principal,
+                chrono::Utc::now().timestamp_millis(),
+            )
                 .await
                 .expect("session");
         let cookie = format!("{}={session_token}", crate::authority::SESSION_COOKIE);

@@ -159,7 +159,7 @@ pub async fn identity_for_principal(
     let row: Option<(String, String, String)> = sqlx::query_as(
         "SELECT u.id, u.email, u.name FROM principal_identity pi \
          JOIN identity_user u ON u.id = pi.identity_user_id \
-         WHERE pi.principal_id = ?",
+         WHERE pi.principal_id = ? AND u.disabled_at IS NULL",
     )
     .bind(principal_id)
     .fetch_optional(pool)
@@ -530,6 +530,8 @@ pub async fn mint_code(
     pool: &SqlitePool,
     identity_user_id: &str,
     origin: &str,
+    state_sid: &str,
+    auth_time: i64,
 ) -> Result<Option<String>, sqlx::Error> {
     let Some(principal_id) = principal_for_identity(pool, identity_user_id).await? else {
         return Ok(None);
@@ -543,14 +545,16 @@ pub async fn mint_code(
         .await?;
     sqlx::query(
         "INSERT INTO identity_operator_code \
-         (id, code_digest, principal_id, identity_user_id, origin, created_at, expires_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+         (id, code_digest, principal_id, identity_user_id, origin, state_digest, auth_time, created_at, expires_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(digest(&code))
     .bind(&principal_id)
     .bind(identity_user_id)
     .bind(origin)
+    .bind(digest(state_sid))
+    .bind(auth_time)
     .bind(&now)
     .bind(expiry_in(CODE_TTL_SECS))
     .execute(pool)
@@ -589,16 +593,18 @@ pub async fn redeem_handoff(
     }
     let now = now_iso();
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let code_row: Option<(String, String, String)> = sqlx::query_as(
-        "SELECT id, principal_id, identity_user_id FROM identity_operator_code \
-         WHERE code_digest = ? AND origin = ? AND consumed_at IS NULL AND expires_at > ?",
+    let code_row: Option<(String, String, String, i64)> = sqlx::query_as(
+        "SELECT id, principal_id, identity_user_id, auth_time FROM identity_operator_code \
+         WHERE code_digest = ? AND origin = ? AND state_digest = ? \
+           AND consumed_at IS NULL AND expires_at > ?",
     )
     .bind(digest(code))
     .bind(origin)
+    .bind(digest(&state.sid))
     .bind(&now)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((code_id, principal_id, identity_user_id)) = code_row else {
+    let Some((code_id, principal_id, identity_user_id, auth_time)) = code_row else {
         tx.rollback().await.ok();
         return Ok(None);
     };
@@ -629,7 +635,8 @@ pub async fn redeem_handoff(
         tx.rollback().await.ok();
         return Ok(None);
     }
-    let (_, session_token) = super::session::create_session(&mut *tx, &principal_id).await?;
+    let (_, session_token) =
+        super::session::create_session(&mut *tx, &principal_id, auth_time).await?;
     if let Some(previous) = previous_session_token.filter(|t| !t.trim().is_empty()) {
         sqlx::query(
             "UPDATE auth_session SET revoked_at = ? \

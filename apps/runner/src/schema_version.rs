@@ -10,7 +10,10 @@
 //! `app_limit.pids_max`; 305 → 306 adds `void_upload.store`, 306 → 307 adds
 //! `project_build.log_seq_base`, 307 → 308 adds the Void CAS GC tables, 308 →
 //! 309 adds `grant.origin` and changes `identity_session.auth_method`'s
-//! default to `email_code`); boot runs every
+//! default to `email_code`; 309 → 310 adds passkey `auth_time` columns to
+//! the operator hand-off, runner session, OAuth code/refresh-family and
+//! Noite ID refresh-token tables plus the hand-off state digest on operator
+//! codes); boot runs every
 //! step from the stored stamp up to
 //! this build's stamp, then applies `schema.sql` and stamps the new version. A
 //! database stamped by a newer build is refused with a distinct message:
@@ -35,9 +38,12 @@ use sqlx::{sqlite::SqliteConnectOptions, ConnectOptions, SqliteConnection};
 /// `project_build.log_seq_base` for stable build-log seqs across tail
 /// truncation, 308 adds the Void CAS GC tables (`void_deployment_blob`,
 /// `void_cas_pin`, `void_cas_usage`, `void_cas_gc_hour`, `void_cas_gc_state`),
-/// and 309 adds `grant.origin` and changes `identity_session.auth_method`'s
-/// default to `email_code` (see `migrate.rs`).
-pub const SCHEMA_VERSION: i64 = 309;
+/// 309 adds `grant.origin` and changes `identity_session.auth_method`'s
+/// default to `email_code`, and 310 adds passkey `auth_time` columns to the
+/// operator hand-off, runner session, OAuth code/refresh-family and Noite ID
+/// refresh-token tables plus the hand-off state digest on operator codes
+/// (see `migrate.rs`).
+pub const SCHEMA_VERSION: i64 = 310;
 
 /// The first stamp with a forward step: anything populated at or above it
 /// (but below this build) migrates; anything populated below it is pre-0.3

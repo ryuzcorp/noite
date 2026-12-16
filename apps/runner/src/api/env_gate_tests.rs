@@ -161,7 +161,11 @@ async fn grant_project_preview(
 
 async fn session_cookie_for(harness: &Harness, principal: &str) -> String {
     authority::operator::link_test_identity(&harness.state.pool, principal).await;
-    let (_, token) = authority::create_session(&harness.state.pool, principal)
+    let (_, token) = authority::create_session(
+        &harness.state.pool,
+        principal,
+        chrono::Utc::now().timestamp_millis(),
+    )
         .await
         .expect("session");
     format!("{}={token}", authority::SESSION_COOKIE)

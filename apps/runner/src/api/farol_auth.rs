@@ -300,8 +300,9 @@ pub(crate) struct SessionAccess {
     pub principal_id: String,
     pub principal_kind: String,
     pub principal_display: String,
-    /// When this runner session row was created (the hand-off redemption).
-    pub created_at: String,
+    /// Last passkey assertion time (Unix milliseconds) carried from the
+    /// Noite ID hand-off.
+    pub auth_time: i64,
 }
 
 pub(crate) async fn require_session(
@@ -317,7 +318,7 @@ pub(crate) async fn require_session(
                     principal_id: info.principal_id,
                     principal_kind: info.principal_kind,
                     principal_display: info.principal_display,
-                    created_at: info.created_at,
+                    auth_time: info.auth_time,
                 });
                 no_store(next.run(req).await)
             }

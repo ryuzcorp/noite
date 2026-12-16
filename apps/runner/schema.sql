@@ -672,6 +672,9 @@ CREATE TABLE IF NOT EXISTS oauth_code (
   resource_type TEXT NOT NULL DEFAULT 'instance',
   project_id TEXT,
   target_id TEXT,
+  -- Passkey assertion time (Unix seconds) of the operator session that
+  -- authorized this code; returned by the token endpoint as `auth_time`.
+  auth_time INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   expires_at TEXT NOT NULL,
   consumed_at TEXT
@@ -687,6 +690,9 @@ CREATE TABLE IF NOT EXISTS oauth_refresh_family (
   family_id TEXT PRIMARY KEY NOT NULL,
   client_id TEXT NOT NULL,
   principal_id TEXT NOT NULL REFERENCES principal(id) ON DELETE CASCADE,
+  -- Original passkey assertion time (Unix seconds), preserved across every
+  -- refresh rotation so token responses never look freshly authenticated.
+  auth_time INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   revoked_at TEXT
 );
@@ -1071,7 +1077,11 @@ CREATE TABLE IF NOT EXISTS auth_session (
   token_digest TEXT NOT NULL UNIQUE,
   created_at TEXT NOT NULL,
   last_seen_at TEXT NOT NULL,
-  revoked_at TEXT
+  revoked_at TEXT,
+  -- Last passkey assertion time (Unix milliseconds) carried from the
+  -- Noite ID operator hand-off code; max_age freshness is checked against
+  -- this value, never against the session row's creation time.
+  auth_time INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_auth_session_principal ON auth_session(principal_id);
 CREATE INDEX IF NOT EXISTS idx_auth_session_digest ON auth_session(token_digest);
@@ -1428,6 +1438,12 @@ CREATE TABLE IF NOT EXISTS identity_operator_code (
   principal_id TEXT NOT NULL REFERENCES principal(id) ON DELETE CASCADE,
   identity_user_id TEXT NOT NULL REFERENCES identity_user(id) ON DELETE CASCADE,
   origin TEXT NOT NULL,
+  -- Digest of the signed hand-off state's per-flow sid; redemption must
+  -- present the same state.
+  state_digest TEXT NOT NULL DEFAULT '',
+  -- Last passkey assertion time (Unix milliseconds) of the Noite ID
+  -- session that minted this code; copied into the runner session.
+  auth_time INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   expires_at TEXT NOT NULL,
   consumed_at TEXT
@@ -1531,6 +1547,9 @@ CREATE TABLE IF NOT EXISTS identity_refresh_token (
   client_id TEXT NOT NULL REFERENCES identity_client(id) ON DELETE CASCADE,
   user_id TEXT NOT NULL REFERENCES identity_user(id) ON DELETE CASCADE,
   scopes TEXT NOT NULL DEFAULT '[]',
+  -- Original login / passkey assertion time (Unix seconds); reused for
+  -- refreshed ID tokens instead of claiming the refresh time.
+  auth_time INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   expires_at TEXT NOT NULL,
   consumed_at TEXT,

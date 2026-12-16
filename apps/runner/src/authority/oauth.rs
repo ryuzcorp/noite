@@ -514,6 +514,9 @@ pub struct NewCode {
     pub challenge: String,
     pub scopes: Vec<String>,
     pub resource: Resource,
+    /// Passkey assertion time of the operator session that authorized the
+    /// code, in Unix seconds.
+    pub auth_time: i64,
 }
 
 /// A claimed code: everything the token endpoint needs, freshly read
@@ -526,6 +529,7 @@ pub struct CodeView {
     pub challenge: String,
     pub scopes: Vec<String>,
     pub resource: Resource,
+    pub auth_time: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -552,8 +556,8 @@ where
     let expires = (chrono::Utc::now() + chrono::Duration::seconds(CODE_TTL_SECS)).to_rfc3339();
     sqlx::query(
         "INSERT INTO oauth_code (id, code_digest, client_id, principal_id, redirect_uri, \
-         challenge, scopes, resource_type, project_id, target_id, created_at, expires_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         challenge, scopes, resource_type, project_id, target_id, auth_time, created_at, expires_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(new_id())
     .bind(&digest)
@@ -565,6 +569,7 @@ where
     .bind(resource_type)
     .bind(project_id)
     .bind(target_id)
+    .bind(code.auth_time)
     .bind(&now)
     .bind(&expires)
     .execute(executor)
@@ -586,6 +591,7 @@ type ClaimedRow = (
     Option<String>,
     Option<String>,
     String,
+    i64,
 );
 
 /// A joined refresh row: family and grant columns, expiry, consumption,
@@ -601,6 +607,7 @@ type RefreshRow = (
     String,
     String,
     Option<String>,
+    i64,
 );
 
 /// The caller validates client binding, redirect equality, expiry, and
@@ -611,7 +618,7 @@ pub async fn claim_code(conn: &mut SqliteConnection, code: &str) -> Result<CodeV
     let claimed: Option<ClaimedRow> = sqlx::query_as(
         "UPDATE oauth_code SET consumed_at = ? WHERE code_digest = ? AND consumed_at IS NULL \
          RETURNING principal_id, client_id, redirect_uri, challenge, scopes, resource_type, \
-         project_id, target_id, expires_at",
+         project_id, target_id, expires_at, auth_time",
     )
     .bind(now_iso())
     .bind(&digest)
@@ -628,6 +635,7 @@ pub async fn claim_code(conn: &mut SqliteConnection, code: &str) -> Result<CodeV
         project_id,
         target_id,
         expires_at,
+        auth_time,
     )) = claimed
     else {
         // Unknown digest, or the winning redeemer already consumed it.
@@ -659,6 +667,7 @@ pub async fn claim_code(conn: &mut SqliteConnection, code: &str) -> Result<CodeV
         challenge,
         scopes,
         resource,
+        auth_time,
     })
 }
 
@@ -672,6 +681,9 @@ pub struct NewRefresh {
     pub principal_id: String,
     pub scopes: Vec<String>,
     pub resource: Resource,
+    /// Original passkey assertion time, in Unix seconds; preserved across
+    /// every refresh rotation in the family.
+    pub auth_time: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -696,6 +708,7 @@ pub struct RefreshUse {
     pub client_id: String,
     pub scopes: Vec<String>,
     pub resource: Resource,
+    pub auth_time: i64,
 }
 
 fn refresh_value() -> (String, String) {
@@ -718,12 +731,14 @@ pub async fn mint_refresh_family(
     let expires = (chrono::Utc::now() + chrono::Duration::seconds(REFRESH_TTL_SECS)).to_rfc3339();
     let (value, digest) = refresh_value();
     sqlx::query(
-        "INSERT INTO oauth_refresh_family (family_id, client_id, principal_id, created_at) \
-         VALUES (?, ?, ?, ?)",
+        "INSERT INTO oauth_refresh_family \
+         (family_id, client_id, principal_id, auth_time, created_at) \
+         VALUES (?, ?, ?, ?, ?)",
     )
     .bind(&family_id)
     .bind(&refresh.client_id)
     .bind(&refresh.principal_id)
+    .bind(refresh.auth_time)
     .bind(&now)
     .execute(&mut *conn)
     .await?;
@@ -773,7 +788,7 @@ pub async fn use_refresh(
     let digest = bearer_digest(token.trim());
     let row: Option<RefreshRow> = sqlx::query_as(
         "SELECT r.family_id, r.scopes, r.resource_type, r.project_id, r.target_id, \
-         r.expires_at, r.consumed_at, f.client_id, f.principal_id, f.revoked_at \
+         r.expires_at, r.consumed_at, f.client_id, f.principal_id, f.revoked_at, f.auth_time \
          FROM oauth_refresh r JOIN oauth_refresh_family f \
          ON f.family_id = r.family_id WHERE r.token_digest = ?",
     )
@@ -792,6 +807,7 @@ pub async fn use_refresh(
         bound_client,
         principal_id,
         family_revoked,
+        auth_time,
     )) = row
     else {
         return Err(RefreshError::Unknown);
@@ -846,6 +862,7 @@ pub async fn use_refresh(
         client_id: client_id.to_string(),
         scopes,
         resource,
+        auth_time,
     })
 }
 
@@ -1161,6 +1178,7 @@ mod tests {
             principal_id: principal.to_string(),
             scopes: vec!["project:read".to_string()],
             resource: Resource::Instance,
+            auth_time: 1_700_000_000,
         }
     }
 
@@ -1172,6 +1190,7 @@ mod tests {
             challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".to_string(),
             scopes: vec!["project:read".to_string()],
             resource: Resource::Instance,
+            auth_time: 1_700_000_000,
         }
     }
 

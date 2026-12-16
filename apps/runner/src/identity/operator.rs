@@ -146,10 +146,15 @@ pub(super) async fn authorize(
             "/account",
         );
     }
+    let auth_time = super::passkey_asserted_at(&session)
+        .map(|t| t.timestamp_millis())
+        .unwrap_or(0);
     let code = match links::mint_code(
         &state.pool,
         &session.user.id,
         &state.config.public_api_origin(),
+        &handoff.sid,
+        auth_time,
     )
     .await
     {

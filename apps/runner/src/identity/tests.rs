@@ -642,6 +642,9 @@ async fn code_pkce_flow_id_token_verifies_against_jwks_with_nonce() {
         .await
         .unwrap();
     let session = seed_session(&h, &user_id).await;
+    let original_assertion = (chrono::Utc::now() - chrono::Duration::hours(1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    set_session_created_at(&h, &session, &original_assertion).await;
     let (client_id, secret) = create_test_client(
         &h,
         "Test App",
@@ -699,6 +702,11 @@ async fn code_pkce_flow_id_token_verifies_against_jwks_with_nonce() {
     let exp = claims["exp"].as_i64().unwrap();
     let iat = claims["iat"].as_i64().unwrap();
     assert!(exp > iat);
+    let auth_time = claims["auth_time"].as_i64().expect("auth_time claim");
+    let expected_auth_time = crate::models::parse_time(&original_assertion)
+        .expect("assertion time")
+        .timestamp();
+    assert_eq!(auth_time, expected_auth_time);
     // Tampered ID token is refused.
     let mut tampered = id_token.clone();
     let last = tampered.pop().unwrap();
@@ -770,7 +778,16 @@ async fn code_pkce_flow_id_token_verifies_against_jwks_with_nonce() {
         .unwrap()
         .to_string();
     assert_ne!(new_refresh, refresh_token);
-    assert!(refreshed_json.get("id_token").is_some());
+    let refreshed_id_token = refreshed_json["id_token"]
+        .as_str()
+        .expect("refreshed ID token");
+    let refreshed_claims =
+        super::jwt::verify_jwt(&jwks_after, refreshed_id_token).expect("refreshed ID verifies");
+    assert_eq!(
+        refreshed_claims["auth_time"],
+        json!(auth_time),
+        "refresh keeps the original assertion time"
+    );
     let reuse = token_form(
         &h,
         &[],
@@ -3118,7 +3135,11 @@ async fn seed_linked_access(
         .await
         .unwrap();
     drop(conn);
-    let (_, session) = crate::authority::create_session(&h.state.pool, &principal)
+    let (_, session) = crate::authority::create_session(
+        &h.state.pool,
+        &principal,
+        chrono::Utc::now().timestamp_millis(),
+    )
         .await
         .unwrap();
     let (oauth, _) = crate::authority::create_grant_with_origin(
@@ -3819,13 +3840,15 @@ async fn operator_handoff_is_single_use_expiring_origin_bound_and_state_checked(
         .location()
         .starts_with(&format!("{ID_ORIGIN}/signin?next=")));
 
-    // Mint a code via the real authorize endpoint.
+    // Mint a code via the real authorize endpoint for the same hand-off
+    // state and browser nonce that will redeem it.
+    let (handoff_state, handoff_cookie) = pending_handoff(&h, None).await;
     let authorized = id_get(
         &h,
         &format!(
             "/operator/authorize?return_to={}&state={}",
             urlencode(&return_to),
-            urlencode(&signed_handoff_state(&h, &return_to, None))
+            urlencode(&handoff_state)
         ),
         Some(&session),
     )
@@ -3844,19 +3867,17 @@ async fn operator_handoff_is_single_use_expiring_origin_bound_and_state_checked(
     let code = query_param(&callback, "code").expect("code");
 
     // State mismatch is refused without consuming anything.
-    let (_mismatch_state, mismatch_nonce) = pending_handoff(&h, None).await;
-    let mismatch = callback_get(&h, &code, "wrong", Some(&mismatch_nonce)).await;
+    let mismatch = callback_get(&h, &code, "wrong", Some(&handoff_cookie)).await;
     assert_eq!(mismatch.status, StatusCode::BAD_REQUEST);
 
     // Login CSRF: the nonce cookie must be present and match the state.
-    let (ok_state, ok_nonce) = pending_handoff(&h, None).await;
-    let no_nonce = callback_get(&h, &code, &ok_state, None).await;
+    let no_nonce = callback_get(&h, &code, &handoff_state, None).await;
     assert_eq!(no_nonce.status, StatusCode::BAD_REQUEST);
-    let cookie_name = ok_nonce.split('=').next().unwrap();
+    let cookie_name = handoff_cookie.split('=').next().unwrap();
     let wrong_nonce = callback_get(
         &h,
         &code,
-        &ok_state,
+        &handoff_state,
         Some(&format!("{cookie_name}=wrong_nonce")),
     )
     .await;
@@ -3865,12 +3886,15 @@ async fn operator_handoff_is_single_use_expiring_origin_bound_and_state_checked(
     // Correct state + browser nonce redeems the code, revokes any previous
     // session cookie presented, sets the operator cookie, lands on return_to,
     // and clears the handoff nonce cookie.
-    let (_old_sid, old_operator_token) =
-        crate::authority::create_session(&h.state.pool, principal_id)
+    let (_old_sid, old_operator_token) = crate::authority::create_session(
+        &h.state.pool,
+        principal_id,
+        chrono::Utc::now().timestamp_millis(),
+    )
             .await
             .unwrap();
-    let combined = format!("{ok_nonce}; {OPERATOR_COOKIE}={old_operator_token}");
-    let landed = callback_get(&h, &code, &ok_state, Some(&combined)).await;
+    let combined = format!("{handoff_cookie}; {OPERATOR_COOKIE}={old_operator_token}");
+    let landed = callback_get(&h, &code, &handoff_state, Some(&combined)).await;
     assert_eq!(landed.status, StatusCode::FOUND, "{}", landed.text());
     assert_eq!(landed.location(), return_to);
     let set_cookies: Vec<String> = landed
@@ -3905,18 +3929,18 @@ async fn operator_handoff_is_single_use_expiring_origin_bound_and_state_checked(
         "presented previous session was not revoked"
     );
 
-    // Single use: the spent code fails even with a fresh valid state + nonce.
-    let (fresh_state, fresh_nonce) = pending_handoff(&h, None).await;
-    let replay = callback_get(&h, &code, &fresh_state, Some(&fresh_nonce)).await;
+    // Single use: the spent code fails even on its own state + nonce.
+    let replay = callback_get(&h, &code, &handoff_state, Some(&handoff_cookie)).await;
     assert_eq!(replay.status, StatusCode::BAD_REQUEST);
 
     // Expiry.
+    let (expiry_state, expiry_cookie) = pending_handoff(&h, None).await;
     let authorized = id_get(
         &h,
         &format!(
             "/operator/authorize?return_to={}&state={}",
             urlencode(&return_to),
-            urlencode(&signed_handoff_state(&h, &return_to, None))
+            urlencode(&expiry_state)
         ),
         Some(&session),
     )
@@ -3928,21 +3952,41 @@ async fn operator_handoff_is_single_use_expiring_origin_bound_and_state_checked(
     .execute(&h.state.pool)
     .await
     .unwrap();
-    let (state, nonce) = pending_handoff(&h, None).await;
-    let expired = callback_get(&h, &expired_code, &state, Some(&nonce)).await;
+    let expired = callback_get(&h, &expired_code, &expiry_state, Some(&expiry_cookie)).await;
     assert_eq!(expired.status, StatusCode::BAD_REQUEST);
 
     // API-origin binding: a code minted for another origin is refused.
+    let (wrong_origin_state, wrong_origin_cookie, wrong_origin_sid) =
+        crate::authority::operator::create_handoff_state(
+            h.state.config.require_master_key().expect("master key"),
+            "signin",
+            &return_to,
+            None,
+        )
+        .unwrap();
     let wrong_origin = crate::authority::operator::mint_code(
         &h.state.pool,
         &user_id,
         "http://other-api.localhost:9080",
+        &wrong_origin_sid,
+        chrono::Utc::now().timestamp_millis(),
     )
     .await
     .unwrap()
     .expect("code");
-    let (state, nonce) = pending_handoff(&h, None).await;
-    let refused = callback_get(&h, &wrong_origin, &state, Some(&nonce)).await;
+    let wrong_origin_cookie = format!(
+        "{}{}={}",
+        crate::authority::operator::HANDOFF_COOKIE_PREFIX,
+        wrong_origin_sid,
+        wrong_origin_cookie
+    );
+    let refused = callback_get(
+        &h,
+        &wrong_origin,
+        &wrong_origin_state,
+        Some(&wrong_origin_cookie),
+    )
+    .await;
     assert_eq!(refused.status, StatusCode::BAD_REQUEST);
 
     // API-origin binding on the signed state as well: a state minted for
@@ -3962,20 +4006,66 @@ async fn operator_handoff_is_single_use_expiring_origin_bound_and_state_checked(
         other_sid,
         other_nonce
     );
-    let good_code = crate::authority::operator::mint_code(&h.state.pool, &user_id, API_ORIGIN)
-        .await
-        .unwrap()
-        .expect("code");
+    let good_code = crate::authority::operator::mint_code(
+        &h.state.pool,
+        &user_id,
+        API_ORIGIN,
+        &other_sid,
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await
+    .unwrap()
+    .expect("code");
     let refused = callback_get(&h, &good_code, &other_state, Some(&other_cookie)).await;
     assert_eq!(refused.status, StatusCode::BAD_REQUEST);
 
+    // Any other valid state is also refused: the code is bound to its
+    // hand-off state digest, not merely to some signed state.
+    let (different_state, different_cookie) = pending_handoff(&h, None).await;
+    let (good_state, good_cookie) = pending_handoff(&h, None).await;
+    let good_sid = good_cookie
+        .split('=')
+        .next()
+        .unwrap()
+        .strip_prefix(crate::authority::operator::HANDOFF_COOKIE_PREFIX)
+        .unwrap()
+        .to_string();
+    let bound_code = crate::authority::operator::mint_code(
+        &h.state.pool,
+        &user_id,
+        API_ORIGIN,
+        &good_sid,
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await
+    .unwrap()
+    .expect("code");
+    let _ = good_state;
+    let mismatched_state = callback_get(&h, &bound_code, &different_state, Some(&different_cookie))
+        .await;
+    assert_eq!(mismatched_state.status, StatusCode::BAD_REQUEST);
+    let _ = good_cookie;
+
     // Disabled principal: authorize refuses, and a pre-minted code fails on
     // redeem.
-    let code_before_disable =
-        crate::authority::operator::mint_code(&h.state.pool, &user_id, API_ORIGIN)
-            .await
-            .unwrap()
-            .expect("code");
+    let (disabled_state, disabled_cookie) = pending_handoff(&h, None).await;
+    let disabled_sid = disabled_cookie
+        .split('=')
+        .next()
+        .unwrap()
+        .strip_prefix(crate::authority::operator::HANDOFF_COOKIE_PREFIX)
+        .unwrap()
+        .to_string();
+    let code_before_disable = crate::authority::operator::mint_code(
+        &h.state.pool,
+        &user_id,
+        API_ORIGIN,
+        &disabled_sid,
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await
+    .unwrap()
+    .expect("code");
     sqlx::query("UPDATE principal SET disabled_at = ? WHERE id = ?")
         .bind(crate::models::now_iso())
         .bind(principal_id)
@@ -3998,8 +4088,13 @@ async fn operator_handoff_is_single_use_expiring_origin_bound_and_state_checked(
         "{}",
         disabled.text()
     );
-    let (state, nonce) = pending_handoff(&h, None).await;
-    let refused = callback_get(&h, &code_before_disable, &state, Some(&nonce)).await;
+    let refused = callback_get(
+        &h,
+        &code_before_disable,
+        &disabled_state,
+        Some(&disabled_cookie),
+    )
+    .await;
     assert_eq!(refused.status, StatusCode::BAD_REQUEST);
     h.finish().await;
 }
@@ -4267,7 +4362,11 @@ async fn recovery_adds_passkey_and_revokes_old_passkeys_and_sessions() {
     let (principal_id, user_id, old_id_session, _operator_cookie) =
         bootstrap_admin(&h, &old_auth, "recover@example.com", "Recover").await;
     // An extra old operator session, as if another browser were signed in.
-    let (_sid, old_operator_token) = crate::authority::create_session(&h.state.pool, &principal_id)
+    let (_sid, old_operator_token) = crate::authority::create_session(
+        &h.state.pool,
+        &principal_id,
+        chrono::Utc::now().timestamp_millis(),
+    )
         .await
         .unwrap();
     assert!(
@@ -4871,6 +4970,67 @@ async fn oidc_max_age_refuses_stale_email_and_zero_sessions() {
             .starts_with(&format!("{ID_ORIGIN}/signin?next=")),
         "{}",
         email_res.location()
+    );
+
+    // Consent POST re-checks max_age: a stale session cannot mint a code.
+    let stale_consent = seed_session(&h, &user_id).await;
+    let old = (chrono::Utc::now() - chrono::Duration::seconds(120))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    set_session_created_at(&h, &stale_consent, &old).await;
+    let stale_form = format!(
+        "{}&max_age=60&decision=allow",
+        authorize_query(&client_id, redirect, "openid", &[])
+    );
+    let stale_res = req(
+        &h,
+        "POST",
+        "/consent",
+        Some(ID_HOST),
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("origin", ID_ORIGIN),
+            (
+                "cookie",
+                &format!("{}={stale_consent}", store::SESSION_COOKIE),
+            ),
+        ],
+        Some(&stale_form),
+    )
+    .await;
+    assert_eq!(stale_res.status, StatusCode::FOUND);
+    assert!(
+        stale_res.location().contains("error=login_required"),
+        "{}",
+        stale_res.location()
+    );
+
+    // max_age=0 consent requires the signed continuation token; a forged
+    // POST without it is refused even for a brand-new session.
+    let zero_form = format!(
+        "{}&max_age=0&decision=allow",
+        authorize_query(&client_id, redirect, "openid", &[])
+    );
+    let zero_res = req(
+        &h,
+        "POST",
+        "/consent",
+        Some(ID_HOST),
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("origin", ID_ORIGIN),
+            (
+                "cookie",
+                &format!("{}={fresh}", store::SESSION_COOKIE),
+            ),
+        ],
+        Some(&zero_form),
+    )
+    .await;
+    assert_eq!(zero_res.status, StatusCode::FOUND);
+    assert!(
+        zero_res.location().contains("error=login_required"),
+        "{}",
+        zero_res.location()
     );
 
     // Malformed max_age is an invalid_request redirect.

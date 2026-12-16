@@ -189,6 +189,8 @@ struct AuthorizeRequest {
     code_challenge_method: Option<String>,
     prompts: Vec<String>,
     max_age: Option<u64>,
+    auth_ref: Option<String>,
+    auth_ref_scope: Option<String>,
 }
 
 enum AuthzError {
@@ -307,6 +309,8 @@ fn validate_authorize(
         code_challenge_method,
         prompts,
         max_age,
+        auth_ref: param(map, "auth_ref"),
+        auth_ref_scope: param(map, "auth_ref_scope"),
     })
 }
 
@@ -431,6 +435,15 @@ fn consent_page(
     if let Some(m) = &req.code_challenge_method {
         fields.push_str(&hidden("code_challenge_method", m));
     }
+    if let Some(max_age) = req.max_age {
+        fields.push_str(&hidden("max_age", &max_age.to_string()));
+    }
+    if let Some(token) = &req.auth_ref {
+        fields.push_str(&hidden("auth_ref", token));
+    }
+    if let Some(scope) = &req.auth_ref_scope {
+        fields.push_str(&hidden("auth_ref_scope", scope));
+    }
     let scope_list: String = req
         .scopes
         .iter()
@@ -482,7 +495,7 @@ async fn authorize(
         }
         Err(res) => return res,
     };
-    let req = match validate_authorize(&state, &client, &map) {
+    let mut req = match validate_authorize(&state, &client, &map) {
         Ok(req) => req,
         Err(AuthzError::BadRedirect(msg)) => {
             return html_page(
@@ -506,6 +519,8 @@ async fn authorize(
                 code_challenge_method: None,
                 prompts: Vec::new(),
                 max_age: None,
+                auth_ref: None,
+                auth_ref_scope: None,
             };
             return error_redirect(&tmp, error, desc);
         }
@@ -531,14 +546,26 @@ async fn authorize(
         .path_and_query()
         .map(|p| p.as_str())
         .unwrap_or("/authorize");
+    let origin = identity_origin(&state);
+    if req.max_age.is_some() {
+        req.auth_ref = super::fresh_ref_token(path_and_query).map(str::to_string);
+        req.auth_ref_scope = req
+            .auth_ref
+            .as_ref()
+            .map(|_| path_and_query.to_string());
+    }
     let max_age_login = match (req.max_age, &session) {
         (Some(max_age), Some(session)) => {
             let flow_started = if max_age == 0 {
-                state
-                    .config
-                    .require_master_key()
-                    .ok()
-                    .and_then(|master| super::verify_fresh_ref(master, path_and_query, max_age))
+                state.config.require_master_key().ok().and_then(|master| {
+                    super::verify_fresh_ref(
+                        master,
+                        &origin,
+                        super::OIDC_AUTHORIZE_FLOW,
+                        path_and_query,
+                        max_age,
+                    )
+                })
             } else {
                 None
             };
@@ -568,10 +595,24 @@ async fn authorize(
                     );
                 }
             };
-            if super::verify_fresh_ref(master, path_and_query, 0).is_some() {
+            if super::verify_fresh_ref(
+                master,
+                &origin,
+                super::OIDC_AUTHORIZE_FLOW,
+                path_and_query,
+                0,
+            )
+            .is_some()
+            {
                 path_and_query.to_string()
             } else {
-                match super::add_fresh_ref(master, &stripped, 0) {
+                match super::add_fresh_ref(
+                    master,
+                    &origin,
+                    super::OIDC_AUTHORIZE_FLOW,
+                    &stripped,
+                    0,
+                ) {
                     Ok(next) => next,
                     Err(_) => {
                         return oauth_error(
@@ -585,7 +626,6 @@ async fn authorize(
         } else {
             stripped
         };
-        let origin = identity_origin(&state);
         let Ok(mut target) = reqwest::Url::parse(&origin) else {
             return oauth_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -833,6 +873,83 @@ async fn consent(
     }
     if form.get("decision").map(String::as_str) != Some("allow") {
         return error_redirect(&req, "access_denied", "The user denied the request");
+    }
+    if let Some(max_age) = req.max_age {
+        let master = match state.config.require_master_key() {
+            Ok(master) => master,
+            Err(_) => {
+                return oauth_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "server_error",
+                    "Identity authority unavailable",
+                );
+            }
+        };
+        let scope_fields = [
+            ("client_id", Some(client_id.as_str())),
+            ("redirect_uri", Some(req.redirect_uri.as_str())),
+            ("response_type", Some("code")),
+            ("state", req.state.as_deref()),
+            ("nonce", req.nonce.as_deref()),
+            ("code_challenge", req.code_challenge.as_deref()),
+            ("code_challenge_method", req.code_challenge_method.as_deref()),
+        ];
+        let scope_ok = |scope: &str| {
+            super::fresh_ref_scope_matches(scope, "/authorize", &scope_fields)
+        };
+        let flow_started = if max_age == 0 {
+            let (Some(token), Some(scope)) =
+                (req.auth_ref.as_deref(), req.auth_ref_scope.as_deref())
+            else {
+                return error_redirect(&req, "login_required", "Sign-in is required");
+            };
+            if !scope_ok(scope) {
+                return error_redirect(&req, "login_required", "Sign-in is required");
+            }
+            match super::verify_fresh_ref_token(
+                master,
+                &origin,
+                super::OIDC_AUTHORIZE_FLOW,
+                scope,
+                0,
+                token,
+            ) {
+                Some(start) => Some(start),
+                None => return error_redirect(&req, "login_required", "Sign-in is required"),
+            }
+        } else {
+            if let Some(token) = req.auth_ref.as_deref() {
+                let Some(scope) = req.auth_ref_scope.as_deref() else {
+                    return error_redirect(&req, "login_required", "Sign-in is required");
+                };
+                if !scope_ok(scope)
+                    || super::verify_fresh_ref_token(
+                        master,
+                        &origin,
+                        super::OIDC_AUTHORIZE_FLOW,
+                        scope,
+                        max_age,
+                        token,
+                    )
+                    .is_none()
+                {
+                    return error_redirect(&req, "login_required", "Sign-in is required");
+                }
+            }
+            None
+        };
+        if !super::session_satisfies_max_age(
+            &session,
+            max_age,
+            chrono::Utc::now(),
+            flow_started,
+        ) {
+            return error_redirect(
+                &req,
+                "login_required",
+                "Authentication is too old; sign in again",
+            );
+        }
     }
     let mut tx = match state.pool.begin_with("BEGIN IMMEDIATE").await {
         Ok(tx) => tx,
@@ -1116,8 +1233,9 @@ async fn mint_tokens_for(
                 "Identity authority unavailable",
             )
         })?;
-    let refresh_token = store::mint_refresh_token(conn, family_id, &client.id, &user.id, scopes)
-        .await
+    let refresh_token =
+        store::mint_refresh_token(conn, family_id, &client.id, &user.id, scopes, auth_time)
+            .await
         .map_err(|e| {
             tracing::error!(
                 error = format!("{e:#}"),
@@ -1457,7 +1575,6 @@ async fn refresh_token_grant(
             );
         }
     }
-    let auth_time = chrono::Utc::now().timestamp();
     let tokens = match mint_tokens_for(
         state,
         &mut tx,
@@ -1466,7 +1583,7 @@ async fn refresh_token_grant(
         &user,
         &scopes,
         None,
-        auth_time,
+        record.auth_time,
         Some(&record.family_id),
     )
     .await

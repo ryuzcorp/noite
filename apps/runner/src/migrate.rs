@@ -67,6 +67,10 @@ pub async fn run(conn: &mut SqliteConnection, from: i64, latest: i64) -> anyhow:
                 step_308_to_309(conn).await?;
                 version = 309;
             }
+            309 => {
+                step_309_to_310(conn).await?;
+                version = 310;
+            }
             other => bail!("no migration step from schema version {other}"),
         }
     }
@@ -572,6 +576,82 @@ pub(crate) async fn step_308_to_309(conn: &mut SqliteConnection) -> anyhow::Resu
         }
     }
     tracing::info!("migrated to schema 309 (grant.origin, identity_session auth_method default)");
+    Ok(())
+}
+
+/// 309 → 310: carry passkey assertion times (`auth_time`) through operator
+/// hand-off codes, runner sessions, OAuth codes/refresh families and Noite ID
+/// refresh tokens, and bind operator codes to their hand-off state digest.
+/// Every column addition is guarded so a crash before the stamp re-runs
+/// cleanly and already-migrated or table-less databases are no-ops.
+pub(crate) async fn step_309_to_310(conn: &mut SqliteConnection) -> anyhow::Result<()> {
+    for (table, column, definition) in [
+        (
+            "identity_operator_code",
+            "state_digest",
+            "TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "identity_operator_code",
+            "auth_time",
+            "INTEGER NOT NULL DEFAULT 0",
+        ),
+        ("auth_session", "auth_time", "INTEGER NOT NULL DEFAULT 0"),
+        ("oauth_code", "auth_time", "INTEGER NOT NULL DEFAULT 0"),
+        (
+            "oauth_refresh_family",
+            "auth_time",
+            "INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "identity_refresh_token",
+            "auth_time",
+            "INTEGER NOT NULL DEFAULT 0",
+        ),
+    ] {
+        add_column_if_missing_309_to_310(conn, table, column, definition).await?;
+    }
+    tracing::info!(
+        "migrated to schema 310 (auth_time freshness columns, operator state_digest)"
+    );
+    Ok(())
+}
+
+async fn add_column_if_missing_309_to_310(
+    conn: &mut SqliteConnection,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> anyhow::Result<()> {
+    let table_present: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM main.sqlite_master WHERE type = 'table' AND name = ?",
+    )
+    .bind(table)
+    .fetch_one(&mut *conn)
+    .await
+    .with_context(|| format!("probe {table} for schema 310"))?;
+    if table_present == 0 {
+        return Ok(());
+    }
+    let info_sql = format!(
+        "SELECT COUNT(*) FROM pragma_table_info('{}') WHERE name = ?",
+        table.replace('\'', "''")
+    );
+    let column_present: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(info_sql))
+        .bind(column)
+        .fetch_one(&mut *conn)
+        .await
+        .with_context(|| format!("probe {table}.{column} for schema 310"))?;
+    if column_present == 0 {
+        let alter_sql = format!(
+            "ALTER TABLE \"{}\" ADD COLUMN {column} {definition}",
+            table.replace('"', "\"\"")
+        );
+        sqlx::query(sqlx::AssertSqlSafe(alter_sql))
+            .execute(&mut *conn)
+            .await
+            .with_context(|| format!("add {table}.{column}"))?;
+    }
     Ok(())
 }
 
@@ -1140,11 +1220,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn migrate_309_to_310_adds_auth_time_columns_and_is_rerunnable() {
+        let mut conn = SqliteConnection::connect("sqlite::memory:")
+            .await
+            .expect("memory db");
+        sqlx::raw_sql(include_str!("../tests/fixtures/schema-308-origin-main.sql"))
+            .execute(&mut conn)
+            .await
+            .expect("origin/main schema 308");
+        sqlx::raw_sql(
+            "CREATE TABLE identity_operator_code ( \
+               id TEXT PRIMARY KEY NOT NULL, \
+               code_digest TEXT NOT NULL UNIQUE, \
+               principal_id TEXT NOT NULL, \
+               identity_user_id TEXT NOT NULL, \
+               origin TEXT NOT NULL, \
+               created_at TEXT NOT NULL, \
+               expires_at TEXT NOT NULL, \
+               consumed_at TEXT \
+             ); \
+             CREATE TABLE identity_refresh_token ( \
+               id TEXT PRIMARY KEY NOT NULL, \
+               family_id TEXT NOT NULL, \
+               token_digest TEXT NOT NULL UNIQUE, \
+               client_id TEXT NOT NULL, \
+               user_id TEXT NOT NULL, \
+               scopes TEXT NOT NULL DEFAULT '[]', \
+               created_at TEXT NOT NULL, \
+               expires_at TEXT NOT NULL, \
+               consumed_at TEXT, \
+               revoked_at TEXT \
+             ); \
+             INSERT INTO principal (id, kind, display, created_at) \
+             VALUES ('op-310', 'operator', 'Migrated 310', '2026-01-01T00:00:00.000Z'); \
+             INSERT INTO auth_session (id, principal_id, token_digest, created_at, last_seen_at) \
+             VALUES ('s-310', 'op-310', 'digest-310', \
+                     '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');",
+        )
+        .execute(&mut conn)
+        .await
+        .expect("seed 309 rows");
+        step_309_to_310(&mut conn).await.expect("first step");
+        step_309_to_310(&mut conn)
+            .await
+            .expect("re-run after a crash before the stamp");
+        for (table, column) in [
+            ("identity_operator_code", "state_digest"),
+            ("identity_operator_code", "auth_time"),
+            ("auth_session", "auth_time"),
+            ("oauth_code", "auth_time"),
+            ("oauth_refresh_family", "auth_time"),
+            ("identity_refresh_token", "auth_time"),
+        ] {
+            let info_sql = format!(
+                "SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?"
+            );
+            let present: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(info_sql))
+                .bind(column)
+                .fetch_one(&mut conn)
+                .await
+                .expect("column probe");
+            assert_eq!(present, 1, "{table}.{column} exists");
+        }
+        let auth_time: i64 =
+            sqlx::query_scalar("SELECT auth_time FROM auth_session WHERE id = 's-310'")
+                .fetch_one(&mut conn)
+                .await
+                .expect("legacy session row");
+        assert_eq!(auth_time, 0, "legacy sessions default to no assertion time");
+    }
+
+    #[tokio::test]
     async fn migrate_rejects_a_newer_version_with_no_step() {
         let mut conn = memory_300().await;
-        let err = run(&mut conn, 309, 310)
+        let err = run(&mut conn, 310, 311)
             .await
-            .expect_err("no 309->310 step");
+            .expect_err("no 310->311 step");
         assert!(err.to_string().contains("no migration step"), "{err:#}");
         assert_eq!(counts(&mut conn).await.4, 300);
     }

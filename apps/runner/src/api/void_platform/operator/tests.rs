@@ -354,7 +354,11 @@ async fn session_elevation_status_refusals_and_logout() {
 
     // The passkey session path still elevates an admin.
     authority::operator::link_test_identity(&state.pool, "admin").await;
-    let (_sid, passkey_token) = authority::create_session(&state.pool, "admin")
+    let (_sid, passkey_token) = authority::create_session(
+        &state.pool,
+        "admin",
+        chrono::Utc::now().timestamp_millis(),
+    )
         .await
         .expect("passkey session");
     let (status, body, _) = call(

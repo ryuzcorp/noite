@@ -2301,7 +2301,11 @@ mod tests {
         .await
         .expect("principal");
         crate::authority::operator::link_test_identity(&state.pool, "login-tests").await;
-        let (_sid, token) = crate::authority::create_session(&state.pool, "login-tests")
+        let (_sid, token) = crate::authority::create_session(
+            &state.pool,
+            "login-tests",
+            chrono::Utc::now().timestamp_millis(),
+        )
             .await
             .expect("session");
         format!("__Host-noite_session={token}")
@@ -2365,7 +2369,11 @@ mod tests {
     async fn mint_session(state: &AppState, principal: &str) -> String {
         let _ = mint_access(state, principal, HUMAN_SCOPES.to_vec(), Resource::Instance).await;
         crate::authority::operator::link_test_identity(&state.pool, principal).await;
-        let (_sid, token) = crate::authority::create_session(&state.pool, principal)
+        let (_sid, token) = crate::authority::create_session(
+            &state.pool,
+            principal,
+            chrono::Utc::now().timestamp_millis(),
+        )
             .await
             .expect("session");
         format!("{}={token}", crate::authority::SESSION_COOKIE)
@@ -2381,7 +2389,11 @@ mod tests {
             .await
             .expect("principal");
         crate::authority::operator::link_test_identity(&state.pool, principal).await;
-        let (_sid, token) = crate::authority::create_session(&state.pool, principal)
+        let (_sid, token) = crate::authority::create_session(
+            &state.pool,
+            principal,
+            chrono::Utc::now().timestamp_millis(),
+        )
             .await
             .expect("session");
         format!("{}={token}", crate::authority::SESSION_COOKIE)

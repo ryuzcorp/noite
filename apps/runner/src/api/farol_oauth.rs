@@ -113,7 +113,7 @@ async fn oauth_session(pool: &SqlitePool, headers: &HeaderMap) -> Option<Session
         principal_id: info.principal_id,
         principal_kind: info.principal_kind,
         principal_display: info.principal_display,
-        created_at: info.created_at,
+        auth_time: info.auth_time,
     })
 }
 
@@ -614,6 +614,8 @@ struct ValidAuthorize {
     state: Option<String>,
     challenge: String,
     max_age: Option<u64>,
+    auth_ref: Option<String>,
+    auth_ref_scope: Option<String>,
 }
 
 /// Validate the query WITHOUT deciding interaction: client, redirect,
@@ -730,6 +732,8 @@ fn validate_authorize(
         state: q.state.clone(),
         challenge,
         max_age,
+        auth_ref: None,
+        auth_ref_scope: None,
     })
 }
 
@@ -783,7 +787,13 @@ async fn authorize_page(
                 Ok(master) => master,
                 Err(_) => return db_unavailable(),
             };
-            match crate::identity::add_fresh_ref(master, &next, max_age) {
+            match crate::identity::add_fresh_ref(
+                master,
+                &issuer,
+                crate::identity::OAUTH_AUTHORIZE_FLOW,
+                &next,
+                max_age,
+            ) {
                 Ok(with_ref) => next = with_ref,
                 Err(_) => return db_unavailable(),
             }
@@ -807,26 +817,35 @@ async fn authorize_page(
         Ok(held) => held,
         Err(_) => return bad(StatusCode::SERVICE_UNAVAILABLE, "try again"),
     };
-    let valid = match validate_authorize(&q, client, &held, &issuer) {
+    let mut valid = match validate_authorize(&q, client, &held, &issuer) {
         Ok(valid) => valid,
         Err(res) => return *res,
     };
     // With max_age present the rotation must be backed by the operator
     // hand-off. A signed freshness reference appended to the authorize URL
-    // proves this continuation came back from the hand-off with a runner
-    // session created after the request started; anything else re-handoffs.
+    // proves this continuation came back from the hand-off, and the runner
+    // session's carried passkey assertion must satisfy the same max_age rule
+    // as the Noite ID side; anything else re-handoffs.
     let mut fresh_handoff = false;
     if let Some(max_age) = valid.max_age {
         let master = match state.config.require_master_key() {
             Ok(master) => master,
             Err(_) => return db_unavailable(),
         };
-        let ref_start = crate::identity::verify_fresh_ref(master, path_and_query, max_age);
-        let session_created = crate::models::parse_time(&access.created_at);
-        fresh_handoff = match (ref_start, session_created) {
-            (Some(start), Some(created)) => created > start,
-            _ => false,
-        };
+        let ref_start = crate::identity::verify_fresh_ref(
+            master,
+            &issuer,
+            crate::identity::OAUTH_AUTHORIZE_FLOW,
+            path_and_query,
+            max_age,
+        );
+        fresh_handoff = ref_start.is_some()
+            && crate::identity::auth_time_satisfies_max_age(
+                access.auth_time,
+                max_age,
+                chrono::Utc::now(),
+                ref_start,
+            );
         if !fresh_handoff {
             if q.prompt.as_deref() == Some("none") {
                 return error_redirect(
@@ -837,7 +856,13 @@ async fn authorize_page(
                     valid.state.as_deref(),
                 );
             }
-            let next = match crate::identity::add_fresh_ref(master, path_and_query, max_age) {
+            let next = match crate::identity::add_fresh_ref(
+                master,
+                &issuer,
+                crate::identity::OAUTH_AUTHORIZE_FLOW,
+                path_and_query,
+                max_age,
+            ) {
                 Ok(next) => next,
                 Err(_) => return db_unavailable(),
             };
@@ -849,11 +874,15 @@ async fn authorize_page(
             )
             .await;
         }
+        valid.auth_ref = crate::identity::fresh_ref_token(path_and_query).map(str::to_string);
+        valid.auth_ref_scope = valid
+            .auth_ref
+            .as_ref()
+            .map(|_| path_and_query.to_string());
     }
-    let prompt = if fresh_handoff {
-        None
-    } else {
-        q.prompt.as_deref()
+    let prompt = match q.prompt.as_deref() {
+        Some("login") if fresh_handoff => None,
+        other => other,
     };
     // Silent paths: prompt=none with stored consent covering the request,
     // or a first-party client the principal already consented to (the
@@ -887,7 +916,14 @@ async fn authorize_page(
                 valid.state.as_deref(),
             );
         }
-        return mint_code_redirect(&state.pool, &access.principal_id, &valid, &issuer).await;
+        return mint_code_redirect(
+            &state.pool,
+            &access.principal_id,
+            access.auth_time,
+            &valid,
+            &issuer,
+        )
+        .await;
     }
     if prompt == Some("login") {
         // Force re-authentication: bounce through the login page with the
@@ -909,6 +945,7 @@ async fn authorize_page(
 async fn mint_code_redirect(
     pool: &SqlitePool,
     principal_id: &str,
+    auth_time_ms: i64,
     valid: &ValidAuthorize,
     issuer: &str,
 ) -> Response {
@@ -937,6 +974,7 @@ async fn mint_code_redirect(
         challenge: valid.challenge.clone(),
         scopes: stored_scopes.clone(),
         resource: valid.resource.clone(),
+        auth_time: auth_time_ms.div_euclid(1000),
     };
     let value = match oauth::issue_code(&mut *tx, &code).await {
         Ok(value) => value,
@@ -1037,6 +1075,7 @@ fn render_consent(valid: &ValidAuthorize) -> Response {
         "<p><strong>{client}</strong> asks for access to {resource} with these scopes. Uncheck anything you refuse; the token endpoint can never exceed what you leave checked.</p>\
         <form method=\"post\" action=\"/oauth/consent\">\
         {h_client}{h_redirect}{h_state}{h_challenge}{h_method}{h_resource}\
+        {h_max_age}{h_auth_ref}{h_auth_ref_scope}\
         {scopes_html}\
         <button type=\"submit\" name=\"decision\" value=\"allow\">Allow</button> \
         <button type=\"submit\" name=\"decision\" value=\"deny\">Deny</button>\
@@ -1049,6 +1088,9 @@ fn render_consent(valid: &ValidAuthorize) -> Response {
         h_challenge = hidden("code_challenge", &valid.challenge),
         h_method = hidden("code_challenge_method", "S256"),
         h_resource = hidden("resource", &resource_roundtrip(&valid.resource)),
+        h_max_age = valid.max_age.map(|m| hidden("max_age", &m.to_string())).unwrap_or_default(),
+        h_auth_ref = valid.auth_ref.as_deref().map(|t| hidden("auth_ref", t)).unwrap_or_default(),
+        h_auth_ref_scope = valid.auth_ref_scope.as_deref().map(|s| hidden("auth_ref_scope", s)).unwrap_or_default(),
         scopes_html = scopes_html,
     );
     // The consent POST 302-bounces to the client's redirect, and Chromium
@@ -1146,17 +1188,23 @@ async fn consent_decision(
             state_echo.as_deref(),
         );
     }
+    let max_age_field = form
+        .iter()
+        .find(|(k, _)| k == "max_age")
+        .map(|(_, v)| v.clone());
+    let code_challenge = one("code_challenge");
+    let code_challenge_method = one("code_challenge_method");
     let q = AuthorizeQuery {
-        client_id: Some(client_id),
+        client_id: Some(client_id.clone()),
         redirect_uri: Some(redirect_uri.clone()),
         response_type: Some("code".to_string()),
         scope: Some(scope_raw.clone()),
         state: state_echo.clone(),
-        code_challenge: Some(one("code_challenge")),
-        code_challenge_method: Some(one("code_challenge_method")),
+        code_challenge: Some(code_challenge.clone()),
+        code_challenge_method: Some(code_challenge_method.clone()),
         resource: Some(one("resource")),
         prompt: None,
-        max_age: None,
+        max_age: max_age_field,
     };
     let held = match held_access(&state.pool, &access.principal_id).await {
         Ok(held) => held,
@@ -1166,6 +1214,56 @@ async fn consent_decision(
         Ok(valid) => valid,
         Err(res) => return *res,
     };
+    if let Some(max_age) = valid.max_age {
+        let master = match state.config.require_master_key() {
+            Ok(master) => master,
+            Err(_) => return bad(StatusCode::SERVICE_UNAVAILABLE, "try again"),
+        };
+        let token = one("auth_ref");
+        let scope = one("auth_ref_scope");
+        let scope_matches = !token.is_empty()
+            && !scope.is_empty()
+            && crate::identity::fresh_ref_scope_matches(
+                &scope,
+                "/oauth/authorize",
+                &[
+                    ("client_id", Some(client_id.as_str())),
+                    ("redirect_uri", Some(redirect_uri.as_str())),
+                    ("response_type", Some("code")),
+                    ("state", state_echo.as_deref()),
+                    ("code_challenge", Some(code_challenge.as_str())),
+                    ("code_challenge_method", Some(code_challenge_method.as_str())),
+                ],
+            );
+        let ref_start = if !scope_matches {
+            None
+        } else {
+            crate::identity::verify_fresh_ref_token(
+                master,
+                &issuer,
+                crate::identity::OAUTH_AUTHORIZE_FLOW,
+                &scope,
+                max_age,
+                &token,
+            )
+        };
+        let fresh = ref_start.is_some()
+            && crate::identity::auth_time_satisfies_max_age(
+                access.auth_time,
+                max_age,
+                chrono::Utc::now(),
+                ref_start,
+            );
+        if !fresh {
+            return error_redirect(
+                &redirect_uri,
+                &issuer,
+                "login_required",
+                "max_age requires re-authentication",
+                state_echo.as_deref(),
+            );
+        }
+    }
     // The approved set is what the user left checked. "Requested" and
     // "approved" share one source (the checkboxes), so the binding
     // constraint is the live grants, re-read above. Anything beyond them
@@ -1211,7 +1309,14 @@ async fn consent_decision(
     }
     valid.scopes = approved;
     valid.offline = approved_offline && valid.offline;
-    mint_code_redirect(&state.pool, &access.principal_id, &valid, &issuer).await
+    mint_code_redirect(
+        &state.pool,
+        &access.principal_id,
+        access.auth_time,
+        &valid,
+        &issuer,
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -1240,6 +1345,8 @@ struct TokenOk {
     scope: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     refresh_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auth_time: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -1470,6 +1577,7 @@ async fn code_exchange(state: AppState, form: TokenForm) -> Response {
                 principal_id: claimed.principal_id.clone(),
                 scopes: words.clone(),
                 resource: claimed.resource.clone(),
+                auth_time: claimed.auth_time,
             },
         )
         .await
@@ -1518,6 +1626,7 @@ async fn code_exchange(state: AppState, form: TokenForm) -> Response {
                 expires_in: oauth::ACCESS_TTL_SECS,
                 scope: words.join(" "),
                 refresh_token,
+                auth_time: Some(claimed.auth_time),
             }),
         )
             .into_response(),
@@ -1706,6 +1815,7 @@ async fn refresh_exchange(state: AppState, form: TokenForm) -> Response {
             principal_id: used.principal_id.clone(),
             scopes: words.clone(),
             resource: used.resource.clone(),
+            auth_time: used.auth_time,
         },
     )
     .await
@@ -1746,6 +1856,7 @@ async fn refresh_exchange(state: AppState, form: TokenForm) -> Response {
                 expires_in: oauth::ACCESS_TTL_SECS,
                 scope: words.join(" "),
                 refresh_token: Some(next),
+                auth_time: Some(used.auth_time),
             }),
         )
             .into_response(),
@@ -1946,6 +2057,7 @@ async fn oidc_exchange_with_issuer(
             expires_in: oidc::EXCHANGE_TTL_SECS,
             scope,
             refresh_token: None,
+            auth_time: None,
         })
         .into_response(),
     )
@@ -2293,7 +2405,11 @@ mod tests {
         )
         .await
         .expect("entitlement");
-        let (_sid, token) = crate::authority::create_session(&h.state.pool, &id)
+        let (_sid, token) = crate::authority::create_session(
+            &h.state.pool,
+            &id,
+            chrono::Utc::now().timestamp_millis(),
+        )
             .await
             .expect("session");
         (id, format!("{}={token}", crate::authority::SESSION_COOKIE))
@@ -2305,7 +2421,11 @@ mod tests {
             .await
             .expect("principal");
         crate::authority::operator::link_test_identity(&h.state.pool, &id).await;
-        let (_sid, token) = crate::authority::create_session(&h.state.pool, &id)
+        let (_sid, token) = crate::authority::create_session(
+            &h.state.pool,
+            &id,
+            chrono::Utc::now().timestamp_millis(),
+        )
             .await
             .expect("session");
         (id, format!("{}={token}", crate::authority::SESSION_COOKIE))
@@ -2328,7 +2448,11 @@ mod tests {
         )
         .await
         .expect("entitlement");
-        let (_sid, token) = crate::authority::create_session(&h.state.pool, &id)
+        let (_sid, token) = crate::authority::create_session(
+            &h.state.pool,
+            &id,
+            chrono::Utc::now().timestamp_millis(),
+        )
             .await
             .expect("session");
         (
@@ -2469,6 +2593,100 @@ mod tests {
             .as_str()
             .expect("refresh token")
             .to_string()
+    }
+
+    #[tokio::test]
+    async fn oauth_tokens_carry_auth_time_and_preserve_it_on_refresh() {
+        let h = Harness::new().await;
+        let (_principal, cookie) = seed_admin(&h).await;
+        let session_token = cookie
+            .strip_prefix("__Host-noite_session=")
+            .expect("session cookie value");
+        let assertion_ms = 1_700_000_123_456_i64;
+        sqlx::query("UPDATE auth_session SET auth_time = ? WHERE token_digest = ?")
+            .bind(assertion_ms)
+            .bind(crate::authority::bearer_digest(session_token))
+            .execute(&h.state.pool)
+            .await
+            .expect("set session auth_time");
+        let client_id = oauth::FIRST_PARTY_CLIENT_ID;
+        let redirect = "https://app.noite.now/oauth/callback";
+        let challenge = challenge_for(VERIFIER);
+        let authz = format!(
+            "/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}&code_challenge={}&code_challenge_method=S256&resource={}",
+            enc(client_id),
+            enc(redirect),
+            enc("project:read offline_access"),
+            enc("at1"),
+            enc(&challenge),
+            enc("noite:instance"),
+        );
+        let (status, _, _) = req(&h, "GET", &authz, Some(&cookie), None, DASH_ORIGIN).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, headers, _) = req(
+            &h,
+            "POST",
+            "/oauth/consent",
+            Some(&cookie),
+            Some(&form_body(&[
+                ("client_id", client_id),
+                ("redirect_uri", redirect),
+                ("scope", "project:read"),
+                ("scope", "offline_access"),
+                ("state", "at1"),
+                ("code_challenge", &challenge),
+                ("code_challenge_method", "S256"),
+                ("resource", "noite:instance"),
+                ("decision", "allow"),
+            ])),
+            ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FOUND);
+        let code = query_param(&location(&headers), "code").expect("code");
+        let (status, _, body) = req(
+            &h,
+            "POST",
+            "/oauth/token",
+            None,
+            Some(&form_body(&[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", redirect),
+                ("client_id", client_id),
+                ("code_verifier", VERIFIER),
+            ])),
+            DASH_ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let first: serde_json::Value = serde_json::from_slice(&body).expect("token json");
+        assert_eq!(first["auth_time"], serde_json::json!(1_700_000_123_i64));
+        let refresh = first["refresh_token"]
+            .as_str()
+            .expect("refresh token")
+            .to_string();
+        let (status, _, body) = req(
+            &h,
+            "POST",
+            "/oauth/token",
+            None,
+            Some(&form_body(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", &refresh),
+                ("client_id", client_id),
+            ])),
+            DASH_ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let refreshed: serde_json::Value = serde_json::from_slice(&body).expect("refresh json");
+        assert_eq!(
+            refreshed["auth_time"],
+            serde_json::json!(1_700_000_123_i64),
+            "refresh preserves the original assertion time"
+        );
+        h.finish().await;
     }
 
     #[test]
@@ -4784,14 +5002,16 @@ mod tests {
         let operator_token = operator_cookie
             .strip_prefix("__Host-noite_session=")
             .expect("operator token");
-        let created_after = (chrono::Utc::now() + chrono::Duration::seconds(2))
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        sqlx::query("UPDATE auth_session SET created_at = ? WHERE token_digest = ?")
-            .bind(&created_after)
-            .bind(crate::authority::bearer_digest(operator_token))
-            .execute(&h.state.pool)
-            .await
-            .expect("operator session time");
+        let carried_auth_time: i64 =
+            sqlx::query_scalar("SELECT auth_time FROM auth_session WHERE token_digest = ?")
+                .bind(crate::authority::bearer_digest(operator_token))
+                .fetch_one(&h.state.pool)
+                .await
+                .expect("operator auth_time");
+        let expected_assertion = crate::models::parse_time(&asserted_after)
+            .expect("assertion time")
+            .timestamp_millis();
+        assert_eq!(carried_auth_time, expected_assertion);
         let landed_path = {
             let url = reqwest::Url::parse(&landed).expect("landed url");
             format!(
@@ -4821,7 +5041,207 @@ mod tests {
         let body = axum::body::to_bytes(continued.into_body(), 1 << 20)
             .await
             .expect("body");
-        assert!(String::from_utf8_lossy(&body).contains("Authorize access"));
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("Authorize access"), "{body}");
+        assert!(body.contains("name=\"max_age\" value=\"0\""), "{body}");
+        assert!(body.contains("name=\"auth_ref\""), "{body}");
+        h.finish().await;
+    }
+
+    #[tokio::test]
+    async fn authorize_max_age_zero_rejects_plain_signin_continuation() {
+        let h = Harness::new().await;
+        let (principal, cookie) = seed_admin(&h).await;
+        let challenge = challenge_for(VERIFIER);
+        let client_id = oauth::FIRST_PARTY_CLIENT_ID;
+        let redirect = "https://app.noite.now/oauth/callback";
+        let authz = format!(
+            "/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}&code_challenge={}&code_challenge_method=S256&resource={}&max_age=0",
+            enc(client_id),
+            enc(redirect),
+            enc("project:read"),
+            enc("ma-bypass"),
+            enc(&challenge),
+            enc("noite:instance"),
+        );
+        let (status, headers, body) =
+            req(&h, "GET", &authz, Some(&cookie), None, DASH_ORIGIN).await;
+        assert_eq!(
+            status,
+            StatusCode::FOUND,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        let loc = location(&headers);
+        let op_url = reqwest::Url::parse(&loc).expect("operator url");
+        let return_to = op_url
+            .query_pairs()
+            .find_map(|(k, v)| (k == "return_to").then(|| v.into_owned()))
+            .expect("return_to");
+        let ref_url = reqwest::Url::parse(&return_to).expect("auth_ref url");
+        let ref_path = format!(
+            "{}{}",
+            ref_url.path(),
+            ref_url
+                .query()
+                .map(|q| format!("?{q}"))
+                .unwrap_or_default()
+        );
+        assert!(ref_path.contains("max_age=0"), "{ref_path}");
+        assert!(ref_path.contains("auth_ref="), "{ref_path}");
+
+        let linked_user: String = sqlx::query_scalar(
+            "SELECT identity_user_id FROM principal_identity WHERE principal_id = ?",
+        )
+        .bind(&principal)
+        .fetch_one(&h.state.pool)
+        .await
+        .expect("linked user");
+        let mut conn = h.state.pool.acquire().await.expect("conn");
+        let (_, id_token) = crate::identity::store::create_session(
+            &mut conn,
+            &linked_user,
+            crate::identity::store::AUTH_PASSKEY,
+        )
+        .await
+        .expect("identity session");
+        drop(conn);
+        let stale_asserted = (chrono::Utc::now() - chrono::Duration::minutes(5))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        sqlx::query("UPDATE identity_session SET created_at = ? WHERE token_digest = ?")
+            .bind(&stale_asserted)
+            .bind(crate::identity::store::digest(&id_token))
+            .execute(&h.state.pool)
+            .await
+            .expect("stale session time");
+
+        // A plain `/auth/signin` round trip for the URL carrying `auth_ref`
+        // must not satisfy max_age: the new runner session only carries the
+        // stale passkey assertion time.
+        let (status, signin_headers, _) = req(
+            &h,
+            "GET",
+            &format!("/auth/signin?next={}", enc(&ref_path)),
+            Some(&cookie),
+            None,
+            DASH_ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FOUND);
+        let signin_loc = location(&signin_headers);
+        let handoff_cookie = signin_headers
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .map(|value| value.split(';').next().unwrap_or_default().to_string())
+            .find(|pair| pair.starts_with(crate::authority::operator::HANDOFF_COOKIE_PREFIX))
+            .expect("handoff nonce cookie");
+        let handoff_url = reqwest::Url::parse(&signin_loc).expect("signin handoff url");
+        let mut signin_return_to = None;
+        let mut signin_state = None;
+        for (k, v) in handoff_url.query_pairs() {
+            match k.as_ref() {
+                "return_to" => signin_return_to = Some(v.into_owned()),
+                "state" => signin_state = Some(v.into_owned()),
+                _ => {}
+            }
+        }
+        let signin_return_to = signin_return_to.expect("signin return_to");
+        let signin_state = signin_state.expect("signin state");
+        assert_eq!(signin_return_to, return_to);
+
+        let op_path = format!(
+            "/operator/authorize?return_to={}&state={}",
+            enc(&signin_return_to),
+            enc(&signin_state)
+        );
+        let op_res = h
+            .router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(&op_path)
+                    .header("host", "id.localhost:9080")
+                    .header(
+                        "cookie",
+                        format!("{}={id_token}", crate::identity::store::SESSION_COOKIE),
+                    )
+                    .body(axum::body::Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(op_res.status(), StatusCode::FOUND, "{:?}", op_res.headers());
+        let callback_loc = op_res
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .expect("callback location")
+            .to_string();
+        let callback_url = reqwest::Url::parse(&callback_loc).expect("callback url");
+        let mut code = None;
+        let mut callback_state = None;
+        for (k, v) in callback_url.query_pairs() {
+            match k.as_ref() {
+                "code" => code = Some(v.into_owned()),
+                "state" => callback_state = Some(v.into_owned()),
+                _ => {}
+            }
+        }
+        let callback_path = format!(
+            "/auth/callback?code={}&state={}",
+            enc(code.as_deref().expect("code")),
+            enc(callback_state.as_deref().expect("state"))
+        );
+        let callback_res = h
+            .router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(&callback_path)
+                    .header("host", "api.localhost:9080")
+                    .header("cookie", &handoff_cookie)
+                    .body(axum::body::Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(
+            callback_res.status(),
+            StatusCode::FOUND,
+            "{:?}",
+            callback_res.headers()
+        );
+        let landed = callback_res
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .expect("landed")
+            .to_string();
+        assert_eq!(landed, return_to);
+        let plain_operator_cookie = callback_res
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .map(|value| value.split(';').next().unwrap_or_default().to_string())
+            .find(|pair| pair.starts_with("__Host-noite_session="))
+            .expect("operator session cookie");
+
+        let (status, ref_headers, _) = req(
+            &h,
+            "GET",
+            &ref_path,
+            Some(&plain_operator_cookie),
+            None,
+            DASH_ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FOUND);
+        assert!(
+            location(&ref_headers).starts_with("http://id.localhost:9080/operator/authorize?"),
+            "stale assertion must trigger a fresh hand-off"
+        );
         h.finish().await;
     }
 

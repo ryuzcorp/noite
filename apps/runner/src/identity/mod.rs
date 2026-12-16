@@ -30,6 +30,9 @@ pub use store::{normalize_binding_host, SESSION_COOKIE};
 /// Query parameter carrying a signed freshness reference through a
 /// re-authentication redirect.
 pub(crate) const FRESH_REF_PARAM: &str = "auth_ref";
+/// Purpose names bound into a signed `auth_ref` scope.
+pub(crate) const OAUTH_AUTHORIZE_FLOW: &str = "oauth_authorize";
+pub(crate) const OIDC_AUTHORIZE_FLOW: &str = "oidc_authorize";
 const FRESH_REF_TTL_MS: i64 = 10 * 60 * 1000;
 const FRESH_REF_INFO: &[u8] = b"noite-identity-auth-ref-v1";
 
@@ -64,7 +67,23 @@ pub(crate) fn passkey_asserted_at(
 pub(crate) fn session_auth_time(session: &store::SessionUser) -> i64 {
     crate::models::parse_time(&session.created_at)
         .map(|t| t.timestamp())
-        .unwrap_or_else(|| chrono::Utc::now().timestamp())
+        .unwrap_or(0)
+}
+
+fn assertion_satisfies_max_age(
+    asserted: Option<chrono::DateTime<chrono::Utc>>,
+    max_age: u64,
+    now: chrono::DateTime<chrono::Utc>,
+    flow_started: Option<chrono::DateTime<chrono::Utc>>,
+) -> bool {
+    let Some(asserted) = asserted else {
+        return false;
+    };
+    if max_age == 0 {
+        return flow_started.is_some_and(|start| asserted > start);
+    }
+    let elapsed = now.signed_duration_since(asserted);
+    elapsed <= chrono::Duration::seconds(max_age.min(i64::MAX as u64) as i64)
 }
 
 /// Whether `session`'s last passkey assertion satisfies `max_age`.
@@ -80,19 +99,27 @@ pub(crate) fn session_satisfies_max_age(
     now: chrono::DateTime<chrono::Utc>,
     flow_started: Option<chrono::DateTime<chrono::Utc>>,
 ) -> bool {
-    let Some(asserted) = passkey_asserted_at(session) else {
-        return false;
-    };
-    if max_age == 0 {
-        return flow_started.is_some_and(|start| asserted > start);
-    }
-    let elapsed = now.signed_duration_since(asserted);
-    elapsed <= chrono::Duration::seconds(max_age.min(i64::MAX as u64) as i64)
+    assertion_satisfies_max_age(passkey_asserted_at(session), max_age, now, flow_started)
 }
 
-/// Canonical scope for a signed freshness reference: the request path and
-/// query with every `auth_ref` pair removed.
-fn fresh_ref_scope(path_and_query: &str) -> String {
+/// Whether a stored passkey assertion time (Unix milliseconds) satisfies
+/// `max_age`, using the same rule as [`session_satisfies_max_age`].
+pub(crate) fn auth_time_satisfies_max_age(
+    auth_time_ms: i64,
+    max_age: u64,
+    now: chrono::DateTime<chrono::Utc>,
+    flow_started: Option<chrono::DateTime<chrono::Utc>>,
+) -> bool {
+    let asserted = if auth_time_ms > 0 {
+        chrono::DateTime::from_timestamp_millis(auth_time_ms)
+    } else {
+        None
+    };
+    assertion_satisfies_max_age(asserted, max_age, now, flow_started)
+}
+
+/// The path+query with every `auth_ref` pair removed.
+fn without_fresh_ref(path_and_query: &str) -> String {
     let (path, query) = path_and_query
         .split_once('?')
         .map_or((path_and_query, None), |(p, q)| (p, Some(q)));
@@ -114,11 +141,57 @@ fn fresh_ref_scope(path_and_query: &str) -> String {
     }
 }
 
+/// Canonical scope for a signed freshness reference: origin, purpose and the
+/// request path+query with every `auth_ref` pair removed.
+fn fresh_ref_scope(origin: &str, flow: &str, path_and_query: &str) -> String {
+    format!("{origin}\n{flow}\n{}", without_fresh_ref(path_and_query))
+}
+
+/// Extract the raw `auth_ref` query value, if present.
+pub(crate) fn fresh_ref_token(path_and_query: &str) -> Option<&str> {
+    path_and_query
+        .split_once('?')?
+        .1
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("auth_ref="))
+        .filter(|token| !token.is_empty())
+}
+
+/// Whether a token's signed scope path+query carries exactly the named
+/// single-valued parameters. Consent POSTs receive the original scope only
+/// in a hidden field, so matching it against the form's validated authorize
+/// parameters prevents replaying one flow's `auth_ref` on another flow.
+pub(crate) fn fresh_ref_scope_matches(
+    path_and_query: &str,
+    path: &str,
+    expected: &[(&str, Option<&str>)],
+) -> bool {
+    let Ok(url) = reqwest::Url::parse(&format!("http://scope.invalid{path_and_query}")) else {
+        return false;
+    };
+    if url.path() != path {
+        return false;
+    }
+    for (key, want) in expected {
+        let mut values = url
+            .query_pairs()
+            .filter(|(k, _)| k == key)
+            .map(|(_, v)| v.into_owned());
+        let got = values.next();
+        if values.next().is_some() || got.as_deref() != *want {
+            return false;
+        }
+    }
+    true
+}
+
 /// Append (or replace) a signed freshness reference on a same-origin
-/// path+query. The reference binds the request scope, `max_age` and start
-/// time with the instance master key.
+/// path+query. The reference binds origin, purpose, request scope, `max_age`
+/// and start time with the instance master key.
 pub(crate) fn add_fresh_ref(
     master: &crate::host::master_key::MasterKey,
+    origin: &str,
+    flow: &str,
     path_and_query: &str,
     max_age: u64,
 ) -> anyhow::Result<String> {
@@ -127,7 +200,7 @@ pub(crate) fn add_fresh_ref(
     use hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha256;
 
-    let scope = fresh_ref_scope(path_and_query);
+    let scope = fresh_ref_scope(origin, flow, path_and_query);
     let now = chrono::Utc::now().timestamp_millis();
     let payload = serde_json::json!({
         "at": now,
@@ -148,29 +221,40 @@ pub(crate) fn add_fresh_ref(
         URL_SAFE_NO_PAD.encode(&payload_bytes),
         URL_SAFE_NO_PAD.encode(mac_bytes)
     );
-    let base = fresh_ref_scope(path_and_query);
+    let base = without_fresh_ref(path_and_query);
     let separator = if base.contains('?') { '&' } else { '?' };
     Ok(format!("{base}{separator}{FRESH_REF_PARAM}={token}"))
 }
 
 /// Verify a signed freshness reference carried on `path_and_query` (which
-/// includes it), matching the request scope and `max_age`. Returns the
-/// request start time it attests.
+/// includes it), matching origin, purpose, request scope and `max_age`.
+/// Returns the request start time it attests.
 pub(crate) fn verify_fresh_ref(
     master: &crate::host::master_key::MasterKey,
+    origin: &str,
+    flow: &str,
     path_and_query: &str,
     max_age: u64,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    let token = fresh_ref_token(path_and_query)?;
+    verify_fresh_ref_token(master, origin, flow, path_and_query, max_age, token)
+}
+
+/// Verify a raw `auth_ref` token against the scope path+query it was issued
+/// for. Used by the consent POST, where the token travels in a form field.
+pub(crate) fn verify_fresh_ref_token(
+    master: &crate::host::master_key::MasterKey,
+    origin: &str,
+    flow: &str,
+    path_and_query: &str,
+    max_age: u64,
+    token: &str,
 ) -> Option<chrono::DateTime<chrono::Utc>> {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     use hkdf::Hkdf;
     use hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha256;
 
-    let token = path_and_query
-        .split_once('?')?
-        .1
-        .split('&')
-        .find_map(|pair| pair.strip_prefix(&format!("{FRESH_REF_PARAM}=")))?;
     if token.is_empty() || token.len() > 4096 {
         return None;
     }
@@ -189,7 +273,7 @@ pub(crate) fn verify_fresh_ref(
     let exp = payload.get("exp")?.as_i64()?;
     let stored_max_age = payload.get("max_age")?.as_u64()?;
     let stored_scope = payload.get("scope")?.as_str()?;
-    let scope = fresh_ref_scope(path_and_query);
+    let scope = fresh_ref_scope(origin, flow, path_and_query);
     if stored_max_age != max_age
         || stored_scope != crate::authority::bearer_digest(&scope)
         || exp <= chrono::Utc::now().timestamp_millis()

@@ -37,6 +37,7 @@ type SessionLookupRow = (
     String,
     String,
     Option<String>,
+    i64,
 );
 
 /// A valid session as the session middleware sees it.
@@ -46,7 +47,9 @@ pub struct SessionInfo {
     pub principal_id: String,
     pub principal_kind: String,
     pub principal_display: String,
-    pub created_at: String,
+    /// Last passkey assertion time (Unix milliseconds) carried from the
+    /// Noite ID hand-off.
+    pub auth_time: i64,
 }
 
 /// A principal's standing, for the consent page.
@@ -64,6 +67,7 @@ pub struct PrincipalInfo {
 pub async fn create_session<'e, E>(
     executor: E,
     principal_id: &str,
+    auth_time: i64,
 ) -> Result<(String, String), sqlx::Error>
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
@@ -72,14 +76,16 @@ where
     let token = mint_session_token();
     let now = now_iso();
     sqlx::query(
-        "INSERT INTO auth_session (id, principal_id, token_digest, created_at, last_seen_at) \
-         VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO auth_session \
+         (id, principal_id, token_digest, created_at, last_seen_at, auth_time) \
+         VALUES (?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(principal_id)
     .bind(bearer_digest(&token))
     .bind(&now)
     .bind(&now)
+    .bind(auth_time)
     .execute(executor)
     .await?;
     Ok((id, token))
@@ -97,7 +103,7 @@ pub async fn load_session(
     let digest = bearer_digest(token.trim());
     let row: Option<SessionLookupRow> =
         sqlx::query_as(
-            "SELECT s.id, s.principal_id, s.created_at, s.last_seen_at, p.kind, p.display, p.disabled_at \
+            "SELECT s.id, s.principal_id, s.created_at, s.last_seen_at, p.kind, p.display, p.disabled_at, s.auth_time \
              FROM auth_session s \
              JOIN principal p ON p.id = s.principal_id \
              JOIN principal_identity pi ON pi.principal_id = s.principal_id \
@@ -108,8 +114,16 @@ pub async fn load_session(
         .bind(&digest)
         .fetch_optional(pool)
         .await?;
-    let Some((session_id, principal_id, created_at, last_seen_at, kind, display, disabled_at)) =
-        row
+    let Some((
+        session_id,
+        principal_id,
+        created_at,
+        last_seen_at,
+        kind,
+        display,
+        disabled_at,
+        auth_time,
+    )) = row
     else {
         return Ok(None);
     };
@@ -135,7 +149,7 @@ pub async fn load_session(
         principal_id,
         principal_kind: kind,
         principal_display: display,
-        created_at,
+        auth_time,
     }))
 }
 
@@ -301,7 +315,10 @@ mod tests {
     async fn session_idle_and_absolute_expiry() {
         let (pool, _guard) = pool().await;
         let principal = operator(&pool).await;
-        let (session_id, token) = create_session(&pool, &principal).await.expect("session");
+        let (session_id, token) =
+            create_session(&pool, &principal, chrono::Utc::now().timestamp_millis())
+                .await
+                .expect("session");
         assert!(load_session(&pool, &token).await.expect("load").is_some());
         // Backdate last_seen past the idle window: gone.
         let idle = (chrono::Utc::now() - chrono::Duration::seconds(SESSION_IDLE_SECS + 60))
@@ -314,7 +331,10 @@ mod tests {
             .expect("backdate");
         assert!(load_session(&pool, &token).await.expect("load").is_none());
         // Fresh session, backdated creation past the absolute window: gone.
-        let (session_id, token) = create_session(&pool, &principal).await.expect("session");
+        let (session_id, token) =
+            create_session(&pool, &principal, chrono::Utc::now().timestamp_millis())
+                .await
+                .expect("session");
         let old = (chrono::Utc::now() - chrono::Duration::seconds(SESSION_ABSOLUTE_SECS + 60))
             .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
         sqlx::query("UPDATE auth_session SET created_at = ?, last_seen_at = ? WHERE id = ?")
@@ -411,7 +431,9 @@ mod tests {
     async fn disable_revokes_sessions() {
         let (pool, _guard) = pool().await;
         let principal = operator(&pool).await;
-        let (_id, token) = create_session(&pool, &principal).await.expect("session");
+        let (_id, token) = create_session(&pool, &principal, chrono::Utc::now().timestamp_millis())
+            .await
+            .expect("session");
         let mut conn = pool.acquire().await.expect("conn");
         assert!(disable_principal(&mut conn, "test", &principal)
             .await

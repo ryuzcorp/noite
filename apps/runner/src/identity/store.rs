@@ -1687,6 +1687,7 @@ pub async fn mint_refresh_token(
     client_id: &str,
     user_id: &str,
     scopes: &[String],
+    auth_time: i64,
 ) -> Result<String, sqlx::Error> {
     let id = crate::models::new_id();
     let family = family_id
@@ -1695,8 +1696,9 @@ pub async fn mint_refresh_token(
     let token = random_token("nir_");
     let now = now_iso();
     sqlx::query(
-        "INSERT INTO identity_refresh_token (id, family_id, token_digest, client_id, user_id, scopes, created_at, expires_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO identity_refresh_token \
+         (id, family_id, token_digest, client_id, user_id, scopes, auth_time, created_at, expires_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&family)
@@ -1704,6 +1706,7 @@ pub async fn mint_refresh_token(
     .bind(client_id)
     .bind(user_id)
     .bind(serde_json::to_string(scopes).unwrap_or_else(|_| "[]".into()))
+    .bind(auth_time)
     .bind(&now)
     .bind(expiry_in(REFRESH_TOKEN_TTL_SECS))
     .execute(&mut *conn)
@@ -1716,6 +1719,8 @@ pub struct RefreshRecord {
     pub family_id: String,
     pub user_id: String,
     pub scopes: Vec<String>,
+    /// Original passkey assertion / login time in Unix seconds.
+    pub auth_time: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1732,6 +1737,7 @@ type RefreshRow = (
     Option<String>,
     Option<String>,
     String,
+    i64,
 );
 
 /// Claim a refresh token: a consumed token is reuse (the family is revoked);
@@ -1743,15 +1749,23 @@ pub async fn claim_refresh_token(
 ) -> Result<RefreshRecord, RefreshError> {
     let now = now_iso();
     let row: Option<RefreshRow> = sqlx::query_as(
-        "SELECT family_id, client_id, user_id, scopes, consumed_at, revoked_at, expires_at \
+        "SELECT family_id, client_id, user_id, scopes, consumed_at, revoked_at, expires_at, auth_time \
          FROM identity_refresh_token WHERE token_digest = ?",
     )
     .bind(digest(token))
     .fetch_optional(&mut *conn)
     .await
     .map_err(|_| RefreshError::Invalid)?;
-    let Some((family_id, stored_client, user_id, scopes, consumed_at, revoked_at, expires_at)) =
-        row
+    let Some((
+        family_id,
+        stored_client,
+        user_id,
+        scopes,
+        consumed_at,
+        revoked_at,
+        expires_at,
+        auth_time,
+    )) = row
     else {
         return Err(RefreshError::Invalid);
     };
@@ -1798,6 +1812,7 @@ pub async fn claim_refresh_token(
         family_id,
         user_id,
         scopes: serde_json::from_str(&scopes).unwrap_or_default(),
+        auth_time,
     })
 }
 
