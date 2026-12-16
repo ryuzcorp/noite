@@ -2,9 +2,8 @@
 // 03.auth's fresh-auth check and delete atomically only while the account
 // keeps at least one passkey. Never calls next() for this path.
 import { defineMiddleware } from "void";
-import { getSession } from "void/auth";
-
 import { ConsoleError, errorResponse } from "../pages/_lib/server/errors.ts";
+import { requireFreshAuth } from "../pages/_lib/server/session.ts";
 
 function json(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -19,9 +18,13 @@ export default defineMiddleware(async (c, next) => {
     await next();
     return;
   }
-  const state = getSession();
-  if (state === null || state.user === undefined) {
-    return errorResponse(new ConsoleError(401, "unauthenticated", "Sign in to the console first."));
+  // requireFreshAuth enforces the 30-day cap and the 5-minute freshness even
+  // when 03.auth let a capped /api/auth request through.
+  let userId: string;
+  try {
+    userId = requireFreshAuth().user.id;
+  } catch (error) {
+    return errorResponse(error);
   }
   let body: unknown;
   try {
@@ -49,7 +52,7 @@ export default defineMiddleware(async (c, next) => {
        WHERE id = ?1 AND userId = ?2
          AND (SELECT COUNT(*) FROM passkey WHERE userId = ?2) > 1`,
     )
-    .bind(id, state.user.id)
+    .bind(id, userId)
     .run();
   if ((result.meta.changes ?? 0) !== 1) {
     return json(409, {

@@ -15,6 +15,14 @@ export const FRESH_AUTH_ROUTES: readonly FreshAuthRoute[] = [
   { method: "POST", pattern: "/projects/:id/tokens" },
   { method: "DELETE", pattern: "/oidc-trust/:id" },
   { method: "POST", pattern: "/invites" },
+  { method: "DELETE", pattern: "/invites/:id" },
+  { method: "POST", pattern: "/grants" },
+  { method: "POST", pattern: "/pairing/token" },
+  { method: "POST", pattern: "/projects/:id/transfer/import" },
+  {
+    method: "POST",
+    pattern: "/projects/:id/data/d1/:id/snapshots/:id/restore",
+  },
 ];
 
 function decodeSegments(path: string): string[] | null {

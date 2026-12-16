@@ -3,8 +3,7 @@
 // exactly 32 bytes) and every blob is bound to its instance id and field
 // (`<instanceId>:access` or `<instanceId>:refresh`) through the GCM additional
 // authenticated data (AAD), so a ciphertext copied to another instance row or
-// swapped between fields fails to decrypt. Legacy blobs bound only to the
-// instance id still decrypt and are re-encrypted on the next write.
+// swapped between fields fails to decrypt.
 
 const VERSION = "v1";
 const IV_BYTES = 12;
@@ -107,12 +106,7 @@ export async function decryptToken(
   try {
     return await decryptWithAad(key, iv, ciphertext, `${instanceId}:${field}`);
   } catch {
-    try {
-      // Legacy rows bound only to the instance id.
-      return await decryptWithAad(key, iv, ciphertext, instanceId);
-    } catch {
-      throw new VaultError("Token decryption failed.");
-    }
+    throw new VaultError("Token decryption failed.");
   }
 }
 

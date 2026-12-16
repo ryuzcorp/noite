@@ -157,8 +157,17 @@ async function refreshAsLeader(
       throw new ConsoleError(409, "needs_reconnect", "This instance needs to be reconnected.");
     }
 
-    const remainingMs = leaseUntil - REFRESH_LEASE_SAFETY_MARGIN_MS - now();
-    const timeoutMs = Math.max(50, Math.min(REFRESH_HTTP_TIMEOUT_MS, remainingMs));
+    // Keep a margin before the lease ends, scaled down for short leases.
+    const leaseTtl = options.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS;
+    const margin = Math.min(REFRESH_LEASE_SAFETY_MARGIN_MS, Math.floor(leaseTtl / 4));
+    const remainingMs = leaseUntil - margin - now();
+    if (remainingMs <= 0) {
+      // The lease ran out before the request could start: another isolate may
+      // already own it. Presenting the token now risks a reuse kill. The
+      // finally block releases the lease; the stored token stays valid.
+      throw new ConsoleError(503, "refresh_busy", "The instance connection is refreshing. Retry.");
+    }
+    const timeoutMs = Math.min(REFRESH_HTTP_TIMEOUT_MS, remainingMs);
     let response: Response;
     try {
       response = await fetchNoRedirect(fetchImpl, row.token_endpoint, {

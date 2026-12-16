@@ -38,14 +38,24 @@ function context(request: Request): never {
   } as never;
 }
 
-const sessionState = {
-  user: { id: "user-1", email: "ada@example.com", name: "Ada" },
-  session: {},
-} as never;
+function sessionCreated(ageMs: number): never {
+  const createdAt = new Date(Date.now() - ageMs);
+  return {
+    user: { id: "user-1", email: "ada@example.com", name: "Ada" },
+    session: {
+      id: "s1",
+      token: "t1",
+      createdAt: createdAt.toISOString(),
+      expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+    },
+  } as never;
+}
 
-async function runGuard(request: Request): Promise<Response> {
+const sessionState = sessionCreated(60_000);
+
+async function runGuard(request: Request, session: never = sessionState): Promise<Response> {
   const response = await t.run(() => passkeyGuard(context(request), async () => {}), {
-    session: sessionState,
+    session,
   });
   if (!(response instanceof Response)) {
     throw new Error("passkey guard returned no response");
@@ -93,6 +103,20 @@ test("deletes a passkey when another remains and never calls next()", async () =
   expect(await response.json()).toEqual({ status: true });
   expect(nextCalled).toBe(false);
   expect(await passkeyCount()).toBe(1);
+});
+
+test("a session past the 30-day cap cannot delete a passkey", async () => {
+  await seedUserAndPasskeys(["pk-1", "pk-2"]);
+  const response = await runGuard(deleteRequest("pk-1"), sessionCreated(31 * 86_400_000));
+  expect(response.status).toBe(401);
+  const left = await db.prepare("SELECT COUNT(*) AS n FROM passkey").first<{ n: number }>();
+  expect(left?.n).toBe(2);
+});
+
+test("a session older than five minutes must step up before deleting a passkey", async () => {
+  await seedUserAndPasskeys(["pk-1", "pk-2"]);
+  const response = await runGuard(deleteRequest("pk-1"), sessionCreated(10 * 60_000));
+  expect(response.status).toBe(403);
 });
 
 test("refuses to delete the last passkey with 409 last_passkey", async () => {

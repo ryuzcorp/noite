@@ -51,13 +51,10 @@ describe("token vault", () => {
     await expect(decryptToken(key, refresh, "inst-1", "access")).rejects.toBeInstanceOf(VaultError);
   });
 
-  test("legacy instance-id-only blobs still decrypt and re-encrypt with the field AAD", async () => {
+  test("a blob bound only to the instance id is refused", async () => {
     const key = await importVaultKey(KEY_B64);
-    const legacy = await legacyEncrypt(key, "rt_legacy", "inst-1");
-    await expect(decryptToken(key, legacy, "inst-1", "refresh")).resolves.toBe("rt_legacy");
-    const migrated = await encryptToken(key, "rt_legacy", "inst-1", "refresh");
-    await expect(decryptToken(key, migrated, "inst-1", "refresh")).resolves.toBe("rt_legacy");
-    await expect(decryptToken(key, migrated, "inst-1", "access")).rejects.toBeInstanceOf(
+    const unlabelled = await legacyEncrypt(key, "rt_unlabelled", "inst-1");
+    await expect(decryptToken(key, unlabelled, "inst-1", "refresh")).rejects.toBeInstanceOf(
       VaultError,
     );
   });

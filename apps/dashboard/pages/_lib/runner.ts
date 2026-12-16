@@ -9,6 +9,8 @@
 // - SSE streams pass through the proxy unbuffered and are parsed here with a
 //   `fetch` reader (EventSource cannot send the CSRF header).
 import { consoleFetch } from "./console.ts";
+import { isFreshAuthRequired } from "./destructive-routes.ts";
+import { withFreshAuth } from "./step-up.ts";
 import type {
   AddDomainBody,
   AppMetric,
@@ -145,13 +147,27 @@ async function readError(res: Response): Promise<RunnerError> {
   return new RunnerError(res.status, "http_error", `Runner answered ${res.status}.`, retryMs);
 }
 
-interface CallOptions {
+export interface CallOptions {
   method?: string;
   body?: unknown;
   signal?: AbortSignal;
 }
 
-async function call<T>(proxyBase: string, path: string, options: CallOptions = {}): Promise<T> {
+/** JSON call through the console proxy. Routes on the fresh-auth list
+ * (`destructive-routes.ts`) prompt for a passkey on `fresh_auth_required`
+ * and retry once, so every page gets step-up without wiring it. */
+export function callRunner<T>(
+  proxyBase: string,
+  path: string,
+  options: CallOptions = {},
+): Promise<T> {
+  if (isFreshAuthRequired(options.method ?? "GET", path)) {
+    return withFreshAuth(() => callOnce<T>(proxyBase, path, options));
+  }
+  return callOnce<T>(proxyBase, path, options);
+}
+
+async function callOnce<T>(proxyBase: string, path: string, options: CallOptions = {}): Promise<T> {
   const headers: Record<string, string> = {};
   if (options.body !== undefined) {
     headers["content-type"] = "application/json";
@@ -185,17 +201,17 @@ async function call<T>(proxyBase: string, path: string, options: CallOptions = {
 
 /** Mint an operator invite. The token-bearing URL is in the response once. */
 export function createInvite(runnerUrl: string, body: InviteRequest): Promise<InviteResponse> {
-  return call<InviteResponse>(runnerUrl, "/api/v1/invites", { method: "POST", body });
+  return callRunner<InviteResponse>(runnerUrl, "/api/v1/invites", { method: "POST", body });
 }
 
 /** List this runner's invites, newest first (digests only, never tokens). */
 export function listInvites(runnerUrl: string): Promise<InviteSummary[]> {
-  return call<InviteSummary[]>(runnerUrl, "/api/v1/invites");
+  return callRunner<InviteSummary[]>(runnerUrl, "/api/v1/invites");
 }
 
 /** Revoke an invite before it is redeemed. */
 export function revokeInvite(runnerUrl: string, id: string): Promise<{ revoked: boolean }> {
-  return call<{ revoked: boolean }>(runnerUrl, `/api/v1/invites/${encodeURIComponent(id)}`, {
+  return callRunner<{ revoked: boolean }>(runnerUrl, `/api/v1/invites/${encodeURIComponent(id)}`, {
     method: "DELETE",
   });
 }
@@ -215,15 +231,15 @@ export function listProjects(
     query.set("limit", String(limit));
   }
   const suffix = query.size === 0 ? "" : `?${query.toString()}`;
-  return call<ProjectPage>(runnerUrl, `/api/v1/projects${suffix}`);
+  return callRunner<ProjectPage>(runnerUrl, `/api/v1/projects${suffix}`);
 }
 
 export function getProject(runnerUrl: string, projectId: string): Promise<Project> {
-  return call<Project>(runnerUrl, `/api/v1/projects/${encodeURIComponent(projectId)}`);
+  return callRunner<Project>(runnerUrl, `/api/v1/projects/${encodeURIComponent(projectId)}`);
 }
 
 export function getSyncStatus(runnerUrl: string, projectId: string): Promise<ProjectSyncStatus> {
-  return call<ProjectSyncStatus>(
+  return callRunner<ProjectSyncStatus>(
     runnerUrl,
     `/api/v1/projects/${encodeURIComponent(projectId)}/sync-status`,
   );
@@ -234,7 +250,7 @@ export function deploymentStatus(
   projectId: string,
   deploymentId: string,
 ): Promise<TargetAttempt> {
-  return call<TargetAttempt>(
+  return callRunner<TargetAttempt>(
     runnerUrl,
     `/api/v1/projects/${encodeURIComponent(projectId)}/deployments/${encodeURIComponent(deploymentId)}`,
   );
@@ -245,7 +261,7 @@ export function deploymentLog(
   projectId: string,
   deploymentId: string,
 ): Promise<DeploymentLog> {
-  return call<DeploymentLog>(
+  return callRunner<DeploymentLog>(
     runnerUrl,
     `/api/v1/projects/${encodeURIComponent(projectId)}/deployments/${encodeURIComponent(deploymentId)}/log`,
   );
@@ -266,7 +282,7 @@ export function triggerDeployment(
   projectId: string,
   body: TriggerDeploymentBody,
 ): Promise<TargetAttempt> {
-  return call<TargetAttempt>(
+  return callRunner<TargetAttempt>(
     runnerUrl,
     `/api/v1/projects/${encodeURIComponent(projectId)}/deployments`,
     {
@@ -281,7 +297,7 @@ export function rollbackTarget(
   projectId: string,
   body: TriggerRollbackBody,
 ): Promise<TargetAttempt> {
-  return call<TargetAttempt>(
+  return callRunner<TargetAttempt>(
     runnerUrl,
     `/api/v1/projects/${encodeURIComponent(projectId)}/rollback`,
     {
@@ -294,26 +310,29 @@ export function rollbackTarget(
 // --- Replay ----------------------------------------------------------------
 
 export function startReplay(runnerUrl: string, body: StartReplayBody): Promise<StartReplayResult> {
-  return call<StartReplayResult>(runnerUrl, "/api/v1/replays", { body, method: "POST" });
+  return callRunner<StartReplayResult>(runnerUrl, "/api/v1/replays", { body, method: "POST" });
 }
 
 export function replayStatus(runnerUrl: string, replayId: string): Promise<ReplayRunSummary> {
-  return call<ReplayRunSummary>(runnerUrl, `/api/v1/replays/${encodeURIComponent(replayId)}`);
+  return callRunner<ReplayRunSummary>(runnerUrl, `/api/v1/replays/${encodeURIComponent(replayId)}`);
 }
 
 export function replayDiff(runnerUrl: string, replayId: string): Promise<ReplayDiff> {
-  return call<ReplayDiff>(runnerUrl, `/api/v1/replays/${encodeURIComponent(replayId)}/diff`);
+  return callRunner<ReplayDiff>(runnerUrl, `/api/v1/replays/${encodeURIComponent(replayId)}/diff`);
 }
 
 export function replayDisplay(runnerUrl: string, replayId: string): Promise<ReplayDisplay> {
-  return call<ReplayDisplay>(runnerUrl, `/api/v1/replays/${encodeURIComponent(replayId)}/display`);
+  return callRunner<ReplayDisplay>(
+    runnerUrl,
+    `/api/v1/replays/${encodeURIComponent(replayId)}/display`,
+  );
 }
 
 export function cancelReplay(
   runnerUrl: string,
   replayId: string,
 ): Promise<{ replayId: string; status: string }> {
-  return call(runnerUrl, `/api/v1/replays/${encodeURIComponent(replayId)}/cancel`, {
+  return callRunner(runnerUrl, `/api/v1/replays/${encodeURIComponent(replayId)}/cancel`, {
     method: "POST",
   });
 }
@@ -325,7 +344,7 @@ export function dumpSchema(
 ): Promise<SchemaDump> {
   const suffix =
     database === undefined || database === "" ? "" : `?database=${encodeURIComponent(database)}`;
-  return call<SchemaDump>(
+  return callRunner<SchemaDump>(
     runnerUrl,
     `/api/v1/projects/${encodeURIComponent(projectId)}/d1/schema${suffix}`,
   );
@@ -351,7 +370,7 @@ export function listCiRuns(
     query.set("limit", String(input.limit));
   }
   const suffix = query.size === 0 ? "" : `?${query.toString()}`;
-  return call<CiRunPage>(
+  return callRunner<CiRunPage>(
     runnerUrl,
     `/api/v1/projects/${encodeURIComponent(projectId)}/ci/runs${suffix}`,
   );
@@ -362,28 +381,28 @@ export function queueCiRun(
   projectId: string,
   body: QueueCiRunBody,
 ): Promise<CiRun> {
-  return call<CiRun>(runnerUrl, `/api/v1/projects/${encodeURIComponent(projectId)}/ci/runs`, {
+  return callRunner<CiRun>(runnerUrl, `/api/v1/projects/${encodeURIComponent(projectId)}/ci/runs`, {
     body,
     method: "POST",
   });
 }
 
 export function ciRunStatus(runnerUrl: string, projectId: string, runId: string): Promise<CiRun> {
-  return call<CiRun>(
+  return callRunner<CiRun>(
     runnerUrl,
     `/api/v1/projects/${encodeURIComponent(projectId)}/ci/runs/${encodeURIComponent(runId)}`,
   );
 }
 
 export function ciRunLog(runnerUrl: string, projectId: string, runId: string): Promise<CiRunLog> {
-  return call<CiRunLog>(
+  return callRunner<CiRunLog>(
     runnerUrl,
     `/api/v1/projects/${encodeURIComponent(projectId)}/ci/runs/${encodeURIComponent(runId)}/log`,
   );
 }
 
 export function rerunCi(runnerUrl: string, projectId: string, runId: string): Promise<CiRun> {
-  return call<CiRun>(
+  return callRunner<CiRun>(
     runnerUrl,
     `/api/v1/projects/${encodeURIComponent(projectId)}/ci/runs/${encodeURIComponent(runId)}/rerun`,
     { method: "POST" },
@@ -395,7 +414,7 @@ export function cancelCiRun(
   projectId: string,
   runId: string,
 ): Promise<{ runId: string; status: string }> {
-  return call(
+  return callRunner(
     runnerUrl,
     `/api/v1/projects/${encodeURIComponent(projectId)}/ci/runs/${encodeURIComponent(runId)}/cancel`,
     {
@@ -436,14 +455,14 @@ export function listDeployments(
     query.set("targetId", input.targetId);
   }
   const suffix = query.size === 0 ? "" : `?${query.toString()}`;
-  return call<DeploymentPage>(
+  return callRunner<DeploymentPage>(
     runnerUrl,
     `/api/v1/projects/${encodeURIComponent(projectId)}/deployments${suffix}`,
   );
 }
 
 export function listTargets(runnerUrl: string, projectId: string): Promise<TargetSummary[]> {
-  return call<TargetSummary[]>(
+  return callRunner<TargetSummary[]>(
     runnerUrl,
     `/api/v1/projects/${encodeURIComponent(projectId)}/targets`,
   );
@@ -474,7 +493,7 @@ export function getMetrics(
   projectId: string,
   input: MetricsWindowInput = {},
 ): Promise<AppMetric[]> {
-  return call<AppMetric[]>(
+  return callRunner<AppMetric[]>(
     runnerUrl,
     `/api/v1/projects/${encodeURIComponent(projectId)}/metrics${windowQuery(input)}`,
   );
@@ -485,7 +504,7 @@ export function getBreakdown(
   projectId: string,
   input: MetricsWindowInput = {},
 ): Promise<MetricsBreakdown> {
-  return call<MetricsBreakdown>(
+  return callRunner<MetricsBreakdown>(
     runnerUrl,
     `/api/v1/projects/${encodeURIComponent(projectId)}/metrics/breakdown${windowQuery(input)}`,
   );
@@ -497,7 +516,7 @@ export function getMetricsVersion(
   environmentId?: string,
 ): Promise<MetricsVersion> {
   const input: MetricsWindowInput = environmentId === undefined ? {} : { environmentId };
-  return call<MetricsVersion>(
+  return callRunner<MetricsVersion>(
     runnerUrl,
     `/api/v1/projects/${encodeURIComponent(projectId)}/metrics/version${windowQuery(input)}`,
   );
@@ -508,7 +527,7 @@ export function getLogHistory(
   projectId: string,
   input: MetricsWindowInput = {},
 ): Promise<string[]> {
-  return call<string[]>(
+  return callRunner<string[]>(
     runnerUrl,
     `/api/v1/projects/${encodeURIComponent(projectId)}/logs${windowQuery(input)}`,
   );
@@ -528,7 +547,7 @@ export function listErrors(
     query.set("environmentId", environmentId);
   }
   const suffix = query.size === 0 ? "" : `?${query.toString()}`;
-  return call<ErrorIssueList>(
+  return callRunner<ErrorIssueList>(
     runnerUrl,
     `/api/v1/projects/${encodeURIComponent(projectId)}/errors${suffix}`,
   );
@@ -539,7 +558,7 @@ export function getErrorDetail(
   projectId: string,
   fingerprint: string,
 ): Promise<ErrorIssueDetail> {
-  return call<ErrorIssueDetail>(
+  return callRunner<ErrorIssueDetail>(
     runnerUrl,
     `/api/v1/projects/${encodeURIComponent(projectId)}/errors/${encodeURIComponent(fingerprint)}`,
   );
@@ -551,7 +570,7 @@ export function triageError(
   fingerprint: string,
   body: TriageErrorBody,
 ): Promise<{ ok: boolean }> {
-  return call(
+  return callRunner(
     runnerUrl,
     `/api/v1/projects/${encodeURIComponent(projectId)}/errors/${encodeURIComponent(fingerprint)}`,
     { body, method: "PATCH" },
@@ -568,7 +587,7 @@ export function listEnv(
     targetId === undefined || targetId === ""
       ? base
       : `${base}?target=${encodeURIComponent(targetId)}`;
-  return call<EnvVarView[]>(runnerUrl, path);
+  return callRunner<EnvVarView[]>(runnerUrl, path);
 }
 
 export function setEnv(
@@ -582,7 +601,7 @@ export function setEnv(
     targetId === undefined || targetId === ""
       ? base
       : `${base}?target=${encodeURIComponent(targetId)}`;
-  return call<EnvVarView>(runnerUrl, path, {
+  return callRunner<EnvVarView>(runnerUrl, path, {
     body,
     method: "POST",
   });
@@ -599,11 +618,11 @@ export function deleteEnv(
     targetId === undefined || targetId === ""
       ? base
       : `${base}?target=${encodeURIComponent(targetId)}`;
-  return call(runnerUrl, path, { method: "DELETE" });
+  return callRunner(runnerUrl, path, { method: "DELETE" });
 }
 
 export function getSettings(runnerUrl: string, projectId: string): Promise<ProjectSettings> {
-  return call<ProjectSettings>(
+  return callRunner<ProjectSettings>(
     runnerUrl,
     `/api/v1/projects/${encodeURIComponent(projectId)}/settings`,
   );
@@ -614,7 +633,7 @@ export function patchSettings(
   projectId: string,
   body: PatchSettingsBody,
 ): Promise<ProjectSettings> {
-  return call<ProjectSettings>(
+  return callRunner<ProjectSettings>(
     runnerUrl,
     `/api/v1/projects/${encodeURIComponent(projectId)}/settings`,
     { body, method: "PATCH" },
@@ -622,7 +641,7 @@ export function patchSettings(
 }
 
 export function listDomains(runnerUrl: string, projectId: string): Promise<SettingsDomain[]> {
-  return call<SettingsDomain[]>(
+  return callRunner<SettingsDomain[]>(
     runnerUrl,
     `/api/v1/projects/${encodeURIComponent(projectId)}/domains`,
   );
@@ -633,7 +652,7 @@ export function addDomain(
   projectId: string,
   body: AddDomainBody,
 ): Promise<SettingsDomain[]> {
-  return call<SettingsDomain[]>(
+  return callRunner<SettingsDomain[]>(
     runnerUrl,
     `/api/v1/projects/${encodeURIComponent(projectId)}/domains`,
     { body, method: "POST" },
@@ -645,7 +664,7 @@ export function verifyDomain(
   projectId: string,
   body: VerifyDomainBody,
 ): Promise<SettingsDomain[]> {
-  return call<SettingsDomain[]>(
+  return callRunner<SettingsDomain[]>(
     runnerUrl,
     `/api/v1/projects/${encodeURIComponent(projectId)}/domains/verify`,
     { body, method: "POST" },
@@ -657,7 +676,7 @@ export function removeDomain(
   projectId: string,
   hostname: string,
 ): Promise<SettingsDomain[]> {
-  return call<SettingsDomain[]>(
+  return callRunner<SettingsDomain[]>(
     runnerUrl,
     `/api/v1/projects/${encodeURIComponent(projectId)}/domains/${encodeURIComponent(hostname)}`,
     { method: "DELETE" },
@@ -665,7 +684,7 @@ export function removeDomain(
 }
 
 export function getLimits(runnerUrl: string, projectId: string): Promise<SettingsLimits> {
-  return call<SettingsLimits>(
+  return callRunner<SettingsLimits>(
     runnerUrl,
     `/api/v1/projects/${encodeURIComponent(projectId)}/limits`,
   );
@@ -676,7 +695,7 @@ export function putLimits(
   projectId: string,
   body: PutLimitsBody,
 ): Promise<SettingsLimits> {
-  return call<SettingsLimits>(
+  return callRunner<SettingsLimits>(
     runnerUrl,
     `/api/v1/projects/${encodeURIComponent(projectId)}/limits`,
     {
@@ -706,7 +725,7 @@ export function listDatabases(
   projectId: string,
   targetId?: string,
 ): Promise<D1Databases> {
-  return call<D1Databases>(runnerUrl, dataPath(projectId, "/d1", targetId));
+  return callRunner<D1Databases>(runnerUrl, dataPath(projectId, "/d1", targetId));
 }
 
 export function listTables(
@@ -715,7 +734,7 @@ export function listTables(
   database: string,
   targetId?: string,
 ): Promise<D1Tables> {
-  return call<D1Tables>(
+  return callRunner<D1Tables>(
     runnerUrl,
     dataPath(projectId, `/d1/${encodeURIComponent(database)}/tables`, targetId),
   );
@@ -728,7 +747,7 @@ export function tableSchema(
   table: string,
   targetId?: string,
 ): Promise<D1TableSchema> {
-  return call<D1TableSchema>(
+  return callRunner<D1TableSchema>(
     runnerUrl,
     dataPath(
       projectId,
@@ -746,7 +765,7 @@ export function tableRows(
   body: D1RowsBody,
   targetId?: string,
 ): Promise<D1Rows> {
-  return call<D1Rows>(
+  return callRunner<D1Rows>(
     runnerUrl,
     dataPath(
       projectId,
@@ -764,7 +783,7 @@ export function d1Write(
   body: D1WriteBody,
   targetId?: string,
 ): Promise<MutationResult> {
-  return call<MutationResult>(
+  return callRunner<MutationResult>(
     runnerUrl,
     dataPath(projectId, `/d1/${encodeURIComponent(database)}/write`, targetId),
     {
@@ -781,7 +800,7 @@ export function d1DeleteRows(
   body: D1DeleteRowsBody,
   targetId?: string,
 ): Promise<MutationResult> {
-  return call<MutationResult>(
+  return callRunner<MutationResult>(
     runnerUrl,
     dataPath(projectId, `/d1/${encodeURIComponent(database)}/delete-rows`, targetId),
     { body, method: "POST" },
@@ -795,7 +814,7 @@ export function d1Query(
   body: D1QueryBody,
   targetId?: string,
 ): Promise<RawQueryResult> {
-  return call<RawQueryResult>(
+  return callRunner<RawQueryResult>(
     runnerUrl,
     dataPath(projectId, `/d1/${encodeURIComponent(database)}/query`, targetId),
     {
@@ -810,7 +829,7 @@ export function listDoClasses(
   projectId: string,
   targetId?: string,
 ): Promise<DoClasses> {
-  return call<DoClasses>(runnerUrl, dataPath(projectId, "/do", targetId));
+  return callRunner<DoClasses>(runnerUrl, dataPath(projectId, "/do", targetId));
 }
 
 export function inspectDoClass(
@@ -819,7 +838,7 @@ export function inspectDoClass(
   className: string,
   targetId?: string,
 ): Promise<DoInspect> {
-  return call<DoInspect>(
+  return callRunner<DoInspect>(
     runnerUrl,
     dataPath(projectId, `/do/${encodeURIComponent(className)}`, targetId),
   );
@@ -830,7 +849,7 @@ export function listBuckets(
   projectId: string,
   targetId?: string,
 ): Promise<R2Buckets> {
-  return call<R2Buckets>(runnerUrl, dataPath(projectId, "/r2", targetId));
+  return callRunner<R2Buckets>(runnerUrl, dataPath(projectId, "/r2", targetId));
 }
 
 export interface ListObjectsInput {
@@ -860,7 +879,7 @@ export function listObjects(
     params.set("limit", String(input.limit));
   }
   const query = params.size > 0 ? `?${params.toString()}` : "";
-  return call<R2Preview>(
+  return callRunner<R2Preview>(
     runnerUrl,
     `${dataPath(projectId, `/r2/${encodeURIComponent(bucket)}`)}${query}`,
   );
@@ -877,7 +896,7 @@ export function objectPreview(
   if (targetId !== undefined && targetId !== "") {
     params.set("target", targetId);
   }
-  return call<R2File>(
+  return callRunner<R2File>(
     runnerUrl,
     `${dataPath(projectId, `/r2/${encodeURIComponent(bucket)}/object`)}?${params.toString()}`,
   );
@@ -1005,7 +1024,7 @@ export function deleteObject(
   if (targetId !== undefined && targetId !== "") {
     params.set("target", targetId);
   }
-  return call<MutationResult>(
+  return callRunner<MutationResult>(
     runnerUrl,
     `${dataPath(projectId, `/r2/${encodeURIComponent(bucket)}/object`)}?${params.toString()}`,
     { method: "DELETE" },
@@ -1019,7 +1038,7 @@ export function deleteManyObjects(
   body: R2DeleteManyBody,
   targetId?: string,
 ): Promise<MutationResult> {
-  return call<MutationResult>(
+  return callRunner<MutationResult>(
     runnerUrl,
     dataPath(projectId, `/r2/${encodeURIComponent(bucket)}/delete`, targetId),
     {

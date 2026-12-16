@@ -3,7 +3,33 @@ import { beforeEach, expect, test, vi } from "vite-plus/test";
 const { stepUp } = vi.hoisted(() => ({ stepUp: vi.fn() }));
 vi.mock("./auth-client.ts", () => ({ stepUpWithPasskey: stepUp }));
 
+import { createInvite } from "./runner.ts";
 import { withFreshAuth } from "./step-up.ts";
+
+test("a gated runner call (invite) prompts for a passkey on fresh_auth_required and retries", async () => {
+  stepUp.mockResolvedValue({ ok: true });
+  const responses = [
+    new Response(JSON.stringify({ code: "fresh_auth_required", message: "Verify." }), {
+      status: 403,
+      headers: { "content-type": "application/json" },
+    }),
+    new Response(JSON.stringify({ id: "inv1", url: "https://x/#t" }), {
+      status: 201,
+      headers: { "content-type": "application/json" },
+    }),
+  ];
+  const fetchMock = vi.fn(async () => responses.shift() as Response);
+  vi.stubGlobal("fetch", fetchMock);
+  try {
+    await expect(createInvite("/api/i/inst", { scopes: [] } as never)).resolves.toMatchObject({
+      id: "inv1",
+    });
+    expect(stepUp).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
 
 beforeEach(() => {
   stepUp.mockReset();
