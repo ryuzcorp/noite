@@ -852,7 +852,7 @@ fn auth_offered(extensions: &[String], mechanism: &str) -> bool {
             saw_auth = true;
             let rest = line.get(4..).unwrap_or("").trim();
             let mechanisms: Vec<&str> = rest.split_whitespace().collect();
-            if mechanisms.is_empty() || mechanisms.iter().any(|m| *m == mechanism) {
+            if mechanisms.is_empty() || mechanisms.contains(&mechanism) {
                 return true;
             }
         }

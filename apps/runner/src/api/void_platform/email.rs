@@ -53,6 +53,25 @@ const VERIFICATION_COOLDOWN_SECS: i64 = 600;
 const VERIFICATION_PROJECT_DAILY_CAP: i64 = 20;
 const VERIFICATION_TARGET_DAILY_CAP: i64 = 5;
 
+type EmailLogRow = (
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+type EmailDomainRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+);
+
 fn capability_email() -> Response {
     (
         StatusCode::NOT_IMPLEMENTED,
@@ -282,15 +301,7 @@ pub async fn logs_handler(
     };
     let cutoff = (Utc::now() - Duration::days(LOG_RETENTION_DAYS))
         .to_rfc3339_opts(SecondsFormat::Millis, true);
-    let rows: Vec<(
-        String,
-        String,
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    )> = match sqlx::query_as(
+    let rows: Vec<EmailLogRow> = match sqlx::query_as(
         "SELECT timestamp, direction, operation_id, status, recipient, \
                 error_code, provider_reference \
          FROM email_log WHERE project_id = ? AND timestamp >= ? \
@@ -610,12 +621,10 @@ pub async fn destination_remove_handler(
 }
 
 async fn alias_name(state: &AppState, project_id: &str) -> sqlx::Result<Option<String>> {
-    Ok(
-        sqlx::query_scalar("SELECT alias FROM email_project_settings WHERE project_id = ?")
-            .bind(project_id)
-            .fetch_optional(&state.pool)
-            .await?,
-    )
+    sqlx::query_scalar("SELECT alias FROM email_project_settings WHERE project_id = ?")
+        .bind(project_id)
+        .fetch_optional(&state.pool)
+        .await
 }
 
 fn shared_inbound(recipient: &str) -> Value {
@@ -948,11 +957,10 @@ impl DomainRow {
 }
 
 async fn load_domain(state: &AppState, domain: &str) -> sqlx::Result<Option<DomainRow>> {
-    let row: Option<(String, String, String, String, String, Option<String>, String)> =
-        sqlx::query_as(
-            "SELECT domain, project_id, status, verify_token, ingress_secret, verified_at, updated_at \
+    let row: Option<EmailDomainRow> = sqlx::query_as(
+        "SELECT domain, project_id, status, verify_token, ingress_secret, verified_at, updated_at \
              FROM email_domain WHERE domain = ?",
-        )
+    )
         .bind(domain)
         .fetch_optional(&state.pool)
         .await?;
@@ -1012,7 +1020,7 @@ fn attempt_id_from_body(body: &Value) -> String {
                 && id.bytes().all(|b| (0x20..=0x7e).contains(&b))
         })
         .map(str::to_string)
-        .unwrap_or_else(|| models::new_id())
+        .unwrap_or_else(models::new_id)
 }
 
 pub async fn domains_list_handler(
@@ -1027,8 +1035,7 @@ pub async fn domains_list_handler(
     if let Some(res) = ensure_enabled(&state) {
         return res;
     }
-    let rows: Vec<(String, String, String, String, String, Option<String>, String)> =
-        match sqlx::query_as(
+    let rows: Vec<EmailDomainRow> = match sqlx::query_as(
             "SELECT domain, project_id, status, verify_token, ingress_secret, verified_at, updated_at \
              FROM email_domain WHERE project_id = ? ORDER BY domain",
         )
@@ -1597,6 +1604,7 @@ fn escape_plain(value: &str) -> String {
     out
 }
 
+#[allow(clippy::result_large_err)]
 async fn reserve_verification_mail(
     state: &AppState,
     app: &App,
@@ -1894,17 +1902,14 @@ pub(crate) async fn ensure_creator_destination(
     let Some(creator_email) = display.as_deref().and_then(email::normalize_address) else {
         return;
     };
-    let existing: Option<(String, String)> = match sqlx::query_as(
+    let existing: Option<(String, String)> = sqlx::query_as(
         "SELECT id, status FROM email_destination WHERE project_id = ? AND address = ?",
     )
     .bind(&app.id)
     .bind(&creator_email)
     .fetch_optional(&state.pool)
     .await
-    {
-        Ok(row) => row,
-        Err(_) => None,
-    };
+    .unwrap_or_default();
     if let Some((_id, _status)) = existing {
         // Mark an existing matching row as the creator's own destination.
         let _ = sqlx::query(
@@ -2182,6 +2187,35 @@ fn validate_sender(
     ))
 }
 
+/// Collect `boundary=` parameter values from one (possibly folded) MIME
+/// header field, preserving appearance order and deduplicating.
+fn collect_header_boundaries(header: &str, boundaries: &mut Vec<String>) {
+    let lower = header.to_ascii_lowercase();
+    let mut search = 0;
+    while let Some(offset) = lower[search..].find("boundary=") {
+        let value_start = search + offset + "boundary=".len();
+        let rest = &header[value_start..];
+        let leading = rest.len() - rest.trim_start().len();
+        let start = value_start + leading;
+        let after = &header[start..];
+        let value = if let Some(quoted) = after.strip_prefix('"') {
+            match quoted.find('"') {
+                Some(end) => &quoted[..end],
+                None => quoted.split_ascii_whitespace().next().unwrap_or(""),
+            }
+        } else {
+            let end = after
+                .find(|ch: char| ch == ';' || ch.is_ascii_whitespace())
+                .unwrap_or(after.len());
+            &after[..end]
+        };
+        if !value.is_empty() && !boundaries.iter().any(|existing| existing == value) {
+            boundaries.push(value.to_string());
+        }
+        search = value_start;
+    }
+}
+
 /// Normalize random MIME fields Void's builder adds per attempt (`Message-ID`,
 /// `Date`, multipart boundaries) before hashing idempotent payloads.
 fn normalize_mime_for_digest(raw: &[u8]) -> Vec<u8> {
@@ -2204,31 +2238,75 @@ fn normalize_mime_for_digest(raw: &[u8]) -> Vec<u8> {
         kept_headers.push_str(line);
         kept_headers.push_str("\r\n");
     }
+    let mut normalized = format!("{kept_headers}\r\n{body}");
+    // Walk MIME header blocks, including nested multipart part headers, and
+    // collect every boundary parameter. Void folds long boundaries onto a
+    // continuation line, so parse complete folded header fields.
     let mut boundaries: Vec<String> = Vec::new();
-    for line in kept_headers.split("\r\n") {
-        let lower = line.to_ascii_lowercase();
-        let mut search = 0;
-        while let Some(offset) = lower[search..].find("boundary=") {
-            let value_start = search + offset + "boundary=".len();
-            let rest = line[value_start..].trim_start();
-            let value = if let Some(stripped) = rest.strip_prefix('"') {
-                stripped.split('"').next().unwrap_or("")
-            } else {
-                rest.split(';').next().unwrap_or("").trim()
-            };
-            if !value.is_empty() {
-                boundaries.push(value.to_string());
+    {
+        let mut in_headers = true;
+        let mut field = String::new();
+        let mut has_field = false;
+        for line in normalized.split("\r\n") {
+            if in_headers {
+                if line.is_empty() {
+                    if has_field {
+                        collect_header_boundaries(&field, &mut boundaries);
+                        field.clear();
+                        has_field = false;
+                    }
+                    in_headers = false;
+                    continue;
+                }
+                if line.starts_with(' ') || line.starts_with('\t') {
+                    if has_field {
+                        field.push(' ');
+                        field.push_str(line.trim_start());
+                    } else {
+                        field.push_str(line);
+                        has_field = true;
+                    }
+                    continue;
+                }
+                if has_field {
+                    collect_header_boundaries(&field, &mut boundaries);
+                    field.clear();
+                }
+                field.push_str(line);
+                has_field = true;
+                continue;
             }
-            search = value_start + value.len().min(lower.len().saturating_sub(value_start));
+            if let Some(rest) = line.trim_end().strip_prefix("--") {
+                let matched = boundaries
+                    .iter()
+                    .find(|boundary| rest == boundary.as_str() || rest.strip_suffix("--") == Some(boundary.as_str()));
+                if let Some(boundary) = matched {
+                    let closing = rest.len() == boundary.len() + 2
+                        && rest.starts_with(boundary.as_str())
+                        && rest.ends_with("--");
+                    if !closing {
+                        in_headers = true;
+                    }
+                }
+            }
+        }
+        if has_field {
+            collect_header_boundaries(&field, &mut boundaries);
         }
     }
-    let mut normalized_body = body.to_string();
-    for (index, boundary) in boundaries.iter().enumerate() {
-        kept_headers = kept_headers.replace(boundary, &format!("__BOUNDARY_{index}__"));
-        normalized_body = normalized_body
-            .replace(boundary, &format!("__BOUNDARY_{index}__"));
+    // Replace each boundary everywhere (headers, nested part headers and
+    // delimiter lines). Longest first avoids a shorter token matching inside
+    // another boundary value.
+    let mut indexed: Vec<(usize, &str)> = boundaries
+        .iter()
+        .enumerate()
+        .map(|(index, boundary)| (index, boundary.as_str()))
+        .collect();
+    indexed.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
+    for (index, boundary) in indexed {
+        normalized = normalized.replace(boundary, &format!("__VOID_BOUNDARY_{index}__"));
     }
-    format!("{kept_headers}\r\n{normalized_body}").into_bytes()
+    normalized.into_bytes()
 }
 
 fn payload_digest(from: &str, recipients: &[Mailbox], raw_mime: &[u8]) -> String {
@@ -2404,7 +2482,7 @@ async fn handle_send(state: &AppState, app: &App, body: &Map<String, Value>) -> 
                 })
                 .map(str::to_string)
         })
-        .unwrap_or_else(|| models::new_id());
+        .unwrap_or_else(models::new_id);
 
     let (Some(from), Some(mime_base64)) = (from, mime_base64) else {
         return body_error("UPSTREAM_ERROR", "invalid body", StatusCode::BAD_REQUEST);
@@ -3002,6 +3080,7 @@ fn paged_body(page: super::operator_core::Page, total: i64, key: &str, value: Va
     Value::Object(body)
 }
 
+#[allow(clippy::result_large_err)]
 fn policy_from_body(body: &Map<String, Value>) -> Result<EmailRecipientsPolicy, Response> {
     let raw = body
         .get("mode")
@@ -3103,6 +3182,7 @@ pub(super) async fn operator_settings_set(
     }))
 }
 
+#[allow(clippy::result_large_err)]
 fn optional_limit(body: &Map<String, Value>, key: &str) -> Result<Option<i64>, Response> {
     match body.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -3249,15 +3329,7 @@ pub(super) async fn operator_logs(
             return operator_store_unavailable();
         }
     };
-    let rows: Vec<(
-        String,
-        String,
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    )> = match sqlx::query_as(
+    let rows: Vec<EmailLogRow> = match sqlx::query_as(
         "SELECT timestamp, direction, operation_id, status, recipient, \
                 error_code, provider_reference \
          FROM email_log WHERE project_id = ? AND timestamp >= ? \
@@ -3603,6 +3675,7 @@ pub(super) async fn operator_domain_add(
     ok_json(row.row_json(Some(&operation_id), Some("completed")))
 }
 
+#[allow(clippy::result_large_err)]
 async fn operator_load_domain(state: &AppState, domain: &str) -> Result<DomainRow, Response> {
     match load_domain(state, &normalize_domain(domain)).await {
         Ok(Some(row)) => Ok(row),
@@ -3979,6 +4052,25 @@ mod tests {
         map
     }
 
+    fn send_body_from_raw(
+        from: &str,
+        to: &str,
+        key: Option<&str>,
+        raw: &[u8],
+    ) -> Map<String, Value> {
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(raw);
+        let mut map = Map::new();
+        map.insert("from".into(), json!(from));
+        map.insert("recipients".into(), json!([to]));
+        map.insert("mimeBase64".into(), json!(encoded));
+        map.insert("requestId".into(), json!(format!("req-{from}-{to}")));
+        if let Some(key) = key {
+            map.insert("idempotencyKey".into(), json!(key));
+        }
+        map
+    }
+
     fn extract_token(message: &str) -> String {
         let marker = "/email/verify#";
         let start = message.find(marker).expect("verify link") + marker.len();
@@ -4171,7 +4263,66 @@ mod tests {
         let created = chrono::DateTime::parse_from_rfc3339(&created).unwrap();
         let expires = chrono::DateTime::parse_from_rfc3339(&expires).unwrap();
         let days = (expires - created).num_days();
-        assert!(days >= 29 && days <= 30, "expires in 30 days: {days}");
+        assert!((29..=30).contains(&days), "expires in 30 days: {days}");
+    }
+
+    #[tokio::test]
+    async fn void_nested_mime_fixtures_replay_and_conflict() {
+        // Fixtures are raw messages produced by Void 1.17.1 buildMime for the
+        // same nested multipart email (text+html+attachment) with fresh random
+        // Message-ID, Date and top-level/nested boundaries, plus a different
+        // body variant.
+        let fixture_a = include_bytes!("../../../tests/fixtures/void-email/nested-a.eml");
+        let fixture_b = include_bytes!("../../../tests/fixtures/void-email/nested-b.eml");
+        let fixture_other =
+            include_bytes!("../../../tests/fixtures/void-email/nested-other.eml");
+        assert_ne!(&fixture_a[..], &fixture_b[..]);
+        let sink = start_sink().await;
+        let (state, _) = test_state(Some(sink.port), EmailRecipientsPolicy::Any).await;
+        insert_app(&state, "app_1", "app-one").await;
+        let app = db::get_app(&state.pool, "app_1").await.unwrap().unwrap();
+        let from = "app-one+news@mail.example.test";
+        let to = "user@example.org";
+
+        let (status, first) = body_json(
+            handle_send(
+                &state,
+                &app,
+                &send_body_from_raw(from, to, Some("nested-key"), fixture_a),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        assert_eq!(first["ok"], true, "{first}");
+        assert_eq!(sink.data.lock().unwrap().len(), 1);
+        let operation_id = first["operationId"].clone();
+
+        let (status, replay) = body_json(
+            handle_send(
+                &state,
+                &app,
+                &send_body_from_raw(from, to, Some("nested-key"), fixture_b),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{replay}");
+        assert_eq!(replay["operationId"], operation_id);
+        assert_eq!(sink.data.lock().unwrap().len(), 1, "replay must not resend");
+
+        let (status, conflict) = body_json(
+            handle_send(
+                &state,
+                &app,
+                &send_body_from_raw(from, to, Some("nested-key"), fixture_other),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+        assert_eq!(conflict["error"]["code"], "IDEMPOTENCY_CONFLICT");
+        assert_eq!(sink.data.lock().unwrap().len(), 1);
     }
 
     #[test]
