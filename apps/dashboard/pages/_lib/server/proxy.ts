@@ -177,6 +177,32 @@ function upstreamHeaders(request: Request, accessToken: string): Headers {
   return headers;
 }
 
+/** Re-stream an upstream body, ending it (not erroring) when the upstream
+ * aborts: the browser left (request.signal aborted the upstream fetch) or
+ * the runner dropped the connection. An errored body would surface as an
+ * unhandled "terminated" failure in the console server; clients already
+ * treat a closed stream as "reconnect". */
+export function endOnAbort(body: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
+  const reader = body.getReader();
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          controller.close();
+        } else {
+          controller.enqueue(value);
+        }
+      } catch {
+        controller.close();
+      }
+    },
+    cancel(reason) {
+      return reader.cancel(reason).catch(() => {});
+    },
+  });
+}
+
 function responseFromUpstream(upstream: Response): Response {
   const headers = new Headers();
   for (const [name, value] of upstream.headers) {
@@ -187,9 +213,12 @@ function responseFromUpstream(upstream: Response): Response {
   }
   headers.set("content-security-policy", PROXY_CSP);
   const body =
-    upstream.status === 204 || upstream.status === 205 || upstream.status === 304
+    upstream.status === 204 ||
+    upstream.status === 205 ||
+    upstream.status === 304 ||
+    upstream.body === null
       ? null
-      : upstream.body;
+      : endOnAbort(upstream.body);
   return new Response(body, {
     status: upstream.status,
     statusText: upstream.statusText,

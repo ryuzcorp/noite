@@ -274,7 +274,7 @@ start_console() {
       --setenv=CONSOLE_SETUP_TOKEN="$CONSOLE_SETUP_TOKEN" \
       --setenv=CONSOLE_VAULT_KEY="$CONSOLE_VAULT_KEY" \
       --setenv=BETTER_AUTH_SECRET="$BETTER_AUTH_SECRET" \
-      --setenv=CONSOLE_DEV_SEED=1 \
+      --setenv=CONSOLE_DEV_SEED=1 --setenv=CONSOLE_DEV=1 \
       /bin/sh -c 'exec "$1" dev --host "$2" --port "$3" --strictPort >> "$4" 2>&1' \
       noite-console "$VP_BIN" "$CONSOLE_HOST" "$CONSOLE_PORT" "$STATE_DIR/console.log" \
       >/dev/null 2>&1; then
@@ -299,7 +299,7 @@ start_console() {
       CONSOLE_SETUP_TOKEN="$CONSOLE_SETUP_TOKEN" \
       CONSOLE_VAULT_KEY="$CONSOLE_VAULT_KEY" \
       BETTER_AUTH_SECRET="$BETTER_AUTH_SECRET" \
-      CONSOLE_DEV_SEED=1 \
+      CONSOLE_DEV_SEED=1 CONSOLE_DEV=1 \
         nohup setsid "$VP_BIN" dev --host "$CONSOLE_HOST" --port "$CONSOLE_PORT" --strictPort \
           > "$STATE_DIR/console.log" 2>&1 < /dev/null &
       echo $! > "$STATE_DIR/console.pid"
@@ -469,7 +469,7 @@ connect_console_instance() {
   local cookie principal runner_session_token headers body authorize_url nonce authorize_status consent_headers location callback_headers callback_location
   cookie="$(cat "$COOKIE_FILE")"
   local existing
-  existing="$(curl -fsS "$CONSOLE_ORIGIN/api/instances" -H "Cookie: $cookie")"
+  existing="$(curl -fsS "$CONSOLE_ORIGIN/api/instances" -H "Cookie: $cookie" -H "x-noite-console: 1")"
   local instance_id
   instance_id="$(printf '%s' "$existing" | jq -r --arg origin "$API_ORIGIN" \
     '.instances[]? | select(.apiOrigin == $origin and .status == "ok") | .id' | head -n1 || true)"
@@ -537,7 +537,7 @@ connect_console_instance() {
   esac
 
   local me
-  me="$(curl -fsS "$CONSOLE_ORIGIN/api/me" -H "Cookie: $cookie")"
+  me="$(curl -fsS "$CONSOLE_ORIGIN/api/me" -H "Cookie: $cookie" -H "x-noite-console: 1")"
   instance_id="$(printf '%s' "$me" | jq -r --arg origin "$API_ORIGIN" \
     '.instances[]? | select(.apiOrigin == $origin) | .id' | head -n1 || true)"
   [ -n "$instance_id" ] || { printf '%s\n' "$me" >&2; die "connected instance not listed by /api/me"; }
@@ -871,13 +871,13 @@ verify_console_proxy() {
   local cookie instance_id projects project_id deployments logs metrics
   cookie="$(cat "$COOKIE_FILE")"
   instance_id="$(cat "$INSTANCE_FILE")"
-  projects="$(curl -fsS "$CONSOLE_ORIGIN/api/i/$instance_id/projects?limit=100" -H "Cookie: $cookie")"
+  projects="$(curl -fsS "$CONSOLE_ORIGIN/api/i/$instance_id/projects?limit=100" -H "Cookie: $cookie" -H "x-noite-console: 1")"
   local count
   count="$(printf '%s' "$projects" | jq '.projects | length')"
   [ "$count" -ge 3 ] || { printf '%s\n' "$projects" >&2; die "console proxy returned $count projects (expected 3)"; }
   log "console proxy: $count projects"
   project_id="$(printf '%s' "$projects" | jq -r '.projects[] | select(.slug=="acme-web") | .id' | head -n1)"
-  deployments="$(curl -fsS "$CONSOLE_ORIGIN/api/i/$instance_id/projects/$project_id/deployments?limit=5" -H "Cookie: $cookie")"
+  deployments="$(curl -fsS "$CONSOLE_ORIGIN/api/i/$instance_id/projects/$project_id/deployments?limit=5" -H "Cookie: $cookie" -H "x-noite-console: 1")"
   [ "$(printf '%s' "$deployments" | jq '.deployments | length')" -ge 1 ] || die "console proxy returned no deployments"
   # Log, metric and error ingestion flushes asynchronously: poll until all
   # three seeded projects show request logs, metric buckets and open issues.
@@ -886,15 +886,15 @@ verify_console_proxy() {
     all_ok=1
     for slug in acme-web acme-api acme-docs; do
       pid="$(printf '%s' "$projects" | jq -r --arg slug "$slug" '.projects[] | select(.slug==$slug) | .id' | head -n1)"
-      logs="$(curl -fsS "$CONSOLE_ORIGIN/api/i/$instance_id/projects/$pid/logs?hours=1" -H "Cookie: $cookie" 2>/dev/null || true)"
-      metrics="$(curl -fsS "$CONSOLE_ORIGIN/api/i/$instance_id/projects/$pid/metrics?hours=1" -H "Cookie: $cookie" 2>/dev/null || true)"
+      logs="$(curl -fsS "$CONSOLE_ORIGIN/api/i/$instance_id/projects/$pid/logs?hours=1" -H "Cookie: $cookie" -H "x-noite-console: 1" 2>/dev/null || true)"
+      metrics="$(curl -fsS "$CONSOLE_ORIGIN/api/i/$instance_id/projects/$pid/metrics?hours=1" -H "Cookie: $cookie" -H "x-noite-console: 1" 2>/dev/null || true)"
       if ! printf '%s' "$logs" | jq -e 'type == "array" and length > 0 and ([.[] | select(type == "string" and (startswith("request ") or startswith("ERROR ")))] | length > 0)' >/dev/null 2>&1; then
         all_ok=0
       fi
       if ! printf '%s' "$metrics" | jq -e 'type == "array" and length > 0' >/dev/null 2>&1; then
         all_ok=0
       fi
-      if ! curl -fsS "$CONSOLE_ORIGIN/api/i/$instance_id/projects/$pid/errors?status=open" -H "Cookie: $cookie" 2>/dev/null \
+      if ! curl -fsS "$CONSOLE_ORIGIN/api/i/$instance_id/projects/$pid/errors?status=open" -H "Cookie: $cookie" -H "x-noite-console: 1" 2>/dev/null \
         | jq -e '.counts.open > 0 and (.issues | length) > 0' >/dev/null 2>&1; then
         all_ok=0
       fi
@@ -910,16 +910,16 @@ verify_console_proxy() {
   log "console proxy: request logs, metrics buckets and open errors are populated for all projects"
   local docs_id docs_deployments domains web_env
   docs_id="$(printf '%s' "$projects" | jq -r '.projects[] | select(.slug=="acme-docs") | .id' | head -n1)"
-  docs_deployments="$(curl -fsS "$CONSOLE_ORIGIN/api/i/$instance_id/projects/$docs_id/deployments?limit=50" -H "Cookie: $cookie")"
+  docs_deployments="$(curl -fsS "$CONSOLE_ORIGIN/api/i/$instance_id/projects/$docs_id/deployments?limit=50" -H "Cookie: $cookie" -H "x-noite-console: 1")"
   printf '%s' "$docs_deployments" | jq -e '
     ([.deployments[]? | select(.status == "failed")] | length > 0)
     and ([.deployments[]? | select(.sourceRef == "refs/heads/preview" and .status == "serving")] | length > 0)
     and ([.deployments[]? | select(.sourceRef == "production" and .status == "serving")] | length > 0)
   ' >/dev/null || { printf '%s\n' "$docs_deployments" >&2; die "acme-docs deployment history is missing failed/preview/production"; }
-  domains="$(curl -fsS "$CONSOLE_ORIGIN/api/i/$instance_id/projects/$project_id/domains" -H "Cookie: $cookie")"
+  domains="$(curl -fsS "$CONSOLE_ORIGIN/api/i/$instance_id/projects/$project_id/domains" -H "Cookie: $cookie" -H "x-noite-console: 1")"
   printf '%s' "$domains" | jq -e 'any(.[]; .hostname == "shop.acme-demo.example" and .status == "pending")' >/dev/null \
     || die "acme-web pending custom domain is missing"
-  web_env="$(curl -fsS "$CONSOLE_ORIGIN/api/i/$instance_id/projects/$project_id/env" -H "Cookie: $cookie")"
+  web_env="$(curl -fsS "$CONSOLE_ORIGIN/api/i/$instance_id/projects/$project_id/env" -H "Cookie: $cookie" -H "x-noite-console: 1")"
   printf '%s' "$web_env" | jq -e 'any(.[]; .name == "FLAG_NEW_CHECKOUT" and .value == "1" and .secret == false)' >/dev/null \
     || die "acme-web FLAG_NEW_CHECKOUT env var is missing"
   log "console proxy: deployment history (failed + preview + recovery), pending domain and env flag present"
@@ -949,7 +949,7 @@ cmd_seed() {
   mint_console_cookie "$db" "dev@console.local"
   local cookie
   cookie="$(cat "$COOKIE_FILE")"
-  curl -fsS "$CONSOLE_ORIGIN/api/me" -H "Cookie: $cookie" >/dev/null \
+  curl -fsS "$CONSOLE_ORIGIN/api/me" -H "Cookie: $cookie" -H "x-noite-console: 1" >/dev/null \
     || die "minted console session cookie was not accepted by /api/me"
   log "console dev session accepted"
 
@@ -1010,7 +1010,7 @@ cmd_status() {
     if [ -f "$INSTANCE_FILE" ]; then
       printf 'Console instance:  %s\n' "$(cat "$INSTANCE_FILE")"
     fi
-    if curl -fsS --max-time 3 "$CONSOLE_ORIGIN/api/me" -H "Cookie: $cookie" >/dev/null 2>&1; then
+    if curl -fsS --max-time 3 "$CONSOLE_ORIGIN/api/me" -H "Cookie: $cookie" -H "x-noite-console: 1" >/dev/null 2>&1; then
       printf 'Session check:     accepted by %s/api/me\n' "$CONSOLE_ORIGIN"
     else
       printf 'Session check:     console not answering (is the dev server up?)\n'

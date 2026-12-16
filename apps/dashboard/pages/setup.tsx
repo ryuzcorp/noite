@@ -4,28 +4,64 @@
 // the first user sign-up is closed.
 import * as stylex from "@stylexjs/stylex";
 import { button } from "coatx/button";
-import { card, cardContent, cardDescription, cardHeader, cardTitle } from "coatx/card";
 import { input } from "coatx/input";
 import { label } from "coatx/label";
+import { colors } from "coatx/tokens.stylex";
 import { atom, watch } from "ilha";
+import { KeyRound } from "lucide";
 
 import { authClient } from "./_lib/auth-client.ts";
-import { loadConsole } from "./_lib/console.ts";
-import { Note, PageHeader, Subtle } from "./_ui.tsx";
+import { Icon } from "./_shell.tsx";
+import { Note } from "./_ui.tsx";
+import { BrandMark } from "./layout.tsx";
 
 const styles = stylex.create({
   stack: {
     display: "flex",
     flexDirection: "column",
+    gap: "1.5rem",
+  },
+  form: {
+    display: "flex",
+    flexDirection: "column",
     gap: "1rem",
-    maxWidth: "32rem",
-    marginInlineStart: "auto",
-    marginInlineEnd: "auto",
+  },
+  brand: {
+    width: "2.25rem",
+    height: "2rem",
+  },
+  heading: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "0.375rem",
+  },
+  title: {
+    margin: 0,
+    fontSize: "1.5rem",
+    fontWeight: 600,
+    letterSpacing: "-0.02em",
+    color: colors.foreground,
+  },
+  lead: {
+    margin: 0,
+    fontSize: "0.875rem",
+    lineHeight: 1.5,
+    color: colors.mutedForeground,
   },
   field: {
     display: "flex",
     flexDirection: "column",
     gap: "0.375rem",
+  },
+  action: {
+    width: "100%",
+    height: "2.75rem",
+    gap: "0.5rem",
+  },
+  hint: {
+    margin: 0,
+    fontSize: "0.8125rem",
+    color: colors.mutedForeground,
   },
 });
 
@@ -70,8 +106,7 @@ export default function Setup() {
       });
       if (result.data) {
         done.set(true);
-        await loadConsole(true);
-        window.location.assign("/instances");
+        window.location.assign("/");
         return;
       }
       problem.set(result.error?.message ?? "Passkey registration did not complete.");
@@ -82,78 +117,83 @@ export default function Setup() {
     }
   }
 
+  const tokenFromLink = atom(false);
+  watch.once(() => {
+    if (typeof location !== "undefined") {
+      tokenFromLink.set(new URLSearchParams(location.search).get("token") !== null);
+    }
+  });
+
   return (
     <div class={stylex.attrs(styles.stack).class}>
-      <PageHeader
-        title="Set up the console"
-        description="Create the first console account with a passkey and the one-time setup token."
-      />
-      <section aria-label="Setup" class={card()}>
-        <div class={cardHeader()}>
-          <h2 class={cardTitle()}>First account</h2>
-          <p class={cardDescription()}>
-            Sign-up is open only while no user exists. Afterwards this link is closed.
-          </p>
+      <BrandMark class={stylex.attrs(styles.brand).class} />
+      <div class={stylex.attrs(styles.heading).class}>
+        <h1 class={stylex.attrs(styles.title).class}>Set up Noite Console</h1>
+        <p class={stylex.attrs(styles.lead).class}>
+          Create the owner account. This link works once; sign-up closes after it.
+        </p>
+      </div>
+      {problem() === null ? null : (
+        <Note tone="destructive" title="Setup failed">
+          {problem()}
+        </Note>
+      )}
+      {done() ? <Note title="Account created">Opening your console…</Note> : null}
+      <div class={stylex.attrs(styles.form).class}>
+        <div class={stylex.attrs(styles.field).class}>
+          <label class={label()} for="setup-name">
+            Name
+          </label>
+          <input
+            id="setup-name"
+            class={input()}
+            type="text"
+            autocomplete="name"
+            value={name()}
+            oninput={(event) => name.set((event.target as HTMLInputElement).value)}
+          />
         </div>
-        <div class={cardContent()}>
-          <div class={stylex.attrs(styles.stack).class}>
-            {problem() === null ? null : (
-              <Note tone="destructive" title="Setup failed">
-                {problem()}
-              </Note>
-            )}
-            {done() ? <Note title="Account created">Redirecting to your instances…</Note> : null}
-            <div class={stylex.attrs(styles.field).class}>
-              <label class={label()} for="setup-name">
-                Name
-              </label>
-              <input
-                id="setup-name"
-                class={input()}
-                type="text"
-                autocomplete="name"
-                value={name()}
-                oninput={(event) => name.set((event.target as HTMLInputElement).value)}
-              />
-            </div>
-            <div class={stylex.attrs(styles.field).class}>
-              <label class={label()} for="setup-email">
-                Email
-              </label>
-              <input
-                id="setup-email"
-                class={input()}
-                type="email"
-                autocomplete="email"
-                value={email()}
-                oninput={(event) => email.set((event.target as HTMLInputElement).value)}
-              />
-            </div>
-            <div class={stylex.attrs(styles.field).class}>
-              <label class={label()} for="setup-token">
-                Setup token
-              </label>
-              <input
-                id="setup-token"
-                class={input()}
-                type="password"
-                autocomplete="off"
-                value={token()}
-                oninput={(event) => token.set((event.target as HTMLInputElement).value)}
-              />
-            </div>
-            <button
-              type="button"
-              class={button()}
-              disabled={working()}
-              onclick={() => void createAccount()}
-            >
-              {working() ? "Waiting for passkey…" : "Create account with a passkey"}
-            </button>
-            <Subtle>Register a passkey on this device. You can add more passkeys later.</Subtle>
+        <div class={stylex.attrs(styles.field).class}>
+          <label class={label()} for="setup-email">
+            Email
+          </label>
+          <input
+            id="setup-email"
+            class={input()}
+            type="email"
+            autocomplete="email"
+            value={email()}
+            oninput={(event) => email.set((event.target as HTMLInputElement).value)}
+          />
+        </div>
+        {tokenFromLink() ? null : (
+          <div class={stylex.attrs(styles.field).class}>
+            <label class={label()} for="setup-token">
+              Setup token
+            </label>
+            <input
+              id="setup-token"
+              class={input()}
+              type="password"
+              autocomplete="off"
+              value={token()}
+              oninput={(event) => token.set((event.target as HTMLInputElement).value)}
+            />
           </div>
-        </div>
-      </section>
+        )}
+      </div>
+      <button
+        type="button"
+        class={`${button({ size: "lg" })} ${stylex.attrs(styles.action).class}`}
+        disabled={working()}
+        onclick={() => void createAccount()}
+      >
+        <Icon icon={KeyRound} />
+        {working() ? "Waiting for your passkey…" : "Create account with a passkey"}
+      </button>
+      <p class={stylex.attrs(styles.hint).class}>
+        Your device stores the passkey. Add more devices later from Account.
+      </p>
     </div>
   );
 }

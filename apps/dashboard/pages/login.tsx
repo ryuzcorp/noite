@@ -1,42 +1,78 @@
-// Console login: passkey sign-in (no password, no email link). The session
-// cookie is HttpOnly and lasts 7 days sliding, capped at 30 days absolute.
+// Console login: passkey sign-in only. The session cookie is HttpOnly, 7 days
+// sliding, capped at 30 days absolute; `/` then lands on the last instance.
 import { Link } from "@ilha/void";
 import * as stylex from "@stylexjs/stylex";
 import { button } from "coatx/button";
-import { card, cardContent, cardDescription, cardHeader, cardTitle } from "coatx/card";
+import { colors } from "coatx/tokens.stylex";
 import { atom } from "ilha";
+import { KeyRound } from "lucide";
 
 import { authClient } from "./_lib/auth-client.ts";
-import { loadConsole } from "./_lib/console.ts";
-import { Note, PageHeader, Subtle } from "./_ui.tsx";
+import { Icon } from "./_shell.tsx";
+import { Note } from "./_ui.tsx";
+import { BrandMark } from "./layout.tsx";
 
 const styles = stylex.create({
   stack: {
     display: "flex",
     flexDirection: "column",
-    gap: "1rem",
-    maxWidth: "32rem",
-    marginInlineStart: "auto",
-    marginInlineEnd: "auto",
+    gap: "1.5rem",
+  },
+  brand: {
+    width: "2.25rem",
+    height: "2rem",
+  },
+  heading: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "0.375rem",
+  },
+  title: {
+    margin: 0,
+    fontSize: "1.5rem",
+    fontWeight: 600,
+    letterSpacing: "-0.02em",
+    color: colors.foreground,
+  },
+  lead: {
+    margin: 0,
+    fontSize: "0.875rem",
+    lineHeight: 1.5,
+    color: colors.mutedForeground,
+  },
+  action: {
+    width: "100%",
+    height: "2.75rem",
+    gap: "0.5rem",
+  },
+  foot: {
+    margin: 0,
+    paddingTop: "1rem",
+    borderTopWidth: 1,
+    borderTopStyle: "solid",
+    borderTopColor: colors.border,
+    fontSize: "0.8125rem",
+    color: colors.mutedForeground,
+  },
+  link: {
+    color: colors.foreground,
   },
 });
 
-function nextTarget(): string {
-  if (typeof location === "undefined") {
-    return "/instances";
-  }
-  const raw = new URLSearchParams(location.search).get("next");
+/** Same-origin path from `?next=`, else the console home. */
+export function nextTarget(search: string, origin: string): string {
+  const raw = new URLSearchParams(search).get("next");
   if (raw !== null && raw.startsWith("/") && !raw.startsWith("//") && !raw.startsWith("/\\")) {
     try {
-      const target = new URL(raw, location.origin);
-      if (target.origin === location.origin) {
+      const target = new URL(raw, origin);
+      if (target.origin === origin) {
         return `${target.pathname}${target.search}${target.hash}`;
       }
     } catch {
-      // Fall through to the default destination.
+      // Fall through to the console home.
     }
   }
-  return "/instances";
+  return "/";
 }
 
 export default function Login() {
@@ -49,8 +85,7 @@ export default function Login() {
     try {
       const result = await authClient.signIn.passkey();
       if (result.data) {
-        await loadConsole(true);
-        window.location.assign(nextTarget());
+        window.location.assign(nextTarget(location.search, location.origin));
         return;
       }
       problem.set(result.error?.message ?? "Passkey sign-in did not complete.");
@@ -63,36 +98,34 @@ export default function Login() {
 
   return (
     <div class={stylex.attrs(styles.stack).class}>
-      <PageHeader title="Sign in" description="Use the passkey you registered for this console." />
-      <section aria-label="Passkey sign-in" class={card()}>
-        <div class={cardHeader()}>
-          <h2 class={cardTitle()}>Passkey</h2>
-          <p class={cardDescription()}>
-            The console keeps your connections server-side; the browser never holds a runner token.
-          </p>
-        </div>
-        <div class={cardContent()}>
-          <div class={stylex.attrs(styles.stack).class}>
-            {problem() === null ? null : (
-              <Note tone="destructive" title="Sign-in failed">
-                {problem()}
-              </Note>
-            )}
-            <button
-              type="button"
-              class={button()}
-              disabled={working()}
-              onclick={() => void signIn()}
-            >
-              {working() ? "Waiting for passkey…" : "Sign in with a passkey"}
-            </button>
-            <Subtle>
-              First run? Open your one-time setup link (<code>/setup?token=…</code>) to create the
-              first account. <Link href="/setup">Setup</Link>
-            </Subtle>
-          </div>
-        </div>
-      </section>
+      <BrandMark class={stylex.attrs(styles.brand).class} />
+      <div class={stylex.attrs(styles.heading).class}>
+        <h1 class={stylex.attrs(styles.title).class}>Sign in to Noite</h1>
+        <p class={stylex.attrs(styles.lead).class}>
+          Every instance you connect stays connected. One passkey, no passwords.
+        </p>
+      </div>
+      {problem() === null ? null : (
+        <Note tone="destructive" title="Sign-in failed">
+          {problem()}
+        </Note>
+      )}
+      <button
+        type="button"
+        class={`${button({ size: "lg" })} ${stylex.attrs(styles.action).class}`}
+        disabled={working()}
+        onclick={() => void signIn()}
+      >
+        <Icon icon={KeyRound} />
+        {working() ? "Waiting for your passkey…" : "Continue with passkey"}
+      </button>
+      <p class={stylex.attrs(styles.foot).class}>
+        Setting up a new console? Open the one-time setup link from your install, or go to{" "}
+        <Link href="/setup" class={stylex.attrs(styles.link).class}>
+          setup
+        </Link>
+        .
+      </p>
     </div>
   );
 }

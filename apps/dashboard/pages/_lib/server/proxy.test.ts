@@ -5,7 +5,12 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from "vite-plus/test";
 import { createTestEnv, type TestEnv } from "void/testing";
 
-import { handleProxyRequest, MAX_REPLAYABLE_BODY_BYTES, type ProxyRuntime } from "./proxy.ts";
+import {
+  endOnAbort,
+  handleProxyRequest,
+  MAX_REPLAYABLE_BODY_BYTES,
+  type ProxyRuntime,
+} from "./proxy.ts";
 import { getInstance, insertConnectedInstance } from "./store.ts";
 import { encryptToken, importVaultKey } from "./vault.ts";
 
@@ -655,4 +660,21 @@ test("encoded slash and double-encoded segments are refused before any upstream 
     expect(await response.json()).toMatchObject({ code: "invalid_path" });
   }
   expect(upstreamCalls).toBe(0);
+});
+
+test("an upstream stream that aborts mid-flight ends the proxied body instead of erroring", async () => {
+  const encoder = new TextEncoder();
+  let sent = false;
+  const upstream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (!sent) {
+        sent = true;
+        controller.enqueue(encoder.encode("data: one\n\n"));
+        return;
+      }
+      controller.error(new TypeError("terminated"));
+    },
+  });
+  const text = await new Response(endOnAbort(upstream)).text();
+  expect(text).toBe("data: one\n\n");
 });
