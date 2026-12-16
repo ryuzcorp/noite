@@ -615,6 +615,14 @@ CREATE TABLE IF NOT EXISTS grant (
   created_at TEXT NOT NULL
 );
 
+-- Project-scoped CI tokens minted by the Void/Cello token routes. The marker
+-- distinguishes them from every other bearer a principal holds (OAuth access,
+-- session, login, admin grants) so token listings only show minted tokens.
+CREATE TABLE IF NOT EXISTS project_token (
+  grant_id TEXT PRIMARY KEY NOT NULL REFERENCES grant(id) ON DELETE CASCADE,
+  created_at TEXT NOT NULL
+);
+
 -- Entitlements (SPEC-V2 §4.4 review): what a principal *holds*, with no
 -- bearer attached. Bearer rows in `grant` are capabilities (whoever holds
 -- the token may call); entitlement rows are the principal's standing

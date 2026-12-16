@@ -93,6 +93,15 @@ CREATE INDEX IF NOT EXISTS idx_target_deployment_status
   ON target_deployment(target_id, status);
 CREATE INDEX IF NOT EXISTS idx_target_deployment_deploy
   ON target_deployment(deploy_id);
+-- The principal whose grant created one attempt (the contract's deployment
+-- `actor`). One row per attempt, written once by the triggering mutation so
+-- re-deploying the same SHA or coalescing onto a live attempt never rewrites
+-- who started the earlier attempt.
+CREATE TABLE IF NOT EXISTS deployment_actor (
+  deployment_id TEXT PRIMARY KEY NOT NULL REFERENCES target_deployment(id) ON DELETE CASCADE,
+  principal_id TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
 -- Every attempt that ever served traffic (`try_activate` applied for it).
 -- The attempt row itself cannot record this: its status moves on to
 -- `superseded` when the next generation activates, and the list endpoint

@@ -201,8 +201,14 @@ async fn verification_handler(
     Extension(access): Extension<Access>,
     Path(project_id): Path<String>,
 ) -> Result<Json<TransferVerification>, ApiError> {
-    require_project_read(&access, &project_id)?;
-    verification::project_verification(&state.pool, state.config.cf_zone_id.as_deref(), &project_id)
+    let app = super::farol_projects::resolve_scoped_project(
+        &state.pool,
+        &access,
+        &project_id,
+        require_project_read,
+    )
+    .await?;
+    verification::project_verification(&state.pool, state.config.cf_zone_id.as_deref(), &app.id)
         .await
         .map_err(ApiError::from_anyhow)?
         .map(Json)

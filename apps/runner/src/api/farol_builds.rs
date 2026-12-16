@@ -182,13 +182,6 @@ fn require_project_deploy(access: &Access, project_id: &str) -> Result<(), ApiEr
     }
 }
 
-async fn project_lookup(pool: &sqlx::SqlitePool, id: &str) -> Result<App, ApiError> {
-    crate::db::get_app(pool, id.trim())
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?
-        .ok_or_else(|| ApiError::not_found("project not found"))
-}
-
 fn internal(e: impl std::fmt::Display) -> ApiError {
     tracing::warn!(error = %e, "build check datastore failure");
     ApiError::internal_fixed("build check store unavailable")
@@ -290,13 +283,24 @@ pub async fn start_build(
     body: StartBuildBody,
 ) -> Result<(Build, bool), ApiError> {
     let project = project.trim();
-    if let Err(e) = require_project_deploy(access, project) {
-        // Scope denials are admissions too: audit them (no project id, the
-        // path value is unvalidated before the scope check).
-        audit_start(&state.pool, access, None, None, "denied").await;
-        return Err(e);
-    }
-    let app = project_lookup(&state.pool, project).await?;
+    let app = match super::farol_projects::resolve_scoped_project(
+        &state.pool,
+        access,
+        project,
+        require_project_deploy,
+    )
+    .await
+    {
+        Ok(app) => app,
+        Err(error) => {
+            if matches!(error, ApiError::Forbidden(_)) {
+                // Scope denials are admissions too: audit them (no project id,
+                // the path value is unvalidated before the scope check).
+                audit_start(&state.pool, access, None, None, "denied").await;
+            }
+            return Err(error);
+        }
+    };
     let source_ref = body.source_ref.trim().to_string();
     if !forge::is_draft_ref(&source_ref) {
         audit_start(&state.pool, access, Some(&app.id), None, "denied").await;
@@ -559,9 +563,13 @@ pub async fn get_build(
     project: &str,
     build_id: &str,
 ) -> Result<Build, ApiError> {
-    let project = project.trim();
-    require_project_deploy(access, project)?;
-    let app = project_lookup(&state.pool, project).await?;
+    let app = super::farol_projects::resolve_scoped_project(
+        &state.pool,
+        access,
+        project.trim(),
+        require_project_deploy,
+    )
+    .await?;
     let row = builds::get(&state.pool, &app.id, build_id.trim())
         .await
         .map_err(internal)?
@@ -583,9 +591,13 @@ pub async fn get_build_log(
     build_id: &str,
     query: BuildLogQuery,
 ) -> Result<BuildLog, ApiError> {
-    let project = project.trim();
-    require_project_deploy(access, project)?;
-    let app = project_lookup(&state.pool, project).await?;
+    let app = super::farol_projects::resolve_scoped_project(
+        &state.pool,
+        access,
+        project.trim(),
+        require_project_deploy,
+    )
+    .await?;
     let row = builds::get(&state.pool, &app.id, build_id.trim())
         .await
         .map_err(internal)?

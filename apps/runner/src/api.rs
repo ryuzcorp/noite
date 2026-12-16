@@ -35,7 +35,7 @@ mod farol_observe;
 mod farol_ops;
 mod farol_pairing;
 mod farol_previews;
-mod farol_projects;
+pub(crate) mod farol_projects;
 mod farol_replay;
 mod farol_sandbox;
 mod farol_snapshots;

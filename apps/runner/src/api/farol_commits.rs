@@ -114,13 +114,6 @@ fn require_project_deploy(access: &Access, project_id: &str) -> Result<(), ApiEr
     }
 }
 
-async fn project_lookup(pool: &sqlx::SqlitePool, id: &str) -> Result<App, ApiError> {
-    crate::db::get_app(pool, id.trim())
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?
-        .ok_or_else(|| ApiError::not_found("project not found"))
-}
-
 /// Best-effort mutation audit: a failure to append never fails the mutation
 /// itself, it only logs.
 async fn audit_mutation(
@@ -530,10 +523,6 @@ pub fn commit_router(state: &AppState) -> Router<AppState> {
         .layer(middleware::from_fn(response_policy))
         .layer(crate::api::farol::dashboard_cors(&origins))
         .layer(middleware::from_fn_with_state(origins, check_origin))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            crate::api::farol_projects::resolve_project_path,
-        ))
 }
 
 /// OpenAPI surface of this module: REST paths plus the schemas they serve.
@@ -601,9 +590,16 @@ async fn resolve_read_ref(
     }
 }
 
-/// The app plus its manifest-synced push mirror.
-async fn app_repo(state: &AppState, id: &str) -> Result<(App, std::path::PathBuf), ApiError> {
-    let app = project_lookup(&state.pool, id).await?;
+/// The app plus its manifest-synced push mirror, resolved by id or slug
+/// under `check` (scope before existence).
+async fn app_repo(
+    state: &AppState,
+    access: &Access,
+    id: &str,
+    check: fn(&Access, &str) -> Result<(), ApiError>,
+) -> Result<(App, std::path::PathBuf), ApiError> {
+    let app = super::farol_projects::resolve_scoped_project(&state.pool, access, id.trim(), check)
+        .await?;
     let bare = forge::read_mirror(state, &app.slug)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -815,8 +811,13 @@ pub async fn create_commit(
         .await;
         return Err(limited);
     }
-    require_project_deploy(access, project)?;
-    let app = project_lookup(&state.pool, project).await?;
+    let app = super::farol_projects::resolve_scoped_project(
+        &state.pool,
+        access,
+        project,
+        require_project_deploy,
+    )
+    .await?;
     crate::service::fence::require_writable(&state.pool, &app.id).await?;
 
     // Target: `mode: "draft"` writes `refs/drafts/<draft>`; otherwise `ref`
@@ -1075,8 +1076,13 @@ pub async fn promote_draft(
     body: PromoteBody,
 ) -> Result<(Promoted, bool), ApiError> {
     let project = project.trim();
-    require_project_deploy(access, project)?;
-    let app = project_lookup(&state.pool, project).await?;
+    let app = super::farol_projects::resolve_scoped_project(
+        &state.pool,
+        access,
+        project,
+        require_project_deploy,
+    )
+    .await?;
     crate::service::fence::require_writable(&state.pool, &app.id).await?;
     let draft = body.draft.trim();
     if !forge::valid_draft_id(draft) {
@@ -1288,8 +1294,13 @@ pub async fn delete_draft(
     draft: &str,
 ) -> Result<(), ApiError> {
     let project = project.trim();
-    require_project_deploy(access, project)?;
-    let app = project_lookup(&state.pool, project).await?;
+    let app = super::farol_projects::resolve_scoped_project(
+        &state.pool,
+        access,
+        project,
+        require_project_deploy,
+    )
+    .await?;
     crate::service::fence::require_writable(&state.pool, &app.id).await?;
     let draft = draft.trim();
     if !forge::valid_draft_id(draft) {
@@ -1323,9 +1334,7 @@ pub async fn read_tree(
     project: &str,
     query: &TreeQuery,
 ) -> Result<source::TreeResponse, ApiError> {
-    let project = project.trim();
-    require_project_read(access, project)?;
-    let (app, bare) = app_repo(state, project).await?;
+    let (app, bare) = app_repo(state, access, project, require_project_read).await?;
     let _ = app;
     let sha = resolve_read_ref(&bare, query.r#ref.as_deref()).await?;
     let prefix = query
@@ -1355,9 +1364,7 @@ pub async fn read_file(
     path: &str,
     reference: Option<&str>,
 ) -> Result<source::BlobResponse, ApiError> {
-    let project = project.trim();
-    require_project_read(access, project)?;
-    let (app, bare) = app_repo(state, project).await?;
+    let (app, bare) = app_repo(state, access, project, require_project_read).await?;
     let _ = app;
     let sha = resolve_read_ref(&bare, reference).await?;
     if !source::valid_path(path) {
@@ -1539,8 +1546,6 @@ pub async fn search_code(
     project: &str,
     query: &SearchQuery,
 ) -> Result<SearchResponse, ApiError> {
-    let project = project.trim();
-    require_project_read(access, project)?;
     if query.query.is_empty() || query.query.len() > MAX_QUERY_BYTES {
         return Err(ApiError::bad("query must be 1-512 bytes"));
     }
@@ -1567,7 +1572,7 @@ pub async fn search_code(
         .clamp(1, MAX_SEARCH_MATCHES);
     let include_generated = query.include_generated.unwrap_or(false);
 
-    let (app, bare) = app_repo(state, project).await?;
+    let (app, bare) = app_repo(state, access, project, require_project_read).await?;
     let _ = app;
     let sha = resolve_read_ref(&bare, query.r#ref.as_deref()).await?;
     let git_dir = format!("--git-dir={}", bare.display());
@@ -1749,8 +1754,6 @@ pub async fn read_history(
     project: &str,
     query: &HistoryQuery,
 ) -> Result<forge::GitLog, ApiError> {
-    let project = project.trim();
-    require_project_read(access, project)?;
     if let Some(path) = query
         .path
         .as_deref()
@@ -1761,7 +1764,7 @@ pub async fn read_history(
             return Err(ApiError::bad(format!("invalid path {path:?}")));
         }
     }
-    let (app, bare) = app_repo(state, project).await?;
+    let (app, bare) = app_repo(state, access, project, require_project_read).await?;
     let _ = app;
     let sha = match query
         .r#ref
@@ -1812,9 +1815,7 @@ pub async fn read_commit(
     project: &str,
     sha: &str,
 ) -> Result<forge::GitCommitDetail, ApiError> {
-    let project = project.trim();
-    require_project_read(access, project)?;
-    let (app, bare) = app_repo(state, project).await?;
+    let (app, bare) = app_repo(state, access, project, require_project_read).await?;
     let _ = app;
     let resolved = forge::resolve_api_ref(&bare, sha.trim())
         .await
@@ -1832,12 +1833,10 @@ pub async fn read_diff(
     project: &str,
     query: &DiffQuery,
 ) -> Result<forge::GitCompare, ApiError> {
-    let project = project.trim();
-    require_project_read(access, project)?;
     if query.base.trim().is_empty() || query.head.trim().is_empty() {
         return Err(ApiError::bad("base and head are required"));
     }
-    let (app, bare) = app_repo(state, project).await?;
+    let (app, bare) = app_repo(state, access, project, require_project_read).await?;
     let base_sha = forge::resolve_api_ref(&bare, query.base.trim())
         .await
         .map_err(forge_error)?;
@@ -1905,8 +1904,7 @@ pub async fn create_archive(
         .await;
         return Err(limited);
     }
-    require_project_deploy(access, project)?;
-    let (app, bare) = app_repo(state, project).await?;
+    let (app, bare) = app_repo(state, access, project, require_project_deploy).await?;
     let sha = resolve_read_ref(&bare, body.r#ref.as_deref()).await?;
     if tree_bytes(&bare, &sha)
         .await

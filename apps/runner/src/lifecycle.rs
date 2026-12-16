@@ -79,7 +79,7 @@ pub fn slug_ok(cfg: &Config, slug: &str) -> bool {
     {
         return false;
     }
-    slug_grammar_ok(slug)
+    crate::api::void_platform::projects::valid_slug(slug) && slug_grammar_ok(slug)
 }
 
 /// The slug *grammar* alone (`^[a-z0-9]([a-z0-9-]{0,46}[a-z0-9])?$`): shape
@@ -264,6 +264,10 @@ mod tests {
         assert!(!slug_ok(&cfg, "under_score"));
         assert!(!slug_ok(&cfg, "Bad"));
         assert!(!slug_ok(&cfg, ""));
+        // UUID-shaped slugs are rejected so a slug can never shadow an id.
+        assert!(!slug_ok(&cfg, "550e8400-e29b-41d4-a716-446655440000"));
+        assert!(!slug_ok(&cfg, "550e8400e29b41d4a716446655440000"));
+        assert!(slug_ok(&cfg, "my-app-550e8400-e29b-41d4-a716-446655440000"));
     }
 
     /// The slug gate reads the live config: API/Git hosts stay reserved under

@@ -509,10 +509,18 @@ fn require_project_read(access: &Access, project_id: &str) -> Result<(), ApiErro
     }
 }
 
+fn resource_owns_project(access: &Access, project: &str) -> bool {
+    match &access.resource {
+        crate::authority::Resource::Instance => true,
+        crate::authority::Resource::Project { project_id } => project_id == project,
+        crate::authority::Resource::Target { project_id, .. } => project_id == project,
+    }
+}
+
 /// Scope gate for mutations that audits the denial: a refused attempt
 /// leaves a `denied` row under the same action word as the grant of it,
 /// so refused quota/ingress attempts are visible like granted ones.
-/// Returns the trimmed project id the mutation acts on.
+/// Resolves the project by id or slug and returns its canonical id.
 async fn require_mutation(
     pool: &sqlx::SqlitePool,
     access: &Access,
@@ -520,23 +528,39 @@ async fn require_mutation(
     scope: Scope,
     project: &str,
 ) -> Result<String, ApiError> {
-    let project = project.trim();
-    if !access.allows(scope, Some(project), None) {
-        // Denials audit only for the grant's own project with a
-        // well-formed id — the data-route rule (`farol_data::auditable_id`
-        // plus the resource check) — so a refused attempt cannot mint rows
-        // against arbitrary project strings.
-        let own = match &access.resource {
-            crate::authority::Resource::Instance => true,
-            crate::authority::Resource::Project { project_id } => project_id == project,
-            crate::authority::Resource::Target { project_id, .. } => project_id == project,
-        };
-        if own && super::farol_data::auditable_id(project) {
-            audit_mutation(pool, access, action, project, None, None, "denied").await;
+    let mut denied_project: Option<String> = None;
+    let result = super::farol_projects::resolve_scoped_project(
+        pool,
+        access,
+        project,
+        |access, canonical| {
+            if access.allows(scope, Some(canonical), None) {
+                Ok(())
+            } else {
+                denied_project = Some(canonical.to_string());
+                Err(ApiError::forbidden("grant does not allow this operation"))
+            }
+        },
+    )
+    .await;
+    match result {
+        Ok(app) => Ok(app.id),
+        Err(ApiError::Forbidden(message)) => {
+            if let Some(project_id) = denied_project {
+                // Denials audit only for the grant's own project with a
+                // well-formed id — the data-route rule (`farol_data::auditable_id`
+                // plus the resource check) — so a refused attempt cannot mint rows
+                // against arbitrary project strings.
+                if resource_owns_project(access, &project_id)
+                    && super::farol_data::auditable_id(&project_id)
+                {
+                    audit_mutation(pool, access, action, &project_id, None, None, "denied").await;
+                }
+            }
+            Err(ApiError::forbidden(message))
         }
-        return Err(ApiError::forbidden("grant does not allow this operation"));
+        Err(error) => Err(error),
     }
-    Ok(project.to_string())
 }
 
 /// Audit one mutation step's outcome, then hand back its result scrubbed:
@@ -814,7 +838,7 @@ pub async fn list_deployments(
         .take(limit as usize)
         .map(|row| row.attempt(project))
         .collect();
-    super::farol_projects::enrich_attempts(state, &app, &mut deployments).await?;
+    super::farol_projects::enrich_attempts(state, &app, access, &mut deployments).await?;
     Ok(DeploymentPage {
         deployments,
         next_cursor,
@@ -848,8 +872,14 @@ pub async fn list_targets(
     access: &Access,
     project: &str,
 ) -> Result<Vec<TargetSummary>, ApiError> {
-    require_project_read(access, project)?;
-    let project = project.trim();
+    let app = super::farol_projects::resolve_scoped_project(
+        &state.pool,
+        access,
+        project,
+        require_project_read,
+    )
+    .await?;
+    let project = app.id.as_str();
     let rows: Vec<TargetListRow> = sqlx::query_as(
         "SELECT t.id, t.app_id, t.kind, t.source_ref, t.desired_sha, \
          t.current_generation, t.serving_sha, t.serving_deployment_id, \
@@ -896,8 +926,14 @@ pub async fn project_metrics(
     hours: Option<i64>,
     environment: Option<&str>,
 ) -> Result<serde_json::Value, ApiError> {
-    require_project_read(access, project)?;
-    service::observe::metrics(state, project.trim(), hours, environment)
+    let app = super::farol_projects::resolve_scoped_project(
+        &state.pool,
+        access,
+        project,
+        require_project_read,
+    )
+    .await?;
+    service::observe::metrics(state, &app.id, hours, environment)
         .await
         .map_err(scrub)
 }
@@ -911,8 +947,14 @@ pub async fn project_breakdown(
     hours: Option<i64>,
     environment: Option<&str>,
 ) -> Result<serde_json::Value, ApiError> {
-    require_project_read(access, project)?;
-    service::observe::breakdown(state, project.trim(), hours, environment)
+    let app = super::farol_projects::resolve_scoped_project(
+        &state.pool,
+        access,
+        project,
+        require_project_read,
+    )
+    .await?;
+    service::observe::breakdown(state, &app.id, hours, environment)
         .await
         .map_err(scrub)
 }
@@ -925,8 +967,14 @@ pub async fn project_metrics_version(
     project: &str,
     environment: Option<&str>,
 ) -> Result<serde_json::Value, ApiError> {
-    require_project_read(access, project)?;
-    service::observe::metrics_version(state, project.trim(), environment)
+    let app = super::farol_projects::resolve_scoped_project(
+        &state.pool,
+        access,
+        project,
+        require_project_read,
+    )
+    .await?;
+    service::observe::metrics_version(state, &app.id, environment)
         .await
         .map_err(scrub)
 }
@@ -941,8 +989,14 @@ pub async fn app_log_history(
     environment: Option<&str>,
     limit: Option<usize>,
 ) -> Result<Vec<String>, ApiError> {
-    require_project_read(access, project)?;
-    let lines = service::observe::logs_lines(state, project.trim(), environment)
+    let app = super::farol_projects::resolve_scoped_project(
+        &state.pool,
+        access,
+        project,
+        require_project_read,
+    )
+    .await?;
+    let lines = service::observe::logs_lines(state, &app.id, environment)
         .await
         .map_err(scrub)?;
     let take = limit.unwrap_or(MAX_LOG_LINES).clamp(1, MAX_LOG_LINES);
@@ -963,10 +1017,16 @@ pub async fn error_list(
     environment: Option<&str>,
     source: Option<&str>,
 ) -> Result<service::errors::ErrorOverview, ApiError> {
-    require_project_read(access, project)?;
+    let app = super::farol_projects::resolve_scoped_project(
+        &state.pool,
+        access,
+        project,
+        require_project_read,
+    )
+    .await?;
     service::errors::overview(
         state,
-        project.trim(),
+        &app.id,
         status.unwrap_or("open"),
         environment,
         source,
@@ -983,8 +1043,14 @@ pub async fn error_detail(
     fingerprint: &str,
     environment: Option<&str>,
 ) -> Result<service::errors::ErrorIssueDetail, ApiError> {
-    require_project_read(access, project)?;
-    service::errors::get(state, project.trim(), fingerprint.trim(), environment)
+    let app = super::farol_projects::resolve_scoped_project(
+        &state.pool,
+        access,
+        project,
+        require_project_read,
+    )
+    .await?;
+    service::errors::get(state, &app.id, fingerprint.trim(), environment)
         .await
         .map_err(scrub)
 }
@@ -1071,24 +1137,39 @@ async fn resolve_env_address(
         Some(t) if t.trim().is_empty() => None,
         Some(t) => Some(t),
     };
-    if !access.allows(scope, Some(project), target) {
+    let resolved = match super::farol_projects::resolve_project(&state.pool, project).await {
+        Ok(app) => Some(app),
+        Err(ApiError::NotFound(_)) => None,
+        Err(error) => return Err(scrub(error)),
+    };
+    let canonical = resolved
+        .as_ref()
+        .map(|app| app.id.as_str())
+        .unwrap_or(project);
+    if !access.allows(scope, Some(canonical), target) {
         // Denials audit only for well-formed ids on the grant's own
         // project (the data-route rule): a refused attempt cannot mint
         // rows against arbitrary project or target strings.
-        let own = match &access.resource {
-            crate::authority::Resource::Instance => true,
-            crate::authority::Resource::Project { project_id } => project_id == project,
-            crate::authority::Resource::Target { project_id, .. } => project_id == project,
-        };
-        if own
-            && super::farol_data::auditable_id(project)
+        if resource_owns_project(access, canonical)
+            && super::farol_data::auditable_id(canonical)
             && !target.is_some_and(|t| !super::farol_data::auditable_id(t))
         {
-            audit_mutation(&state.pool, access, action, project, target, None, "denied").await;
+            audit_mutation(
+                &state.pool,
+                access,
+                action,
+                canonical,
+                target,
+                None,
+                "denied",
+            )
+            .await;
         }
         return Err(ApiError::forbidden("grant does not allow this operation"));
     }
-    let app = crate::service::apps::app_or_404(state, project).await?;
+    let Some(app) = resolved else {
+        return Err(ApiError::not_found("project not found"));
+    };
     let Some(tid) = target else {
         return Ok((app.id, EnvAddress::Project { target_id: None }));
     };
@@ -1178,7 +1259,7 @@ pub async fn list_env_masked(
     .await?;
     let (views, sealed) = match address {
         EnvAddress::Project { .. } => {
-            let rows = service::env::list(state, project.trim())
+            let rows = service::env::list(state, &project_id)
                 .await
                 .map_err(scrub)?;
             let sealed =
@@ -1479,8 +1560,14 @@ pub async fn get_settings(
     access: &Access,
     project: &str,
 ) -> Result<ProjectSettings, ApiError> {
-    require_project_read(access, project)?;
-    get_settings_inner(state, access, project.trim())
+    let app = super::farol_projects::resolve_scoped_project(
+        &state.pool,
+        access,
+        project,
+        require_project_read,
+    )
+    .await?;
+    get_settings_inner(state, access, &app.id)
         .await
         .map_err(scrub)
 }
@@ -1527,7 +1614,7 @@ pub async fn patch_settings(
     // `instance:limits` but not `project:deploy` can reach them. A patch
     // spanning both classes requires both scopes. All checks run before
     // any write, under the one `settings.update` denial word.
-    let project = if body.desired_state.is_some() || !instance_touched {
+    let mut project = if body.desired_state.is_some() || !instance_touched {
         require_mutation(
             &state.pool,
             access,
@@ -1540,7 +1627,7 @@ pub async fn patch_settings(
         project.trim().to_string()
     };
     if instance_touched {
-        require_mutation(
+        project = require_mutation(
             &state.pool,
             access,
             "settings.update",
@@ -1621,13 +1708,12 @@ async fn get_settings_inner(
     access: &Access,
     project: &str,
 ) -> Result<ProjectSettings, ApiError> {
-    let can_manage = can_manage_domains(access, project);
     let resolved = super::farol_projects::resolve_project(&state.pool, project)
         .await
         .map_err(scrub)?;
-    let app = service::apps::get(state, &resolved.id)
-        .await
-        .map_err(scrub)?;
+    let project = resolved.id.as_str();
+    let can_manage = can_manage_domains(access, project);
+    let app = service::apps::get(state, project).await.map_err(scrub)?;
     let labels = crate::db::labels::list_labels(&state.pool, &app.id)
         .await
         .map_err(|e| scrub(ApiError::internal(format!("labels read failed: {e}"))))?;
@@ -1679,12 +1765,22 @@ pub async fn list_domains_v2(
     access: &Access,
     project: &str,
 ) -> Result<Vec<SettingsDomain>, ApiError> {
-    let project = project.trim();
-    if !access.allows(Scope::ProjectRead, Some(project), None)
-        && !access.allows(Scope::InstanceDomains, Some(project), None)
-    {
-        return Err(ApiError::forbidden("grant does not allow this operation"));
-    }
+    let app = super::farol_projects::resolve_scoped_project(
+        &state.pool,
+        access,
+        project,
+        |access, canonical| {
+            if access.allows(Scope::ProjectRead, Some(canonical), None)
+                || access.allows(Scope::InstanceDomains, Some(canonical), None)
+            {
+                Ok(())
+            } else {
+                Err(ApiError::forbidden("grant does not allow this operation"))
+            }
+        },
+    )
+    .await?;
+    let project = app.id.as_str();
     let can_manage = can_manage_domains(access, project);
     Ok(service::domains::list(state, project, Some("view"))
         .await
@@ -1784,11 +1880,15 @@ pub async fn get_limits_v2(
     access: &Access,
     project: &str,
 ) -> Result<SettingsLimits, ApiError> {
-    require_project_read(access, project)?;
+    let app = super::farol_projects::resolve_scoped_project(
+        &state.pool,
+        access,
+        project,
+        require_project_read,
+    )
+    .await?;
     Ok(settings_limits(
-        &service::limits::get(state, project.trim())
-            .await
-            .map_err(scrub)?,
+        &service::limits::get(state, &app.id).await.map_err(scrub)?,
     ))
 }
 
@@ -1918,10 +2018,16 @@ async fn metrics_summary_handler(
     Path(project_id): Path<String>,
     Query(query): Query<ScopeQuery>,
 ) -> Result<Json<crate::db::traffic::Summary>, ApiError> {
-    require_project_read(&access, &project_id)?;
+    let app = super::farol_projects::resolve_scoped_project(
+        &state.pool,
+        &access,
+        &project_id,
+        require_project_read,
+    )
+    .await?;
     service::observe::metrics_summary(
         &state,
-        project_id.trim(),
+        &app.id,
         query.hours.unwrap_or(24),
         query.environment_id.as_deref(),
     )
@@ -1981,8 +2087,14 @@ async fn log_entries_handler(
     Path(project_id): Path<String>,
     Query(query): Query<LogQuery>,
 ) -> Result<Json<Vec<LogEntry>>, ApiError> {
-    require_project_read(&access, &project_id)?;
-    service::observe::log_entries(&state, project_id.trim(), &query)
+    let app = super::farol_projects::resolve_scoped_project(
+        &state.pool,
+        &access,
+        &project_id,
+        require_project_read,
+    )
+    .await?;
+    service::observe::log_entries(&state, &app.id, &query)
         .await
         .map(Json)
         .map_err(scrub)
@@ -2348,8 +2460,14 @@ pub async fn get_state_v2(
     access: &Access,
     project: &str,
 ) -> Result<ProjectStateView, ApiError> {
-    require_project_read(access, project)?;
-    let view = service::edge_state::get(state, project.trim()).await?;
+    let app = super::farol_projects::resolve_scoped_project(
+        &state.pool,
+        access,
+        project,
+        require_project_read,
+    )
+    .await?;
+    let view = service::edge_state::get(state, &app.id).await?;
     Ok(ProjectStateView {
         project_id: view.project_id,
         state: view.state,

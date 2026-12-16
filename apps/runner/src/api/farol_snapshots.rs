@@ -43,7 +43,6 @@ use crate::api_error::ApiError;
 use crate::authority::{self, Access, Scope};
 use crate::host::s3;
 use crate::models::{new_id, now_iso};
-use crate::service;
 use crate::AppState;
 
 /// Presigned snapshot downloads stay valid for one hour: long enough to
@@ -124,10 +123,19 @@ async fn resolve(
     project: &str,
     scope: Scope,
 ) -> Result<crate::models::App, ApiError> {
-    if !access.allows(scope, Some(project), None) {
-        return Err(ApiError::forbidden("grant does not allow this operation"));
-    }
-    service::apps::app_or_404(state, project).await
+    super::farol_projects::resolve_scoped_project(
+        &state.pool,
+        access,
+        project,
+        |access, canonical| {
+            if access.allows(scope, Some(canonical), None) {
+                Ok(())
+            } else {
+                Err(ApiError::forbidden("grant does not allow this operation"))
+            }
+        },
+    )
+    .await
 }
 
 async fn audit(state: &AppState, access: &Access, action: &str, project: &str, outcome: &str) {

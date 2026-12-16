@@ -410,19 +410,27 @@ async fn import_inner(
     project: &str,
     body: ImportBody,
 ) -> Result<ImportReceipt, ApiError> {
-    let project = project.trim();
-    if !access.allows(Scope::ProjectDeploy, Some(project), None) {
-        if auditable_own_project(access, project) {
-            audit(state, access, project, "denied").await;
+    let resolved = {
+        let trimmed = project.trim();
+        match crate::api::farol_projects::resolve_project(&state.pool, trimmed).await {
+            Ok(app) => Some(app),
+            Err(ApiError::NotFound(_)) => None,
+            Err(error) => return Err(error),
+        }
+    };
+    let canonical = resolved
+        .as_ref()
+        .map(|app| app.id.as_str())
+        .unwrap_or_else(|| project.trim());
+    if !access.allows(Scope::ProjectDeploy, Some(canonical), None) {
+        if auditable_own_project(access, canonical) {
+            audit(state, access, canonical, "denied").await;
         }
         return Err(ApiError::forbidden(
             "grant does not allow deploying to this project",
         ));
     }
-    let app = db::get_app(&state.pool, project)
-        .await
-        .map_err(db_internal)?
-        .ok_or_else(|| ApiError::not_found("project not found"))?;
+    let app = resolved.ok_or_else(|| ApiError::not_found("project not found"))?;
     // An import is a move *between* identities. Copying a project onto
     // itself would read its live store as an artifact and is never intended.
     if body.receipt.project_id == app.id {
@@ -2291,19 +2299,27 @@ pub async fn abandon(
     project: &str,
     body: AbandonBody,
 ) -> Result<AbandonReceipt, ApiError> {
-    let project = project.trim();
-    if !access.allows(Scope::ProjectDeploy, Some(project), None) {
-        if auditable_own_project(access, project) {
-            audit(state, access, project, "denied").await;
+    let resolved = {
+        let trimmed = project.trim();
+        match crate::api::farol_projects::resolve_project(&state.pool, trimmed).await {
+            Ok(app) => Some(app),
+            Err(ApiError::NotFound(_)) => None,
+            Err(error) => return Err(error),
+        }
+    };
+    let canonical = resolved
+        .as_ref()
+        .map(|app| app.id.as_str())
+        .unwrap_or_else(|| project.trim());
+    if !access.allows(Scope::ProjectDeploy, Some(canonical), None) {
+        if auditable_own_project(access, canonical) {
+            audit(state, access, canonical, "denied").await;
         }
         return Err(ApiError::forbidden(
             "grant does not allow deploying to this project",
         ));
     }
-    let app = db::get_app(&state.pool, project)
-        .await
-        .map_err(db_internal)?
-        .ok_or_else(|| ApiError::not_found("project not found"))?;
+    let app = resolved.ok_or_else(|| ApiError::not_found("project not found"))?;
     let key = idem_key(&body.operation_key)?;
     // Serialize with a live in-process import: abandoning must never race
     // one. If this process's import is alive the lock waits for it, and the

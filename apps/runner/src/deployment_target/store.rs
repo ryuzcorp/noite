@@ -253,6 +253,26 @@ pub async fn in_flight_deployment(
     .await
 }
 
+/// Record the grant principal that created one attempt. The first writer
+/// wins (`INSERT OR IGNORE`): a coalesced trigger onto an already-live
+/// attempt never rewrites who started it.
+pub async fn record_deployment_actor(
+    pool: &SqlitePool,
+    deployment_id: &str,
+    principal_id: &str,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT OR IGNORE INTO deployment_actor (deployment_id, principal_id, created_at) \
+         VALUES (?, ?, ?)",
+    )
+    .bind(deployment_id)
+    .bind(principal_id)
+    .bind(now_iso())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Read the live attempt for one generation: the newest in-flight row
 /// (`queued`…`activating`) at exactly that generation. The pipeline adopts
 /// this row when [`advance_desired`] coalesces (same SHA already running)

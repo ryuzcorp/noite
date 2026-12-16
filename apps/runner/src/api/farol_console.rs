@@ -17,7 +17,7 @@ use crate::authority::{self, Access, AuditEntry, Resource, Scope};
 use crate::models::now_iso;
 use crate::AppState;
 
-use super::farol_projects::resolve_project;
+use super::farol_projects::resolve_scoped_project;
 
 fn internal(e: impl std::fmt::Display) -> ApiError {
     tracing::warn!(error = %e, "console API datastore failure");
@@ -265,6 +265,47 @@ async fn holds_instance_admin(
     }))
 }
 
+/// Re-check the caller's own admin grant and enabled principal inside the
+/// `BEGIN IMMEDIATE` mutation transaction, so a grant revoked or principal
+/// disabled between bearer auth and the lock cannot disable anyone.
+async fn caller_admin_active(
+    conn: &mut sqlx::SqliteConnection,
+    access: &Access,
+    now: &str,
+) -> sqlx::Result<bool> {
+    let principal: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT kind, disabled_at FROM principal WHERE id = ?")
+            .bind(&access.principal_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((kind, disabled_at)) = principal else {
+        return Ok(false);
+    };
+    if kind != "operator" || disabled_at.is_some() {
+        return Ok(false);
+    }
+    if access.grant_id.is_empty() {
+        return holds_instance_admin(conn, &access.principal_id, now).await;
+    }
+    type CallerGrant = (String, String, String, Option<String>, Option<String>);
+    let row: Option<CallerGrant> = sqlx::query_as(
+        "SELECT principal_id, scopes, resource_type, revoked_at, expires_at \
+         FROM grant WHERE id = ?",
+    )
+    .bind(&access.grant_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(row.is_some_and(
+        |(principal_id, scopes, resource_type, revoked_at, expires_at)| {
+            principal_id == access.principal_id
+                && resource_type == "instance"
+                && revoked_at.is_none()
+                && expires_at.as_deref().is_none_or(|expires| expires > now)
+                && scopes_have_admin(&scopes)
+        },
+    ))
+}
+
 async fn active_admin_ids(
     conn: &mut sqlx::SqliteConnection,
     now: &str,
@@ -327,6 +368,20 @@ pub async fn disable_member(
         .await
         .map_err(internal)?;
     let now = now_iso();
+    if !caller_admin_active(&mut tx, access, &now)
+        .await
+        .map_err(internal)?
+    {
+        let _ = tx.rollback().await;
+        return Err(ApiError::forbidden("instance admin required"));
+    }
+    if principal_id == access.principal_id {
+        let _ = tx.rollback().await;
+        return Err(ApiError::conflict_code(
+            "self",
+            "cannot disable your own account",
+        ));
+    }
     let existing: Option<(String, Option<String>)> =
         sqlx::query_as("SELECT kind, disabled_at FROM principal WHERE id = ?")
             .bind(principal_id)
@@ -438,27 +493,35 @@ async fn audit_token(
     }
 }
 
-async fn token_project(
+async fn resolve_token_project(
     state: &AppState,
     access: &Access,
     project: &str,
-    scope: Scope,
+    action: &'static str,
+    allow: impl FnOnce(&Access, &str) -> bool,
 ) -> Result<crate::models::App, ApiError> {
     require_token_instance(access)?;
-    let app = resolve_project(&state.pool, project).await?;
-    if !access.allows(scope, Some(&app.id), None) {
-        audit_token(
-            &state.pool,
-            access,
-            "void.token.list",
-            &app.id,
-            None,
-            "refused",
-        )
+    let mut denied_project: Option<String> = None;
+    let result =
+        resolve_scoped_project(&state.pool, access, project.trim(), |access, canonical| {
+            if allow(access, canonical) {
+                Ok(())
+            } else {
+                denied_project = Some(canonical.to_string());
+                Err(ApiError::forbidden("grant does not allow this operation"))
+            }
+        })
         .await;
-        return Err(ApiError::forbidden("grant does not allow this operation"));
+    match result {
+        Ok(app) => Ok(app),
+        Err(ApiError::Forbidden(message)) => {
+            if let Some(project_id) = denied_project {
+                audit_token(&state.pool, access, action, &project_id, None, "refused").await;
+            }
+            Err(ApiError::forbidden(message))
+        }
+        Err(error) => Err(error),
     }
-    Ok(app)
 }
 
 pub async fn list_project_tokens(
@@ -466,29 +529,22 @@ pub async fn list_project_tokens(
     access: &Access,
     project: &str,
 ) -> Result<Vec<ProjectTokenView>, ApiError> {
-    require_token_instance(access)?;
-    let app = resolve_project(&state.pool, project).await?;
-    if !access.allows(Scope::ProjectRead, Some(&app.id), None)
-        && !access.allows(Scope::ProjectDeploy, Some(&app.id), None)
-    {
-        audit_token(
-            &state.pool,
-            access,
-            "void.token.list",
-            &app.id,
-            None,
-            "refused",
-        )
-        .await;
-        return Err(ApiError::forbidden("grant does not allow this operation"));
-    }
+    let app = resolve_token_project(state, access, project, "void.token.list", |access, id| {
+        access.allows(Scope::ProjectRead, Some(id), None)
+            || access.allows(Scope::ProjectDeploy, Some(id), None)
+    })
+    .await?;
+    let token_ids = authority::project_token_ids(&state.pool, &access.principal_id)
+        .await
+        .map_err(internal)?;
     let now = now_iso();
     let grants = authority::list_grants(&state.pool, Some(&access.principal_id))
         .await
         .map_err(internal)?;
     let mut out = Vec::new();
     for grant in grants {
-        if grant.kind != authority::grants::GrantKind::Bearer
+        if !token_ids.contains(&grant.id)
+            || grant.kind != authority::grants::GrantKind::Bearer
             || grant.resource
                 != (Resource::Project {
                     project_id: app.id.clone(),
@@ -529,7 +585,10 @@ pub async fn create_project_token(
     project: &str,
     body: CreateProjectTokenBody,
 ) -> Result<CreatedProjectTokenView, ApiError> {
-    let app = token_project(state, access, project, Scope::ProjectDeploy).await?;
+    let app = resolve_token_project(state, access, project, "void.token.create", |access, id| {
+        access.allows(Scope::ProjectDeploy, Some(id), None)
+    })
+    .await?;
     if !(1..=90).contains(&body.expires_in_days) {
         audit_token(
             &state.pool,
@@ -546,7 +605,7 @@ pub async fn create_project_token(
         None => "void cli".to_string(),
         Some(name) => {
             let name = name.trim().to_string();
-            if name.is_empty() || name.len() > 128 {
+            if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
                 audit_token(
                     &state.pool,
                     access,
@@ -604,20 +663,27 @@ pub async fn revoke_project_token(
     project: &str,
     token_id: &str,
 ) -> Result<(), ApiError> {
-    let app = token_project(state, access, project, Scope::ProjectDeploy).await?;
+    let app = resolve_token_project(state, access, project, "void.token.revoke", |access, id| {
+        access.allows(Scope::ProjectDeploy, Some(id), None)
+    })
+    .await?;
     let token_id = token_id.trim();
+    let marked = authority::is_project_token(&state.pool, token_id)
+        .await
+        .map_err(internal)?;
     let target = authority::get_grant(&state.pool, token_id)
         .await
         .map_err(internal)?;
-    let owned = target.as_ref().is_some_and(|target| {
-        target.kind == authority::grants::GrantKind::Bearer
-            && target.resource
-                == (Resource::Project {
-                    project_id: app.id.clone(),
-                })
-            && target.revoked_at.is_none()
-            && super::void_platform::auth::may_administer(access, target)
-    });
+    let owned = marked
+        && target.as_ref().is_some_and(|target| {
+            target.kind == authority::grants::GrantKind::Bearer
+                && target.resource
+                    == (Resource::Project {
+                        project_id: app.id.clone(),
+                    })
+                && target.revoked_at.is_none()
+                && super::void_platform::auth::may_administer(access, target)
+        });
     if !owned {
         audit_token(
             &state.pool,
@@ -1172,7 +1238,7 @@ mod tests {
     async fn project_tokens_shown_once_scope_and_revoke() {
         let h = Harness::new().await;
         let app = h.seed_app("tokproj").await;
-        let (_owner, owner_bearer) = grant(
+        let (owner, owner_bearer) = grant(
             &h,
             &[
                 Scope::ProjectRead,
@@ -1184,6 +1250,22 @@ mod tests {
             "Owner",
         )
         .await;
+        // A plain project-scoped OAuth/access bearer the same principal holds
+        // is not a minted token and must not appear in the token list.
+        let _ = grants::create_grant(
+            &h.state.pool,
+            &NewGrant {
+                principal_id: owner.clone(),
+                label: "oauth access".into(),
+                scopes: vec![Scope::ProjectRead, Scope::ProjectDeploy],
+                resource: Resource::Project {
+                    project_id: app.id.clone(),
+                },
+                expires_at: None,
+            },
+        )
+        .await
+        .expect("plain bearer");
         let (status, created) = http(
             &h,
             "POST",
@@ -1199,6 +1281,14 @@ mod tests {
         assert_eq!(created["name"], "ci deploy");
         assert!(created["createdAt"].is_string());
         assert!(created["expiresAt"].is_string());
+        let expiry =
+            chrono::DateTime::parse_from_rfc3339(created["expiresAt"].as_str().expect("expiresAt"))
+                .expect("rfc3339 expiry")
+                .with_timezone(&chrono::Utc);
+        assert!(
+            expiry > chrono::Utc::now() + chrono::Duration::days(29),
+            "{expiry}"
+        );
         let scopes = created["scopes"].as_array().expect("scopes");
         assert!(scopes.iter().any(|s| s == "project:deploy"));
         assert!(scopes.iter().any(|s| s == "project:read"));
@@ -1279,6 +1369,33 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+        let create_refusals: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'void.token.create' \
+             AND outcome = 'refused' AND project_id = ?",
+        )
+        .bind(&app.id)
+        .fetch_one(&h.state.pool)
+        .await
+        .expect("audit count");
+        assert_eq!(create_refusals, 1);
+        let wrong_refusals: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'void.token.list' \
+             AND outcome = 'refused' AND project_id = ?",
+        )
+        .bind(&app.id)
+        .fetch_one(&h.state.pool)
+        .await
+        .expect("audit count");
+        assert_eq!(wrong_refusals, 0);
+        let (status, _) = http(
+            &h,
+            "POST",
+            &format!("/api/v1/projects/{}/tokens", app.id),
+            Some(&owner_bearer),
+            Some(json!({ "name": "bad\u{0007}name", "expiresInDays": 10 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
         for days in [0, 91] {
             let (status, _) = http(
                 &h,
@@ -1394,6 +1511,37 @@ mod tests {
         assert_eq!(last["sha"], sha);
         assert!(last["createdAt"].is_string());
         assert!(last["updatedAt"].is_string());
+        // A newer preview attempt must not displace the production
+        // lastDeployment on the project read.
+        sqlx::query(
+            "INSERT INTO deployment_target (id, app_id, kind, source_ref, created_at, updated_at) \
+             VALUES ('preview-target-last', ?, 'preview', 'refs/heads/feat', ?, ?)",
+        )
+        .bind(&app.id)
+        .bind(crate::models::now_iso())
+        .bind(crate::models::now_iso())
+        .execute(&h.state.pool)
+        .await
+        .expect("preview target");
+        sqlx::query(
+            "INSERT INTO target_deployment (id, target_id, generation, sha, intent, status, created_at, updated_at) \
+             VALUES ('preview-attempt-last', 'preview-target-last', 0, ?, 'deploy', 'queued', \
+                     '2999-01-01T00:00:00.000Z', '2999-01-01T00:00:00.000Z')",
+        )
+        .bind("b".repeat(40))
+        .execute(&h.state.pool)
+        .await
+        .expect("preview attempt");
+        let (status, project_again) = http(
+            &h,
+            "GET",
+            &format!("/api/v1/projects/{}", app.slug),
+            Some(&deploy_bearer),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{project_again}");
+        assert_eq!(project_again["lastDeployment"]["id"], attempt["id"]);
 
         // Fallback URL for a project with no verified custom domain.
         let (status, other_project) = http(
@@ -1428,7 +1576,7 @@ mod tests {
             .execute(&h.state.pool)
             .await
             .expect("force id collision");
-        let resolved = super::resolve_project(&h.state.pool, "collision")
+        let resolved = crate::api::farol_projects::resolve_project(&h.state.pool, "collision")
             .await
             .expect("resolves");
         assert_eq!(resolved.id, "collision", "id beats slug on collision");
@@ -1518,6 +1666,51 @@ mod tests {
         assert_eq!(attempt["actor"], "Ada");
         assert!(attempt.get("finishedAt").is_none());
 
+        // A coalesced retry by a different actor must keep the original
+        // attempt's actor, not the newest audit row for the SHA.
+        let (_second, second_bearer) = grant(
+            &h,
+            &[Scope::ProjectRead, Scope::ProjectDeploy],
+            Resource::Instance,
+            "console-2",
+            "Grace",
+        )
+        .await;
+        let (status, coalesced) = http(
+            &h,
+            "POST",
+            &format!("/api/v1/projects/{}/deployments", app.slug),
+            Some(&second_bearer),
+            Some(json!({ "sha": sha })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{coalesced}");
+        assert_eq!(coalesced["id"], attempt_id.as_str());
+        assert_eq!(coalesced["actor"], "Ada");
+
+        // A project-scoped reader gets commit metadata but no actor name.
+        let (_project_reader, project_bearer) = grant(
+            &h,
+            &[Scope::ProjectRead],
+            Resource::Project {
+                project_id: app.id.clone(),
+            },
+            "project-reader",
+            "Reader",
+        )
+        .await;
+        let (status, scoped_attempt) = http(
+            &h,
+            "GET",
+            &format!("/api/v1/projects/{}/deployments/{}", app.slug, attempt_id),
+            Some(&project_bearer),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{scoped_attempt}");
+        assert_eq!(scoped_attempt["commitMessage"], "feat: first line");
+        assert!(scoped_attempt.get("actor").is_none());
+
         // GET by slug returns the same enriched attempt.
         let (status, fetched) = http(
             &h,
@@ -1600,6 +1793,204 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body["code"], "not_cancellable");
+        h.finish().await;
+    }
+
+    #[tokio::test]
+    async fn project_token_outlives_short_bearer_and_dies_with_principal() {
+        let h = Harness::new().await;
+        let app = h.seed_app("tokexpiry").await;
+        let principal = crate::models::new_id();
+        authority::create_principal(&h.state.pool, &principal, "operator", "Owner")
+            .await
+            .expect("principal");
+        authority::create_entitlement(
+            &h.state.pool,
+            &NewEntitlement {
+                principal_id: principal.clone(),
+                label: "console".into(),
+                scopes: vec![Scope::InstanceAdmin],
+                resource: Resource::Instance,
+            },
+        )
+        .await
+        .expect("standing entitlement");
+        let bearer_expiry = (chrono::Utc::now() + chrono::Duration::minutes(15))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let (_meta, short_bearer) = grants::create_grant(
+            &h.state.pool,
+            &NewGrant {
+                principal_id: principal.clone(),
+                label: "oauth access".into(),
+                scopes: vec![
+                    Scope::ProjectRead,
+                    Scope::ProjectDeploy,
+                    Scope::ProjectDataRead,
+                ],
+                resource: Resource::Instance,
+                expires_at: Some(bearer_expiry.clone()),
+            },
+        )
+        .await
+        .expect("short bearer");
+        let (status, created) = http(
+            &h,
+            "POST",
+            &format!("/api/v1/projects/{}/tokens", app.slug),
+            Some(&short_bearer),
+            Some(json!({ "name": "ci deploy", "expiresInDays": 30 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let token = created["token"].as_str().expect("token").to_string();
+        let minted_expiry =
+            chrono::DateTime::parse_from_rfc3339(created["expiresAt"].as_str().expect("expiresAt"))
+                .expect("rfc3339")
+                .with_timezone(&chrono::Utc);
+        let bearer_time =
+            chrono::DateTime::parse_from_rfc3339(&bearer_expiry).expect("bearer expiry");
+        assert!(
+            minted_expiry > bearer_time.with_timezone(&chrono::Utc) + chrono::Duration::days(20),
+            "minted token must outlive the 15-minute bearer: {minted_expiry}"
+        );
+
+        // Expire the bearer: the minted token still authenticates.
+        let expired_access = authority::authenticate(&h.state.pool, &short_bearer)
+            .await
+            .expect("auth query")
+            .expect("bearer authenticates before expiry");
+        sqlx::query("UPDATE grant SET expires_at = '2000-01-01T00:00:00.000Z' WHERE id = ?")
+            .bind(&expired_access.grant_id)
+            .execute(&h.state.pool)
+            .await
+            .expect("expire bearer");
+        assert!(authority::authenticate(&h.state.pool, &short_bearer)
+            .await
+            .expect("auth query")
+            .is_none());
+        let (status, project) = http(
+            &h,
+            "GET",
+            &format!("/api/v1/projects/{}", app.slug),
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{project}");
+        assert_eq!(project["id"], app.id.as_str());
+
+        // Disabling the principal still revokes the token.
+        let mut conn = h.state.pool.acquire().await.expect("conn");
+        authority::disable_principal(&mut conn, "admin", &principal)
+            .await
+            .expect("disable principal");
+        drop(conn);
+        assert!(authority::authenticate(&h.state.pool, &token)
+            .await
+            .expect("auth query")
+            .is_none());
+        h.finish().await;
+    }
+
+    #[tokio::test]
+    async fn disable_member_rechecks_caller_admin_standing() {
+        let h = Harness::new().await;
+        let app = h.seed_app("staleadmin").await;
+        let (_admin, admin_bearer) = grant(
+            &h,
+            &[Scope::InstanceAdmin],
+            Resource::Instance,
+            "console",
+            "Admin",
+        )
+        .await;
+        let (target, _target_bearer) = grant(
+            &h,
+            &[Scope::ProjectRead],
+            Resource::Project {
+                project_id: app.id.clone(),
+            },
+            "plain",
+            "Plain",
+        )
+        .await;
+        let stale = authority::authenticate(&h.state.pool, &admin_bearer)
+            .await
+            .expect("auth query")
+            .expect("admin authenticates");
+        authority::revoke_grant(&h.state.pool, &stale.grant_id)
+            .await
+            .expect("revoke caller grant");
+        let result = disable_member(&h.state, &stale, &target).await;
+        assert!(matches!(result, Err(ApiError::Forbidden(_))));
+        let disabled: Option<String> =
+            sqlx::query_scalar("SELECT disabled_at FROM principal WHERE id = ?")
+                .bind(&target)
+                .fetch_one(&h.state.pool)
+                .await
+                .expect("principal row");
+        assert!(disabled.is_none());
+
+        let (disabled_admin, disabled_bearer) = grant(
+            &h,
+            &[Scope::InstanceAdmin],
+            Resource::Instance,
+            "console-2",
+            "Admin2",
+        )
+        .await;
+        let stale_disabled = authority::authenticate(&h.state.pool, &disabled_bearer)
+            .await
+            .expect("auth query")
+            .expect("admin authenticates");
+        sqlx::query("UPDATE principal SET disabled_at = ? WHERE id = ?")
+            .bind(crate::models::now_iso())
+            .bind(&disabled_admin)
+            .execute(&h.state.pool)
+            .await
+            .expect("disable caller");
+        let result = disable_member(&h.state, &stale_disabled, &target).await;
+        assert!(matches!(result, Err(ApiError::Forbidden(_))));
+        h.finish().await;
+    }
+
+    #[tokio::test]
+    async fn slug_works_on_non_self_resolving_routes() {
+        let h = Harness::new().await;
+        let app = h.seed_app("slugroutes").await;
+        let _sha = seed_main(&h, "slugroutes", "feat: slug routes").await;
+        let (_p, bearer) = grant(
+            &h,
+            &[Scope::ProjectRead, Scope::ProjectDeploy],
+            Resource::Project {
+                project_id: app.id.clone(),
+            },
+            "scoped",
+            "Scoped",
+        )
+        .await;
+        for suffix in [
+            "settings",
+            "domains",
+            "targets",
+            "deployments",
+            "env",
+            "tree",
+            "ci/required-checks",
+        ] {
+            let path = format!("/api/v1/projects/{}/{suffix}", app.slug);
+            let (status, body) = http(&h, "GET", &path, Some(&bearer), None).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        }
+        let (status, body) = http(
+            &h,
+            "GET",
+            &format!("/api/v1/projects/{}/builds/does-not-exist", app.slug),
+            Some(&bearer),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
         h.finish().await;
     }
 }

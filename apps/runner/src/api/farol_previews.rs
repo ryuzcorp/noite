@@ -91,21 +91,6 @@ fn can_delete_preview(access: &Access, project_id: &str, target_id: &str) -> boo
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
-struct AppRef {
-    id: String,
-    slug: String,
-}
-
-async fn project_ref(pool: &sqlx::SqlitePool, project: &str) -> Result<AppRef, ApiError> {
-    let row: Option<AppRef> = sqlx::query_as("SELECT id, slug FROM app WHERE id = ? LIMIT 1")
-        .bind(project.trim())
-        .fetch_optional(pool)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    row.ok_or_else(|| ApiError::not_found("project not found"))
-}
-
-#[derive(Debug, Clone, sqlx::FromRow)]
 struct TargetRow {
     id: String,
     app_id: String,
@@ -329,9 +314,13 @@ pub async fn create_preview(
     use crate::deployment_target::{
         advance_desired, ensure_preview_target, get_deployment, open_deployment,
     };
-    let project = project.trim();
-    require_project_preview(access, project)?;
-    let app = project_ref(&state.pool, project).await?;
+    let app = super::farol_projects::resolve_scoped_project(
+        &state.pool,
+        access,
+        project,
+        require_project_preview,
+    )
+    .await?;
     let (branch, source_ref) = normalize_branch(source_ref)?;
     // Idempotent first: re-creating an existing preview reports the queued
     // tip even at the cap — a 409 here would wedge redeploys of a preview
@@ -468,6 +457,17 @@ pub async fn create_preview(
         outcome_word,
     )
     .await;
+    if outcome_word == "ok" {
+        if let Err(e) = crate::deployment_target::store::record_deployment_actor(
+            &state.pool,
+            &row.id,
+            &access.principal_id,
+        )
+        .await
+        {
+            tracing::warn!(error = %e, "preview deployment actor record failed");
+        }
+    }
     let summary = target_summary(&state.pool, &app.id, &target.id).await?;
     let (url, urls) = preview_urls(
         &app.slug,
@@ -475,25 +475,29 @@ pub async fn create_preview(
         &source_ref,
         &state.config.tenant_bases(),
     );
+    let deployment = TargetAttempt {
+        id: row.id,
+        project_id: app.id.clone(),
+        target_id: Some(row.target_id),
+        source_ref: source_ref.clone(),
+        generation: row.generation,
+        sha: row.sha,
+        intent: row.intent.as_str().to_string(),
+        status: row.status.as_str().to_string(),
+        error: row.error,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+        commit_message: None,
+        commit_author: None,
+        actor: None,
+        finished_at: None,
+    };
+    let mut attempts = [deployment];
+    super::farol_projects::enrich_attempts(state, &app, access, &mut attempts).await?;
+    let deployment = attempts.into_iter().next().expect("one preview attempt");
     Ok(Preview {
         target: summary,
-        deployment: TargetAttempt {
-            id: row.id,
-            project_id: app.id,
-            target_id: Some(row.target_id),
-            source_ref: source_ref.clone(),
-            generation: row.generation,
-            sha: row.sha,
-            intent: row.intent.as_str().to_string(),
-            status: row.status.as_str().to_string(),
-            error: row.error,
-            created_at: row.created_at,
-            updated_at: row.updated_at,
-            commit_message: None,
-            commit_author: None,
-            actor: None,
-            finished_at: None,
-        },
+        deployment,
         url,
         urls,
     })
@@ -509,15 +513,23 @@ pub async fn get_preview(
     project: &str,
     target_id: &str,
 ) -> Result<PreviewDetail, ApiError> {
-    let project = project.trim();
     let target_id = target_id.trim();
     // Scope before existence: a denied grant learns nothing about the row.
-    if !can_read_preview(access, project, target_id) {
-        return Err(ApiError::forbidden(
-            "grant cannot read previews of this project",
-        ));
-    }
-    let app = project_ref(&state.pool, project).await?;
+    let app = super::farol_projects::resolve_scoped_project(
+        &state.pool,
+        access,
+        project,
+        |access, canonical| {
+            if can_read_preview(access, canonical, target_id) {
+                Ok(())
+            } else {
+                Err(ApiError::forbidden(
+                    "grant cannot read previews of this project",
+                ))
+            }
+        },
+    )
+    .await?;
     let summary = target_summary(&state.pool, &app.id, target_id).await?;
     if summary.kind != "preview" {
         return Err(ApiError::bad(
@@ -563,21 +575,24 @@ pub async fn delete_preview(
     project: &str,
     target_id: &str,
 ) -> Result<PreviewDeleted, ApiError> {
-    let project = project.trim();
     let target_id = target_id.trim();
     // Scope before existence: a denied grant learns nothing about the
     // project or its targets (no 403/404 oracle either way).
-    if !can_delete_preview(access, project, target_id) {
-        return Err(ApiError::forbidden(
-            "grant cannot delete previews of this project",
-        ));
-    }
-    let app = project_ref(&state.pool, project).await?;
-    if !can_delete_preview(access, &app.id, target_id) {
-        return Err(ApiError::forbidden(
-            "grant cannot delete previews of this project",
-        ));
-    }
+    let app = super::farol_projects::resolve_scoped_project(
+        &state.pool,
+        access,
+        project,
+        |access, canonical| {
+            if can_delete_preview(access, canonical, target_id) {
+                Ok(())
+            } else {
+                Err(ApiError::forbidden(
+                    "grant cannot delete previews of this project",
+                ))
+            }
+        },
+    )
+    .await?;
     let summary = target_summary(&state.pool, &app.id, target_id).await?;
     if summary.kind != "preview" {
         return Err(ApiError::bad("refusing to delete the production target"));

@@ -28,7 +28,6 @@ use crate::authority::{self, Access, Scope};
 use crate::host::sandbox_mgr::{
     self, ExecStatus, OpenRequest, PortGrant, PortView, SandboxManager, SandboxView, SweepReport,
 };
-use crate::service::apps::app_or_404;
 use crate::AppState;
 
 /// v2 route table for this module. The parent merges it into the combined
@@ -278,8 +277,8 @@ async fn project_scope(
     access: &Access,
     project_id: &str,
 ) -> Result<crate::models::App, ApiError> {
-    require_sandbox(access, project_id)?;
-    app_or_404(state, project_id.trim()).await
+    super::farol_projects::resolve_scoped_project(&state.pool, access, project_id, require_sandbox)
+        .await
 }
 
 #[utoipa::path(
@@ -297,8 +296,9 @@ async fn set_policy_handler(
     Json(body): Json<PolicyBody>,
 ) -> Result<Json<PolicyView>, ApiError> {
     require_admin(&access)?;
-    let project_id = project_id.trim().to_string();
-    app_or_404(&state, &project_id).await?;
+    let project_id = super::farol_projects::resolve_project(&state.pool, project_id.trim())
+        .await?
+        .id;
     sandbox_mgr::set_project_opt_in(&state.pool, &project_id, body.enabled)
         .await
         .map_err(|e| ApiError::internal(format!("sandbox policy store: {}", e)))?;
@@ -329,9 +329,7 @@ async fn get_policy_handler(
     Extension(access): Extension<Access>,
     Path(project_id): Path<String>,
 ) -> Result<Json<PolicyView>, ApiError> {
-    let project_id = project_id.trim().to_string();
-    require_sandbox(&access, &project_id)?;
-    app_or_404(&state, &project_id).await?;
+    let project_id = project_scope(&state, &access, &project_id).await?.id;
     let enabled = sandbox_mgr::project_opt_in(&state.pool, &project_id)
         .await
         .map_err(|e| ApiError::internal(format!("sandbox policy store: {}", e)))?;
@@ -355,8 +353,8 @@ async fn open_handler(
     Path(project_id): Path<String>,
     Json(body): Json<OpenBody>,
 ) -> Result<Json<SandboxView>, ApiError> {
-    let project_id = project_id.trim().to_string();
     let app = project_scope(&state, &access, &project_id).await?;
+    let project_id = app.id.clone();
     let mgr = manager(&state);
     let config = state.config.clone();
     let slug = app.slug.clone();
@@ -407,8 +405,7 @@ async fn list_handler(
     Extension(access): Extension<Access>,
     Path(project_id): Path<String>,
 ) -> Result<Json<Vec<SandboxView>>, ApiError> {
-    let project_id = project_id.trim().to_string();
-    project_scope(&state, &access, &project_id).await?;
+    let project_id = project_scope(&state, &access, &project_id).await?.id;
     let mgr = manager(&state);
     sandbox_mgr::ensure_schema(mgr.pool())
         .await
@@ -440,8 +437,7 @@ async fn status_handler(
     Extension(access): Extension<Access>,
     Path((project_id, sandbox_id)): Path<(String, String)>,
 ) -> Result<Json<SandboxView>, ApiError> {
-    let project_id = project_id.trim().to_string();
-    project_scope(&state, &access, &project_id).await?;
+    let project_id = project_scope(&state, &access, &project_id).await?.id;
     let mgr = manager(&state);
     sandbox_mgr::ensure_schema(mgr.pool())
         .await
@@ -472,8 +468,7 @@ async fn close_handler(
     Path((project_id, sandbox_id)): Path<(String, String)>,
     body: Option<Json<CloseBody>>,
 ) -> Result<Json<SandboxView>, ApiError> {
-    let project_id = project_id.trim().to_string();
-    project_scope(&state, &access, &project_id).await?;
+    let project_id = project_scope(&state, &access, &project_id).await?.id;
     let mgr = manager(&state);
     let reason = body
         .map(|body| body.reason.clone().unwrap_or_default())
@@ -522,8 +517,7 @@ async fn exec_handler(
     Path((project_id, sandbox_id)): Path<(String, String)>,
     Json(body): Json<ExecBody>,
 ) -> Result<Json<ExecStatus>, ApiError> {
-    let project_id = project_id.trim().to_string();
-    project_scope(&state, &access, &project_id).await?;
+    let project_id = project_scope(&state, &access, &project_id).await?.id;
     let mgr = manager(&state);
     let status = sandbox_mgr::start_exec(
         &mgr,
@@ -563,8 +557,7 @@ async fn poll_exec_handler(
     Extension(access): Extension<Access>,
     Path((project_id, _sandbox_id, exec_id)): Path<(String, String, String)>,
 ) -> Result<Json<ExecStatus>, ApiError> {
-    let project_id = project_id.trim().to_string();
-    project_scope(&state, &access, &project_id).await?;
+    let project_id = project_scope(&state, &access, &project_id).await?.id;
     let mgr = manager(&state);
     sandbox_mgr::ensure_schema(mgr.pool())
         .await
@@ -591,8 +584,7 @@ async fn cancel_exec_handler(
     Extension(access): Extension<Access>,
     Path((project_id, _sandbox_id, exec_id)): Path<(String, String, String)>,
 ) -> Result<Json<ExecStatus>, ApiError> {
-    let project_id = project_id.trim().to_string();
-    project_scope(&state, &access, &project_id).await?;
+    let project_id = project_scope(&state, &access, &project_id).await?.id;
     let mgr = manager(&state);
     let status = sandbox_mgr::cancel_exec(&mgr, &project_id, exec_id.trim())
         .await
@@ -626,8 +618,7 @@ async fn write_file_handler(
     Path((project_id, sandbox_id)): Path<(String, String)>,
     Json(body): Json<WriteFileBody>,
 ) -> Result<Json<WriteFileResult>, ApiError> {
-    let project_id = project_id.trim().to_string();
-    project_scope(&state, &access, &project_id).await?;
+    let project_id = project_scope(&state, &access, &project_id).await?.id;
     let bytes = STANDARD
         .decode(body.content_base64.trim())
         .map_err(|_| ApiError::bad("file content must be base64"))?;
@@ -665,8 +656,7 @@ async fn read_file_handler(
     Path((project_id, sandbox_id)): Path<(String, String)>,
     Query(query): Query<ReadFileQuery>,
 ) -> Result<Json<ReadFileResult>, ApiError> {
-    let project_id = project_id.trim().to_string();
-    project_scope(&state, &access, &project_id).await?;
+    let project_id = project_scope(&state, &access, &project_id).await?.id;
     let mgr = manager(&state);
     let bytes = sandbox_mgr::read_file(&mgr, &project_id, sandbox_id.trim(), &query.path)
         .await
@@ -694,8 +684,7 @@ async fn grant_port_handler(
     Path((project_id, sandbox_id)): Path<(String, String)>,
     Json(body): Json<GrantPortBody>,
 ) -> Result<Json<PortGrantView>, ApiError> {
-    let project_id = project_id.trim().to_string();
-    project_scope(&state, &access, &project_id).await?;
+    let project_id = project_scope(&state, &access, &project_id).await?.id;
     let mgr = manager(&state);
     let PortGrant { bearer, expires_at } = sandbox_mgr::grant_port(
         &mgr,
@@ -738,8 +727,7 @@ async fn list_ports_handler(
     Extension(access): Extension<Access>,
     Path((project_id, sandbox_id)): Path<(String, String)>,
 ) -> Result<Json<Vec<PortView>>, ApiError> {
-    let project_id = project_id.trim().to_string();
-    project_scope(&state, &access, &project_id).await?;
+    let project_id = project_scope(&state, &access, &project_id).await?.id;
     let mgr = manager(&state);
     sandbox_mgr::list_ports(&mgr, &project_id, sandbox_id.trim())
         .await
@@ -763,8 +751,7 @@ async fn revoke_port_handler(
     Extension(access): Extension<Access>,
     Path((project_id, sandbox_id, port)): Path<(String, String, u16)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let project_id = project_id.trim().to_string();
-    project_scope(&state, &access, &project_id).await?;
+    let project_id = project_scope(&state, &access, &project_id).await?.id;
     let mgr = manager(&state);
     sandbox_mgr::revoke_port(
         &mgr,
