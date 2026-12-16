@@ -134,6 +134,7 @@ function ErrorFallback({ reset }: { error: Error; reset(): void }) {
 const PUBLIC_PATHS: Record<string, true> = {
   "/login": true,
   "/setup": true,
+  "/signup": true,
   "/oauth/callback": true,
 };
 

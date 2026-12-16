@@ -1,6 +1,10 @@
 // Console authentication (Void's first-party Better Auth integration + the
-// passkey plugin). Only passkeys sign in; bootstrap sign-up is gated by the
-// one-time CONSOLE_SETUP_TOKEN and closed once any user exists.
+// passkey plugin). Only passkeys sign in. The first passkey account is the
+// bootstrap admin: it must use NOITE_ADMIN_EMAIL (plus CONSOLE_SETUP_TOKEN
+// when configured) and closes setup after one atomic claim. Later accounts
+// are created only from an admin invitation (/signup?invite=...) or while
+// open registration is enabled (off by default). Console roles live in the
+// Better Auth user `role` additional field ("admin" | "member").
 //
 // Sessions: HttpOnly / Secure / SameSite=Lax / host-only cookie, 7-day
 // sliding expiry (refresh writes once an hour) and a 30-day absolute cap
@@ -12,12 +16,16 @@ import { APIError } from "better-auth/api";
 import { defineAuth } from "void/auth";
 
 import brand from "./brand.json";
+import { assertSignupAllowed, claimSignup } from "./pages/_lib/server/accounts.ts";
 import {
+  adminEmailConfigured,
   BootstrapRefused,
   checkBootstrapAllowed,
   claimBootstrapSlot,
-  parseSetupContext,
+  isBootstrapOpen,
+  parseRegistrationContext,
   releaseBootstrapSlot,
+  type RegistrationContext,
 } from "./pages/_lib/server/bootstrap.ts";
 
 const SEVEN_DAYS_SECONDS = 7 * 24 * 60 * 60;
@@ -38,25 +46,74 @@ function refusedError(error: unknown): APIError {
   });
 }
 
+function invalidContextError(): APIError {
+  return APIError.from("BAD_REQUEST", {
+    code: "INVALID_SETUP_REQUEST",
+    message: "Name and email are required.",
+  });
+}
+
 /** Passkey plugin options (exported for tests that fake the WebAuthn
- * verification and exercise the bootstrap gate without an authenticator). */
+ * verification and exercise the bootstrap/signup gates without an
+ * authenticator). */
 export function consolePasskeyOptions(env: Record<string, unknown>): PasskeyOptions {
   const db = env["DB"] as D1Database | undefined;
-  const setupToken = env["CONSOLE_SETUP_TOKEN"];
+
+  function wantsBootstrap(parsed: RegistrationContext, bootstrapOpen: boolean): boolean {
+    if (bootstrapOpen) {
+      return true;
+    }
+    if (parsed.mode === "bootstrap") {
+      return true;
+    }
+    if (parsed.mode === "signup" || parsed.inviteToken !== "") {
+      return false;
+    }
+    const adminEmail = adminEmailConfigured(env);
+    return adminEmail !== null && parsed.email === adminEmail && parsed.setupToken !== "";
+  }
+
+  async function createPasskeyUser(
+    ctx: {
+      context: {
+        internalAdapter: {
+          createUser: (
+            data: {
+              email: string;
+              emailVerified: boolean;
+              name: string;
+              role: "admin" | "member";
+            },
+            options: { method: string },
+          ) => Promise<{ id: string }>;
+        };
+      };
+    },
+    parsed: NonNullable<ReturnType<typeof parseRegistrationContext>>,
+    role: "admin" | "member",
+  ): Promise<{ userId: string }> {
+    const user = await ctx.context.internalAdapter.createUser(
+      {
+        email: parsed.email,
+        emailVerified: true,
+        name: parsed.name,
+        role,
+      },
+      { method: "passkey" },
+    );
+    return { userId: user.id };
+  }
 
   return {
     rpName: brand.name,
     registration: {
-      // Bootstrap sign-up has no session yet; existing users adding a
-      // second passkey are resolved from their session.
+      // Bootstrap and invitation/open sign-up have no session yet; existing
+      // users adding a second passkey are resolved from their session.
       requireSession: false,
       resolveUser: async ({ context }) => {
-        const parsed = parseSetupContext(context);
+        const parsed = parseRegistrationContext(context);
         if (parsed === null) {
-          throw APIError.from("BAD_REQUEST", {
-            code: "INVALID_SETUP_REQUEST",
-            message: "Name, email, and setup token are required.",
-          });
+          throw invalidContextError();
         }
         if (!db) {
           throw APIError.from("INTERNAL_SERVER_ERROR", {
@@ -64,10 +121,15 @@ export function consolePasskeyOptions(env: Record<string, unknown>): PasskeyOpti
             message: "Setup is unavailable.",
           });
         }
-        // Reject before issuing WebAuthn options; the atomic claim below
-        // still decides between concurrent first registrations.
+        // Reject before issuing WebAuthn options; the atomic claims below
+        // still decide between concurrent registrations/acceptances.
         try {
-          await checkBootstrapAllowed(db, setupToken, parsed);
+          const bootstrapOpen = await isBootstrapOpen(db);
+          if (wantsBootstrap(parsed, bootstrapOpen)) {
+            await checkBootstrapAllowed(db, env, parsed);
+          } else {
+            await assertSignupAllowed(db, parsed);
+          }
         } catch (error) {
           throw refusedError(error);
         }
@@ -80,15 +142,12 @@ export function consolePasskeyOptions(env: Record<string, unknown>): PasskeyOpti
       afterVerification: async ({ ctx, context }) => {
         const raw = typeof context === "string" ? context : null;
         if (raw === null || raw === "") {
-          // Signed-in account adding another passkey (no bootstrap context).
+          // Signed-in account adding another passkey (no signup context).
           return;
         }
-        const parsed = parseSetupContext(raw);
+        const parsed = parseRegistrationContext(raw);
         if (parsed === null) {
-          throw APIError.from("BAD_REQUEST", {
-            code: "INVALID_SETUP_REQUEST",
-            message: "Name, email, and setup token are required.",
-          });
+          throw invalidContextError();
         }
         if (!db) {
           throw APIError.from("INTERNAL_SERVER_ERROR", {
@@ -96,28 +155,30 @@ export function consolePasskeyOptions(env: Record<string, unknown>): PasskeyOpti
             message: "Setup is unavailable.",
           });
         }
-        let claimed = false;
+        let release: (() => Promise<void>) | null = null;
         try {
-          await checkBootstrapAllowed(db, setupToken, parsed);
-          claimed = await claimBootstrapSlot(db, parsed.email);
-          if (!claimed) {
-            throw new BootstrapRefused(
-              "setup_closed",
-              "Setup has already been completed. Sign in instead.",
-            );
+          const bootstrapOpen = await isBootstrapOpen(db);
+          if (wantsBootstrap(parsed, bootstrapOpen)) {
+            await checkBootstrapAllowed(db, env, parsed);
+            const claimed = await claimBootstrapSlot(db, parsed.email);
+            if (!claimed) {
+              throw new BootstrapRefused(
+                "setup_closed",
+                "Setup has already been completed. Sign in instead.",
+              );
+            }
+            release = async () => {
+              await releaseBootstrapSlot(db).catch(() => {});
+            };
+            return await createPasskeyUser(ctx as never, parsed, "admin");
           }
-          const user = await ctx.context.internalAdapter.createUser(
-            {
-              email: parsed.email,
-              emailVerified: true,
-              name: parsed.name,
-            },
-            { method: "passkey" },
-          );
-          return { userId: user.id };
+          // Bootstrap is closed and this is not a bootstrap attempt: sign-up.
+          const claim = await claimSignup(db, parsed);
+          release = claim.release;
+          return await createPasskeyUser(ctx as never, parsed, claim.role);
         } catch (error) {
-          if (claimed) {
-            await releaseBootstrapSlot(db).catch(() => {});
+          if (release !== null) {
+            await release();
           }
           throw refusedError(error);
         }
@@ -131,6 +192,18 @@ export default defineAuth(({ defaults, env, request }) => ({
   appName: brand.name,
   // Passkeys only: never enable email/password sign-in or sign-up.
   emailAndPassword: { enabled: false },
+  user: {
+    ...defaults.user,
+    additionalFields: {
+      ...defaults.user?.additionalFields,
+      role: {
+        type: "string",
+        required: true,
+        defaultValue: "member",
+        input: false,
+      },
+    },
+  },
   session: {
     expiresIn: SEVEN_DAYS_SECONDS,
     updateAge: ONE_HOUR_SECONDS,

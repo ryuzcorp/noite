@@ -73,3 +73,24 @@ export const oauthPending = sqliteTable(
   },
   (table) => [index("oauth_pending_expires_idx").on(table.expiresAt)],
 );
+
+/** Console-account invitation; only the SHA-256 token hash is stored. */
+export const consoleInvitation = sqliteTable(
+  "console_invitation",
+  {
+    id: text("id").primaryKey(),
+    email: text("email").notNull(),
+    /** admin | member */
+    role: text("role").notNull().default("member"),
+    tokenHash: text("token_hash").notNull(),
+    invitedByUserId: text("invited_by_user_id").notNull(),
+    createdAt: integer("created_at").notNull(),
+    expiresAt: integer("expires_at").notNull(),
+    acceptedAt: integer("accepted_at"),
+  },
+  (table) => [
+    index("console_invitation_email_idx").on(table.email),
+    index("console_invitation_token_hash_idx").on(table.tokenHash),
+    index("console_invitation_expires_idx").on(table.expiresAt),
+  ],
+);

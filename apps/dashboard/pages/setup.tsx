@@ -1,7 +1,8 @@
-// First-run bootstrap: while no console user exists, /setup?token=<secret>
-// lets the operator register the first passkey account. The server checks
-// CONSOLE_SETUP_TOKEN and claims the single bootstrap slot atomically; after
-// the first user sign-up is closed.
+// First-run bootstrap: while no console user exists, /setup creates the
+// console admin account with the configured NOITE_ADMIN_EMAIL. When
+// CONSOLE_SETUP_TOKEN is set, the token is also required. The server claims
+// the single bootstrap slot atomically; after the first user sign-up is
+// closed (later accounts need an admin invitation or open registration).
 import * as stylex from "@stylexjs/stylex";
 import { button } from "coatx/button";
 import { input } from "coatx/input";
@@ -14,6 +15,7 @@ import { authClient } from "./_lib/auth-client.ts";
 import { Icon } from "./_shell.tsx";
 import { Note } from "./_ui.tsx";
 import { BrandMark } from "./layout.tsx";
+import type { Props } from "./setup.server.ts";
 
 const styles = stylex.create({
   stack: {
@@ -65,10 +67,9 @@ const styles = stylex.create({
   },
 });
 
-export default function Setup() {
+export default function Setup({ adminEmail }: Props) {
   const token = atom("");
   const name = atom("");
-  const email = atom("");
   const working = atom(false);
   const problem = atom<string | null>(null);
   const done = atom(false);
@@ -85,12 +86,12 @@ export default function Setup() {
 
   async function createAccount(): Promise<void> {
     problem.set(null);
-    if (token().trim() === "") {
-      problem.set("The setup token is required. Open /setup?token=<CONSOLE_SETUP_TOKEN>.");
+    if (adminEmail === "") {
+      problem.set("Setup is disabled: NOITE_ADMIN_EMAIL is not configured on this install.");
       return;
     }
-    if (name().trim() === "" || email().trim() === "") {
-      problem.set("Enter your name and email.");
+    if (name().trim() === "") {
+      problem.set("Enter your name.");
       return;
     }
     working.set(true);
@@ -98,9 +99,10 @@ export default function Setup() {
       const result = await authClient.passkey.addPasskey({
         name: "First passkey",
         context: JSON.stringify({
+          mode: "bootstrap",
           setupToken: token().trim(),
           name: name().trim(),
-          email: email().trim(),
+          email: adminEmail,
         }),
         createSession: true,
       });
@@ -117,22 +119,20 @@ export default function Setup() {
     }
   }
 
-  const tokenFromLink = atom(false);
-  watch.once(() => {
-    if (typeof location !== "undefined") {
-      tokenFromLink.set(new URLSearchParams(location.search).get("token") !== null);
-    }
-  });
-
   return (
     <div class={stylex.attrs(styles.stack).class}>
       <BrandMark class={stylex.attrs(styles.brand).class} />
       <div class={stylex.attrs(styles.heading).class}>
         <h1 class={stylex.attrs(styles.title).class}>Set up Noite Console</h1>
         <p class={stylex.attrs(styles.lead).class}>
-          Create the owner account. This link works once; sign-up closes after it.
+          Create the console admin account. This page works once; sign-up closes after it.
         </p>
       </div>
+      {adminEmail === "" ? (
+        <Note tone="destructive" title="Setup is disabled">
+          Set NOITE_ADMIN_EMAIL to the admin email before bootstrapping the console.
+        </Note>
+      ) : null}
       {problem() === null ? null : (
         <Note tone="destructive" title="Setup failed">
           {problem()}
@@ -140,6 +140,22 @@ export default function Setup() {
       )}
       {done() ? <Note title="Account created">Opening your console…</Note> : null}
       <div class={stylex.attrs(styles.form).class}>
+        <div class={stylex.attrs(styles.field).class}>
+          <label class={label()} for="setup-email">
+            Admin email
+          </label>
+          <input
+            id="setup-email"
+            class={input()}
+            type="email"
+            value={adminEmail}
+            readonly
+            autocomplete="email"
+          />
+          <p class={stylex.attrs(styles.hint).class}>
+            Fixed by NOITE_ADMIN_EMAIL. The first account becomes the console admin.
+          </p>
+        </div>
         <div class={stylex.attrs(styles.field).class}>
           <label class={label()} for="setup-name">
             Name
@@ -154,38 +170,26 @@ export default function Setup() {
           />
         </div>
         <div class={stylex.attrs(styles.field).class}>
-          <label class={label()} for="setup-email">
-            Email
+          <label class={label()} for="setup-token">
+            Setup token (optional)
           </label>
           <input
-            id="setup-email"
+            id="setup-token"
             class={input()}
-            type="email"
-            autocomplete="email"
-            value={email()}
-            oninput={(event) => email.set((event.target as HTMLInputElement).value)}
+            type="password"
+            autocomplete="off"
+            value={token()}
+            oninput={(event) => token.set((event.target as HTMLInputElement).value)}
           />
+          <p class={stylex.attrs(styles.hint).class}>
+            Required only when this install sets CONSOLE_SETUP_TOKEN.
+          </p>
         </div>
-        {tokenFromLink() ? null : (
-          <div class={stylex.attrs(styles.field).class}>
-            <label class={label()} for="setup-token">
-              Setup token
-            </label>
-            <input
-              id="setup-token"
-              class={input()}
-              type="password"
-              autocomplete="off"
-              value={token()}
-              oninput={(event) => token.set((event.target as HTMLInputElement).value)}
-            />
-          </div>
-        )}
       </div>
       <button
         type="button"
         class={`${button({ size: "lg" })} ${stylex.attrs(styles.action).class}`}
-        disabled={working()}
+        disabled={working() || adminEmail === ""}
         onclick={() => void createAccount()}
       >
         <Icon icon={KeyRound} />

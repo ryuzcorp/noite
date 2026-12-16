@@ -2,7 +2,11 @@
 import { defineEnv, string } from "void/env";
 
 export default defineEnv({
-  CONSOLE_SETUP_TOKEN: string(),
+  // Bootstrap identity: the first passkey account must use this email and
+  // becomes the console admin.
+  NOITE_ADMIN_EMAIL: string(),
+  // Optional extra bootstrap gate. When set, /setup must also present it.
+  CONSOLE_SETUP_TOKEN: string().optional(),
   // Base64-encoded 32-byte AES-GCM key for the instance token vault.
   CONSOLE_VAULT_KEY: string(),
   // Optional in local dev (Void uses a fixed dev fallback). Void deploy

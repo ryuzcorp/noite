@@ -74,7 +74,8 @@ ensure_env() {
     return 0
   fi
   command -v openssl >/dev/null 2>&1 || die "openssl is required to generate dev secrets"
-  local vault_key setup_token auth_secret runner_token
+  local vault_key setup_token auth_secret runner_token admin_email
+  admin_email="dev@console.local"
   vault_key="$(openssl rand -base64 32)"
   setup_token="$(openssl rand -hex 24)"
   auth_secret="$(openssl rand -hex 32)"
@@ -91,6 +92,7 @@ export CONSOLE_ORIGIN='$CONSOLE_ORIGIN'
 export API_ORIGIN='$API_ORIGIN'
 export DIRECT_RUNNER='$DIRECT_RUNNER'
 export GIT_REMOTE_BASE='$GIT_REMOTE_BASE'
+export NOITE_ADMIN_EMAIL='$admin_email'
 export CONSOLE_SETUP_TOKEN='$setup_token'
 export CONSOLE_VAULT_KEY='$vault_key'
 export BETTER_AUTH_SECRET='$auth_secret'
@@ -271,6 +273,7 @@ start_console() {
       --property=WorkingDirectory="$DASH_DIR" \
       --setenv=HOME="$HOME" \
       --setenv=PATH="$PATH" \
+      --setenv=NOITE_ADMIN_EMAIL="$NOITE_ADMIN_EMAIL" \
       --setenv=CONSOLE_SETUP_TOKEN="$CONSOLE_SETUP_TOKEN" \
       --setenv=CONSOLE_VAULT_KEY="$CONSOLE_VAULT_KEY" \
       --setenv=BETTER_AUTH_SECRET="$BETTER_AUTH_SECRET" \
@@ -296,6 +299,7 @@ start_console() {
   if [ "$mode" != "systemd" ]; then
     (
       cd "$DASH_DIR"
+      NOITE_ADMIN_EMAIL="$NOITE_ADMIN_EMAIL" \
       CONSOLE_SETUP_TOKEN="$CONSOLE_SETUP_TOKEN" \
       CONSOLE_VAULT_KEY="$CONSOLE_VAULT_KEY" \
       BETTER_AUTH_SECRET="$BETTER_AUTH_SECRET" \
@@ -381,8 +385,8 @@ mint_console_cookie() {
   if [ -z "$user_id" ]; then
     user_id="$(node -e 'process.stdout.write(crypto.randomUUID())')"
     sqlite3 -cmd ".timeout 5000" "$db" <<SQL
-INSERT INTO user (id, name, email, emailVerified, image, createdAt, updatedAt)
-VALUES ('$user_id', 'Console Dev', '$email', 1, NULL, $now_ms, $now_ms);
+INSERT INTO user (id, name, email, emailVerified, role, image, createdAt, updatedAt)
+VALUES ('$user_id', 'Console Dev', '$email', 1, 'admin', NULL, $now_ms, $now_ms);
 SQL
   fi
   sqlite3 -cmd ".timeout 5000" "$db" <<SQL
