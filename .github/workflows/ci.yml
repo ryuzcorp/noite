@@ -91,10 +91,12 @@ jobs:
     # The scoped-credential integration test mints and enforces real keys
     # against this store (SPEC, Scoped credentials); the pin is the bundled
     # image docker/compose.yaml serves, tag and digest (check-versions.ts
-    # fails the drift).
+    # fails the drift). Job services start before any step can configure the
+    # daemon, so this ref names the pull-through mirror explicitly: same
+    # digest, no anonymous Docker Hub pull.
     services:
       rustfs:
-        image: docker.io/rustfs/rustfs:1.0.5@sha256:b81d16a90ee25bd9511280127ca1471788c6e874cf0f0da759645f46b2dc1d74
+        image: mirror.gcr.io/rustfs/rustfs:1.0.5@sha256:b81d16a90ee25bd9511280127ca1471788c6e874cf0f0da759645f46b2dc1d74
         env:
           RUSTFS_ACCESS_KEY: noiteaccess
           RUSTFS_SECRET_KEY: noitesecretnoitesecretnoite12
@@ -122,10 +124,23 @@ jobs:
       # same Dockerfile the `image` job ships (same CADDY_VERSION pin, same
       # edge module), exported to a scratch dir. Without it the adapt tests
       # would skip and the gate would prove nothing — under `CI` they fail
-      # instead of skipping. The runner image's preinstalled buildx (default
-      # docker driver) is enough for one `--load`; a second
-      # `docker/setup-buildx-action` in this workflow made GitHub refuse to
-      # start it (startup_failure, no jobs).
+      # instead of skipping. This job cannot restart dockerd (its rustfs
+      # service would stop), so it creates its own buildx builder with the
+      # Docker Hub mirror in buildkitd config and pulls the builder image
+      # from the mirror too. `docker/setup-buildx-action` stays out of this
+      # job: adding it to the workflow made GitHub refuse to start it
+      # (startup_failure, no jobs).
+      - name: start mirror builder
+        working-directory: .
+        run: |
+          cat > "${RUNNER_TEMP}/buildkitd.toml" <<'EOF'
+          [registry."docker.io"]
+            mirrors = ["mirror.gcr.io"]
+          EOF
+          docker buildx create --name ci-mirror --driver docker-container \
+            --driver-opt image=mirror.gcr.io/moby/buildkit:buildx-stable-1 \
+            --config "${RUNNER_TEMP}/buildkitd.toml" --use
+          docker buildx inspect --bootstrap
       - name: build image-built caddy
         working-directory: .
         run: |
@@ -268,7 +283,15 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      # BuildKit resolves Dockerfile base images itself: point docker.io at
+      # the pull-through mirror and pull the builder image from the mirror
+      # (same index digest as Docker Hub's moby/buildkit).
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
@@ -486,6 +509,10 @@ jobs:
         working-directory: e2e
         timeout-minutes: 10
         run: bunx playwright install chromium
+      # Compose's rustfs service and the sandbox image builds pull from
+      # docker.io through the daemon's registry mirror.
+      - name: point docker at the docker hub mirror
+        run: sh .github/scripts/docker-mirror.sh docker
       # The release image this run built: downloaded and loaded like the
       # e2e lanes do (this job never rebuilds it; `make dev` below builds
       # the `dev` target from the tree).

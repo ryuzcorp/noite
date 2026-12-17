@@ -147,6 +147,10 @@ jobs:
         include: ${{ fromJSON(needs.plan.outputs.cells) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      # Compose's rustfs service and the sandbox image builds pull from
+      # docker.io through the daemon's registry mirror.
+      - name: point docker at the docker hub mirror
+        run: sh .github/scripts/docker-mirror.sh docker
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         timeout-minutes: 3
       - name: cache bun packages
@@ -173,7 +177,14 @@ jobs:
         # ~170 MB download on a cache miss; bounded so it cannot eat the job.
         timeout-minutes: 10
         run: bunx playwright install chromium
+      # BuildKit resolves Dockerfile base images itself: point docker.io at
+      # the pull-through mirror and pull the builder image from the mirror.
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
       # The runner and UI stages compile into cache mounts, which a hosted
       # runner's throwaway builder never keeps: every lane recompiled every
       # Rust dependency (~4 min) even with the layer cache warm. Carry the
