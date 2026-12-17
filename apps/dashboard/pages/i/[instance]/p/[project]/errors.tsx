@@ -15,7 +15,7 @@ import { switchRoot, switchThumb } from "coatx/switch";
 import { colors } from "coatx/tokens.stylex";
 import { atom, watch } from "ilha";
 
-import { Actions, ErrorText, Field } from "../../../../_config-kit.tsx";
+import { Actions, ErrorText, Field, MutedText } from "../../../../_config-kit.tsx";
 import type { ErrorIssueList, ErrorIssueView } from "../../../../_lib/api.ts";
 import {
   getProjectAlerts,
@@ -407,13 +407,15 @@ function ErrorsPanel({
                   </Switch>
                   <span>{alertsValue.enabled ? "Enabled" : "Disabled"}</span>
                 </div>
-                {alertsValue.disabledReason === undefined ? null : (
-                  <Muted>{alertsValue.disabledReason}</Muted>
-                )}
-                <Muted>
+                <MutedText>
                   Email the recipients when errors spike. Alerts wait for errors to settle and
                   repeat at most once every 24 hours.
-                </Muted>
+                </MutedText>
+                {alertsValue.disabledReason === undefined ? null : (
+                  <Note tone="warning" title="Alerts are off">
+                    {alertsValue.disabledReason}
+                  </Note>
+                )}
                 <Field label="Recipients">
                   <input
                     class={input()}
@@ -432,13 +434,11 @@ function ErrorsPanel({
                     }
                   />
                 </Field>
-                <Muted>
-                  {alertsValue.usesDefaultRecipients
-                    ? alertsValue.defaultRecipients.length === 0
-                      ? "No default recipients. Add addresses separated by commas."
-                      : `Using instance admins: ${alertsValue.defaultRecipients.join(", ")}`
-                    : "Leave empty to use the instance admins linked to Noite ID."}
-                </Muted>
+                <MutedText>
+                  {alertsValue.defaultRecipients.length === 0
+                    ? "No instance admin has a linked email yet. Add addresses separated by commas."
+                    : "Separate addresses with commas. Leave empty to email the instance admins."}
+                </MutedText>
                 <Actions>
                   <button
                     type="button"
