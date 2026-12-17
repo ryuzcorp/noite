@@ -254,13 +254,16 @@ d = json.load(sys.stdin)
 assert d['authenticationProviders'] == ['noite'], d
 assert d['directWorkerUpload'] is True, d
 assert d['workerModuleStore'] is True, d
-# customDomains is backed by the domain service and sandbox follows the
-# install's sandbox flag (SPEC-V2 §14 slice 2); every other capability stays
-# off.
+# customDomains is backed by the domain service, sandbox follows the install's
+# sandbox flag (SPEC-V2 §14 slice 2), ai and workersAi both follow the
+# operator AI upstream (NOITE_AI_BASE_URL) and email follows SMTP; every other
+# capability stays off.
 caps = d['capabilities']
 assert caps.get('customDomains') is True, caps
 assert isinstance(caps.get('workersAi'), bool), caps
-assert all(v is False for k, v in caps.items() if k not in ('sandbox', 'customDomains', 'workersAi')), caps
+assert caps.get('ai') is caps.get('workersAi'), caps
+assert isinstance(caps.get('email'), bool), caps
+assert all(v is False for k, v in caps.items() if k not in ('sandbox', 'customDomains', 'workersAi', 'ai', 'email')), caps
 assert isinstance(caps.get('sandbox'), bool), caps
 print('displayName:', d['displayName'], '| version:', d['platformVersion'], '| domain:', d['applicationDomain'], '| sandbox plane:', caps['sandbox'], '| workersAi:', caps.get('workersAi'))
 "
