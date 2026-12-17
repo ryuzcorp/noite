@@ -1908,10 +1908,32 @@ async fn run_entered(
             Some(crate::host::cancel::CANCELS.guard(&fence.deployment_id))
         }
     };
+    // Report this build to GitHub when the project's source is a bound
+    // GitHub repository. Creation and completion run on a detached task with
+    // their own timeout, so a GitHub error never fails or delays the build.
+    let check_sha = progress.sha.clone().unwrap_or_default();
+    let details_url = format!(
+        "{}/api/v1/projects/{}/deployments/{}",
+        cfg.public_api_origin(),
+        app.id,
+        fence.deployment_id
+    );
+    let mut build_check = super::check_runs::start(
+        pool,
+        cfg,
+        &app.id,
+        &check_sha,
+        &fence.deployment_id,
+        &details_url,
+    )
+    .await;
     let result = deploy_inner_stages(
         pool, cfg, procs, logs, app, target, object_key, fetch_ref, progress, trigger, &fence,
     )
     .await;
+    let conclusion = super::check_runs::conclusion_for_result(&result);
+    let detail = super::check_runs::detail_for_result(&result);
+    build_check.finish(conclusion, detail.as_deref());
     if let Err(e) = &result {
         // Close the attempt row so it never wedges in-flight; a fence write
         // must never mask the pipeline error it reports.

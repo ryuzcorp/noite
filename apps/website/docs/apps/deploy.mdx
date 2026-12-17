@@ -139,6 +139,12 @@ The **Deployments** tab shows status per push with a build-log pane: one `▸ st
 
 A deploy ends as **success**, **failed**, **Stopped** (`cancelled`: the operator pressed Stop, and `ERROR: cancelled by the operator` is appended) or **Timed out** (`stalled`: the runner was interrupted or a step outlived its bound, logged as `ERROR: deploy stalled (host interrupted or timed out)`). All four are final — a late log line or a second Stop never rewrites a closed row — and only a successful deploy is a rollback target. The runner's API and its type bindings spell the new two `cancelled` and `stalled`; older rows keep `failed`.
 
+## GitHub check runs
+
+A build of a project whose source is a GitHub repository bound through Noite's GitHub App (the GitHub sync) publishes a **`Noite build`** check run on the head SHA being built, using the App's existing credentials: `in_progress` when the build starts, then `completed` with `success` or `failure`, a summary and a link to the deployment attempt. An operator stop completes it `cancelled`; a newer deploy superseding the build completes it `neutral` instead of reporting a failure.
+
+Reporting is best effort: a GitHub 5xx or timeout is logged and never fails or delays the build, and a project whose source is not GitHub makes no GitHub API call. The GitHub App must carry the **`checks: write`** permission (Repository permissions → Checks: Read and write) for these check runs; without it the calls fail and are logged while deploys continue normally.
+
 ## Rollback
 
 A failing deploy is not retried forever: after **two consecutive failed deploys of the same target (app or environment) at the same SHA**, the runner pauses its automatic deploys of that SHA — the push fast path and the fallback tip sweep both stop — and the Deployments tab says so. The state is derived from the deploy history, so it survives a restart. A new push, or an explicit **Deploy**, **Redeploy** or **Roll back** (UI, CLI or API) resumes it — that deploy is also how a settings or env-var change that affects the build lands. A deploy you **Stop** is not a failure and never counts toward the two, but it also leaves the SHA alone until one of those actions happens.

@@ -7,6 +7,7 @@ pub mod cancel;
 pub mod cf_hostnames;
 pub mod cf_purge;
 pub mod cgroups;
+pub mod check_runs;
 pub mod children;
 pub mod container_image;
 pub mod control;
