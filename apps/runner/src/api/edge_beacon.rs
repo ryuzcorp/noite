@@ -1,12 +1,12 @@
 //! Loopback-only browser-beacon intake (`POST /v1/edge/beacon`).
 //!
-//! This is NOT a public tenant API: the future edge hand-back forwards
-//! the visitor's beacon here over loopback with trusted edge-set
-//! headers, and this handler is the only caller. The bearer gate exempts
-//! the path (see `auth.rs`) because loopback + the trusted headers ARE
-//! the credential — a non-loopback peer is refused before anything is
-//! read, so a direct hit on a public runner port can never spend
-//! budgets or write telemetry.
+//! This is NOT a public tenant API: the edge hand-back forwards the
+//! visitor's beacon here over loopback with trusted edge-set headers and
+//! the boot-random edge secret. The bearer gate exempts the path (see
+//! `auth.rs`); the handler requires both a loopback peer and the secret
+//! (checked before the body is buffered), so a request through a platform
+//! proxy or a direct hit on a public runner port can never spend budgets or
+//! write telemetry.
 //!
 //! Trusted identity headers (edge-set, never body):
 //!
@@ -33,6 +33,10 @@ use crate::host::env_gate::COOKIE_NAME;
 use crate::service::browser_telemetry::{submit_beacon, BeaconIdentity, BeaconRejection};
 use crate::AppState;
 
+/// Header carrying the boot-random edge-to-runner secret. The edge adds it
+/// on its internal control calls; client copies are stripped at entry.
+pub(crate) const EDGE_SECRET_HEADER: &str = "x-noite-edge-secret";
+
 /// The direct TCP peer, loopback or a 403 rejection — as a
 /// `FromRequestParts` extractor declared BEFORE the body extractor, so
 /// the trust gate runs before a single body byte is buffered: a
@@ -57,6 +61,30 @@ where
         } else {
             Err((StatusCode::FORBIDDEN, "untrusted hop"))
         }
+    }
+}
+
+/// The boot-random edge secret as a `FromRequestParts` extractor declared
+/// before any body extractor: an unauthenticated request can never buffer a
+/// body or touch budgets. The comparison is constant-time.
+pub(crate) struct EdgeSecret;
+
+impl FromRequestParts<AppState> for EdgeSecret {
+    type Rejection = (StatusCode, &'static str);
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let expected = state.config.edge_internal_secret.as_str();
+        let got = header_str(&parts.headers, EDGE_SECRET_HEADER).unwrap_or("");
+        if expected.is_empty()
+            || got.is_empty()
+            || !constant_time_eq::constant_time_eq(got.as_bytes(), expected.as_bytes())
+        {
+            return Err((StatusCode::FORBIDDEN, "untrusted hop"));
+        }
+        Ok(EdgeSecret)
     }
 }
 
@@ -106,6 +134,7 @@ fn refuse(status: StatusCode, text: &'static str) -> Response {
 pub async fn beacon(
     State(state): State<AppState>,
     _peer: LoopbackPeer,
+    _secret: EdgeSecret,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {

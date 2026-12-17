@@ -2482,6 +2482,14 @@ pub struct Config {
     /// (`RUNNER_VOID_CAS_GC_BATCH`, 250). Listing is bounded separately by
     /// the GC's per-tick LIST page cap.
     pub void_cas_gc_batch: usize,
+    /// How many previous deployments of a target may serve old hashed
+    /// assets after a cutover (`RUNNER_VOID_ASSET_FALLBACK_DEPLOYS`, 3;
+    /// 0 disables the fallback).
+    pub void_asset_fallback_deploys: usize,
+    /// How long after a previous deployment stopped serving its hashed
+    /// assets stay eligible for fallback
+    /// (`RUNNER_VOID_ASSET_FALLBACK_WINDOW_S`, 7 days).
+    pub void_asset_fallback_window_s: u64,
     /// Caddy JSON access log the device/path/ref tick tails. The Caddy `log`
     /// block is path-fixed at the volume root; the Caddyfile itself may live
     /// in a subpath (dev `dynamic/`).
@@ -2592,6 +2600,10 @@ pub struct Config {
     /// forwarding and fails closed on any non-allow decision. Absent (the
     /// default) leaves native Noite routing untouched.
     pub edge_auth: Option<EdgeAuthConfig>,
+    /// Boot-random shared secret for edge-to-runner control calls
+    /// (`/v1/edge/asset-fallback`, `/v1/edge/beacon`). Carried in the edge
+    /// table and sent by the edge; never accepted from a client.
+    pub edge_internal_secret: String,
     /// Cookie isolation on shared base domains (stack spec §4.5,
     /// `NOITE_COOKIE_ISOLATION=1`): app cookies are rewritten to
     /// [`cookie_prefix`] `__Host-` names on the way out and mapped back on
@@ -3177,6 +3189,18 @@ impl Config {
                 "an integer",
                 &mut env_problems,
             ),
+            void_asset_fallback_deploys: env_num(
+                "RUNNER_VOID_ASSET_FALLBACK_DEPLOYS",
+                3,
+                "a non-negative integer",
+                &mut env_problems,
+            ),
+            void_asset_fallback_window_s: env_num(
+                "RUNNER_VOID_ASSET_FALLBACK_WINDOW_S",
+                7 * 24 * 3600,
+                "a non-negative integer",
+                &mut env_problems,
+            ),
             tenancy,
             credentials: Credentials::configure_with_r2(
                 credential_setting,
@@ -3277,6 +3301,7 @@ impl Config {
             external_ingress_uids,
             state_path_prefix,
             edge_auth,
+            edge_internal_secret: crate::models::new_id(),
             cookie_isolation,
             cookie_prefix,
             cf_api_token,
@@ -3618,6 +3643,9 @@ impl Config {
         }
         if self.void_cas_gc_batch == 0 {
             problems.push("RUNNER_VOID_CAS_GC_BATCH must be >= 1".into());
+        }
+        if self.void_asset_fallback_deploys > 50 {
+            problems.push("RUNNER_VOID_ASSET_FALLBACK_DEPLOYS must be <= 50".into());
         }
         self.void_proxy.validate(self.tenancy, &mut problems);
         if self.build_uid_range == 0 {
@@ -4118,6 +4146,8 @@ pub(crate) fn config_for_tests() -> Config {
         void_cas_gc_s: 3600,
         void_cas_retention_s: 7 * 24 * 3600,
         void_cas_gc_batch: 250,
+        void_asset_fallback_deploys: 3,
+        void_asset_fallback_window_s: 7 * 24 * 3600,
         caddy_api_upstream: API_UPSTREAM.into(),
         caddy_admin_url: "http://127.0.0.1:2019".into(),
         git_public_base: "https://git.localhost".into(),
@@ -4152,6 +4182,7 @@ pub(crate) fn config_for_tests() -> Config {
         external_ingress_uids: Vec::new(),
         state_path_prefix: "/.noite".into(),
         edge_auth: None,
+        edge_internal_secret: "test-edge-internal-secret".into(),
         cookie_isolation: false,
         cookie_prefix: "__Host-n.".into(),
         cf_api_token: None,
@@ -5196,6 +5227,8 @@ mod tests {
         "RUNNER_VOID_CAS_GC_S",
         "RUNNER_VOID_CAS_RETENTION_S",
         "RUNNER_VOID_CAS_GC_BATCH",
+        "RUNNER_VOID_ASSET_FALLBACK_DEPLOYS",
+        "RUNNER_VOID_ASSET_FALLBACK_WINDOW_S",
         "NOITE_STOP_BUDGET_MS",
         "RUNNER_BUILD_MAX_MB",
         "RUNNER_BUILD_CACHE_MB",

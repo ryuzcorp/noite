@@ -37,6 +37,7 @@ use crate::config::Config;
 use crate::host::s3;
 use crate::models::parse_time;
 
+use super::asset_fallback::manifest_asset_keys;
 use super::deploy::{asset_key, legacy_worker_key, worker_key};
 
 /// Prefix of every Void CAS object (per-project modules/assets and the legacy
@@ -218,26 +219,6 @@ fn upload_row_key(
     }
 }
 
-/// Parse one asset manifest JSON and return its referenced asset keys.
-fn manifest_asset_keys(app_id: &str, manifest_json: &str) -> Vec<String> {
-    let Ok(manifest) = serde_json::from_str::<serde_json::Value>(manifest_json) else {
-        return Vec::new();
-    };
-    manifest
-        .as_object()
-        .into_iter()
-        .flat_map(|m| m.values())
-        .filter_map(|meta| {
-            meta.get("blake3")
-                .and_then(|v| v.as_str())
-                .or_else(|| meta.get("hash").and_then(|v| v.as_str()))
-                .map(str::to_lowercase)
-                .filter(|d| is_lower_hex(d, 32))
-                .map(|digest| asset_key(app_id, &digest))
-        })
-        .collect()
-}
-
 /// Whether a live pre-308 attempt's asset manifest names one asset key.
 async fn manifest_references_asset(
     pool: &SqlitePool,
@@ -288,7 +269,7 @@ impl Refs {
     }
 }
 
-async fn load_references(pool: &SqlitePool, now: &str) -> sqlx::Result<Refs> {
+async fn load_references(pool: &SqlitePool, cfg: &Config, now: &str) -> sqlx::Result<Refs> {
     let mut keys = HashSet::new();
 
     // Explicit deployment blob references, only for attempts that still
@@ -327,6 +308,19 @@ async fn load_references(pool: &SqlitePool, now: &str) -> sqlx::Result<Refs> {
     for (app_id, manifest_json) in rows {
         keys.extend(manifest_asset_keys(&app_id, &manifest_json));
     }
+
+    // Pins for the hashed-asset fallback: assets referenced by recent
+    // previous deployments of each target stay readable for pages loaded
+    // before a cutover (Void design doc 0096).
+    let cutoff = super::asset_fallback::fallback_cutoff(cfg);
+    keys.extend(
+        super::asset_fallback::recent_fallback_asset_keys(
+            pool,
+            cfg.void_asset_fallback_deploys,
+            &cutoff,
+        )
+        .await?,
+    );
 
     // Unexpired staged uploads (any row, received or still awaiting its PUT).
     type UploadRow = (String, String, i64, Option<String>, Option<String>);
@@ -394,6 +388,7 @@ async fn load_references(pool: &SqlitePool, now: &str) -> sqlx::Result<Refs> {
 /// upload rows and staging batches are all re-read.
 async fn key_referenced_now(
     pool: &SqlitePool,
+    cfg: &Config,
     key: &str,
     parsed: &CasKey,
     now: &str,
@@ -511,7 +506,18 @@ async fn key_referenced_now(
             if staging.is_some() {
                 return Ok(true);
             }
-            manifest_references_asset(pool, project, digest).await
+            if manifest_references_asset(pool, project, digest).await? {
+                return Ok(true);
+            }
+            let cutoff = super::asset_fallback::fallback_cutoff(cfg);
+            super::asset_fallback::recent_fallback_references_asset(
+                pool,
+                project,
+                digest,
+                cfg.void_asset_fallback_deploys,
+                &cutoff,
+            )
+            .await
         }
         CasKey::Unknown => Ok(true),
     }
@@ -530,7 +536,7 @@ pub(crate) async fn delete_unreferenced_key(
 ) -> anyhow::Result<bool> {
     let _guard = lock_cas_key(key).await;
     let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    if key_referenced_now(pool, key, parsed, &now_s).await? {
+    if key_referenced_now(pool, cfg, key, parsed, &now_s).await? {
         return Ok(false);
     }
     s3::s3_delete_key(cfg, key).await?;
@@ -665,7 +671,7 @@ pub async fn sweep(pool: &SqlitePool, cfg: &Config) -> anyhow::Result<GcReport> 
     let now = Utc::now();
     let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     prune_orphan_rows(pool, &now_s).await?;
-    let refs = load_references(pool, &now_s).await?;
+    let refs = load_references(pool, cfg, &now_s).await?;
 
     let mut continuation = read_cursor(pool).await?;
     if continuation.is_none() {

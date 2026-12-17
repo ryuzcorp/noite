@@ -51,6 +51,9 @@ var cJSTag = []byte(`<script src="/_outer/c.js?v=` + cJSHash + `" defer></script
 const (
 	cJSPath    = "/_outer/c.js"
 	beaconPath = "/_outer/b"
+	// Trusted identity headers the edge stamps on the runner hand-back.
+	beaconProjectHeader = "X-Noite-Beacon-Project"
+	beaconEnvHeader     = "X-Noite-Beacon-Env"
 )
 
 // maxTelemetryScan bounds the head scan for tag injection, Outer's
@@ -434,7 +437,7 @@ var beaconClient = &http.Client{
 // an explicit beacon claim — deny and failure mirror
 // the ordinary hook answers — and an allow hands the beacon to the
 // runner intake. It never spends an edge budget and never wakes.
-func serveBeacon(w http.ResponseWriter, r *http.Request, route Route, authz *authzRuntime, lookAdmitted bool, apiUpstream string) {
+func serveBeacon(w http.ResponseWriter, r *http.Request, route Route, authz *authzRuntime, lookAdmitted bool, apiUpstream, edgeSecret string) {
 	h := w.Header()
 	if !route.BrowserTelemetry {
 		h.Set("Cache-Control", "no-store")
@@ -493,12 +496,13 @@ func serveBeacon(w http.ResponseWriter, r *http.Request, route Route, authz *aut
 		outReq.Header.Del(name)
 	}
 	outReq.Host = r.Host
-	outReq.Header.Set("X-Noite-Beacon-Project", route.ProjectID)
+	outReq.Header.Set(beaconProjectHeader, route.ProjectID)
 	if route.EnvironmentID != "" {
-		outReq.Header.Set("X-Noite-Beacon-Env", route.EnvironmentID)
+		outReq.Header.Set(beaconEnvHeader, route.EnvironmentID)
 	} else {
-		outReq.Header.Del("X-Noite-Beacon-Env")
+		outReq.Header.Del(beaconEnvHeader)
 	}
+	outReq.Header.Set(edgeSecretHeader, edgeSecret)
 	if ip := clientIP(r); ip != "" {
 		outReq.Header.Set("X-Noite-Client-Ip", ip)
 	} else {

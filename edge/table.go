@@ -214,6 +214,10 @@ type Route struct {
 	// runner decides per request whether protection is on, so toggling
 	// needs no redeploy.
 	VoidAccess bool `json:"void_access,omitempty"`
+	// Public marks a public preview environment route: private preview
+	// routes send private cache headers on hashed-asset fallbacks. Only
+	// env shapes may set it; absent (an older table) is private.
+	Public bool `json:"public,omitempty"`
 }
 
 // LookToken is one one-time admission hash: the SHA-256 hex of the raw
@@ -246,6 +250,15 @@ type Table struct {
 	// hand-back targets (POST /v1/edge/beacon). Boot-constant like every
 	// route upstream; absent leaves beacon hand-back unavailable.
 	ApiUpstream string `json:"api_upstream,omitempty"`
+	// RunnerUpstream is the runner's loopback API upstream the hashed-asset
+	// fallback endpoint (GET /v1/edge/asset-fallback) targets. Boot-constant;
+	// absent leaves the fallback unavailable.
+	RunnerUpstream string `json:"runner_upstream,omitempty"`
+	// EdgeInternalSecret is the boot-random shared secret the edge sends
+	// on internal runner control calls (/v1/edge/asset-fallback and
+	// /v1/edge/beacon). Boot-constant; absent leaves internal calls with
+	// an empty secret, which the runner refuses.
+	EdgeInternalSecret string `json:"edge_internal_secret,omitempty"`
 	// auth is the compiled hook, built by Validate so requests never parse
 	// config or construct a client.
 	auth *authzRuntime
@@ -290,6 +303,12 @@ func (t *Table) Validate() error {
 	}
 	if t.ApiUpstream != "" && !validUpstream(t.ApiUpstream) {
 		return fmt.Errorf("edge: api_upstream %q must be 127.0.0.1:<port>", t.ApiUpstream)
+	}
+	if t.RunnerUpstream != "" && !validUpstream(t.RunnerUpstream) {
+		return fmt.Errorf("edge: runner_upstream %q must be 127.0.0.1:<port>", t.RunnerUpstream)
+	}
+	if strings.ContainsAny(t.EdgeInternalSecret, "\r\n") {
+		return fmt.Errorf("edge: edge_internal_secret must not contain newlines")
 	}
 	for host, r := range t.Exact {
 		if strings.TrimSpace(host) == "" {
@@ -351,8 +370,8 @@ func (r Route) validate() error {
 		if len(r.LookTokens) > 0 {
 			return fmt.Errorf("deny route must not set look tokens")
 		}
-		if r.State != "" || r.NoIndex || r.MonthlyCap > 0 || r.MonthUsed > 0 || r.MonthWindow != "" || r.Isolate || r.ProjectID != "" || r.BrowserTelemetry || r.EnvironmentID != "" || r.VoidAccess {
-			return fmt.Errorf("deny route must not set state, indexing, caps, isolation, telemetry, void access or a project id")
+		if r.State != "" || r.NoIndex || r.MonthlyCap > 0 || r.MonthUsed > 0 || r.MonthWindow != "" || r.Isolate || r.ProjectID != "" || r.BrowserTelemetry || r.EnvironmentID != "" || r.VoidAccess || r.Public {
+			return fmt.Errorf("deny route must not set state, indexing, caps, isolation, telemetry, void access, public or a project id")
 		}
 		return nil
 	}
@@ -369,8 +388,8 @@ func (r Route) validate() error {
 		if r.ClientRPM > 0 || r.ClientZone != "" || r.AppRPM > 0 || r.AppZone != "" || r.UploadRPM > 0 || r.UploadZone != "" {
 			return fmt.Errorf("report route must not set rate limits")
 		}
-		if r.State != "" || r.NoIndex || r.MonthlyCap > 0 || r.MonthUsed > 0 || r.MonthWindow != "" || r.Isolate || r.BrowserTelemetry || r.EnvironmentID != "" || r.VoidAccess {
-			return fmt.Errorf("report route must not set state, indexing, caps, isolation, telemetry or void access")
+		if r.State != "" || r.NoIndex || r.MonthlyCap > 0 || r.MonthUsed > 0 || r.MonthWindow != "" || r.Isolate || r.BrowserTelemetry || r.EnvironmentID != "" || r.VoidAccess || r.Public {
+			return fmt.Errorf("report route must not set state, indexing, caps, isolation, telemetry, void access or public")
 		}
 		if len(r.LookTokens) > 0 {
 			return fmt.Errorf("report route must not set look tokens")
@@ -416,6 +435,9 @@ func (r Route) validate() error {
 	}
 	if r.VoidAccess && !(shape == ShapeFleet || shape == ShapeEnv || shape == ShapeParked) {
 		return fmt.Errorf("kind %q must not set void_access", r.Kind)
+	}
+	if r.Public && !(shape == ShapeEnv || shape == ShapeParked) {
+		return fmt.Errorf("kind %q must not set public", r.Kind)
 	}
 	if r.VoidAccess && r.ProjectID == "" {
 		return fmt.Errorf("void_access needs a project_id")
