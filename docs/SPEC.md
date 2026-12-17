@@ -28,3 +28,7 @@ Noite (`v0.3`) is a single-container, self-hostable Workers-compatible PaaS and 
 - **Generation-fenced activation:** `target.desired_sha` and `target.serving_sha` are distinct; stale async completions cannot overwrite a newer generation.
 - **No silent credential or spool leaks:** Secrets are sealed with the instance KEK; orphaned transfer export spools are swept on boot and before each export.
 - **Pinned supply chain:** Base images, Cello version/digest, Go/Node/Bun/RustFS versions, and engine manifest are checked in CI (`docker/check-versions.ts`, `docker/vendor-cello-manifest.ts`).
+
+### Void compatibility
+
+Hashed-asset fallback across deployment cutovers ports the dispatch behavior of Void design doc 0096 (`serveRecentDeploymentAsset` in `platform/packages/dispatch/src/index.ts`, MIT License): the runner lookup lives in `apps/runner/src/api/void_platform/asset_fallback.rs`, the edge retry in `edge/asset_skew.go`, and CAS GC pins in `apps/runner/src/api/void_platform/cas_gc.rs`.

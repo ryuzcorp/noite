@@ -368,7 +368,7 @@ func routesEqual(a, b Route) bool {
 // key order the runner's HashMap serializes with are irrelevant, so equal
 // content compares equal however it was decoded.
 func sameRoutes(a, b *Table) bool {
-	if a.StatePrefix != b.StatePrefix || a.CookiePrefix != b.CookiePrefix || a.ApiUpstream != b.ApiUpstream || !authzEqual(a.Authz, b.Authz) {
+	if a.StatePrefix != b.StatePrefix || a.CookiePrefix != b.CookiePrefix || a.ApiUpstream != b.ApiUpstream || a.RunnerUpstream != b.RunnerUpstream || !authzEqual(a.Authz, b.Authz) {
 		return false
 	}
 	if len(a.Exact) != len(b.Exact) || len(a.Wildcards) != len(b.Wildcards) {
@@ -839,6 +839,14 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 		caddyhttp.SetVar(r.Context(), VarVoidAccess, "1")
 	}
 	var out http.ResponseWriter = w
+	serve := func(h http.ResponseWriter) error {
+		wrapped := wrapAssetSkew(h, r, route, snap.tab.RunnerUpstream)
+		err := next.ServeHTTP(wrapped, r)
+		if a, ok := wrapped.(*assetSkewWriter); ok {
+			a.finish()
+		}
+		return err
+	}
 	if route.VoidAccess {
 		out = &identityCacheWriter{ResponseWriter: out, req: r}
 	}
@@ -858,7 +866,7 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 			tw = &telemetryWriter{ResponseWriter: cw}
 			head = tw
 		}
-		err := next.ServeHTTP(head, r)
+		err := serve(head)
 		if tw != nil {
 			tw.finish()
 		}
@@ -876,7 +884,7 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 			tw = &telemetryWriter{ResponseWriter: nw}
 			head = tw
 		}
-		err := next.ServeHTTP(head, r)
+		err := serve(head)
 		if tw != nil {
 			tw.finish()
 		}
@@ -887,14 +895,14 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 	}
 	if telemetry {
 		tw := &telemetryWriter{ResponseWriter: out}
-		err := next.ServeHTTP(tw, r)
+		err := serve(tw)
 		tw.finish()
 		if lw != nil {
 			lw.finish()
 		}
 		return err
 	}
-	err := next.ServeHTTP(out, r)
+	err := serve(out)
 	if lw != nil {
 		lw.finish()
 	}

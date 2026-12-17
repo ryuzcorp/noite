@@ -22,6 +22,7 @@
 
 pub(crate) mod ai;
 pub(crate) mod analytics;
+pub(crate) mod asset_fallback;
 pub(crate) mod auth;
 mod builds;
 pub(crate) mod cas_gc;

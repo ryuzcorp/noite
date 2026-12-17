@@ -246,6 +246,10 @@ type Table struct {
 	// hand-back targets (POST /v1/edge/beacon). Boot-constant like every
 	// route upstream; absent leaves beacon hand-back unavailable.
 	ApiUpstream string `json:"api_upstream,omitempty"`
+	// RunnerUpstream is the runner's loopback API upstream the hashed-asset
+	// fallback endpoint (GET /v1/edge/asset-fallback) targets. Boot-constant;
+	// absent leaves the fallback unavailable.
+	RunnerUpstream string `json:"runner_upstream,omitempty"`
 	// auth is the compiled hook, built by Validate so requests never parse
 	// config or construct a client.
 	auth *authzRuntime
@@ -290,6 +294,9 @@ func (t *Table) Validate() error {
 	}
 	if t.ApiUpstream != "" && !validUpstream(t.ApiUpstream) {
 		return fmt.Errorf("edge: api_upstream %q must be 127.0.0.1:<port>", t.ApiUpstream)
+	}
+	if t.RunnerUpstream != "" && !validUpstream(t.RunnerUpstream) {
+		return fmt.Errorf("edge: runner_upstream %q must be 127.0.0.1:<port>", t.RunnerUpstream)
 	}
 	for host, r := range t.Exact {
 		if strings.TrimSpace(host) == "" {

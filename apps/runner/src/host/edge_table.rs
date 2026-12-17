@@ -188,6 +188,10 @@ pub struct EdgeTable {
     /// Runner loopback API upstream (`POST /v1/edge/beacon` hand-back).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub api_upstream: String,
+    /// Runner loopback API upstream for the hashed-asset fallback retry
+    /// (`GET /v1/edge/asset-fallback`); always boot-configured.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub runner_upstream: String,
     /// External authorization hook; absent leaves native routing unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authz: Option<EdgeAuthWire>,
@@ -884,6 +888,7 @@ pub fn build_table_with(
         } else {
             String::new()
         },
+        runner_upstream: cfg.caddy_api_upstream.clone(),
         authz: cfg.edge_auth.as_ref().map(|a| EdgeAuthWire {
             socket: a.socket.clone(),
             secret: a.secret.clone(),
@@ -1217,6 +1222,7 @@ fn apply_table(prev: Option<&EdgeTable>, mut fresh: EdgeTable) -> (EdgeTable, bo
                 && prev.wildcards == fresh.wildcards
                 && prev.state_prefix == fresh.state_prefix
                 && prev.cookie_prefix == fresh.cookie_prefix
+                && prev.runner_upstream == fresh.runner_upstream
                 && prev.authz == fresh.authz =>
         {
             fresh.generation = prev.generation;
