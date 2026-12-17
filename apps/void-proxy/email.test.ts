@@ -49,6 +49,15 @@ const fakeRunner = (
   },
 });
 
+const celloBody = (
+  overrides: Record<string, unknown> = {}
+): Record<string, unknown> => ({
+  from: TEST_FROM,
+  raw: mimeBase64(buildMime(TEST_FROM)),
+  to: ["a@example.org"],
+  ...overrides,
+});
+
 describe("email forwarding", () => {
   test("forwards the exact runtime body and pins the app token headers", async () => {
     const seen: SeenForward[] = [];
@@ -292,17 +301,9 @@ describe("email forwarding", () => {
 });
 
 describe("Cello send_email /send", () => {
-  const celloBody = (
-    overrides: Record<string, unknown> = {}
-  ): Record<string, unknown> => ({
-    from: TEST_FROM,
-    raw: mimeBase64(buildMime(TEST_FROM)),
-    to: ["a@example.org"],
-    ...overrides,
-  });
-
   test("maps the Cello shape onto the runner policy path using the proxy's env identity", async () => {
     const seen: SeenForward[] = [];
+
     const deps = fakeRunner(
       Response.json(
         {
@@ -320,6 +321,7 @@ describe("Cello send_email /send", () => {
       ),
       seen
     );
+
     const body = celloBody();
 
     const res = await handleFetch(
@@ -346,10 +348,12 @@ describe("Cello send_email /send", () => {
     });
     expect(seen).toHaveLength(1);
     expect(seen[0]?.url).toBe("https://api.example.test/void-proxy/email/send");
+
     const sent = JSON.parse(String(seen[0]?.init.body)) as Record<
       string,
       unknown
     >;
+
     expect(sent).toEqual({
       aiToken: TEST_TOKEN,
       from: TEST_FROM,
@@ -380,6 +384,7 @@ describe("Cello send_email /send", () => {
     expect(json).toEqual({
       error: "INVALID_FROM",
       message: "sender not allowed",
+      operationId: "op-from",
     });
   });
 
@@ -414,6 +419,7 @@ describe("Cello send_email /send", () => {
     expect(json).toEqual({
       error: "UNVERIFIED_DESTINATION",
       message: "recipient is not verified",
+      operationId: "op-to",
     });
   });
 
@@ -441,6 +447,7 @@ describe("Cello send_email /send", () => {
     expect(json).toEqual({
       error: "QUOTA_EXCEEDED",
       message: "email attempt quota exceeded",
+      operationId: "op-q",
     });
   });
 
@@ -468,11 +475,13 @@ describe("Cello send_email /send", () => {
     expect(json).toEqual({
       error: "MIME_TOO_LARGE",
       message: "raw MIME exceeds the 5 MiB limit",
+      operationId: "op-size",
     });
   });
 
   test("rejects a malformed Cello body before forwarding", async () => {
     let called = false;
+
     const deps: ProxyDeps = {
       fetchUpstream: () => {
         called = true;
@@ -481,21 +490,26 @@ describe("Cello send_email /send", () => {
       },
     };
 
-    for (const body of [
-      { from: "", raw: "AAAA", to: ["a@example.org"] },
-      { from: TEST_FROM, raw: "", to: ["a@example.org"] },
-      { from: TEST_FROM, raw: "AAAA", to: [] },
-      { from: TEST_FROM, raw: "AAAA", to: "a@example.org" },
-    ]) {
-      const { status, json } = await post("/send", body, emailEnv(), deps);
+    const responses = await Promise.all(
+      [
+        { from: "", raw: "AAAA", to: ["a@example.org"] },
+        { from: TEST_FROM, raw: "", to: ["a@example.org"] },
+        { from: TEST_FROM, raw: "AAAA", to: [] },
+        { from: TEST_FROM, raw: "AAAA", to: "a@example.org" },
+      ].map((body) => post("/send", body, emailEnv(), deps))
+    );
+
+    for (const { status, json } of responses) {
       expect(status).toBe(400);
       expect(json).toMatchObject({ error: "invalid_request" });
     }
+
     expect(called).toBe(false);
   });
 
   test("requires the proxy's env identity before forwarding", async () => {
     let called = false;
+
     const deps: ProxyDeps = {
       fetchUpstream: () => {
         called = true;
@@ -503,6 +517,7 @@ describe("Cello send_email /send", () => {
         return Promise.resolve(new Response("{}"));
       },
     };
+
     const { status, json } = await post(
       "/send",
       celloBody(),
@@ -517,6 +532,7 @@ describe("Cello send_email /send", () => {
 
   test("email off answers 501 on /send before any forward", async () => {
     let called = false;
+
     const deps: ProxyDeps = {
       fetchUpstream: () => {
         called = true;
@@ -524,6 +540,7 @@ describe("Cello send_email /send", () => {
         return Promise.resolve(new Response("{}"));
       },
     };
+
     const { status, json } = await post("/send", celloBody(), makeEnv(), deps);
 
     expect(status).toBe(501);
@@ -538,5 +555,33 @@ describe("Cello send_email /send", () => {
 
     expect(status).toBe(502);
     expect(json).toMatchObject({ error: "OUTCOME_UNKNOWN" });
+  });
+
+  test("keeps the runner operationId on an OUTCOME_UNKNOWN refusal", async () => {
+    const { status, json } = await post(
+      "/send",
+      celloBody(),
+      emailEnv(),
+      fakeRunner(
+        Response.json(
+          {
+            error: {
+              code: "OUTCOME_UNKNOWN",
+              message: "email send outcome is unknown; inspect logs",
+            },
+            ok: false,
+            operationId: "op-unknown",
+          },
+          { headers: { "content-type": "application/json" }, status: 502 }
+        )
+      )
+    );
+
+    expect(status).toBe(502);
+    expect(json).toEqual({
+      error: "OUTCOME_UNKNOWN",
+      message: "email send outcome is unknown; inspect logs",
+      operationId: "op-unknown",
+    });
   });
 });

@@ -35,6 +35,7 @@ pub(crate) mod email;
 mod events;
 mod logs;
 mod manifest;
+pub(crate) use manifest::{is_application_binding_name, is_send_email_binding_name};
 pub(crate) mod operator_core;
 mod operator_extras;
 pub(crate) mod ops;

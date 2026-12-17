@@ -51,6 +51,16 @@ need curl; need python3; need script; need git; need "$VOID_BIN"
 # The scaffold command's first word must resolve; the rest are its args.
 set -- $VICE_CREATE
 command -v "$1" >/dev/null 2>&1 || { echo "scaffold command not found: $1 (set VICE_CREATE)" >&2; exit 1; }
+# The pinned 1.17.1 CLI reads `/capabilities` for manifest v10 worker
+# settings and `cloudflare.ai`; older CLIs in the matrix do not know them.
+CLI_VERSION=$("$VOID_BIN" --version 2>&1 | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+HAVE_V10=$(python3 - "$CLI_VERSION" <<'PYEOF'
+import sys
+parts = [int(p) for p in (sys.argv[1] or "0.0.0").split(".")][:3]
+parts += [0] * (3 - len(parts))
+print("1" if tuple(parts) >= (1, 17, 1) else "")
+PYEOF
+)
 
 [ -n "${APPROVE_TOKEN:-}" ] || { echo "APPROVE_TOKEN is required" >&2; exit 1; }
 # A leaked project token in the environment would shadow the human login for
@@ -249,19 +259,30 @@ assert d['workerModuleStore'] is True, d
 # off.
 caps = d['capabilities']
 assert caps.get('customDomains') is True, caps
-assert caps.get('workerSettings') is True, caps
 assert isinstance(caps.get('workersAi'), bool), caps
-assert all(v is False for k, v in caps.items() if k not in ('sandbox', 'customDomains', 'workersAi', 'workerSettings')), caps
+assert all(v is False for k, v in caps.items() if k not in ('sandbox', 'customDomains', 'workersAi')), caps
 assert isinstance(caps.get('sandbox'), bool), caps
 print('displayName:', d['displayName'], '| version:', d['platformVersion'], '| domain:', d['applicationDomain'], '| sandbox plane:', caps['sandbox'], '| workersAi:', caps.get('workersAi'))
 "
 AI_ENABLED=$(python3 -c "import json; print('1' if json.load(open('$WORK/discovery.json'))['capabilities'].get('workersAi') else '')")
-curl -s "$RUNNER/capabilities" | python3 -c "
+AI_BOOL=$(python3 -c "import json; print(json.load(open('$WORK/discovery.json'))['capabilities'].get('workersAi') is True)")
+if [ "$HAVE_V10" = 1 ]; then
+  curl -s "$RUNNER/capabilities" | python3 -c "
+import json,sys
+c = json.load(sys.stdin)
+assert c.get('originalSources') is True, c
+assert c.get('workersAi') is $AI_BOOL, c
+assert c.get('workerSettings') is True, c
+print('deploy capabilities: originalSources + workersAi + workerSettings ok')
+"
+else
+  curl -s "$RUNNER/capabilities" | python3 -c "
 import json,sys
 c = json.load(sys.stdin)
 assert c.get('originalSources') is True, c
 print('deploy capabilities: originalSources ok')
 "
+fi
 # Step 12c runs only where the plane is advertised; a genuinely planeless
 # stack skips it with an explicit line instead of failing the gate.
 SBX_PLANE=$(python3 -c "import json; print('1' if json.load(open('$WORK/discovery.json'))['capabilities']['sandbox'] else '')")
@@ -335,14 +356,6 @@ cd "$WORK/$APP"
 # The pinned 1.17.1 CLI sends manifest v10 worker settings and the
 # `cloudflare.ai` binding; older CLIs in the matrix do not understand those
 # config fields, so only patch the fixture when the CLI supports them.
-CLI_VERSION=$("$VOID_BIN" --version 2>&1 | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
-HAVE_V10=$(python3 - "$CLI_VERSION" <<'PYEOF'
-import sys
-parts = [int(p) for p in (sys.argv[1] or "0.0.0").split(".")][:3]
-parts += [0] * (3 - len(parts))
-print("1" if tuple(parts) >= (1, 17, 1) else "")
-PYEOF
-)
 if [ "$HAVE_V10" = 1 ]; then
   V10_FIELDS='    version_metadata: { binding: "VERSION" },
     limits: { subrequests: 50 },

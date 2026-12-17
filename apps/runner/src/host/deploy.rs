@@ -3005,37 +3005,31 @@ async fn deploy_inner_stages(
     // Runner-owned Void entries (SPEC, Deploy pipeline): identity vars,
     // runner-owned `services` and the `ISR_CACHE` namespace, merged into
     // the same config file the settings merge just wrote. Void apps only.
-    // A TOML-only root merges nothing (`cello deploy` itself refuses it):
-    // the `None` below keeps such a doomed deploy from running its
-    // cohosted scripts first. The ensured token rides along so the proxy
-    // render below reuses this deploy's value instead of re-reading the
-    // row (a rotation landing between the two would split app and proxy).
-    let void_proxy_token: Option<String> = if proxies_runtime {
-        let merged = void_deploy::merge_void_root(
-            pool,
-            app,
-            target.environment(),
-            &void_deploy::VoidMergeCtx {
-                deploy_root: &deploy_root,
-                settings: &worker_settings,
-                email_domain: cfg
-                    .void_proxy
-                    .email_enabled()
-                    .then_some(cfg.void_proxy.email_domain.as_str()),
-                settings_label,
-                sandbox: has_sandbox,
-            },
-        )
-        .await?;
-        if let Some((stats, _)) = &merged {
-            progress
-                .log(DeployStatus::Deploying, &stats.log_line(settings_label))
-                .await?;
-        }
-        merged.map(|(_, token)| token)
-    } else {
-        None
-    };
+    // Native apps that declare `ai`/`send_email` get the cohosted proxy
+    // token for the proxy script itself, never identity vars, `ISR_CACHE`
+    // or the `__VOID_PROXY` binding in their own config. The ensured token
+    // rides along so the proxy render below reuses this deploy's value
+    // instead of re-reading the row (a rotation landing between the two
+    // would split app and proxy).
+    let (void_proxy_token, proxy_runtime_log) = prepare_proxy_runtime(
+        pool,
+        app,
+        target.environment(),
+        target.environment_id(),
+        &deploy_root,
+        &worker_settings,
+        cfg.void_proxy
+            .email_enabled()
+            .then_some(cfg.void_proxy.email_domain.as_str()),
+        settings_label,
+        has_sandbox,
+        void_app,
+        proxies_runtime,
+    )
+    .await?;
+    if let Some(line) = proxy_runtime_log {
+        progress.log(DeployStatus::Deploying, &line).await?;
+    }
 
     // The sandbox controller stages after the merges (SPEC, Void sandbox
     // controller): protocol check, bundle load, admission name, and the
@@ -6954,14 +6948,12 @@ fn translate_platform_bindings(
                     "wrangler config `send_email[{index}]` declares `{key}`, which this platform does not support"
                 );
             }
-            let name = entry
+            if !entry
                 .get("name")
                 .and_then(serde_json::Value::as_str)
-                .with_context(|| {
-                    format!("wrangler config `send_email[{index}]` needs a string `name`")
-                })?;
-            if name.is_empty() || name == "__proto__" || name.len() > 128 {
-                anyhow::bail!("wrangler config `send_email[{index}]` has an invalid binding name");
+                .is_some_and(crate::api::void_platform::is_send_email_binding_name)
+            {
+                anyhow::bail!("wrangler config `send_email[{index}]` needs a valid string `name`");
             }
             match entry.get("service").and_then(serde_json::Value::as_str) {
                 Some(service) if service == void_deploy::PROXY_SCRIPT_NAME => {}
@@ -6992,7 +6984,8 @@ fn translate_platform_bindings(
         }
         ai.get("binding")
             .and_then(serde_json::Value::as_str)
-            .with_context(|| "wrangler config `ai` needs a string `binding`")?;
+            .filter(|name| crate::api::void_platform::is_application_binding_name(name))
+            .with_context(|| "wrangler config `ai` needs a valid string `binding`")?;
         match ai.get("service").and_then(serde_json::Value::as_str) {
             Some(service) if service == void_deploy::PROXY_SCRIPT_NAME => {}
             Some(service) => {
@@ -7266,6 +7259,56 @@ fn fill_version_metadata(
         return Ok(false);
     }
     Ok(false)
+}
+
+/// Prepare the cohosted proxy runtime for a deploy. A Void app gets the
+/// runner-owned config merge (identity vars, `__VOID_PROXY`, `ISR_CACHE`)
+/// and its token; a native app that declares `ai`/`send_email` gets only
+/// the proxy's token (for the proxy script's own env) and its config is
+/// left untouched. Returns the proxy token and an optional deploy log line.
+#[allow(clippy::too_many_arguments)]
+async fn prepare_proxy_runtime(
+    pool: &SqlitePool,
+    app: &crate::models::App,
+    environment: Option<&crate::models::Environment>,
+    environment_id: Option<&str>,
+    deploy_root: &Path,
+    worker_settings: &[(String, String)],
+    email_domain: Option<&str>,
+    settings_label: &str,
+    has_sandbox: bool,
+    void_app: bool,
+    proxies_runtime: bool,
+) -> anyhow::Result<(Option<String>, Option<String>)> {
+    if !proxies_runtime {
+        return Ok((None, None));
+    }
+    if !void_app {
+        let (token, minted) =
+            void_deploy::ensure_proxy_token(pool, &app.id, environment_id).await?;
+        let line = minted.then(|| {
+            "void: minted the fleet's __VOID_PROXY_TOKEN (stored in Settings → Environment; redeploying reuses it)\n"
+                .to_string()
+        });
+        return Ok((Some(token), line));
+    }
+    let merged = void_deploy::merge_void_root(
+        pool,
+        app,
+        environment,
+        &void_deploy::VoidMergeCtx {
+            deploy_root,
+            settings: worker_settings,
+            email_domain,
+            settings_label,
+            sandbox: has_sandbox,
+        },
+    )
+    .await?;
+    Ok(match merged {
+        Some((stats, token)) => (Some(token), Some(stats.log_line(settings_label))),
+        None => (None, None),
+    })
 }
 
 /// Whether the deploy root's config declares Node-bridged `ai` or
@@ -8544,12 +8587,76 @@ mod tests {
         // placement is refused with Void's exact shape message.
         for bad in [
             "{\"name\":\"x\",\"send_email\":[{\"name\":\"EMAIL\",\"service\":\"other\"}]}",
+            "{\"name\":\"x\",\"send_email\":[{\"name\":\"__VOID_PROXY\"}]}",
+            "{\"name\":\"x\",\"send_email\":[{\"name\":\"ASSETS\"}]}",
+            "{\"name\":\"x\",\"send_email\":[{\"name\":\"USAGE_EVENTS_QUEUE\"}]}",
+            "{\"name\":\"x\",\"send_email\":[{\"name\":\" EMAIL \"}]}",
             "{\"name\":\"x\",\"ai\":{\"binding\":\"AI\",\"service\":\"other\"}}",
+            "{\"name\":\"x\",\"ai\":{\"binding\":\"__VOID_PROXY\"}}",
+            "{\"name\":\"x\",\"ai\":{\"binding\":\"ASSETS\"}}",
+            "{\"name\":\"x\",\"ai\":{\"binding\":\" AI \"}}",
             "{\"name\":\"x\",\"placement\":{\"mode\":\"maybe\"}}",
             "{\"name\":\"x\",\"placement\":{\"mode\":\"off\",\"extra\":1}}",
         ] {
             assert!(translate_wrangler_config(bad).is_err(), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn native_proxy_apps_keep_their_config_and_get_no_identity_vars() {
+        let tree = crate::testutil::TempDir::new("noite-native-proxy");
+        let path = tree.path().join("wrangler.json");
+        let original = r#"{
+  "name": "native",
+  "main": "worker.js",
+  "ai": {"binding": "AI", "service": "noite-void-proxy"},
+  "send_email": [{"name": "EMAIL", "service": "noite-void-proxy"}],
+  "kv_namespaces": [{"binding": "ISR_CACHE", "id": "my-own-cache"}]
+}"#;
+        std::fs::write(&path, original).unwrap();
+        let pool = crate::db::connect("sqlite::memory:").await.unwrap();
+        let cfg = crate::config::config_for_tests();
+        let app = crate::db::create_app(
+            &pool,
+            &cfg,
+            crate::db::NewApp {
+                name: "native",
+                slug: "native",
+                user_id: "local",
+                subdomain: "native.localhost",
+                listen: 31010,
+                internal: 31011,
+            },
+        )
+        .await
+        .unwrap();
+        let (token, log) = super::prepare_proxy_runtime(
+            &pool,
+            &app,
+            None,
+            None,
+            tree.path(),
+            &[],
+            None,
+            "Settings",
+            false,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(token.is_some(), "proxy script still gets its token");
+        assert!(log.unwrap().contains("__VOID_PROXY_TOKEN"));
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(after, original, "native config must not gain runner vars");
+        assert!(!after.contains("__VOID_PROXY_TOKEN"));
+        assert!(!after.contains("__VOID_ACCESS_IDENTITY"));
+        assert!(!after.contains("__PROJECT_ID"));
+        assert!(
+            !after.contains("\"__VOID_PROXY\""),
+            "no __VOID_PROXY service added"
+        );
+        assert!(after.contains("\"binding\": \"ISR_CACHE\", \"id\": \"my-own-cache\""));
     }
 
     #[test]

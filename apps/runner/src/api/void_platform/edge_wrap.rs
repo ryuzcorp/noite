@@ -457,7 +457,7 @@ mod tests {
 
     #[tokio::test]
     async fn pathological_pattern_is_bounded() {
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
 
         // Many `*` wildcards, a missing literal needle, `:aN` segment
         // captures and a long slash path: exponential for a regex engine
@@ -503,16 +503,17 @@ console.log(JSON.stringify({ elapsed: performance.now() - started, status: respo
                     .is_ok_and(|out| out.status.success())
             })
             .expect("edge wrapper pathological test needs node or bun on PATH");
-        let started = Instant::now();
+        // Safety timeout only; the algorithmic bound is the in-process
+        // elapsed measurement below, never process startup wall time.
         let output = tokio::time::timeout(
-            Duration::from_secs(5),
+            Duration::from_secs(30),
             tokio::process::Command::new(runtime)
                 .arg("run.js")
                 .current_dir(&dir)
                 .output(),
         )
         .await
-        .expect("pathological pattern finishes within 5s")
+        .expect("pathological wrapper subprocess did not hang")
         .expect("run wrapper under JS runtime");
         let _ = std::fs::remove_dir_all(&dir);
 
@@ -528,10 +529,6 @@ console.log(JSON.stringify({ elapsed: performance.now() - started, status: respo
         assert!(
             elapsed < 500.0,
             "pathological match took {elapsed:.1}ms (bound 500ms)"
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "pathological wrapper run exceeded its bound"
         );
     }
 }

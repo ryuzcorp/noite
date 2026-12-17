@@ -156,27 +156,36 @@ export const handleEmailSend = async (
   return json(forwarded.value, forwarded.status);
 };
 
+interface FlattenedFailure {
+  readonly code: string;
+  readonly message: string;
+  readonly operationId?: string;
+}
+
 const extractFailure = (
   value: Record<string, unknown>
-): { readonly code: string; readonly message: string } | null => {
-  const error = value.error;
+): FlattenedFailure | null => {
+  const { deliveries, error, message } = value;
+  const operationId = asString(value.operationId) ?? undefined;
 
   if (isRecord(error)) {
     return {
       code: asString(error.code) ?? "UPSTREAM_ERROR",
       message: asString(error.message) ?? "email send failed",
+      operationId,
     };
   }
 
   if (typeof error === "string") {
     return {
       code: error,
-      message: asString(value.message) ?? error,
+      message: asString(message) ?? error,
+      operationId,
     };
   }
 
-  if (Array.isArray(value.deliveries)) {
-    for (const delivery of value.deliveries) {
+  if (Array.isArray(deliveries)) {
+    for (const delivery of deliveries) {
       if (!isRecord(delivery) || delivery.ok !== false) {
         continue;
       }
@@ -186,6 +195,7 @@ const extractFailure = (
       return {
         code: asString(nested.code) ?? "UPSTREAM_ERROR",
         message: asString(nested.message) ?? "email delivery rejected",
+        operationId,
       };
     }
   }
@@ -222,73 +232,57 @@ const failureStatus = (code: string, upstreamStatus: number): number => {
   }
 };
 
-/**
- * Cello's `send_email` backend (`POST /send`). Identity comes from the fleet
- * proxy's own rendered env, exactly like every other route pins the caller's
- * projectId/token against these values; Cello's service-binding call carries
- * no body credentials.
- */
-export const handleCelloEmailSend = async (
-  env: Env,
-  config: ProxyConfig,
-  body: Record<string, unknown>,
-  deps: ProxyDeps
-): Promise<Response> => {
-  const projectId = env.__PROJECT_ID;
-  const aiToken = env.__VOID_PROXY_TOKEN;
+interface CelloSendBody {
+  readonly from: string;
+  readonly idempotencyKey?: string;
+  readonly raw: string;
+  readonly to: readonly string[];
+}
 
-  if (!projectId || !aiToken) {
-    return json(
-      { error: "proxy_not_configured", message: "proxy not configured" },
-      500
-    );
+const parseCelloSendBody = (
+  body: Record<string, unknown>
+): CelloSendBody | null => {
+  const {
+    from: rawFrom,
+    idempotencyKey: rawIdempotencyKey,
+    raw: rawMime,
+    to,
+  } = body;
+
+  const from = asString(rawFrom);
+  const raw = asString(rawMime);
+  const idempotencyKey = asString(rawIdempotencyKey);
+
+  const recipients = Array.isArray(to)
+    ? to.filter((entry): entry is string => typeof entry === "string")
+    : [];
+
+  if (
+    !from?.trim() ||
+    !raw ||
+    !Array.isArray(to) ||
+    to.length === 0 ||
+    recipients.length !== to.length ||
+    recipients.some((entry) => entry.trim().length === 0)
+  ) {
+    return null;
   }
 
-  const { email } = config;
+  const parsed: {
+    from: string;
+    idempotencyKey?: string;
+    raw: string;
+    to: readonly string[];
+  } = { from, raw, to: recipients };
 
-  if (email._tag === "Off") {
-    return json(
-      { error: "email_not_configured", message: "email not configured" },
-      501
-    );
+  if (idempotencyKey) {
+    parsed.idempotencyKey = idempotencyKey;
   }
 
-  if (email._tag === "Misconfigured") {
-    return json({ error: "email_misconfigured", message: email.detail }, 502);
-  }
+  return parsed;
+};
 
-  const from = asString(body.from);
-  const raw = asString(body.raw);
-  const idempotencyKey = asString(body.idempotencyKey);
-  const to = body.to;
-  const validTo =
-    Array.isArray(to) &&
-    to.length > 0 &&
-    to.every((entry) => typeof entry === "string" && entry.trim().length > 0);
-
-  if (!from?.trim() || !raw || !validTo) {
-    return json(
-      {
-        error: "invalid_request",
-        message: "send requires from, a non-empty to array and raw base64 MIME",
-      },
-      400
-    );
-  }
-
-  const forwarded = await forwardEmail(
-    email.value,
-    {
-      aiToken,
-      from,
-      mimeBase64: raw,
-      projectId,
-      recipients: to,
-      ...(idempotencyKey ? { idempotencyKey } : {}),
-    },
-    deps
-  );
-
+const forwardCelloResult = (forwarded: Forwarded): Response => {
   if (forwarded.kind === "unknown") {
     return json(
       {
@@ -315,37 +309,107 @@ export const handleCelloEmailSend = async (
     );
   }
 
-  const value = forwarded.value;
-  const is2xx = forwarded.status >= 200 && forwarded.status < 300;
+  const { status, value } = forwarded;
+  const is2xx = status >= 200 && status < 300;
 
   if (is2xx && isRecord(value) && value.ok === true) {
-    return json(value, forwarded.status);
+    return json(value, status);
   }
 
   if (is2xx && isRecord(value)) {
-    const failure = extractFailure(value) ?? {
+    const failure: FlattenedFailure = extractFailure(value) ?? {
       code: "EMAIL_FAILED",
       message: "email send rejected",
     };
 
     return json(
-      { error: failure.code, message: failure.message },
-      failureStatus(failure.code, forwarded.status)
+      {
+        error: failure.code,
+        message: failure.message,
+        operationId: failure.operationId,
+      },
+      failureStatus(failure.code, status)
     );
   }
 
+  const fallback: FlattenedFailure = {
+    code: "UPSTREAM_ERROR",
+    message: `email send failed with status ${status}`,
+  };
+
   const failure = isRecord(value)
-    ? (extractFailure(value) ?? {
-        code: "UPSTREAM_ERROR",
-        message: `email send failed with status ${forwarded.status}`,
-      })
-    : {
-        code: "UPSTREAM_ERROR",
-        message: `email send failed with status ${forwarded.status}`,
-      };
+    ? (extractFailure(value) ?? fallback)
+    : fallback;
 
   return json(
-    { error: failure.code, message: failure.message },
-    failureStatus(failure.code, forwarded.status)
+    {
+      error: failure.code,
+      message: failure.message,
+      operationId: failure.operationId,
+    },
+    failureStatus(failure.code, status)
   );
+};
+
+/**
+ * Cello's `send_email` backend (`POST /send`). Identity comes from the fleet
+ * proxy's own rendered env, exactly like every other route pins the caller's
+ * projectId/token against these values; Cello's service-binding call carries
+ * no body credentials.
+ */
+export const handleCelloEmailSend = async (
+  env: Env,
+  config: ProxyConfig,
+  body: Record<string, unknown>,
+  deps: ProxyDeps
+): Promise<Response> => {
+  const { __PROJECT_ID: projectId, __VOID_PROXY_TOKEN: aiToken } = env;
+
+  if (!projectId || !aiToken) {
+    return json(
+      { error: "proxy_not_configured", message: "proxy not configured" },
+      500
+    );
+  }
+
+  const { email } = config;
+
+  if (email._tag === "Off") {
+    return json(
+      { error: "email_not_configured", message: "email not configured" },
+      501
+    );
+  }
+
+  if (email._tag === "Misconfigured") {
+    return json({ error: "email_misconfigured", message: email.detail }, 502);
+  }
+
+  const parsed = parseCelloSendBody(body);
+
+  if (!parsed) {
+    return json(
+      {
+        error: "invalid_request",
+        message: "send requires from, a non-empty to array and raw base64 MIME",
+      },
+      400
+    );
+  }
+
+  const payload: Record<string, unknown> = {
+    aiToken,
+    from: parsed.from,
+    mimeBase64: parsed.raw,
+    projectId,
+    recipients: parsed.to,
+  };
+
+  if (parsed.idempotencyKey) {
+    payload.idempotencyKey = parsed.idempotencyKey;
+  }
+
+  const forwarded = await forwardEmail(email.value, payload, deps);
+
+  return forwardCelloResult(forwarded);
 };

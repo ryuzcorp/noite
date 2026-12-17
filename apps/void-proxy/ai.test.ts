@@ -984,6 +984,34 @@ describe("/ai/run", () => {
     expect(json).toEqual({ error: "model required" });
   });
 
+  test("in-fleet callers without body credentials use the proxy env identity", async () => {
+    const upstream = await startUpstream(() =>
+      Response.json({
+        choices: [{ message: { content: "pong", role: "assistant" } }],
+      })
+    );
+
+    try {
+      const response = await handleFetch(
+        new Request("https://proxy/ai/run", {
+          body: JSON.stringify({
+            inputs: { prompt: "ping" },
+            model: WORKERS_CHAT,
+          }),
+          headers: { "content-type": "application/json" },
+          method: "POST",
+        }),
+        aiEnv(),
+        { fetchUpstream: localFetch(upstream.url) }
+      );
+
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ response: "pong" });
+    } finally {
+      upstream.close();
+    }
+  });
+
   test("Workers AI chat maps the OpenAI response and forwards tools/JSON mode", async () => {
     const upstream = await startUpstream(() =>
       Response.json({

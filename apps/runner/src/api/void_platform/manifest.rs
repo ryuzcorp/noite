@@ -217,7 +217,7 @@ pub fn manifest_type(manifest: &Value) -> &str {
 
 /// Upstream `isApplicationBindingName`: a valid Worker binding name that
 /// does not collide with runner-owned bindings.
-fn is_application_binding_name(name: &str) -> bool {
+pub(crate) fn is_application_binding_name(name: &str) -> bool {
     let mut bytes = name.bytes();
     bytes
         .next()
@@ -232,7 +232,7 @@ fn is_application_binding_name(name: &str) -> bool {
 /// Wrangler name `SEND_EMAIL` available for an explicit `send_email`
 /// binding while still refusing the assets binding, runner-owned `__` names
 /// and the usage queue.
-fn is_send_email_binding_name(name: &str) -> bool {
+pub(crate) fn is_send_email_binding_name(name: &str) -> bool {
     let mut bytes = name.bytes();
     bytes
         .next()
@@ -472,7 +472,12 @@ pub fn validate_manifest_with_capabilities(
     let workers_ai_value = bindings.and_then(|b| b.get("workersAi"));
     match ai_binding_value {
         None | Some(Value::Bool(_)) => {}
-        Some(Value::String(name)) if !name.trim().is_empty() => {}
+        Some(Value::String(name)) if is_application_binding_name(name) => {}
+        Some(Value::String(_)) => {
+            return Err(malformed(
+                "bindings.ai must be a boolean or a valid binding name string",
+            ));
+        }
         Some(_) => {
             return Err(malformed(
                 "bindings.ai must be a boolean or a binding name string",
@@ -494,8 +499,7 @@ pub fn validate_manifest_with_capabilities(
     }
     let ai_binding_name = workers_ai_value
         .and_then(Value::as_str)
-        .or_else(|| ai_binding_value.and_then(Value::as_str))
-        .map(str::trim);
+        .or_else(|| ai_binding_value.and_then(Value::as_str));
     if (ai_binding_value == Some(&Value::Bool(true)) || ai_binding_name.is_some()) && !ai_enabled {
         let capability =
             if workers_ai_value.is_some() || ai_binding_value.is_some_and(Value::is_string) {
@@ -627,7 +631,7 @@ pub fn validate_manifest_with_capabilities(
             }
             if let Some(bindings_map) = bindings {
                 for (key, value) in bindings_map {
-                    if matches!(key.as_str(), "ai" | "flagship") {
+                    if key == "flagship" {
                         continue;
                     }
                     let clashes = value.as_str() == Some(name)
@@ -2483,6 +2487,43 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.status(), axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn reserved_ai_and_send_email_binding_names_are_refused() {
+        for manifest in [
+            json!({ "version": 10, "bindings": { "ai": "__VOID_PROXY" } }),
+            json!({ "version": 10, "bindings": { "ai": "ASSETS" } }),
+            json!({ "version": 10, "bindings": { "ai": " AI " } }),
+            json!({ "version": 10, "bindings": { "workersAi": "__PROJECT_ID" } }),
+            json!({ "version": 10, "bindings": {}, "send_email": [{ "name": "__VOID_PROXY_TOKEN" }] }),
+            json!({ "version": 10, "bindings": {}, "send_email": [{ "name": "ASSETS" }] }),
+            json!({ "version": 10, "bindings": {}, "send_email": [{ "name": "USAGE_EVENTS_QUEUE" }] }),
+            json!({ "version": 10, "bindings": {}, "send_email": [{ "name": " EMAIL " }] }),
+        ] {
+            let err = validate_manifest_with_ai(&manifest, false, true, true).unwrap_err();
+            assert_eq!(
+                err.status(),
+                axum::http::StatusCode::BAD_REQUEST,
+                "{manifest}"
+            );
+        }
+        let conflict = validate_manifest_with_ai(
+            &json!({
+                "version": 10,
+                "bindings": { "ai": "MAIL" },
+                "send_email": [{ "name": "MAIL" }],
+            }),
+            false,
+            true,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            conflict.body().to_string().contains("conflicts"),
+            "{:?}",
+            conflict.body()
+        );
     }
 
     #[test]

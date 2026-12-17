@@ -76,20 +76,38 @@ const handleHealth = (config: ProxyConfig): Response =>
  * States: `Authed` (the project id), or one refusal response — 400 (missing
  * or non-string credentials), 500 (proxy not configured), 403 (mismatch).
  * Every refusal is terminal; nothing is cached.
+ *
+ * In-fleet AI routes accept the proxy's own rendered env identity when the
+ * body carries neither credential: Cello's native `ai` binding sends
+ * `projectId`/`aiToken` only when the app has those vars, and native apps
+ * keep no `__VOID_PROXY_TOKEN`. Explicit body credentials still follow the
+ * full check.
  */
 const authenticateProxyRequest = (
   env: Env,
-  body: Record<string, unknown>
+  body: Record<string, unknown>,
+  allowEnvIdentity = false
 ): { projectId: string } | { response: Response } => {
   const projectId = asString(body.projectId);
   const aiToken = asString(body.aiToken);
+  const expectedProjectId = env.__PROJECT_ID;
+  const expectedToken = env.__VOID_PROXY_TOKEN;
+
+  if (
+    allowEnvIdentity &&
+    body.projectId === undefined &&
+    body.aiToken === undefined
+  ) {
+    if (!expectedProjectId || !expectedToken) {
+      return { response: json({ error: "proxy not configured" }, 500) };
+    }
+
+    return { projectId: expectedProjectId };
+  }
 
   if (!projectId || !aiToken) {
     return { response: json({ error: "projectId and aiToken required" }, 400) };
   }
-
-  const expectedProjectId = env.__PROJECT_ID;
-  const expectedToken = env.__VOID_PROXY_TOKEN;
 
   if (!expectedProjectId || !expectedToken) {
     return { response: json({ error: "proxy not configured" }, 500) };
@@ -105,8 +123,10 @@ const authenticateProxyRequest = (
   return { projectId };
 };
 
+type RoutedRoute = Exclude<ProxyRoute, { _tag: "Send" }>;
+
 const handleRoute = (
-  route: ProxyRoute,
+  route: RoutedRoute,
   env: Env,
   config: ProxyConfig,
   body: Record<string, unknown>,
@@ -132,10 +152,6 @@ const handleRoute = (
       }
 
       return handleEmailSend(env, config, body, projectId, deps);
-    }
-
-    case "Send": {
-      return handleCelloEmailSend(env, config, body, deps);
     }
 
     case "AiProvider": {
@@ -247,7 +263,14 @@ export const handleFetch = async (
     return handleCelloEmailSend(env, config, body, deps);
   }
 
-  const auth = authenticateProxyRequest(env, body);
+  const auth = authenticateProxyRequest(
+    env,
+    body,
+    route._tag === "AiProvider" ||
+      route._tag === "AiModels" ||
+      route._tag === "AiRun" ||
+      route._tag === "AiToMarkdown"
+  );
 
   if ("response" in auth) {
     return auth.response;
