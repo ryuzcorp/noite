@@ -822,6 +822,8 @@ async fn fail_if_queued_inner(
 pub struct OrphanSweep {
     pub deployment_id: String,
     pub target_id: String,
+    pub deploy_id: Option<String>,
+    pub error: String,
 }
 
 /// A `queued` attempt waits for the app claim behind a running deploy, and
@@ -915,6 +917,8 @@ pub async fn sweep_orphaned_attempts(
             closed.push(OrphanSweep {
                 deployment_id: row.id,
                 target_id: row.target_id,
+                deploy_id: row.deploy_id,
+                error: detail.to_string(),
             });
         }
     }
@@ -1156,6 +1160,12 @@ pub async fn delete_app_attempt_rows_for(
     .bind(app_id)
     .execute(&mut **tx)
     .await?;
+    if side_table_exists(tx, "target_migration_done").await? {
+        sqlx::query("DELETE FROM target_migration_done WHERE app_id = ?")
+            .bind(app_id)
+            .execute(&mut **tx)
+            .await?;
+    }
     Ok(())
 }
 
@@ -1185,6 +1195,68 @@ pub async fn find_void_migration_attempt(
         Some(owner) if owner != app_id => Ok(None),
         _ => Ok(Some(mapping)),
     }
+}
+
+/// Whether app migrations for this target tree already completed. Scoped by
+/// app + environment (production is `None`) + SHA, so every retry or later
+/// generation of the same deploy tree can skip re-running them.
+pub async fn migration_done(
+    pool: &SqlitePool,
+    app_id: &str,
+    environment_id: Option<&str>,
+    sha: &str,
+) -> sqlx::Result<bool> {
+    let exists: Option<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'target_migration_done'",
+    )
+    .fetch_optional(pool)
+    .await?;
+    if exists.is_none() {
+        return Ok(false);
+    }
+    let found: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM target_migration_done \
+         WHERE app_id = ? AND environment_id = ? AND sha = ? LIMIT 1",
+    )
+    .bind(app_id)
+    .bind(environment_id.unwrap_or(""))
+    .bind(sha)
+    .fetch_optional(pool)
+    .await?;
+    Ok(found.is_some())
+}
+
+/// Persist that app migrations completed for one target tree. First writer
+/// wins: a retry of the same tree records the same fact harmlessly.
+pub async fn record_migration_done(
+    pool: &SqlitePool,
+    app_id: &str,
+    environment_id: Option<&str>,
+    sha: &str,
+    deployment_id: &str,
+) -> sqlx::Result<()> {
+    let exists: Option<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'target_migration_done'",
+    )
+    .fetch_optional(pool)
+    .await?;
+    if exists.is_none() {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO target_migration_done \
+         (app_id, environment_id, sha, deployment_id, completed_at) \
+         VALUES (?, ?, ?, ?, ?) \
+         ON CONFLICT(app_id, environment_id, sha) DO NOTHING",
+    )
+    .bind(app_id)
+    .bind(environment_id.unwrap_or(""))
+    .bind(sha)
+    .bind(deployment_id)
+    .bind(now_iso())
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Record the Wrangler config a diverted flip's migrated generation serves

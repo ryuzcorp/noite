@@ -600,6 +600,59 @@ pub struct StalledDeploy {
     pub environment_id: Option<String>,
 }
 
+/// Close one in-flight deploy row whose driving run died with the host
+/// (a runner restart left the target attempt orphaned). The boot recovery
+/// closes the linked legacy row immediately instead of waiting a full stall
+/// budget, so the project's status and deploy log show a failed, retryable
+/// deploy. The write is guarded by the transition table like every other
+/// terminal writer: a row another writer already closed is left alone.
+pub async fn close_orphaned_deploy(
+    pool: &SqlitePool,
+    deploy_id: &str,
+    detail: &str,
+) -> sqlx::Result<Option<StalledDeploy>> {
+    let sql = format!("SELECT {DEPLOY_COLS} FROM deploy WHERE id = ? LIMIT 1");
+    let Some(row) = sqlx::query_as::<_, Deploy>(sqlx::AssertSqlSafe(sql))
+        .bind(deploy_id)
+        .fetch_optional(pool)
+        .await?
+    else {
+        return Ok(None);
+    };
+    if !row.status.is_in_flight() {
+        return Ok(None);
+    }
+    let ts = now_iso();
+    let log = format!("{}ERROR: {detail}\n", row.log);
+    let sql = format!(
+        "UPDATE deploy SET status = ?, log = ?, error = ?, updated_at = ? \
+         WHERE id = ? AND status IN ({})",
+        status_list(IN_FLIGHT),
+    );
+    let written = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(DeployStatus::Failed.as_str())
+        .bind(&log)
+        .bind(detail)
+        .bind(&ts)
+        .bind(&row.id)
+        .execute(pool)
+        .await?;
+    if written.rows_affected() == 0 {
+        return Ok(None);
+    }
+    write_target_status(
+        pool,
+        &row.app_id,
+        row.environment_id.as_deref(),
+        AppStatus::Failed,
+    )
+    .await?;
+    Ok(Some(StalledDeploy {
+        app_id: row.app_id,
+        environment_id: row.environment_id,
+    }))
+}
+
 /// Sweep deploys whose row has not moved since `older_than_ms`, closing them
 /// as `stalled` (not `failed`: nothing in the run reported an error — the host
 /// interrupted it or the step timed out). A preview row marks its
