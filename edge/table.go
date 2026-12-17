@@ -214,6 +214,13 @@ type Route struct {
 	// runner decides per request whether protection is on, so toggling
 	// needs no redeploy.
 	VoidAccess bool `json:"void_access,omitempty"`
+	// Protected mirrors the project's live protection switch (pushed on
+	// change). The edge ISR cache never reads or fills entries on a
+	// protected route, so a cached page can never bypass the access gate.
+	Protected bool `json:"protected,omitempty"`
+	// ISR is the serving deployment's Void ISR policy (nil when the
+	// deployment declares none). Keys are scoped by its deployment id.
+	ISR *ISRPolicy `json:"isr,omitempty"`
 }
 
 // LookToken is one one-time admission hash: the SHA-256 hex of the raw
@@ -246,6 +253,10 @@ type Table struct {
 	// hand-back targets (POST /v1/edge/beacon). Boot-constant like every
 	// route upstream; absent leaves beacon hand-back unavailable.
 	ApiUpstream string `json:"api_upstream,omitempty"`
+	// RunnerUpstream is the runner's loopback API base (127.0.0.1:<port>)
+	// the ISR background refresh calls for /v1/edge/wake before fetching a
+	// stale page from the fleet. Boot-constant.
+	RunnerUpstream string `json:"runner_upstream,omitempty"`
 	// auth is the compiled hook, built by Validate so requests never parse
 	// config or construct a client.
 	auth *authzRuntime
@@ -290,6 +301,9 @@ func (t *Table) Validate() error {
 	}
 	if t.ApiUpstream != "" && !validUpstream(t.ApiUpstream) {
 		return fmt.Errorf("edge: api_upstream %q must be 127.0.0.1:<port>", t.ApiUpstream)
+	}
+	if t.RunnerUpstream != "" && !validUpstream(t.RunnerUpstream) {
+		return fmt.Errorf("edge: runner_upstream %q must be 127.0.0.1:<port>", t.RunnerUpstream)
 	}
 	for host, r := range t.Exact {
 		if strings.TrimSpace(host) == "" {
@@ -351,8 +365,8 @@ func (r Route) validate() error {
 		if len(r.LookTokens) > 0 {
 			return fmt.Errorf("deny route must not set look tokens")
 		}
-		if r.State != "" || r.NoIndex || r.MonthlyCap > 0 || r.MonthUsed > 0 || r.MonthWindow != "" || r.Isolate || r.ProjectID != "" || r.BrowserTelemetry || r.EnvironmentID != "" || r.VoidAccess {
-			return fmt.Errorf("deny route must not set state, indexing, caps, isolation, telemetry, void access or a project id")
+		if r.State != "" || r.NoIndex || r.MonthlyCap > 0 || r.MonthUsed > 0 || r.MonthWindow != "" || r.Isolate || r.ProjectID != "" || r.BrowserTelemetry || r.EnvironmentID != "" || r.VoidAccess || r.Protected || r.ISR != nil {
+			return fmt.Errorf("deny route must not set state, indexing, caps, isolation, telemetry, void access, protection, isr or a project id")
 		}
 		return nil
 	}
@@ -369,8 +383,8 @@ func (r Route) validate() error {
 		if r.ClientRPM > 0 || r.ClientZone != "" || r.AppRPM > 0 || r.AppZone != "" || r.UploadRPM > 0 || r.UploadZone != "" {
 			return fmt.Errorf("report route must not set rate limits")
 		}
-		if r.State != "" || r.NoIndex || r.MonthlyCap > 0 || r.MonthUsed > 0 || r.MonthWindow != "" || r.Isolate || r.BrowserTelemetry || r.EnvironmentID != "" || r.VoidAccess {
-			return fmt.Errorf("report route must not set state, indexing, caps, isolation, telemetry or void access")
+		if r.State != "" || r.NoIndex || r.MonthlyCap > 0 || r.MonthUsed > 0 || r.MonthWindow != "" || r.Isolate || r.BrowserTelemetry || r.EnvironmentID != "" || r.VoidAccess || r.Protected || r.ISR != nil {
+			return fmt.Errorf("report route must not set state, indexing, caps, isolation, telemetry, void access, protection or isr")
 		}
 		if len(r.LookTokens) > 0 {
 			return fmt.Errorf("report route must not set look tokens")
@@ -419,6 +433,20 @@ func (r Route) validate() error {
 	}
 	if r.VoidAccess && r.ProjectID == "" {
 		return fmt.Errorf("void_access needs a project_id")
+	}
+	if r.Protected && !(shape == ShapeFleet || shape == ShapeEnv) {
+		return fmt.Errorf("kind %q must not set protected", r.Kind)
+	}
+	if r.ISR != nil {
+		if !(shape == ShapeFleet || shape == ShapeEnv) {
+			return fmt.Errorf("kind %q must not set isr", r.Kind)
+		}
+		if r.ProjectID == "" {
+			return fmt.Errorf("isr needs a project_id")
+		}
+		if err := r.ISR.validate("route"); err != nil {
+			return err
+		}
 	}
 	if strings.ContainsAny(r.EnvironmentID, " \t\r\n") {
 		return fmt.Errorf("environment_id must not contain whitespace")

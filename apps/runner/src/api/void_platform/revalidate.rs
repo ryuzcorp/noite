@@ -14,11 +14,13 @@
 //!
 //! Two phases, never partial: the full key list is read first (bounded — a
 //! cache past the cap fails loudly with nothing deleted), then the matched
-//! keys go out in a single `cello kv bulk delete` call. The per-node
-//! `caches.default` edge entries are out of reach from the runner (Cello
-//! keeps them in memory per node, purgeable only by URL from a worker), so
-//! a purge clears the KV source of truth and the edge follows on its own
-//! TTL; a redeploy starts with an empty edge cache anyway.
+//! keys go out in a single `cello kv bulk delete` call. The platform Go edge's
+//! ISR store is purged too through Caddy's loopback admin route
+//! (`POST /edge/isr/purge`, project-scoped all or normalized paths), so
+//! `void project purge-cache` clears the edge copies that serve sleeping apps
+//! without waking them. The in-fleet `caches.default` is still per-node and
+//! follows its own TTL; a redeploy starts with an empty deployment-scoped
+//! cache anyway.
 
 use axum::{
     extract::{Extension, Path, State},
@@ -237,6 +239,48 @@ async fn audit_revalidate(
     .ok();
 }
 
+/// Purge the platform edge's ISR store for one project through Caddy's
+/// loopback admin API (`POST /edge/isr/purge`). `all` clears every
+/// deployment/host entry for the project; otherwise only the normalized
+/// paths. Returns the edge-reported purged entry count.
+async fn purge_edge_isr(
+    state: &AppState,
+    project_id: &str,
+    all: bool,
+    paths: &[String],
+) -> anyhow::Result<usize> {
+    #[derive(Deserialize)]
+    struct PurgeOut {
+        #[serde(default)]
+        purged: usize,
+    }
+    let url = format!(
+        "{}/edge/isr/purge",
+        state.config.caddy_admin_url.trim_end_matches('/')
+    );
+    let payload = serde_json::json!({
+        "project_id": project_id,
+        "all": all,
+        "paths": paths,
+    });
+    let resp = reqwest::Client::builder()
+        .no_proxy()
+        .build()?
+        .post(&url)
+        .json(&payload)
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        let tail: String = body.chars().take(200).collect();
+        anyhow::bail!("caddy /edge/isr/purge {status}: {tail}");
+    }
+    let out: PurgeOut = resp.json().await.unwrap_or(PurgeOut { purged: 0 });
+    Ok(out.purged)
+}
+
 /// The purge itself, after auth: `all` wins over paths, two phases, never
 /// partial.
 async fn purge(
@@ -247,35 +291,40 @@ async fn purge(
 ) -> axum::response::Response {
     let namespace = crate::host::void_deploy::ISR_CACHE_NAMESPACE_ID;
     let bucket = app.fleet_bucket.clone();
-    let (prefixes, wanted): (Vec<&str>, Option<std::collections::HashSet<String>>) =
-        if body.all == Some(true) {
-            (vec![ISR_PREFIX, ISR_REGISTRY_PREFIX], None)
-        } else {
-            let raw = body.paths.unwrap_or_default();
-            if raw.len() > MAX_PATHS {
-                return err(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request",
-                    format!(
-                        "paths has {} entries, exceeds the {MAX_PATHS} entry limit",
-                        raw.len()
-                    ),
-                );
-            }
-            let wanted: std::collections::HashSet<String> = raw
-                .iter()
-                .filter_map(|p| p.as_str())
-                .map(normalize_isr_path)
-                .collect();
-            if wanted.is_empty() {
-                return (
-                    StatusCode::OK,
-                    Json(serde_json::json!({ "ok": true, "purged": 0 })),
-                )
-                    .into_response();
-            }
-            (vec![ISR_PREFIX], Some(wanted))
-        };
+    let all_requested = body.all == Some(true);
+    let (prefixes, wanted, edge_paths): (
+        Vec<&str>,
+        Option<std::collections::HashSet<String>>,
+        Vec<String>,
+    ) = if all_requested {
+        (vec![ISR_PREFIX, ISR_REGISTRY_PREFIX], None, Vec::new())
+    } else {
+        let raw = body.paths.unwrap_or_default();
+        if raw.len() > MAX_PATHS {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                format!(
+                    "paths has {} entries, exceeds the {MAX_PATHS} entry limit",
+                    raw.len()
+                ),
+            );
+        }
+        let list: Vec<String> = raw
+            .iter()
+            .filter_map(|p| p.as_str())
+            .map(normalize_isr_path)
+            .collect();
+        if list.is_empty() {
+            return (
+                StatusCode::OK,
+                Json(serde_json::json!({ "ok": true, "purged": 0 })),
+            )
+                .into_response();
+        }
+        let wanted: std::collections::HashSet<String> = list.iter().cloned().collect();
+        (vec![ISR_PREFIX], Some(wanted), list)
+    };
 
     // Phase one: list everything matched, bounded, before deleting a key.
     let mut matched: Vec<String> = Vec::new();
@@ -315,10 +364,24 @@ async fn purge(
             format!("too many cached keys (over {MAX_PURGE_KEYS}); refusing to half-purge"),
         );
     }
-    match delete_keys(state, app, &bucket, namespace, &matched).await {
-        Ok(()) => {
+    if let Err(e) = delete_keys(state, app, &bucket, namespace, &matched).await {
+        tracing::error!(error = %e, "void revalidate delete failed");
+        audit_revalidate(&state.pool, access, Some(&app.id), "failed").await;
+        return err(
+            StatusCode::BAD_GATEWAY,
+            "purge_failed",
+            "cache purge failed".to_string(),
+        );
+    }
+    match purge_edge_isr(state, &app.id, all_requested, &edge_paths).await {
+        Ok(edge_purged) => {
             let purged = matched.len();
-            tracing::info!(project = %app.id, purged, "void revalidate purged ISR keys");
+            tracing::info!(
+                project = %app.id,
+                purged,
+                edge_purged,
+                "void revalidate purged ISR keys and edge entries"
+            );
             audit_revalidate(&state.pool, access, Some(&app.id), "ok").await;
             (
                 StatusCode::OK,
@@ -327,7 +390,7 @@ async fn purge(
                 .into_response()
         }
         Err(e) => {
-            tracing::error!(error = %e, "void revalidate delete failed");
+            tracing::error!(error = %e, "void revalidate edge purge failed");
             audit_revalidate(&state.pool, access, Some(&app.id), "failed").await;
             err(
                 StatusCode::BAD_GATEWAY,
@@ -436,6 +499,10 @@ mod tests {
     }
 
     async fn void_test_state() -> AppState {
+        void_test_state_with(|_| {}).await
+    }
+
+    async fn void_test_state_with(tweak: impl FnOnce(&mut crate::config::Config)) -> AppState {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
@@ -453,6 +520,7 @@ mod tests {
             .join(format!("void-revalidate-test-{}", crate::models::new_id()))
             .to_string_lossy()
             .into_owned();
+        tweak(&mut cfg);
         let (tip_tx, _tip_rx) = crate::host::tips::channel();
         let (log_notify, _log_rx) = tokio::sync::watch::channel(0u64);
         AppState {
@@ -639,6 +707,101 @@ mod tests {
             );
         }
         assert_eq!(refused_count(&state).await, 3, "every denial audited");
+    }
+
+    /// The revalidate endpoint triggers the edge ISR purge through Caddy's
+    /// loopback admin route: `all` sends the project-wide purge, paths send
+    /// normalized path names.
+    #[tokio::test]
+    async fn revalidate_purges_edge_cache_for_all_and_paths() {
+        let captured: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&captured);
+        let admin = axum::Router::new().route(
+            "/edge/isr/purge",
+            axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let sink = std::sync::Arc::clone(&sink);
+                async move {
+                    sink.lock().expect("capture lock").push(body);
+                    axum::Json(serde_json::json!({ "purged": 1 }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind purge stub");
+        let addr = listener.local_addr().expect("stub addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, admin).await;
+        });
+
+        let dir =
+            std::env::temp_dir().join(format!("noite-revalidate-edge-{}", crate::models::new_id()));
+        std::fs::create_dir_all(&dir).expect("stub dir");
+        let script = dir.join("cello-stub.sh");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").expect("stub script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod stub");
+        }
+        let admin_url = format!("http://{addr}");
+        let cello_bin = script.to_string_lossy().into_owned();
+        let state = void_test_state_with(move |cfg| {
+            cfg.caddy_admin_url = admin_url;
+            cfg.cello_bin = cello_bin;
+        })
+        .await;
+        insert_app(&state, "app_1", "void-one").await;
+        use crate::authority::Resource;
+        let token = mint(
+            &state,
+            "deployer",
+            vec![Scope::ProjectDeploy],
+            Resource::Project {
+                project_id: "app_1".to_string(),
+            },
+        )
+        .await;
+
+        let (status, body) = post_revalidate(
+            router_app(&state),
+            "app_1",
+            &token,
+            "10.9.0.5",
+            serde_json::json!({"all": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["ok"], serde_json::json!(true));
+        {
+            let calls = captured.lock().expect("capture lock");
+            assert_eq!(calls.len(), 1, "all purge must hit the edge once");
+            assert_eq!(calls[0]["project_id"], serde_json::json!("app_1"));
+            assert_eq!(calls[0]["all"], serde_json::json!(true));
+        }
+
+        let (status, body) = post_revalidate(
+            router_app(&state),
+            "app_1",
+            &token,
+            "10.9.0.6",
+            serde_json::json!({"paths": ["/about/", "/", "/contact", 7]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        {
+            let calls = captured.lock().expect("capture lock");
+            assert_eq!(calls.len(), 2, "paths purge must hit the edge once");
+            assert_eq!(calls[1]["project_id"], serde_json::json!("app_1"));
+            assert_eq!(calls[1]["all"], serde_json::json!(false));
+            assert_eq!(
+                calls[1]["paths"],
+                serde_json::json!(["about", "__index__", "contact"])
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `paths` over the limit is a 400 on the caller's own project.

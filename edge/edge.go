@@ -159,6 +159,9 @@ type sharedState struct {
 	// (hash -> expiry unix). First presentation wins; the marks ride to
 	// the runner through /edge/counts so the next push drops them.
 	consumed map[string]int64
+	// isr is the process-wide Void ISR edge cache (bounded LRU, deployment
+	// scoped, purgeable through /edge/isr/purge).
+	isr *isrCache
 }
 
 var shared = newSharedState()
@@ -170,6 +173,7 @@ func newSharedState() *sharedState {
 		holdCap:     HoldCap,
 		newProber:   func() *Prober { return NewProber(ProbeEvery, ProbeTimeout, nil) },
 		ctr:         NewCounter(nil),
+		isr:         newISRCache(defaultISRLimits()),
 	}
 	s.cur.Store(&edgeSnapshot{phase: PhaseBooting})
 	return s
@@ -361,14 +365,16 @@ func routesEqual(a, b Route) bool {
 		a.MonthWindow == b.MonthWindow &&
 		a.Isolate == b.Isolate &&
 		a.BrowserTelemetry == b.BrowserTelemetry &&
-		a.EnvironmentID == b.EnvironmentID
+		a.EnvironmentID == b.EnvironmentID &&
+		a.Protected == b.Protected &&
+		isrPolicyEqual(a.ISR, b.ISR)
 }
 
 // sameRoutes compares two tables' routes. Map iteration order and the JSON
 // key order the runner's HashMap serializes with are irrelevant, so equal
 // content compares equal however it was decoded.
 func sameRoutes(a, b *Table) bool {
-	if a.StatePrefix != b.StatePrefix || a.CookiePrefix != b.CookiePrefix || a.ApiUpstream != b.ApiUpstream || !authzEqual(a.Authz, b.Authz) {
+	if a.StatePrefix != b.StatePrefix || a.CookiePrefix != b.CookiePrefix || a.ApiUpstream != b.ApiUpstream || a.RunnerUpstream != b.RunnerUpstream || !authzEqual(a.Authz, b.Authz) {
 		return false
 	}
 	if len(a.Exact) != len(b.Exact) || len(a.Wildcards) != len(b.Wildcards) {
@@ -595,6 +601,7 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 	// Void platform identity headers belong to the dispatch alone: strip
 	// client copies and neutralize Cloudflare Access artifacts on every
 	// app request, public or protected.
+	isrCredentialBypass := shouldBypassIsrHeaders(r.Header)
 	if mode.appShape() {
 		stripVoidAccessHeaders(r)
 	}
@@ -838,66 +845,14 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 	if route.VoidAccess {
 		caddyhttp.SetVar(r.Context(), VarVoidAccess, "1")
 	}
-	var out http.ResponseWriter = w
-	if route.VoidAccess {
-		out = &identityCacheWriter{ResponseWriter: out, req: r}
-	}
-	var lw *lookWriter
-	if recorder {
-		lw = &lookWriter{ResponseWriter: out}
-		out = lw
-	}
-	if hookActive {
-		out = &authzWriter{ResponseWriter: out, reserved: authz.reservedSet()}
-	}
-	if route.Isolate {
-		cw := &cookieWriter{ResponseWriter: out, prefix: cookiePrefix, noindex: route.NoIndex, reserved: authz.reservedSet()}
-		head := http.ResponseWriter(cw)
-		var tw *telemetryWriter
-		if telemetry {
-			tw = &telemetryWriter{ResponseWriter: cw}
-			head = tw
+	chain := newEdgeResponseChain(w, r, route, cookiePrefix, authz, hookActive, recorder, telemetry)
+	if isr := prepareISR(r, route, snap.tab, hookActive, lookAdmitted, recorder, isrCredentialBypass); isr != nil {
+		if handled, err := handleISR(chain, next, r, isr); handled {
+			return err
 		}
-		err := next.ServeHTTP(head, r)
-		if tw != nil {
-			tw.finish()
-		}
-		cw.finish()
-		if lw != nil {
-			lw.finish()
-		}
-		return err
 	}
-	if route.NoIndex {
-		nw := &noindexWriter{ResponseWriter: out}
-		head := http.ResponseWriter(nw)
-		var tw *telemetryWriter
-		if telemetry {
-			tw = &telemetryWriter{ResponseWriter: nw}
-			head = tw
-		}
-		err := next.ServeHTTP(head, r)
-		if tw != nil {
-			tw.finish()
-		}
-		if lw != nil {
-			lw.finish()
-		}
-		return err
-	}
-	if telemetry {
-		tw := &telemetryWriter{ResponseWriter: out}
-		err := next.ServeHTTP(tw, r)
-		tw.finish()
-		if lw != nil {
-			lw.finish()
-		}
-		return err
-	}
-	err := next.ServeHTTP(out, r)
-	if lw != nil {
-		lw.finish()
-	}
+	err := next.ServeHTTP(chain.head, r)
+	chain.finish()
 	return err
 }
 
@@ -1104,6 +1059,10 @@ func (*EdgeAdmin) Routes() []caddy.AdminRoute {
 		{
 			Pattern: "/edge/counts",
 			Handler: caddy.AdminHandlerFunc(handleCounts),
+		},
+		{
+			Pattern: "/edge/isr/purge",
+			Handler: caddy.AdminHandlerFunc(handleISRPurge),
 		},
 	}
 }

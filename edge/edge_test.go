@@ -33,6 +33,7 @@ func resetShared(t *testing.T, table *Table, prober *Prober) {
 	shared.refs = 1
 	shared.st = edgeState{phase: PhaseBooting}
 	shared.ctr = NewCounter(nil)
+	shared.isr = newISRCache(defaultISRLimits())
 	shared.holdRecheck = 5 * time.Millisecond
 	shared.holdCap = 50 * time.Millisecond
 	shared.log = zap.NewNop()
