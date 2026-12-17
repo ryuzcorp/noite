@@ -3,15 +3,28 @@
 // view code over `console.ts` + `store.ts`; layout.tsx composes it.
 
 import { Link, useRouter } from "@ilha/void";
-import { Command, CommandEmpty, CommandInput, CommandList } from "@ilha/ui-sdk/command";
+import {
+  Command,
+  CommandEmpty,
+  CommandGroup,
+  CommandGroupLabel,
+  CommandInput,
+  CommandItem,
+  CommandItemText,
+  CommandList,
+} from "@ilha/ui-sdk/command";
 import { Dialog, DialogBackdrop, DialogContent, DialogTitle } from "@ilha/ui-sdk/dialog";
+import { Menu, MenuContent, MenuItem, MenuTrigger } from "@ilha/ui-sdk/menu";
 import * as stylex from "@stylexjs/stylex";
 import { button } from "coatx/button";
 import {
   command,
   commandEmpty,
+  commandGroup,
+  commandGroupHeading,
   commandInput,
   commandInputWrapper,
+  commandItem,
   commandList,
 } from "coatx/command";
 import { dialogBackdrop, dialogContent } from "coatx/dialog";
@@ -37,7 +50,20 @@ import type { ConsoleUser, InstanceSummary } from "./_lib/console.ts";
 import { instanceHref, parseConsolePath, projectHref } from "./_lib/route.ts";
 import type { Project } from "./_lib/api.ts";
 import { initials } from "./_brand.ts";
-import { INSTANCE_ADMIN_NAV, INSTANCE_NAV, PROJECT_TABS, type NavItem } from "./_nav.ts";
+import {
+  INSTANCE_ADMIN_NAV,
+  INSTANCE_NAV,
+  NOITE_ID_NAV,
+  PROJECT_LABS,
+  PROJECT_TABS,
+  type NavItem,
+} from "./_nav.ts";
+import { applyThemeMode, storedThemeMode, THEME_STORAGE_KEY, type AppThemeMode } from "./_theme.ts";
+
+const palettePop = stylex.keyframes({
+  from: { opacity: 0, transform: "translateX(-50%) translateY(-0.5rem) scale(0.98)" },
+  to: { opacity: 1, transform: "translateX(-50%) translateY(0) scale(1)" },
+});
 
 const styles = stylex.create({
   rail: {
@@ -60,13 +86,13 @@ const styles = stylex.create({
     position: "fixed",
     insetBlock: 0,
     insetInlineStart: 0,
-    zIndex: 60,
+    zIndex: 40,
     boxShadow: "0 10px 40px rgba(0,0,0,0.25)",
   },
   scrim: {
     position: "fixed",
     inset: 0,
-    zIndex: 55,
+    zIndex: 35,
     backgroundColor: "rgba(0,0,0,0.35)",
     borderWidth: 0,
   },
@@ -82,10 +108,14 @@ const styles = stylex.create({
     paddingInline: "0.5rem",
     borderRadius: "0.5rem",
     cursor: "pointer",
-    listStyle: "none",
+    appearance: "none",
+    borderWidth: 0,
+    borderStyle: "none",
+    boxSizing: "border-box",
+    fontFamily: "inherit",
+    textAlign: "start",
     color: colors.foreground,
     backgroundColor: { default: "transparent", ":hover": colors.accent },
-    "::-webkit-details-marker": { display: "none" },
   },
   mark: {
     display: "grid",
@@ -122,10 +152,7 @@ const styles = stylex.create({
     whiteSpace: "nowrap",
   },
   switcherMenu: {
-    position: "absolute",
-    insetInline: 0,
-    top: "calc(100% + 0.25rem)",
-    zIndex: 70,
+    zIndex: 45,
   },
   menuRow: {
     display: "flex",
@@ -174,6 +201,36 @@ const styles = stylex.create({
     color: colors.foreground,
     backgroundColor: { default: "transparent", ":hover": colors.accent },
   },
+  themeToggle: {
+    display: "flex",
+    alignItems: "center",
+    gap: "0.25rem",
+    padding: "0.25rem",
+    borderRadius: "0.5rem",
+    backgroundColor: colors.muted,
+  },
+  themeButton: {
+    flexGrow: 1,
+    paddingBlock: "0.25rem",
+    paddingInline: "0.5rem",
+    borderRadius: "0.375rem",
+    borderWidth: 0,
+    borderStyle: "none",
+    appearance: "none",
+    fontFamily: "inherit",
+    fontSize: "0.75rem",
+    fontWeight: 500,
+    cursor: "pointer",
+  },
+  themeButtonIdle: {
+    color: colors.mutedForeground,
+    backgroundColor: "transparent",
+  },
+  themeButtonActive: {
+    color: colors.foreground,
+    backgroundColor: colors.card,
+    boxShadow: "0 1px 2px rgba(0,0,0,0.08)",
+  },
   avatar: {
     display: "grid",
     placeItems: "center",
@@ -203,7 +260,7 @@ const styles = stylex.create({
   topbar: {
     position: "sticky",
     top: 0,
-    zIndex: 40,
+    zIndex: 30,
     display: "flex",
     alignItems: "center",
     gap: "0.75rem",
@@ -267,10 +324,24 @@ const styles = stylex.create({
   },
   palette: {
     width: "min(40rem, calc(100vw - 2rem))",
+    maxWidth: "min(40rem, calc(100vw - 2rem))",
     padding: 0,
     overflow: "hidden",
-    top: "12vh",
+    boxSizing: "border-box",
+    top: "14vh",
     transform: "translateX(-50%)",
+    animationName: palettePop,
+    animationDuration: "160ms",
+    animationTimingFunction: "cubic-bezier(0.16, 1, 0.3, 1)",
+  },
+  paletteCommand: {
+    borderWidth: 0,
+    borderRadius: 0,
+    backgroundColor: "transparent",
+    height: "auto",
+  },
+  paletteInput: {
+    boxSizing: "border-box",
   },
   paletteList: {
     maxHeight: "min(26rem, 60vh)",
@@ -319,60 +390,127 @@ function instanceLabel(instance: InstanceSummary): string {
   return instance.displayName || hostOf(instance.apiOrigin);
 }
 
+const THEME_MODES: readonly { value: AppThemeMode; label: string }[] = [
+  { value: "light", label: "Light" },
+  { value: "dark", label: "Dark" },
+  { value: "system", label: "System" },
+];
+
+/** Persist a theme choice and apply it to the document. */
+export function setThemeMode(mode: AppThemeMode): void {
+  try {
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(THEME_STORAGE_KEY, mode);
+    }
+  } catch {
+    // Storage unavailable; the document theme still applies.
+  }
+  if (typeof document !== "undefined") {
+    applyThemeMode(mode);
+  }
+}
+
+/** Light/Dark/System picker shared by the sidebar footer and Account. */
+export function ThemeControl() {
+  const mode = atom<AppThemeMode>("system");
+  watch.once(() => {
+    if (typeof window === "undefined") {
+      return;
+    }
+    const stored = storedThemeMode();
+    mode.set(stored);
+    applyThemeMode(stored);
+    const media = window.matchMedia?.("(prefers-color-scheme: dark)");
+    const follow = () => {
+      if (mode() === "system") {
+        applyThemeMode("system");
+      }
+    };
+    media?.addEventListener("change", follow);
+    return () => media?.removeEventListener("change", follow);
+  });
+
+  function choose(next: AppThemeMode): void {
+    mode.set(next);
+    setThemeMode(next);
+  }
+
+  return (
+    <div role="group" aria-label="Theme" class={stylex.attrs(styles.themeToggle).class}>
+      {THEME_MODES.map((option) => {
+        const active = mode() === option.value;
+        return (
+          <button
+            key={option.value}
+            type="button"
+            aria-pressed={active}
+            onclick={() => choose(option.value)}
+            class={
+              stylex.attrs(
+                styles.themeButton,
+                active ? styles.themeButtonActive : styles.themeButtonIdle,
+              ).class
+            }
+          >
+            {option.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 /** Sidebar instance switcher: current instance, every other one, connect. */
-function InstanceSwitcher({
+export function InstanceSwitcher({
   current,
   instances,
 }: {
   current: InstanceSummary | null;
   instances: readonly InstanceSummary[];
 }) {
-  const close = (event: Event): void => {
-    const details = (event.currentTarget as HTMLElement).closest("details");
-    details?.removeAttribute("open");
-  };
+  const router = useRouter();
   return (
-    <details class={stylex.attrs(styles.switcher).class}>
-      <summary class={stylex.attrs(styles.switcherSummary).class}>
-        <span class={stylex.attrs(styles.mark).class}>
-          {current === null ? "N" : initials(instanceLabel(current))}
-        </span>
-        <span class={stylex.attrs(styles.switcherText).class}>
-          <span class={stylex.attrs(styles.switcherName).class}>
-            {current === null ? "No instance" : instanceLabel(current)}
+    <div class={stylex.attrs(styles.switcher).class}>
+      <Menu>
+        <MenuTrigger class={stylex.attrs(styles.switcherSummary).class}>
+          <span class={stylex.attrs(styles.mark).class}>
+            {current === null ? "N" : initials(instanceLabel(current))}
           </span>
-          <span class={stylex.attrs(styles.switcherHost).class}>
-            {current === null ? "Connect one to start" : hostOf(current.apiOrigin)}
+          <span class={stylex.attrs(styles.switcherText).class}>
+            <span class={stylex.attrs(styles.switcherName).class}>
+              {current === null ? "No instance" : instanceLabel(current)}
+            </span>
+            <span class={stylex.attrs(styles.switcherHost).class}>
+              {current === null ? "Connect one to start" : hostOf(current.apiOrigin)}
+            </span>
           </span>
-        </span>
-        <Icon icon={ChevronsUpDown} muted />
-      </summary>
-      <div class={`${menuContent()} ${stylex.attrs(styles.switcherMenu).class}`} role="menu">
-        <div class={menuLabel()}>Instances</div>
-        {instances.map((instance) => (
-          <Link
-            key={instance.id}
-            href={instanceHref(instance.id)}
-            role="menuitem"
-            onclick={close}
-            class={`${menuItem({ highlighted: current?.id === instance.id })} ${stylex.attrs(styles.menuRow).class}`}
+          <Icon icon={ChevronsUpDown} muted />
+        </MenuTrigger>
+        <MenuContent class={`${menuContent()} ${stylex.attrs(styles.switcherMenu).class}`}>
+          <div class={menuLabel()}>Instances</div>
+          {instances.map((instance) => (
+            <MenuItem
+              key={instance.id}
+              value={instance.id}
+              class={`${menuItem({ highlighted: current?.id === instance.id })} ${stylex.attrs(styles.menuRow).class}`}
+              onSelect={() => router.visit(instanceHref(instance.id))}
+            >
+              <Dot status={instance.status} />
+              <span class={stylex.attrs(styles.truncate).class}>{instanceLabel(instance)}</span>
+            </MenuItem>
+          ))}
+          <div class={menuSeparator()} />
+          <MenuItem
+            value="/instances"
+            class={`${menuItem()} ${stylex.attrs(styles.menuRow).class}`}
+            onSelect={() => router.visit("/instances")}
           >
-            <Dot status={instance.status} />
-            <span class={stylex.attrs(styles.truncate).class}>{instanceLabel(instance)}</span>
-          </Link>
-        ))}
-        <div class={menuSeparator()} />
-        <Link
-          href="/instances"
-          role="menuitem"
-          onclick={close}
-          class={`${menuItem()} ${stylex.attrs(styles.menuRow).class}`}
-        >
-          <Icon icon={Plus} muted />
-          Connect or manage instances
-        </Link>
-      </div>
-    </details>
+            <Icon icon={Plus} muted />
+            Connect or manage instances
+          </MenuItem>
+        </MenuContent>
+      </Menu>
+    </div>
   );
 }
 
@@ -442,7 +580,9 @@ export function Sidebar({
   onnavigate: () => void;
 }) {
   const parsed = parseConsolePath(path);
-  const instanceSection = parsed.projectRef === null ? parsed.section : "projects";
+  // Inside a project the project row is active; the instance-level groups
+  // (primary, Noite ID, Instance) must not also match the project tab name.
+  const instanceSection = parsed.projectRef === null ? parsed.section : "__project__";
   const scopes = current?.scopes ?? [];
   return (
     <aside
@@ -498,6 +638,16 @@ export function Sidebar({
         )}
         {current === null ? null : (
           <NavGroup
+            label="Noite ID"
+            items={NOITE_ID_NAV}
+            instanceId={current.id}
+            section={instanceSection}
+            scopes={scopes}
+            onnavigate={onnavigate}
+          />
+        )}
+        {current === null ? null : (
+          <NavGroup
             label="Instance"
             items={INSTANCE_ADMIN_NAV}
             instanceId={current.id}
@@ -508,6 +658,7 @@ export function Sidebar({
         )}
       </div>
       <div class={sidebarFooter()}>
+        <ThemeControl />
         <Link href="/account" onclick={onnavigate} class={stylex.attrs(styles.account).class}>
           <span class={stylex.attrs(styles.avatar).class}>
             {user === null ? "?" : initials(user.name || user.email || "")}
@@ -542,6 +693,7 @@ export function crumbsFor(
     const page: Record<string, string> = {
       instances: "Instances",
       account: "Account",
+      settings: "Settings",
       "": "Console",
     };
     return [{ label: page[parsed.section] ?? "Console" }];
@@ -558,11 +710,30 @@ export function crumbsFor(
       href: projectHref(parsed.instanceId, parsed.projectRef),
     });
     const tab = PROJECT_TABS.find((item) => item.segment === parsed.section);
+    const lab = PROJECT_LABS.find((item) => item.segment === parsed.section);
     if (tab !== undefined && tab.segment !== "") {
       crumbs.push({ label: tab.label });
+    } else if (lab !== undefined) {
+      crumbs.push({ label: lab.label });
     } else if (parsed.section === "labs") {
       crumbs.push({ label: "Labs" });
     }
+  } else if (parsed.section === "identity" || parsed.section.startsWith("identity/")) {
+    crumbs.push({ label: "Noite ID", href: instanceHref(parsed.instanceId, "identity") });
+    const child = parsed.section === "identity" ? "" : parsed.section.slice("identity/".length);
+    const labels: Record<string, string> = {
+      groups: "Groups",
+      apps: "OIDC Apps",
+      settings: "Settings",
+    };
+    if (child !== "") {
+      const nested = NOITE_ID_NAV.find((entry) => entry.segment === parsed.section);
+      crumbs.push({ label: labels[child] ?? nested?.label ?? child });
+    }
+  } else if (parsed.section === "members" || parsed.section === "tokens") {
+    crumbs.push({ label: "Noite ID", href: instanceHref(parsed.instanceId, "identity") });
+    const item = NOITE_ID_NAV.find((entry) => entry.segment === parsed.section);
+    crumbs.push({ label: item?.label ?? parsed.section });
   } else {
     const item = [...INSTANCE_NAV, ...INSTANCE_ADMIN_NAV].find(
       (entry) => entry.segment === parsed.section,
@@ -578,6 +749,15 @@ export function crumbsFor(
   return crumbs;
 }
 
+/** Platform-appropriate palette shortcut label; SSR renders the Apple hint. */
+export function paletteShortcutLabel(): string {
+  if (typeof navigator === "undefined") {
+    return "⌘K";
+  }
+  const platform = `${navigator.platform ?? ""} ${navigator.userAgent ?? ""}`;
+  return /Mac|iPhone|iPad|iPod/i.test(platform) ? "⌘K" : "Ctrl K";
+}
+
 export function Topbar({
   crumbs,
   onmenu,
@@ -587,6 +767,12 @@ export function Topbar({
   onmenu: () => void;
   onsearch: () => void;
 }) {
+  const shortcut = atom("⌘K");
+  watch.once(() => {
+    if (typeof window !== "undefined") {
+      shortcut.set(paletteShortcutLabel());
+    }
+  });
   return (
     <header class={stylex.attrs(styles.topbar).class}>
       <button
@@ -622,7 +808,7 @@ export function Topbar({
       <button type="button" onclick={onsearch} class={stylex.attrs(styles.searchButton).class}>
         <Icon icon={Search} muted />
         <span class={stylex.attrs(styles.searchLabel).class}>Search or jump to…</span>
-        <kbd class={kbd()}>⌘K</kbd>
+        <kbd class={kbd()}>{shortcut()}</kbd>
       </button>
     </header>
   );
@@ -676,17 +862,28 @@ export function paletteEntries(
           group: "This project",
         });
       }
-    }
-    for (const item of [...INSTANCE_NAV, ...INSTANCE_ADMIN_NAV]) {
-      if (item.scope !== undefined && !current.scopes.includes(item.scope)) {
-        continue;
+      for (const lab of PROJECT_LABS) {
+        entries.push({
+          value: projectHref(current.id, projectRef, lab.segment),
+          label: lab.label,
+          group: "This project",
+        });
       }
-      entries.push({
-        value: instanceHref(current.id, item.segment),
-        label: item.label,
-        group: "Instance",
-      });
     }
+    const addNav = (items: readonly NavItem[], group: string): void => {
+      for (const item of items) {
+        if (item.scope !== undefined && !current.scopes.includes(item.scope)) {
+          continue;
+        }
+        entries.push({
+          value: instanceHref(current.id, item.segment),
+          label: item.label,
+          group,
+        });
+      }
+    };
+    addNav([...INSTANCE_NAV, ...INSTANCE_ADMIN_NAV], "Instance");
+    addNav(NOITE_ID_NAV, "Noite ID");
   }
   for (const instance of instances) {
     if (instance.id === current?.id) {
@@ -700,6 +897,24 @@ export function paletteEntries(
     });
   }
   entries.push(
+    {
+      value: "theme:light",
+      label: "Light",
+      group: "Appearance",
+      keywords: ["theme", "appearance", "light"],
+    },
+    {
+      value: "theme:dark",
+      label: "Dark",
+      group: "Appearance",
+      keywords: ["theme", "appearance", "dark"],
+    },
+    {
+      value: "theme:system",
+      label: "System",
+      group: "Appearance",
+      keywords: ["theme", "appearance", "system"],
+    },
     { value: "/instances", label: "Connect an instance", group: "Actions" },
     { value: "/account", label: "Account", group: "Actions" },
   );
@@ -717,13 +932,8 @@ function groupEntries(entries: readonly PaletteEntry[]) {
     byGroup.get(entry.group)?.push(entry);
   }
   return order.map((group) => ({
-    type: "group" as const,
     label: group,
-    items: (byGroup.get(group) ?? []).map((entry) => ({
-      value: entry.value,
-      label: entry.label,
-      keywords: entry.keywords,
-    })),
+    items: byGroup.get(group) ?? [],
   }));
 }
 
@@ -752,25 +962,48 @@ export function CommandPalette({
       <DialogContent class={`${dialogContent()} ${stylex.attrs(styles.palette).class}`}>
         <DialogTitle class={stylex.attrs(styles.srOnly).class}>Search or jump to</DialogTitle>
         <Command
-          class={command()}
-          items={groupEntries(entries)}
+          class={`${command()} ${stylex.attrs(styles.paletteCommand).class}`}
           query={query()}
           onQueryChange={(next: string) => query.set(next)}
           onAction={(value: string) => {
             query.set("");
             onclose();
+            if (value.startsWith("theme:")) {
+              const next = value.slice("theme:".length);
+              if (next === "light" || next === "dark" || next === "system") {
+                setThemeMode(next);
+              }
+              return;
+            }
             router.visit(value);
           }}
         >
           <div class={commandInputWrapper()}>
             <Icon icon={Search} muted />
             <CommandInput
-              class={commandInput()}
+              class={`${commandInput()} ${stylex.attrs(styles.paletteInput).class}`}
               aria-label="Search or jump to"
               placeholder="Search projects, pages and actions…"
             />
           </div>
-          <CommandList class={`${commandList()} ${stylex.attrs(styles.paletteList).class}`} />
+          <CommandList class={`${commandList()} ${stylex.attrs(styles.paletteList).class}`}>
+            {groupEntries(entries).map((group) => (
+              <CommandGroup key={group.label} class={commandGroup()}>
+                <CommandGroupLabel class={commandGroupHeading()}>{group.label}</CommandGroupLabel>
+                {group.items.map((entry) => (
+                  <CommandItem
+                    key={entry.value}
+                    value={entry.value}
+                    label={entry.label}
+                    keywords={entry.keywords}
+                    class={(state) => commandItem({ highlighted: state.highlighted })}
+                  >
+                    <CommandItemText>{entry.label}</CommandItemText>
+                  </CommandItem>
+                ))}
+              </CommandGroup>
+            ))}
+          </CommandList>
           <CommandEmpty class={commandEmpty()}>No matches.</CommandEmpty>
         </Command>
       </DialogContent>
@@ -778,12 +1011,12 @@ export function CommandPalette({
   );
 }
 
-/** Global ⌘K / Ctrl+K listener; returns its cleanup. */
-export function bindPaletteShortcut(open: () => void): () => void {
+/** Global ⌘K / Ctrl+K listener; toggles the palette and returns its cleanup. */
+export function bindPaletteShortcut(toggle: () => void): () => void {
   const onKey = (event: KeyboardEvent): void => {
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
       event.preventDefault();
-      open();
+      toggle();
     }
   };
   window.addEventListener("keydown", onKey);

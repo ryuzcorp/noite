@@ -47,7 +47,17 @@ export function parseConsolePath(pathname: string): ParsedPath {
       section: parts[4] ?? "",
     };
   }
-  return { instanceId, projectRef: null, section: parts[2] ?? "" };
+  const section = parts[2] ?? "";
+  // Noite ID sub-pages live below `/identity/*`; preserve the full subpath so
+  // navigation and breadcrumbs can tell users, groups, apps and settings apart.
+  if (section === "identity" && parts[3] !== undefined && parts[3] !== "") {
+    return {
+      instanceId,
+      projectRef: null,
+      section: `identity/${decodeURIComponent(parts[3])}`,
+    };
+  }
+  return { instanceId, projectRef: null, section };
 }
 
 /** Route params for pages under `/i/[instance]` (and `/p/[project]`). */

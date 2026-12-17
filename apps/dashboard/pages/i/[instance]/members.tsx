@@ -257,7 +257,10 @@ function MembersBody({ instance, runnerUrl }: { instance: InstanceSummary; runne
   if (!canAdmin) {
     return (
       <div class={stylex.attrs(styles.stack).class}>
-        <PageHeader title="Members" description="Instance principals and invites." />
+        <PageHeader
+          title="Noite ID · Operators & Invites"
+          description="Members, operators and invites."
+        />
         <NeedsScope
           status={403}
           code="forbidden"
@@ -277,8 +280,8 @@ function MembersBody({ instance, runnerUrl }: { instance: InstanceSummary; runne
   return (
     <div class={stylex.attrs(styles.stack).class}>
       <PageHeader
-        title="Members"
-        description={`Principals and invites on ${instance.displayName}.`}
+        title="Noite ID · Operators & Invites"
+        description={`Members, operators and invites on ${instance.displayName}.`}
         actions={
           <button
             type="button"
@@ -664,7 +667,10 @@ export default function Members() {
   if (instance === null) {
     return (
       <div class={stylex.attrs(styles.stack).class}>
-        <PageHeader title="Members" description="Instance principals and invites." />
+        <PageHeader
+          title="Noite ID · Operators & Invites"
+          description="Members, operators and invites."
+        />
         {state.status === "ready" ? (
           <Unpaired what="Instance members" />
         ) : (

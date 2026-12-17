@@ -1,6 +1,7 @@
-/* App base styles (plain CSS, no layers): fonts, document defaults, and
- * control-plane polish matching the retired apps/noite aesthetic (Geist
- * typography, dark-first crisp surfaces, hairline borders, smooth focus). */
+/* App base styles: fonts, document defaults, and control-plane polish
+ * matching the retired apps/noite aesthetic (Geist typography, dark-first
+ * crisp surfaces, hairline borders, smooth focus). The focus fallback lives
+ * in the lowest `ui-sdk` layer so coatx and top-level StyleX win ties. */
 @import "@fontsource-variable/geist";
 @import "@fontsource-variable/geist-mono";
 
@@ -36,10 +37,12 @@ samp {
   font-family: var(--font-mono);
 }
 
-:where(a, button, input, summary, select, textarea, [tabindex]):focus-visible {
-  outline: 2px solid currentColor;
-  outline-offset: 2px;
-  border-radius: 0.25rem;
+@layer ui-sdk {
+  :where(a, button, input, summary, select, textarea, [tabindex]):focus-visible {
+    outline: 2px solid currentColor;
+    outline-offset: 2px;
+    border-radius: 0.25rem;
+  }
 }
 
 .nav-link {

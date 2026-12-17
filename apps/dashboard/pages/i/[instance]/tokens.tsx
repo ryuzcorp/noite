@@ -281,7 +281,10 @@ function TokensBody({
   if (!canAdmin) {
     return (
       <div class={stylex.attrs(styles.stack).class}>
-        <PageHeader title="Tokens" description="OIDC trust policies and deploy tokens." />
+        <PageHeader
+          title="Noite ID · CI Trust & Tokens"
+          description="OIDC trust policies and deploy tokens."
+        />
         <NeedsScope
           status={403}
           code="forbidden"
@@ -299,7 +302,7 @@ function TokensBody({
   return (
     <div class={stylex.attrs(styles.stack).class}>
       <PageHeader
-        title="Tokens"
+        title="Noite ID · CI Trust & Tokens"
         description={`OIDC trust policies for GitHub Actions on ${instance.displayName}.`}
         actions={
           <button
@@ -590,7 +593,10 @@ export default function InstanceTokens() {
   if (instance === null) {
     return (
       <div class={stylex.attrs(styles.stack).class}>
-        <PageHeader title="Tokens" description="OIDC trust policies and deploy tokens." />
+        <PageHeader
+          title="Noite ID · CI Trust & Tokens"
+          description="OIDC trust policies and deploy tokens."
+        />
         {state.status === "ready" ? <Unpaired what="Instance tokens" /> : <LoadingRows count={4} />}
       </div>
     );

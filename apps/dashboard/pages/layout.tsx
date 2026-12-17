@@ -174,7 +174,7 @@ export default function Layout({ children }: { children?: View }) {
     if (typeof window === "undefined" || publicPage) {
       return;
     }
-    const unbind = bindPaletteShortcut(() => palette.set(true));
+    const unbind = bindPaletteShortcut(() => palette.set(!palette()));
     let loadedFor: string | null = null;
     const syncProjects = (): void => {
       const current = getSession();

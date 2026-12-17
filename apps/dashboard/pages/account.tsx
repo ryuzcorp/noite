@@ -19,6 +19,8 @@ import { atom, watch } from "ilha";
 
 import { consoleFailure, DetailGrid } from "./_instance-kit.tsx";
 import { Blank, Muted, Panel, Section, Status } from "./_kit.tsx";
+import { installApp, installReady, onInstallReady } from "./_pwa.ts";
+import { ThemeControl } from "./_shell.tsx";
 import {
   consoleFetch,
   loadConsole,
@@ -64,6 +66,11 @@ const styles = stylex.create({
     fontSize: "0.75rem",
     color: colors.mutedForeground,
   },
+  hint: {
+    margin: 0,
+    fontSize: "0.8125rem",
+    color: colors.mutedForeground,
+  },
 });
 
 export default function Account() {
@@ -72,8 +79,19 @@ export default function Account() {
   const togglingId = atom<string | null>(null);
   const problem = atom<string | null>(null);
 
+  const installable = atom(false);
+  const installing = atom(false);
+
   watch.once(() => {
     void loadConsole(true);
+  });
+
+  watch.once(() => {
+    if (typeof window === "undefined") {
+      return;
+    }
+    installable.set(installReady());
+    return onInstallReady(() => installable.set(installReady()));
   });
 
   async function signOut(): Promise<void> {
@@ -172,6 +190,50 @@ export default function Account() {
                 Sign out
               </button>
             </Row>
+          </div>
+        </Panel>
+      </Section>
+
+      <Section title="Appearance">
+        <Panel>
+          <div class={stylex.attrs(styles.pad).class}>
+            <ThemeControl />
+            <p class={stylex.attrs(styles.hint).class}>
+              System follows your phone or computer. Saved on this device.
+            </p>
+          </div>
+        </Panel>
+      </Section>
+
+      <Section title="Install App (PWA)">
+        <Panel>
+          <div class={stylex.attrs(styles.pad).class}>
+            {installable() ? (
+              <Row>
+                <button
+                  type="button"
+                  disabled={installing()}
+                  onclick={() => {
+                    installing.set(true);
+                    void installApp().finally(() => installing.set(false));
+                  }}
+                  class={button()}
+                >
+                  {installing() ? "Installing…" : "Install app"}
+                </button>
+              </Row>
+            ) : (
+              <p class={stylex.attrs(styles.hint).class}>
+                Use your browser's install action (address bar or menu) to add this console to your
+                device.
+              </p>
+            )}
+            <p class={stylex.attrs(styles.hint).class}>
+              Install metadata:{" "}
+              <Link href="/manifest.webmanifest" reloadDocument>
+                manifest.webmanifest
+              </Link>
+            </p>
           </div>
         </Panel>
       </Section>

@@ -3,27 +3,21 @@
 // below `/i/:instance` or `/i/:instance/p/:project` ("" for the index).
 import {
   Activity,
-  ChartColumn,
-  Clock,
+  AppWindow,
   Database,
   Fingerprint,
   FlaskConical,
   Gauge,
   Globe,
-  History,
   KeyRound,
   LayoutDashboard,
   LayoutGrid,
-  Lock,
-  Mail,
   Rocket,
   ScrollText,
   Server,
   Settings,
   ShieldCheck,
   SlidersHorizontal,
-  TerminalSquare,
-  TriangleAlert,
   Users,
 } from "lucide";
 import type { IconNode } from "lucide";
@@ -43,32 +37,32 @@ export const INSTANCE_NAV: readonly NavItem[] = [
   { segment: "usage", label: "Usage", icon: Gauge },
 ];
 
-export const INSTANCE_ADMIN_NAV: readonly NavItem[] = [
+export const NOITE_ID_NAV: readonly NavItem[] = [
+  { segment: "identity", label: "Users", icon: Fingerprint, scope: "instance:admin" },
+  { segment: "members", label: "Operators", icon: Users, scope: "instance:admin" },
+  { segment: "identity/groups", label: "Groups", icon: Users, scope: "instance:admin" },
+  { segment: "identity/apps", label: "OIDC Apps", icon: AppWindow, scope: "instance:admin" },
+  { segment: "tokens", label: "CI Trust & Tokens", icon: ShieldCheck, scope: "instance:admin" },
   {
-    segment: "identity",
-    label: "Identity",
-    icon: Fingerprint,
+    segment: "identity/settings",
+    label: "ID Settings",
+    icon: SlidersHorizontal,
     scope: "instance:admin",
   },
-  { segment: "members", label: "Members", icon: Users, scope: "instance:admin" },
-  { segment: "tokens", label: "Tokens", icon: ShieldCheck, scope: "instance:admin" },
+];
+
+export const INSTANCE_ADMIN_NAV: readonly NavItem[] = [
   { segment: "audit", label: "Audit log", icon: ScrollText },
-  { segment: "settings", label: "Instance", icon: Server },
+  { segment: "settings", label: "Settings", icon: Server },
 ];
 
 export const PROJECT_TABS: readonly NavItem[] = [
   { segment: "", label: "Overview", icon: LayoutDashboard },
   { segment: "deployments", label: "Deployments", icon: Rocket },
-  { segment: "logs", label: "Logs", icon: TerminalSquare },
-  { segment: "analytics", label: "Analytics", icon: ChartColumn },
-  { segment: "errors", label: "Errors", icon: TriangleAlert },
+  { segment: "logs", label: "Observability", icon: Activity },
   { segment: "data", label: "Data", icon: Database },
   { segment: "env", label: "Environment", icon: KeyRound },
-  { segment: "access", label: "Access", icon: Lock },
   { segment: "domains", label: "Domains", icon: Globe },
-  { segment: "email", label: "Email", icon: Mail },
-  { segment: "triggers", label: "Triggers", icon: Clock },
-  { segment: "ci", label: "CI", icon: History },
   { segment: "settings", label: "Settings", icon: SlidersHorizontal },
 ];
 
