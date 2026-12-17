@@ -54,20 +54,87 @@ export const TOP_TABS: readonly TopTab[] = [
 ];
 
 const API_PREFIX = /^api\./;
+const CONTROL_CHARS = /[\u0000-\u001F\u007F]/;
+const WHITESPACE_OR_CONTROL = /[\u0000-\u0020\u007F]/;
+const SHELL_META = /['"`$\\|&;<>(){}*?!~#^]/;
+const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]*$/i;
+const SHELL_SAFE = /^[A-Za-z0-9._:/@-]+$/;
 
-/** Explicit origin when set, else a git host derived from the runner's API host. */
-export function deriveGitUrl(apiOrigin: string, slug: string, explicit?: string): string {
-  const trimmed = explicit?.trim() ?? "";
+function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return (
+    host === "localhost" || host.endsWith(".localhost") || host === "127.0.0.1" || host === "[::1]"
+  );
+}
+
+function validateExplicitGitUrl(raw: string): string | null {
+  if (CONTROL_CHARS.test(raw)) {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (trimmed === "" || WHITESPACE_OR_CONTROL.test(trimmed) || SHELL_META.test(trimmed)) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return null;
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    return null;
+  }
+  if (parsed.protocol === "http:" && !isLoopbackHost(parsed.hostname)) {
+    return null;
+  }
+  return trimmed;
+}
+
+/** Explicit origin when set, else a legacy git host derived from the runner's API
+ * host. Returns null when invalid or when the runner intentionally disabled Git. */
+export function deriveGitUrl(
+  apiOrigin: string,
+  slug: string,
+  explicit?: string,
+  sourceMode?: SourceMode,
+): string | null {
+  const raw = explicit ?? "";
+  if (CONTROL_CHARS.test(raw)) {
+    return null;
+  }
+  const trimmed = raw.trim();
   if (trimmed !== "") {
-    return trimmed;
+    return validateExplicitGitUrl(trimmed);
+  }
+  if (sourceMode !== undefined) {
+    return null;
+  }
+  if (!SLUG_PATTERN.test(slug)) {
+    return null;
   }
   try {
     const parsed = new URL(apiOrigin);
     const host = parsed.hostname.replace(API_PREFIX, "");
-    return `https://git.${host}/${slug}`;
+    const port = parsed.port === "" ? "" : `:${parsed.port}`;
+    return `${parsed.protocol}//git.${host}${port}/${slug}`;
   } catch {
     return `https://git.localhost/${slug}`;
   }
+}
+
+/** POSIX single-quote a shell argument when it contains non-safe characters.
+ * Rejects control characters and newlines before interpolation. */
+export function shellQuote(value: string): string {
+  if (CONTROL_CHARS.test(value)) {
+    throw new Error("Refusing to interpolate control characters into a shell command.");
+  }
+  if (SHELL_SAFE.test(value)) {
+    return value;
+  }
+  return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
 /** Explicit mode when present, else git when a repository origin exists. */
@@ -78,16 +145,19 @@ export function sourceModeOf(project: ProjectSource): SourceMode {
   return (project.gitUrl?.trim() ?? "") !== "" ? "git" : "unlinked";
 }
 
-export function gitDeployCommands(gitUrl: string): readonly string[] {
+export function gitDeployCommands(gitUrl: string | null): readonly string[] {
+  if (gitUrl === null) {
+    return [];
+  }
   return [
-    `git remote add noite ${gitUrl}`,
+    `git remote add noite ${shellQuote(gitUrl)}`,
     'git add -A && git commit -m "deploy"',
     "git push noite main",
   ];
 }
 
 export function voidDeployCommands(apiOrigin: string): readonly string[] {
-  return [`void connect ${apiOrigin}`, "void deploy", "void deploy --preview <branch>"];
+  return [`void connect ${shellQuote(apiOrigin)}`, "void deploy", "void deploy --preview <branch>"];
 }
 
 /** Which of the seven top tabs owns a project subpath. */
@@ -594,7 +664,7 @@ export function DeployDialog({
   projectRef?: string;
 }) {
   const tab = atom<DeployTab>("git");
-  const gitUrl = deriveGitUrl(apiOrigin, project.slug, project.gitUrl);
+  const gitUrl = deriveGitUrl(apiOrigin, project.slug, project.gitUrl, project.sourceMode);
   const tokensHref =
     instanceId === ""
       ? "#deploy-tokens"
@@ -649,23 +719,32 @@ export function DeployDialog({
           </div>
           {tab() === "git" ? (
             <div role="tabpanel" aria-label="Git" class={stylex.attrs(styles.dialogPanel).class}>
-              <span class={stylex.attrs(styles.fieldLabel).class}>Repository Origin</span>
-              <div class={stylex.attrs(styles.repoRow).class}>
-                <code class={stylex.attrs(styles.commandText).class}>{gitUrl}</code>
-                <CopyChip
-                  value={gitUrl}
-                  display="Copy"
-                  title={`Copy repository origin ${gitUrl}`}
-                />
-              </div>
-              <p class={stylex.attrs(styles.note).class}>
-                Git pushes authenticate with a deploy token from{" "}
-                <Link href={tokensHref} class={stylex.attrs(styles.inlineLink).class}>
-                  Settings → Deploy Tokens
-                </Link>
-                .
-              </p>
-              <CommandList commands={gitDeployCommands(gitUrl)} />
+              {gitUrl === null ? (
+                <p class={stylex.attrs(styles.note).class}>
+                  Git push is disabled on this instance. Use the Void CLI tab or connect a
+                  repository with GitHub sync.
+                </p>
+              ) : (
+                <>
+                  <span class={stylex.attrs(styles.fieldLabel).class}>Repository Origin</span>
+                  <div class={stylex.attrs(styles.repoRow).class}>
+                    <code class={stylex.attrs(styles.commandText).class}>{gitUrl}</code>
+                    <CopyChip
+                      value={gitUrl}
+                      display="Copy"
+                      title={`Copy repository origin ${gitUrl}`}
+                    />
+                  </div>
+                  <p class={stylex.attrs(styles.note).class}>
+                    Git pushes authenticate with a deploy token from{" "}
+                    <Link href={tokensHref} class={stylex.attrs(styles.inlineLink).class}>
+                      Settings → Deploy Tokens
+                    </Link>
+                    .
+                  </p>
+                  <CommandList commands={gitDeployCommands(gitUrl)} />
+                </>
+              )}
             </div>
           ) : (
             <div
@@ -707,7 +786,7 @@ export function RepoOriginBar({
 }) {
   const dialogOpen = atom(false);
   const mode = sourceModeOf(project);
-  const gitUrl = deriveGitUrl(apiOrigin, project.slug, project.gitUrl);
+  const gitUrl = deriveGitUrl(apiOrigin, project.slug, project.gitUrl, project.sourceMode);
   return (
     <>
       <div
@@ -722,11 +801,21 @@ export function RepoOriginBar({
           <span class={badge({ variant: SOURCE_MODE_VARIANT[mode] })}>
             {SOURCE_MODE_LABEL[mode]}
           </span>
-          <span class={stylex.attrs(styles.originLabel).class}>Repository Origin</span>
-          <code class={stylex.attrs(styles.originUrl).class}>{gitUrl}</code>
+          {gitUrl === null ? (
+            <span class={stylex.attrs(styles.originLabel).class}>
+              Git push disabled on this instance
+            </span>
+          ) : (
+            <>
+              <span class={stylex.attrs(styles.originLabel).class}>Repository Origin</span>
+              <code class={stylex.attrs(styles.originUrl).class}>{gitUrl}</code>
+            </>
+          )}
         </div>
         <div class={stylex.attrs(styles.originActions).class}>
-          <CopyChip value={gitUrl} display="Copy" title={`Copy repository origin ${gitUrl}`} />
+          {gitUrl === null ? null : (
+            <CopyChip value={gitUrl} display="Copy" title={`Copy repository origin ${gitUrl}`} />
+          )}
           <button
             type="button"
             class={button({ variant: "outline", size: "sm" })}

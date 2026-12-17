@@ -2781,8 +2781,8 @@ pub(crate) async fn attach_project_extras(
 }
 
 /// The public Git smart-HTTP origin for this install: `git.<base>` on the
-/// same scheme/port the runner advertises its public API and app URLs with
-/// (plain http only on a localhost base, matching `public_api_origin`).
+/// same scheme/port the runner advertises its public app URLs with (plain
+/// http on a localhost base or when `CADDY_AUTO_HTTPS=off`).
 fn public_git_origin(config: &crate::config::Config) -> String {
     let base = config
         .tenant_bases()
@@ -2791,7 +2791,7 @@ fn public_git_origin(config: &crate::config::Config) -> String {
         .filter(|host| !host.is_empty())
         .unwrap_or_else(|| config.base_domain.clone());
     let host = format!("git.{base}").to_lowercase();
-    if crate::config::is_localhost_domain(&config.base_domain) {
+    if crate::config::is_localhost_domain(&config.base_domain) || !config.auto_https {
         if config.http_port == 80 {
             format!("http://{host}")
         } else {
@@ -7325,5 +7325,25 @@ mod tests {
         assert_eq!(actor_display("ada@example.com"), Some("ada".to_string()));
         assert_eq!(actor_display("@example.com"), None);
         assert_eq!(actor_display("  "), None);
+    }
+
+    #[test]
+    fn public_git_origin_follows_caddy_auto_https() {
+        let mut cfg = crate::config::config_for_tests();
+        cfg.base_domain = "noite.example".into();
+        cfg.auto_https = false;
+        cfg.http_port = 8080;
+        assert_eq!(
+            public_git_origin(&cfg),
+            "http://git.noite.example:8080",
+            "plaintext install advertises http://"
+        );
+        cfg.http_port = 80;
+        assert_eq!(public_git_origin(&cfg), "http://git.noite.example");
+        cfg.auto_https = true;
+        cfg.https_port = 443;
+        assert_eq!(public_git_origin(&cfg), "https://git.noite.example");
+        cfg.https_port = 8443;
+        assert_eq!(public_git_origin(&cfg), "https://git.noite.example:8443");
     }
 }

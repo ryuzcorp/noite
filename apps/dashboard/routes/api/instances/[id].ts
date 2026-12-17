@@ -77,6 +77,13 @@ export const PATCH = defineHandler(async (c) => {
       if (typeof rawDisplayName !== "string") {
         throw new ConsoleError(400, "invalid_request", "displayName must be a string.");
       }
+      if (/[\u0000-\u001F\u007F]/.test(rawDisplayName)) {
+        throw new ConsoleError(
+          400,
+          "invalid_request",
+          "displayName contains invalid control characters.",
+        );
+      }
       displayName = rawDisplayName.trim();
       if (displayName.length < 1 || displayName.length > 80) {
         throw new ConsoleError(

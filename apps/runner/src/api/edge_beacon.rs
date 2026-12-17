@@ -29,7 +29,7 @@ use axum::http::{header, request::Parts, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use std::net::SocketAddr;
 
-use crate::host::env_gate::COOKIE_NAME;
+use crate::host::env_gate::cookie_value;
 use crate::service::browser_telemetry::{submit_beacon, BeaconIdentity, BeaconRejection};
 use crate::AppState;
 
@@ -106,19 +106,10 @@ fn attested_client_ip(headers: &HeaderMap) -> Option<String> {
     Some(ip.to_canonical().to_string())
 }
 
-/// The env-gate cookie value from the forwarded `Cookie` header.
+/// The env-gate cookie value from the forwarded `Cookie` header, with the
+/// shared `__Host-`-first precedence (and split-header handling) of the gate.
 fn preset_cookie(headers: &HeaderMap) -> Option<String> {
-    let raw = header_str(headers, header::COOKIE.as_str())?;
-    for pair in raw.split(';') {
-        let pair = pair.trim();
-        if let Some(value) = pair
-            .strip_prefix(COOKIE_NAME)
-            .and_then(|rest| rest.strip_prefix('='))
-        {
-            return Some(value.trim().to_string());
-        }
-    }
-    None
+    cookie_value(headers).map(str::to_string)
 }
 
 /// Plain-text refusal in the Outer beacon's shape.
@@ -183,5 +174,45 @@ pub async fn beacon(
         Err(BeaconRejection::Internal) => {
             refuse(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preset_cookie_accepts_host_prefix_and_prefers_it() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            "__Host-noite_preview=hostvalue".parse().unwrap(),
+        );
+        assert_eq!(preset_cookie(&headers).as_deref(), Some("hostvalue"));
+
+        // Legacy name still accepted (plain-http dev base).
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            "__noite_preview=legacyvalue".parse().unwrap(),
+        );
+        assert_eq!(preset_cookie(&headers).as_deref(), Some("legacyvalue"));
+
+        // The host-locked cookie wins over a tossed legacy cookie regardless
+        // of order.
+        for raw in [
+            "__Host-noite_preview=good; __noite_preview=evil",
+            "__noite_preview=evil; __Host-noite_preview=good",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::COOKIE, raw.parse().unwrap());
+            assert_eq!(preset_cookie(&headers).as_deref(), Some("good"), "{raw}");
+        }
+
+        // HTTP/2 split Cookie headers also keep __Host- precedence.
+        let mut headers = HeaderMap::new();
+        headers.append(header::COOKIE, "__noite_preview=evil".parse().unwrap());
+        headers.append(header::COOKIE, "__Host-noite_preview=good".parse().unwrap());
+        assert_eq!(preset_cookie(&headers).as_deref(), Some("good"));
     }
 }

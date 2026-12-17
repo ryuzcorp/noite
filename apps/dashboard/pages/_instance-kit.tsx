@@ -47,6 +47,7 @@ import { listDeployments, readStream, RunnerError } from "./_lib/runner.ts";
 import { beginStepUp } from "./_lib/step-up.ts";
 import { SCOPES } from "./_lib/scopes.ts";
 import { RowLink, Rows, Sparkline, Status, Muted, Dot, Truncate, Mono } from "./_kit.tsx";
+import { shellQuote } from "./_project-kit.tsx";
 import { NeedsScope } from "./_ui.tsx";
 
 const styles = stylex.create({
@@ -602,9 +603,10 @@ export function quickstartCommands(apiOrigin: string): {
   cli: string;
   git: string;
 } {
+  const gitOrigin = shellQuote(`${gitOriginFor(apiOrigin)}/<app-slug>`);
   return {
-    cli: `void connect ${apiOrigin}\nvoid deploy`,
-    git: `git remote add noite ${gitOriginFor(apiOrigin)}/<app-slug>\ngit add -A && git commit -m "init"\ngit push noite main`,
+    cli: `void connect ${shellQuote(apiOrigin)}\nvoid deploy`,
+    git: `git remote add noite ${gitOrigin}\ngit add -A && git commit -m "init"\ngit push noite main`,
   };
 }
 

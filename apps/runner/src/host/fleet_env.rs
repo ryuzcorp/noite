@@ -55,10 +55,113 @@ pub fn tmp_dir(home: &str) -> PathBuf {
     Path::new(home).join(FLEET_TMP_SUBDIR)
 }
 
+#[cfg(unix)]
+fn open_parent_dir(home: &Path) -> std::io::Result<std::fs::File> {
+    use std::ffi::CString;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = CString::new(home.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "fleet state dir contains NUL",
+        )
+    })?;
+    // SAFETY: `path` is a valid NUL-terminated C string; the returned fd is
+    // owned by the File below and closed on drop.
+    let fd = unsafe {
+        libc::open(
+            path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a fresh, owned descriptor.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn open_tmp_dir_at(parent: &std::fs::File, home: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    // SAFETY: `parent` holds an open directory descriptor and the name is a
+    // valid NUL-terminated C string.
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            c"tmp".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "fleet tmp path {} is not a directory",
+                    home.join(FLEET_TMP_SUBDIR).display()
+                ),
+            ));
+        }
+        return Err(err);
+    }
+    // SAFETY: `fd` is a fresh, owned descriptor.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn create_tmp_dir_at(parent: &std::fs::File, allow_existing: bool) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    // SAFETY: `parent` holds an open directory descriptor and the name is a
+    // valid NUL-terminated C string.
+    let rc = unsafe { libc::mkdirat(parent.as_raw_fd(), c"tmp".as_ptr(), 0o700) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if allow_existing && err.raw_os_error() == Some(libc::EEXIST) {
+        return Ok(());
+    }
+    Err(err)
+}
+
+#[cfg(unix)]
+fn set_tmp_dir_mode_and_owner(
+    tmp: &std::fs::File,
+    uid: Option<u32>,
+    gid: Option<u32>,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    // SAFETY: `tmp` is an open directory descriptor, so fchmod/fchown act on
+    // the directory itself and never follow a swapped-in symlink.
+    if unsafe { libc::fchmod(tmp.as_raw_fd(), 0o700) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if uid.is_some() || gid.is_some() {
+        if unsafe {
+            libc::fchown(
+                tmp.as_raw_fd(),
+                uid.unwrap_or(u32::MAX),
+                gid.unwrap_or(u32::MAX),
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 /// Create the fleet's private scratch dir (`{home}/tmp`, mode `0700`, owned by
-/// the fleet uid/gid) before Cello spawns. A non-directory at that path (a
-/// symlink planted in a pre-existing state dir) is refused rather than
-/// followed.
+/// the fleet uid/gid) before Cello spawns. The state dir and `tmp` are opened
+/// with `O_NOFOLLOW` relative to the parent fd, and the mode/owner are applied
+/// with `fchmod`/`fchown` on the opened descriptor, so a symlink planted at
+/// either path is refused rather than followed.
 pub async fn prepare_tmp_dir(
     home: &Path,
     uid: Option<u32>,
@@ -66,25 +169,11 @@ pub async fn prepare_tmp_dir(
 ) -> std::io::Result<PathBuf> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-
-        let tmp = home.join(FLEET_TMP_SUBDIR);
-        match std::fs::DirBuilder::new().mode(0o700).create(&tmp) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
-        if !std::fs::symlink_metadata(&tmp)?.file_type().is_dir() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("fleet tmp path {} is not a directory", tmp.display()),
-            ));
-        }
-        tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700)).await?;
-        if uid.is_some() || gid.is_some() {
-            std::os::unix::fs::lchown(&tmp, uid, gid)?;
-        }
-        Ok(tmp)
+        let parent = open_parent_dir(home)?;
+        create_tmp_dir_at(&parent, true)?;
+        let tmp = open_tmp_dir_at(&parent, home)?;
+        set_tmp_dir_mode_and_owner(&tmp, uid, gid)?;
+        Ok(home.join(FLEET_TMP_SUBDIR))
     }
     #[cfg(not(unix))]
     {
@@ -102,23 +191,22 @@ pub async fn prepare_tmp_dir(
 fn ensure_tmp_dir_best_effort(home: &str) {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        use std::os::unix::fs::MetadataExt;
 
-        let parent = Path::new(home);
-        let Ok(meta) = std::fs::metadata(parent) else {
+        let parent_path = Path::new(home);
+        let Ok(parent) = open_parent_dir(parent_path) else {
             return;
         };
-        if !meta.is_dir() {
+        let Ok(meta) = parent.metadata() else {
+            return;
+        };
+        if create_tmp_dir_at(&parent, true).is_err() {
             return;
         }
-        let tmp = parent.join(FLEET_TMP_SUBDIR);
-        if std::fs::DirBuilder::new().mode(0o700).create(&tmp).is_err()
-            && !std::fs::symlink_metadata(&tmp).is_ok_and(|m| m.file_type().is_dir())
-        {
+        let Ok(tmp) = open_tmp_dir_at(&parent, parent_path) else {
             return;
-        }
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700));
-        let _ = std::os::unix::fs::lchown(&tmp, Some(meta.uid()), Some(meta.gid()));
+        };
+        let _ = set_tmp_dir_mode_and_owner(&tmp, Some(meta.uid()), Some(meta.gid()));
     }
 }
 
@@ -945,14 +1033,39 @@ mod tests {
             tmp
         );
 
-        // A symlink at the tmp path is refused, not chmodded/chowned through.
+        // A symlink at the tmp path is refused, not chmodded/chowned through:
+        // the link target keeps its mode.
         let link_root = root.join("linked");
         std::fs::create_dir_all(&link_root).expect("link root");
-        std::os::unix::fs::symlink("/tmp", link_root.join(FLEET_TMP_SUBDIR)).expect("symlink");
+        let victim = root.join("victim");
+        std::fs::create_dir_all(&victim).expect("victim dir");
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o755))
+            .expect("victim mode");
+        std::os::unix::fs::symlink(&victim, link_root.join(FLEET_TMP_SUBDIR)).expect("symlink");
         let err = prepare_tmp_dir(&link_root, None, None)
             .await
             .expect_err("symlink refused");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            std::fs::symlink_metadata(&victim)
+                .expect("victim metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755,
+            "symlink target permissions untouched"
+        );
+        // The best-effort helper also leaves a planted symlink's target alone.
+        ensure_tmp_dir_best_effort(&link_root.to_string_lossy());
+        assert_eq!(
+            std::fs::symlink_metadata(&victim)
+                .expect("victim metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755,
+            "best-effort symlink target permissions untouched"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 }

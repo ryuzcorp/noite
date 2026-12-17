@@ -159,18 +159,27 @@ fn forward_auth_tail(cfg: &Config) -> Vec<String> {
     ]
 }
 
-/// Removes the gate's own cookie from the request before it reaches the app.
-/// Caddy can only address the whole `Cookie` field, so this is a `map` over
-/// that header covering the three shapes the cookie can take — first,
-/// middle, last — with the input itself as the `default`, which leaves every
-/// other cookie (and an app with no cookies at all) exactly as it was. Runs
-/// *after* `forward_auth` (the gate reads the cookie) and *before* the fleet.
+/// Removes the gate's own cookies from the request before it reaches the app.
+/// Caddy can only address the whole `Cookie` field, so this is a chain of
+/// `map`s over that header covering the three shapes each cookie can take —
+/// first, middle, last — with the input itself as the `default`, which leaves
+/// every other cookie (and an app with no cookies at all) exactly as it was.
+/// Both the `__Host-` cookie (TLS hosts) and the legacy `__noite_preview`
+/// (plain-http dev base, or a sibling's tossed domain cookie) are stripped, in
+/// two passes so a request carrying both loses both. Runs *after*
+/// `forward_auth` (the gate reads the cookie) and *before* the fleet.
 pub(crate) const COOKIE_STRIP_MAP: &[&str] = &[
-    "map {http.request.header.Cookie} {noite_preview_cookie} {",
+    "map {http.request.header.Cookie} {noite_preview_host_cookie} {",
+    "\t~^__Host-noite_preview=[^;]*;?\\s*(.*)$ ${1}",
+    "\t~^(.*)__Host-noite_preview=[^;]*;\\s*(.*)$ ${1}${2}",
+    "\t~^(.*);\\s*__Host-noite_preview=[^;]*$ ${1}",
+    "\tdefault {http.request.header.Cookie}",
+    "}",
+    "map {noite_preview_host_cookie} {noite_preview_cookie} {",
     "\t~^__noite_preview=[^;]*;?\\s*(.*)$ ${1}",
     "\t~^(.*)__noite_preview=[^;]*;\\s*(.*)$ ${1}${2}",
     "\t~^(.*);\\s*__noite_preview=[^;]*$ ${1}",
-    "\tdefault {http.request.header.Cookie}",
+    "\tdefault {noite_preview_host_cookie}",
     "}",
     "map {noite_preview_cookie} {noite_access_cookie} {",
     "\t~^__Host-noite_access=[^;]*;?\\s*(.*)$ ${1}",
@@ -936,6 +945,98 @@ mod tests {
         assert!(!redirect.contains("noite_edge_upstream"), "{redirect}");
     }
 
+    /// Apply the generated Caddy `map` blocks to a `Cookie` header the way
+    /// Caddy does: first matching regex rule per map, with `default` falling
+    /// through to the map input.
+    fn strip_preview_cookie(raw: &str) -> String {
+        let mut vars: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
+        let mut lines = COOKIE_STRIP_MAP.iter().peekable();
+        while let Some(line) = lines.next() {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("map ") {
+                let mut parts = rest.trim_end_matches('{').trim().split_whitespace();
+                let input = parts.next().expect("input var");
+                let output = parts.next().expect("output var");
+                let input = if input == "{http.request.header.Cookie}" {
+                    raw.to_string()
+                } else {
+                    vars.get(input.trim_matches(['{', '}']))
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                let mut result = input.clone();
+                while let Some(rule) = lines.next() {
+                    let trimmed = rule.trim();
+                    if trimmed == "}" {
+                        break;
+                    }
+                    if let Some(replacement) = trimmed.strip_prefix("default ") {
+                        result = replacement
+                            .replace("{http.request.header.Cookie}", raw)
+                            .replace(
+                                "{noite_preview_host_cookie}",
+                                vars.get("noite_preview_host_cookie")
+                                    .map(String::as_str)
+                                    .unwrap_or_default(),
+                            )
+                            .replace(
+                                "{noite_preview_cookie}",
+                                vars.get("noite_preview_cookie")
+                                    .map(String::as_str)
+                                    .unwrap_or_default(),
+                            );
+                        continue;
+                    }
+                    let rule = trimmed.strip_prefix('~').expect("rule starts with ~");
+                    let (pattern, template) = rule.split_once(' ').expect("pattern template");
+                    let template = template.replace("${1}", "$1").replace("${2}", "$2");
+                    let re = regex::Regex::new(pattern).expect("valid regex");
+                    if re.is_match(&input) {
+                        result = re.replace_all(&input, template.as_str()).into_owned();
+                        break;
+                    }
+                }
+                vars.insert(output.trim_matches(['{', '}']), result);
+            }
+        }
+        vars.get("noite_preview_cookie")
+            .cloned()
+            .expect("preview cookie map output")
+    }
+
+    #[test]
+    fn cookie_strip_map_strips_both_cookie_names() {
+        // The TLS cookie must be stripped, alone or beside other cookies.
+        assert_eq!(strip_preview_cookie("__Host-noite_preview=secret"), "");
+        assert_eq!(
+            strip_preview_cookie("__Host-noite_preview=secret; other=1"),
+            "other=1"
+        );
+        assert_eq!(
+            strip_preview_cookie("other=1; __Host-noite_preview=secret"),
+            "other=1"
+        );
+        assert_eq!(
+            strip_preview_cookie("a=1; __Host-noite_preview=secret; b=2"),
+            "a=1; b=2"
+        );
+        // The legacy name stays stripped as before.
+        assert_eq!(
+            strip_preview_cookie("__noite_preview=secret; other=1"),
+            "other=1"
+        );
+        // A request carrying both loses both.
+        assert_eq!(
+            strip_preview_cookie("__Host-noite_preview=good; __noite_preview=evil; x=1"),
+            "x=1"
+        );
+        // Unrelated cookies are untouched.
+        assert_eq!(
+            strip_preview_cookie("other=1; second=2"),
+            "other=1; second=2"
+        );
+    }
+
     #[test]
     fn trace_frame_cookie_and_rewrites_keep_their_legacy_strings() {
         let cfg = prod_config();
@@ -958,6 +1059,7 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("__noite_preview=[^;]*"), "{out}");
+        assert!(out.contains("__Host-noite_preview=[^;]*"), "{out}");
         assert!(out.contains("__Host-noite_access=[^;]*"), "{out}");
         assert!(out.contains("__Host-noite_access_state=[^;]*"), "{out}");
         assert!(

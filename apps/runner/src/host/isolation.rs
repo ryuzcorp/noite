@@ -279,17 +279,38 @@ fn capability(ok: bool, failure: &str, success: &str) -> Capability {
 /// sibling build's uid cannot even enter them.
 #[cfg(unix)]
 pub fn harden_data_dir(cfg: &Config) {
-    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
 
     // SAFETY: umask only changes this process's file-creation mask.
     unsafe {
         libc::umask(0o077);
     }
+    // Open each path with O_NOFOLLOW and chmod the descriptor, so a symlink
+    // planted in the data dir (including inside fleets/ or cache/) is skipped
+    // and its target's mode is never touched.
     let set = |path: &Path, mode: u32| {
-        if path.exists() {
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::ffi::OsStrExt;
+
+        let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+            return;
+        };
+        // SAFETY: `path` is a valid NUL-terminated C string; the returned fd
+        // is owned and closed by the File below.
+        let fd = unsafe {
+            libc::open(
+                path.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            )
+        };
+        if fd < 0 {
+            return;
         }
+        // SAFETY: `fd` is a fresh, owned descriptor.
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        // SAFETY: `file` is an open descriptor; fchmod cannot follow symlinks.
+        let _ = unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) };
     };
     let work = PathBuf::from(&cfg.work_dir);
     let traverse: Vec<PathBuf> = {
@@ -463,6 +484,60 @@ mod tests {
         assert_eq!(mode(&leaf), 0o700, "app leaf stays private");
         assert_eq!(mode(&work.join("stray.txt")), 0o600, "stray file private");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Symlinks planted inside the data dir's per-slug trees (`fleets/`,
+    /// `cache/`) are skipped: the target keeps its mode and stays a symlink.
+    #[cfg(unix)]
+    #[test]
+    fn harden_data_dir_skips_symlinks_inside_slug_trees() {
+        let _restore = RestoreUmask(unsafe { libc::umask(0o077) });
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "noite-harden-symlink-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let work = root.join("work");
+        // Outside the hardened volume root: `harden_data_dir` legitimately
+        // tightens direct children of the volume root, so the target lives in
+        // its own directory to prove the symlink itself was skipped.
+        let target = std::env::temp_dir().join(format!(
+            "noite-harden-target-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&target);
+        std::fs::create_dir_all(&target).expect("target dir");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755))
+            .expect("target mode");
+        for top in ["fleets", "cache"] {
+            let dir = work.join(top);
+            std::fs::create_dir_all(&dir).expect("seed tree");
+            std::os::unix::fs::symlink(&target, dir.join("victim")).expect("plant symlink");
+        }
+        let mut cfg = crate::config::config_for_tests();
+        cfg.work_dir = work.to_string_lossy().into_owned();
+        harden_data_dir(&cfg);
+        let target_mode = std::fs::symlink_metadata(&target)
+            .expect("target metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(target_mode, 0o755, "symlink target mode untouched");
+        for top in ["fleets", "cache"] {
+            let link = work.join(top).join("victim");
+            let meta = std::fs::symlink_metadata(&link).expect("link metadata");
+            assert!(
+                meta.file_type().is_symlink(),
+                "{top}/victim stays a symlink"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&target);
     }
 
     /// A restart re-runs `harden_data_dir` over the live volume: leaf

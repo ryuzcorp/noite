@@ -180,7 +180,9 @@ func (w *cookieWriter) Write(p []byte) (int, error) {
 // and writes the injected prefix once, leaving the writer in stream mode.
 func (w *cookieWriter) flushInjected(buf []byte) error {
 	page := injectCookieShim(buf, w.prefix)
-	w.body.Reset()
+	// Drop the buffer instead of Reset so its backing array (up to
+	// maxCookieShimBuffer) is released for long-lived streamed responses.
+	w.body = bytes.Buffer{}
 	h := w.ResponseWriter.Header()
 	h.Del("Content-Length")
 	w.ResponseWriter.WriteHeader(w.status)

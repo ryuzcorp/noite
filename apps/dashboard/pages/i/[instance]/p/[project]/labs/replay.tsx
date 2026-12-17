@@ -67,12 +67,20 @@ function failureOf(error: unknown): Failure {
     : { code: "error", message: String(error), status: 0 };
 }
 
+const MAX_ERROR_HINT_LENGTH = 128;
+const CONTROL_CHARS_GLOBAL = /[\u0000-\u001F\u007F]/g;
+
+/** Sanitize an ?error= hint: trim, strip control chars, cap at 128 chars. */
+export function sanitizeErrorHint(raw: string | null | undefined): string {
+  return (raw ?? "").trim().replace(CONTROL_CHARS_GLOBAL, "").slice(0, MAX_ERROR_HINT_LENGTH);
+}
+
 export default function ReplayPage() {
   const route = useConsoleRoute();
   const router = useRouter();
   const runnerUrl = route.runnerUrl;
   const projectRef = route.projectRef;
-  const errorHint = (router.query.get("error") ?? "").trim();
+  const errorHint = sanitizeErrorHint(router.query.get("error"));
   const session = readSession();
   const canRun = session !== null && (hasScope("project:replay") || hasScope("instance:admin"));
 

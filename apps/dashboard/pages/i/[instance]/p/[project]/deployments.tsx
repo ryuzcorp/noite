@@ -130,6 +130,10 @@ const styles = stylex.create({
     fontWeight: 600,
     color: colors.foreground,
   },
+  snippetNote: {
+    fontSize: "0.75rem",
+    color: colors.mutedForeground,
+  },
   snippetCode: {
     margin: 0,
     fontFamily: "var(--font-mono)",
@@ -473,7 +477,12 @@ export default function DeploymentsPage() {
   const dialogError = confirmState._tag === "Failed" ? confirmState.error : null;
   const apiOrigin = readSession()?.apiOrigin ?? "";
   const projectRow = project();
-  const gitUrl = deriveGitUrl(apiOrigin, projectRow?.slug ?? projectRef, projectRow?.gitUrl);
+  const gitUrl = deriveGitUrl(
+    apiOrigin,
+    projectRow?.slug ?? projectRef,
+    projectRow?.gitUrl,
+    projectRow?.sourceMode,
+  );
   const gitCommands = gitDeployCommands(gitUrl);
   const voidCommands = voidDeployCommands(apiOrigin);
 
@@ -551,7 +560,15 @@ export default function DeploymentsPage() {
               <div class={stylex.attrs(styles.snippetGrid).class}>
                 <div class={stylex.attrs(styles.snippetCard).class}>
                   <span class={stylex.attrs(styles.snippetTitle).class}>Deploy with Git</span>
-                  <pre class={stylex.attrs(styles.snippetCode).class}>{gitCommands.join("\n")}</pre>
+                  {gitUrl === null ? (
+                    <span class={stylex.attrs(styles.snippetNote).class}>
+                      Git push disabled on this instance
+                    </span>
+                  ) : (
+                    <pre class={stylex.attrs(styles.snippetCode).class}>
+                      {gitCommands.join("\n")}
+                    </pre>
+                  )}
                 </div>
                 <div class={stylex.attrs(styles.snippetCard).class}>
                   <span class={stylex.attrs(styles.snippetTitle).class}>Deploy with Void CLI</span>

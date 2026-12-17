@@ -256,6 +256,26 @@ func (s *cookieTestSink) Write(p []byte) (int, error) {
 }
 func (s *cookieTestSink) Flush() { s.flushes++ }
 
+// Flushing a buffered prefix must release the buffer's backing array: a
+// long-lived streamed response should not retain up to maxCookieShimBuffer.
+func TestCookieShimFlushReleasesBodyBuffer(t *testing.T) {
+	sink := newCookieTestSink()
+	w := &cookieWriter{ResponseWriter: sink, prefix: "__Host-n."}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+
+	if _, err := w.Write(bytes.Repeat([]byte("a"), 64*1024)); err != nil {
+		t.Fatalf("buffering headless prefix: %v", err)
+	}
+	if w.body.Cap() < 64*1024 {
+		t.Fatalf("body capacity = %d, want grown to hold the prefix", w.body.Cap())
+	}
+	w.Flush()
+	if w.body.Cap() != 0 {
+		t.Fatalf("body capacity after flush = %d, want backing array released", w.body.Cap())
+	}
+}
+
 // A <head> found in the first chunk commits the injected prefix immediately:
 // the page does not wait for finish() and the rest passes straight through.
 func TestCookieShimInjectsAtHeadBeforeFinish(t *testing.T) {

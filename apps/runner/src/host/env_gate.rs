@@ -198,23 +198,29 @@ pub fn verify_cookie(cfg: &Config, value: &str) -> Option<String> {
 /// The one cookie of ours in a request, if any. A request may carry both the
 /// `__Host-` cookie and a legacy/tossed `__noite_preview`; the host-locked one
 /// always wins, so a sibling's domain cookie can never shadow a live session.
-fn cookie_value(headers: &HeaderMap) -> Option<&str> {
-    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+/// Every `Cookie` header is scanned (HTTP/2 may split the field across several
+/// headers), with the `__Host-` cookie prioritized across all of them.
+pub(crate) fn cookie_value(headers: &HeaderMap) -> Option<&str> {
     let mut legacy = None;
-    for pair in raw.split(';') {
-        let pair = pair.trim();
-        if let Some(value) = pair
-            .strip_prefix(HOST_COOKIE_NAME)
-            .and_then(|rest| rest.strip_prefix('='))
-        {
-            return Some(value.trim());
-        }
-        if legacy.is_none() {
+    for raw in headers.get_all(header::COOKIE) {
+        let Ok(raw) = raw.to_str() else {
+            continue;
+        };
+        for pair in raw.split(';') {
+            let pair = pair.trim();
             if let Some(value) = pair
-                .strip_prefix(COOKIE_NAME)
+                .strip_prefix(HOST_COOKIE_NAME)
                 .and_then(|rest| rest.strip_prefix('='))
             {
-                legacy = Some(value.trim());
+                return Some(value.trim());
+            }
+            if legacy.is_none() {
+                if let Some(value) = pair
+                    .strip_prefix(COOKIE_NAME)
+                    .and_then(|rest| rest.strip_prefix('='))
+                {
+                    legacy = Some(value.trim());
+                }
             }
         }
     }
@@ -630,6 +636,28 @@ mod tests {
         );
         assert_eq!(cookie_value(&headers), None);
         assert_eq!(cookie_value(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn split_cookie_headers_still_prioritize_host_cookie() {
+        // HTTP/2 may split the Cookie field across multiple headers; the
+        // host-locked cookie in a later header must still win over a legacy
+        // cookie in an earlier one.
+        let mut headers = HeaderMap::new();
+        headers.append(
+            header::COOKIE,
+            "__noite_preview=evil; other=1".parse().unwrap(),
+        );
+        headers.append(header::COOKIE, "__Host-noite_preview=good".parse().unwrap());
+        assert_eq!(cookie_value(&headers), Some("good"));
+
+        let mut headers = HeaderMap::new();
+        headers.append(header::COOKIE, "a=1".parse().unwrap());
+        headers.append(
+            header::COOKIE,
+            "__noite_preview=env-1.5.mac".parse().unwrap(),
+        );
+        assert_eq!(cookie_value(&headers), Some("env-1.5.mac"));
     }
 
     #[test]

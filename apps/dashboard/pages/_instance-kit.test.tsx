@@ -64,7 +64,7 @@ test("gitOriginFor swaps a leading api label for git, preserving scheme and port
 test("quickstart commands use the real origins and never a placeholder instance", () => {
   const commands = quickstartCommands("https://api.noite.now");
   expect(commands.cli).toBe("void connect https://api.noite.now\nvoid deploy");
-  expect(commands.git).toContain("git remote add noite https://git.noite.now/<app-slug>");
+  expect(commands.git).toContain("git remote add noite 'https://git.noite.now/<app-slug>'");
   expect(commands.git).toContain('git add -A && git commit -m "init"');
   expect(commands.git).toContain("git push noite main");
 });
@@ -87,7 +87,7 @@ test("QuickstartTabs renders both real-origin tabs with Copy buttons", async () 
     await ui.dispatch('[role="tab"]:last-child', new MouseEvent("click", { bubbles: true }));
     await ui.settled();
     const text = ui.query<HTMLElement>('[role="tabpanel"]')?.textContent ?? "";
-    expect(text).toContain("git remote add noite https://git.noite.now/<app-slug>");
+    expect(text).toContain("git remote add noite 'https://git.noite.now/<app-slug>'");
     expect(text).toContain("git push noite main");
     expect(text).toContain("deploy token as the password");
     expect(text).toContain("Copy Git Push commands");

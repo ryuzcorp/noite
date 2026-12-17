@@ -1,6 +1,7 @@
 import { expect, test } from "vite-plus/test";
 import { renderHtml } from "ilha/test";
 
+import { sanitizeErrorHint } from "./i/[instance]/p/[project]/labs/replay.tsx";
 import {
   activeTabFor,
   deriveGitUrl,
@@ -52,12 +53,74 @@ test("sourceModeOf prefers explicit mode, then gitUrl, else unlinked", () => {
   expect(sourceModeOf({ slug: "a" })).toBe("unlinked");
 });
 
+test("deriveGitUrl rejects malicious explicit origins and accepts loopback http", () => {
+  const bad = [
+    "https://git.noite.dev/app\ngit push",
+    "https://git.noite.dev/app; rm -rf /",
+    "https://git.noite.dev/app$(id)",
+    "https://git.noite.dev/app`id`",
+    'https://git.noite.dev/app"x',
+    "https://user:pass@git.noite.dev/app",
+    "http://git.noite.dev/app",
+    "file:///etc/passwd",
+    "javascript:alert(1)",
+    "https://git.noite.dev/app with space",
+    "https://git.noite.dev/a'pp",
+  ];
+  for (const explicit of bad) {
+    expect(deriveGitUrl("https://api.noite.dev", "app", explicit)).toBeNull();
+  }
+  expect(deriveGitUrl("https://api.noite.dev", "app", "http://localhost:3000/acme/app")).toBe(
+    "http://localhost:3000/acme/app",
+  );
+  expect(deriveGitUrl("https://api.noite.dev", "app", "http://foo.localhost:3000/x")).toBe(
+    "http://foo.localhost:3000/x",
+  );
+  expect(deriveGitUrl("https://api.noite.dev", "app", "http://127.0.0.1:3000/x")).toBe(
+    "http://127.0.0.1:3000/x",
+  );
+  expect(deriveGitUrl("https://api.noite.dev", "app", "http://[::1]:3000/x")).toBe(
+    "http://[::1]:3000/x",
+  );
+});
+
+test("deriveGitUrl returns null when new-runner sourceMode has no explicit origin", () => {
+  expect(deriveGitUrl("https://api.noite.dev", "app", undefined, "git")).toBeNull();
+  expect(deriveGitUrl("https://api.noite.dev", "app", "", "void")).toBeNull();
+  expect(deriveGitUrl("https://api.noite.dev", "app", "   ", "unlinked")).toBeNull();
+});
+
+test("deriveGitUrl keeps the legacy fallback with scheme, port and validated slug", () => {
+  expect(deriveGitUrl("http://api.noite.dev:8443", "app")).toBe("http://git.noite.dev:8443/app");
+  expect(deriveGitUrl("https://api.noite.dev", "bad slug")).toBeNull();
+  expect(deriveGitUrl("https://api.noite.dev", "../escape")).toBeNull();
+});
+
 test("gitDeployCommands builds the remote, commit and push steps", () => {
   expect(gitDeployCommands("https://git.noite.dev/app")).toEqual([
     "git remote add noite https://git.noite.dev/app",
     'git add -A && git commit -m "deploy"',
     "git push noite main",
   ]);
+  expect(gitDeployCommands(null)).toEqual([]);
+});
+
+test("command builders single-quote unsafe arguments and reject control characters", () => {
+  expect(gitDeployCommands("https://git.noite.dev/ac'me")).toEqual([
+    "git remote add noite 'https://git.noite.dev/ac'\\''me'",
+    'git add -A && git commit -m "deploy"',
+    "git push noite main",
+  ]);
+  expect(gitDeployCommands("https://git.noite.dev/app?ref=a&b=c")[0]).toBe(
+    "git remote add noite 'https://git.noite.dev/app?ref=a&b=c'",
+  );
+  expect(voidDeployCommands("https://api.noite.dev/a?b=c")).toEqual([
+    "void connect 'https://api.noite.dev/a?b=c'",
+    "void deploy",
+    "void deploy --preview <branch>",
+  ]);
+  expect(() => gitDeployCommands("https://git.noite.dev/app\nrm -rf /")).toThrow();
+  expect(() => voidDeployCommands("https://api.noite.dev\r\nrm")).toThrow();
 });
 
 test("voidDeployCommands connects and deploys against the real API origin", () => {
@@ -178,7 +241,7 @@ test("DeployDialog renders equal Git and Void CLI tabs with commands", async () 
         open
         onClose={() => {}}
         apiOrigin="https://api.noite.dev"
-        project={{ slug: "app", sourceMode: "git" }}
+        project={{ slug: "app", sourceMode: "git", gitUrl: "https://git.noite.dev/app" }}
         instanceId="inst"
         projectRef="app"
       />
@@ -193,6 +256,49 @@ test("DeployDialog renders equal Git and Void CLI tabs with commands", async () 
   expect(html).toContain("https://git.noite.dev/app");
   expect(html).toContain("git remote add noite https://git.noite.dev/app");
   expect(html).toContain("/i/inst/p/app/settings#deploy-tokens");
+});
+
+test("disabled git push renders no fabricated origin in DeployDialog and RepoOriginBar", async () => {
+  const dialog = await renderHtml(
+    () => (
+      <DeployDialog
+        open
+        onClose={() => {}}
+        apiOrigin="https://api.noite.dev"
+        project={{ slug: "app", sourceMode: "unlinked" }}
+        instanceId="inst"
+        projectRef="app"
+      />
+    ),
+    { markers: false, snapshot: false },
+  );
+  expect(dialog).toContain("Git push is disabled on this instance");
+  expect(dialog).toContain("Void CLI");
+  expect(dialog).toContain("GitHub sync");
+  expect(dialog).not.toContain("https://git.noite.dev/app");
+
+  const bar = await renderHtml(
+    () => (
+      <RepoOriginBar
+        project={{ slug: "app", sourceMode: "unlinked" }}
+        apiOrigin="https://api.noite.dev"
+        variant="card"
+        instanceId="inst"
+        projectRef="app"
+      />
+    ),
+    { markers: false, snapshot: false },
+  );
+  expect(bar).toContain("Git push disabled on this instance");
+  expect(bar).not.toContain("Repository Origin");
+  expect(bar).not.toContain("Copy repository origin");
+  expect(bar).not.toContain("https://git.noite.dev/app");
+});
+
+test("sanitizeErrorHint trims, strips control characters and caps length", () => {
+  expect(sanitizeErrorHint("  boom\x00\x07\x1b  ")).toBe("boom");
+  expect(sanitizeErrorHint("a".repeat(200))).toHaveLength(128);
+  expect(sanitizeErrorHint(null)).toBe("");
 });
 
 test("RepoOriginBar shows the source badge, origin and deploy instructions", async () => {
