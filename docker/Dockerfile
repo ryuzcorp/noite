@@ -40,7 +40,7 @@ ARG CADDY_VERSION=2.11.9
 # The builder image is digest-pinned like every other FROM below: the
 # multi-arch index digest comes from
 # `docker buildx imagetools inspect --format '{{.Manifest.Digest}}'`.
-ARG CADDY_DIGEST=sha256:debf8261e1329521375b2b780e854f0fd0f34d47d866df1cd31647f21b139257
+ARG CADDY_DIGEST=sha256:409a9e515de42fb07fda78ac23b0c37f75d6a039858c399cad3de5c1c97eeeeb
 ARG NODE_VERSION=24.22.3
 # The Node tarballs' sha256, per arch, from the release's signed
 # SHASUMS256.txt (nodejs.org/download/release/v${NODE_VERSION}/); the install
