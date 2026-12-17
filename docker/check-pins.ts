@@ -524,7 +524,11 @@ const checkRustfs = (files: PinFiles, failures: string[]): PinnedImage[] => {
   // Job services pull before any workflow step can configure the daemon, so
   // CI may name the pull-through mirror explicitly. It is the same
   // repository, tag and digest, only served by mirror.gcr.io.
-  const ciRefs = new Set([ref, ref.replace(/^docker\.io\//u, "mirror.gcr.io/")]);
+  const ciRefs = new Set([
+    ref,
+    ref.replace(/^docker\.io\//u, "mirror.gcr.io/"),
+  ]);
+
   const ciHits = [...ciRefs].reduce(
     (hits, candidate) => hits + files.ci.split(candidate).length - 1,
     0
