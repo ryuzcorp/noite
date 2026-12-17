@@ -122,6 +122,61 @@ pub async fn set(
     Ok(())
 }
 
+/// Why a protection change did not land consistently on the edge.
+#[derive(Debug)]
+pub enum SetProtectionError {
+    Db(sqlx::Error),
+    Edge,
+}
+
+/// Apply a protection setting and make the edge agree before returning
+/// success: store the new row, purge the project's edge ISR entries, and push
+/// the route table (which carries the protected bit). If either edge step
+/// fails, roll the DB back to `previous` and return the error so the DB and
+/// edge never disagree. Purge runs before the push, and a failed push leaves
+/// the edge table unchanged; the only side effect is an empty cache.
+pub async fn set_with_edge(
+    state: &crate::AppState,
+    app_id: &str,
+    previous: &ProjectProtection,
+    next: &ProjectProtection,
+) -> Result<(), SetProtectionError> {
+    set(&state.pool, app_id, next)
+        .await
+        .map_err(SetProtectionError::Db)?;
+    if let Err(error) =
+        crate::host::edge_table::purge_edge_isr(&state.config, app_id, true, &[]).await
+    {
+        tracing::warn!(%error, project = app_id, "edge ISR purge after protection change failed");
+        if let Err(rollback) = set(&state.pool, app_id, previous).await {
+            tracing::error!(%rollback, project = app_id, "protection rollback failed after purge failure");
+        }
+        return Err(SetProtectionError::Edge);
+    }
+    let pushed = crate::host::edge_table::push_routes(&state.pool, &state.config).await;
+    match pushed {
+        Ok(crate::host::edge_table::Pushed::Accepted) => return Ok(()),
+        Ok(other) => {
+            tracing::warn!(
+                ?other,
+                project = app_id,
+                "edge route push after protection change failed"
+            );
+        }
+        Err(error) => {
+            tracing::warn!(%error, project = app_id, "edge route push after protection change failed");
+        }
+    }
+    if let Err(rollback) = set(&state.pool, app_id, previous).await {
+        tracing::error!(%rollback, project = app_id, "protection rollback failed after route push failure");
+    } else if let Err(error) =
+        crate::host::edge_table::push_routes(&state.pool, &state.config).await
+    {
+        tracing::error!(%error, project = app_id, "route table restore after protection rollback failed");
+    }
+    Err(SetProtectionError::Edge)
+}
+
 /// Every project id whose protection is switched on (including a stale row
 /// that carries group ids while public — only `protected = 1` counts).
 pub async fn protected_ids(pool: &SqlitePool) -> sqlx::Result<Vec<String>> {

@@ -118,11 +118,64 @@ pub struct EdgeRoute {
     /// redeploy.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub void_access: bool,
+    /// Project protection switch (mirrors `edge.Route.Protected`): the
+    /// edge ISR cache bypasses a protected host so cached pages cannot
+    /// evade the access gate.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub protected: bool,
+    /// Serving deployment's Void ISR policy (mirrors `edge.Route.ISR`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isr: Option<EdgeIsrPolicy>,
     /// Public preview marker for environment routes (mirrors
     /// `edge.Route.Public`): private previews send `private` on old-asset
     /// fallbacks so shared caches never retain them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub public: bool,
+}
+
+/// One route's Void ISR policy, extracted from the serving deployment's
+/// manifest (mirrors `edge.ISRPolicy`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgeIsrPolicy {
+    pub deployment_id: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ssr: bool,
+    #[serde(rename = "type", default, skip_serializing_if = "String::is_empty")]
+    pub manifest_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revalidate: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revalidate_paths: Vec<EdgeIsrPatternTtl>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<EdgeIsrPage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path_revalidate: Vec<EdgeIsrPatternTtl>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub query_allowlist: Vec<EdgeIsrAllowlist>,
+}
+
+/// One ordered page-table entry (mirrors `edge.ISRPage`). `revalidate: None`
+/// is inherit-eligible; `Some(0)` is an explicit opt-out.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgeIsrPage {
+    pub pattern: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revalidate: Option<u64>,
+}
+
+/// One ordered pattern -> TTL entry (mirrors `edge.ISRPatternTTL`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgeIsrPatternTtl {
+    pub pattern: String,
+    pub ttl: u64,
+}
+
+/// One literal-pattern query allowlist entry (mirrors
+/// `edge.ISRAllowlistEntry`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgeIsrAllowlist {
+    pub pattern: String,
+    pub params: Vec<String>,
 }
 
 /// One one-time admission hash (mirrors `edge.LookToken`): the SHA-256
@@ -193,12 +246,14 @@ pub struct EdgeTable {
     /// Runner loopback API upstream (`POST /v1/edge/beacon` hand-back).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub api_upstream: String,
-    /// Runner loopback API upstream for the hashed-asset fallback retry
-    /// (`GET /v1/edge/asset-fallback`); always boot-configured.
+    /// Runner loopback API upstream shared by the ISR background refresh
+    /// (`/v1/edge/wake`, `/v1/edge/void-access`) and the hashed-asset
+    /// fallback retry (`GET /v1/edge/asset-fallback`); always boot-configured.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub runner_upstream: String,
     /// Boot-random shared secret for edge-to-runner control calls
-    /// (`/v1/edge/asset-fallback`, `/v1/edge/beacon`).
+    /// (`/v1/edge/asset-fallback`, `/v1/edge/beacon`, `/v1/edge/wake`,
+    /// `/v1/edge/void-access`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub edge_internal_secret: String,
     /// External authorization hook; absent leaves native routing unchanged.
@@ -250,6 +305,11 @@ struct AppRoutes<'a> {
     /// Project ids the Void access gate serves (Void projects, plus any
     /// project with protection switched on).
     void_access: bool,
+    /// Project ids whose protection switch is on (`project_protection`).
+    protected: &'a std::collections::HashSet<String>,
+    /// `(app_id, source_ref) -> ISR policy` from the serving deployment's
+    /// manifest (`deployment_target` + `void_deployment_meta`).
+    isr: &'a HashMap<(String, String), EdgeIsrPolicy>,
 }
 
 /// The per-visitor zone name of a platform host. Platform zones live under
@@ -272,6 +332,7 @@ fn telemetry_ingress(cfg: &Config) -> bool {
     cfg.tenancy.is_hosted() && cfg.external_ingress && cfg.edge_auth.is_some()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fleet_route(
     ctx: &AppRoutes,
     kind: EdgeKind,
@@ -280,6 +341,7 @@ fn fleet_route(
     asleep: bool,
     gated: bool,
     environment_id: &str,
+    source_ref: &str,
 ) -> EdgeRoute {
     let (client_rpm, app_rpm) = app_zones(ctx.cfg, ctx.app, ctx.limits);
     let state = ctx
@@ -320,6 +382,7 @@ fn fleet_route(
     } else {
         String::new()
     };
+    let page_kind = matches!(kind, EdgeKind::Tenant | EdgeKind::Custom | EdgeKind::Env);
     EdgeRoute {
         kind,
         project_id: ctx.app.id.clone(),
@@ -353,6 +416,14 @@ fn fleet_route(
         // Protection covers the project's preview hosts too: Void's
         // platform Access gate fronts production and preview routes alike.
         void_access: ctx.void_access,
+        protected: page_kind && ctx.protected.contains(&ctx.app.id),
+        isr: if page_kind && !source_ref.is_empty() {
+            ctx.isr
+                .get(&(ctx.app.id.clone(), source_ref.to_string()))
+                .cloned()
+        } else {
+            None
+        },
         public: false,
     }
 }
@@ -382,6 +453,8 @@ fn client_zoned(cfg: &Config, kind: EdgeKind, upstream: String, zone: &str, rpm:
         browser_telemetry: false,
         environment_id: String::new(),
         void_access: false,
+        protected: false,
+        isr: None,
         public: false,
     }
 }
@@ -427,6 +500,8 @@ fn report_route(project_id: &str) -> EdgeRoute {
         browser_telemetry: false,
         environment_id: String::new(),
         void_access: false,
+        protected: false,
+        isr: None,
         public: false,
     }
 }
@@ -663,6 +738,8 @@ pub fn build_table_with(
     tokens: &std::collections::HashMap<String, Vec<EdgeLookToken>>,
     telemetry: &std::collections::HashMap<String, bool>,
     void_access: &std::collections::HashSet<String>,
+    protected: &std::collections::HashSet<String>,
+    isr: &HashMap<(String, String), EdgeIsrPolicy>,
 ) -> EdgeTable {
     // First-wins: `platform_routes` are inserted before any app route, so a
     // tenant slug or custom claim that spells one is dropped below instead
@@ -694,6 +771,8 @@ pub fn build_table_with(
                 tokens,
                 telemetry,
                 void_access: void_access.contains(&app.id),
+                protected,
+                isr,
             };
             insert_app_route(
                 &mut exact,
@@ -707,6 +786,7 @@ pub fn build_table_with(
                     app.is_asleep(),
                     false,
                     "",
+                    "production",
                 ),
                 "tenant",
             );
@@ -734,6 +814,8 @@ pub fn build_table_with(
             tokens,
             telemetry,
             void_access: void_access.contains(&app.id),
+            protected,
+            isr,
         };
         insert_app_route(
             &mut exact,
@@ -747,6 +829,7 @@ pub fn build_table_with(
                 app.is_asleep(),
                 false,
                 "",
+                "production",
             ),
             "custom domain",
         );
@@ -780,6 +863,8 @@ pub fn build_table_with(
                 tokens,
                 telemetry,
                 void_access: void_access.contains(&app.id),
+                protected,
+                isr,
             };
             let mut route = if edge::env_live(env) {
                 // A gate that admits an asleep environment wakes it, so a
@@ -801,7 +886,12 @@ pub fn build_table_with(
                         Some("/v1/edge/fallback".into()),
                     ),
                 };
-                fleet_route(&ctx, kind, up, rewrite, asleep, gated, &env.id)
+                let source_ref = if kind == EdgeKind::Env {
+                    env.git_ref.as_str()
+                } else {
+                    ""
+                };
+                fleet_route(&ctx, kind, up, rewrite, asleep, gated, &env.id, source_ref)
             } else {
                 fleet_route(
                     &ctx,
@@ -811,6 +901,7 @@ pub fn build_table_with(
                     false,
                     false,
                     &env.id,
+                    "",
                 )
             };
             route.public = env.public;
@@ -936,6 +1027,8 @@ pub fn build_table(
         &std::collections::HashMap::new(),
         &std::collections::HashMap::new(),
         &std::collections::HashSet::new(),
+        &std::collections::HashSet::new(),
+        &HashMap::new(),
     )
 }
 
@@ -1055,6 +1148,46 @@ async fn push_live(cfg: &Config, table: &EdgeTable) -> Pushed {
             Pushed::Unreachable
         }
     }
+}
+
+/// Purge one project's ISR edge entries through Caddy's loopback admin API
+/// (`POST /edge/isr/purge`). `all` clears every deployment/host entry for the
+/// project; otherwise only the normalized paths. Returns the edge-reported
+/// purged entry count.
+pub async fn purge_edge_isr(
+    cfg: &Config,
+    project_id: &str,
+    all: bool,
+    paths: &[String],
+) -> anyhow::Result<usize> {
+    #[derive(Deserialize)]
+    struct PurgeOut {
+        #[serde(default)]
+        purged: usize,
+    }
+    let url = format!(
+        "{}/edge/isr/purge",
+        cfg.caddy_admin_url.trim_end_matches('/')
+    );
+    let payload = serde_json::json!({
+        "project_id": project_id,
+        "all": all,
+        "paths": paths,
+    });
+    let resp = ADMIN_CLIENT
+        .post(&url)
+        .json(&payload)
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        let tail: String = body.chars().take(200).collect();
+        anyhow::bail!("caddy /edge/isr/purge {status}: {tail}");
+    }
+    let out: PurgeOut = resp.json().await.unwrap_or(PurgeOut { purged: 0 });
+    Ok(out.purged)
 }
 
 /// Build the table from the DB, write the file atomically when it changed,
@@ -1236,6 +1369,7 @@ fn apply_table(prev: Option<&EdgeTable>, mut fresh: EdgeTable) -> (EdgeTable, bo
                 && prev.wildcards == fresh.wildcards
                 && prev.state_prefix == fresh.state_prefix
                 && prev.cookie_prefix == fresh.cookie_prefix
+                && prev.api_upstream == fresh.api_upstream
                 && prev.runner_upstream == fresh.runner_upstream
                 && prev.edge_internal_secret == fresh.edge_internal_secret
                 && prev.authz == fresh.authz =>
@@ -1252,6 +1386,214 @@ fn apply_table(prev: Option<&EdgeTable>, mut fresh: EdgeTable) -> (EdgeTable, bo
             (fresh, true)
         }
     }
+}
+
+/// The manifest subset the edge ISR policy needs, deserialized with ordered
+/// maps so `pathRevalidate` and `revalidateQueryAllowlist` keep first-match
+/// order exactly as the Void manifest wrote them.
+#[derive(Default)]
+struct OrderedIsrTtls(Vec<(String, u64)>);
+
+impl<'de> Deserialize<'de> for OrderedIsrTtls {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = OrderedIsrTtls;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object of numbers")
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut out = Vec::new();
+                while let Some((key, value)) = map.next_entry::<String, u64>()? {
+                    out.push((key, value));
+                }
+                Ok(OrderedIsrTtls(out))
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+#[derive(Default)]
+struct OrderedIsrAllowlist(Vec<(String, Vec<String>)>);
+
+impl<'de> Deserialize<'de> for OrderedIsrAllowlist {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = OrderedIsrAllowlist;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object of string arrays")
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut out = Vec::new();
+                while let Some((key, value)) = map.next_entry::<String, Vec<String>>()? {
+                    out.push((key, value));
+                }
+                Ok(OrderedIsrAllowlist(out))
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+enum IsrRevalidate {
+    Number(u64),
+    Paths(OrderedIsrTtls),
+}
+
+impl<'de> Deserialize<'de> for IsrRevalidate {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = IsrRevalidate;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a number or an object of numbers")
+            }
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(IsrRevalidate::Number(value))
+            }
+            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                OrderedIsrTtls::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(IsrRevalidate::Paths)
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+#[derive(Deserialize)]
+struct IsrManifestPage {
+    pattern: String,
+    #[serde(default)]
+    revalidate: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+struct IsrManifestScan {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(default)]
+    framework: Option<String>,
+    #[serde(default)]
+    ssr: bool,
+    #[serde(default)]
+    revalidate: Option<IsrRevalidate>,
+    #[serde(default)]
+    pages: Option<Vec<IsrManifestPage>>,
+    #[serde(rename = "pathRevalidate", default)]
+    path_revalidate: Option<OrderedIsrTtls>,
+    #[serde(rename = "revalidateQueryAllowlist", default)]
+    query_allowlist: Option<OrderedIsrAllowlist>,
+}
+
+/// Extract the route ISR policy from one serving deployment's manifest. None
+/// when the manifest does not declare SSR ISR (`ssr` true plus a revalidate
+/// config or a page table).
+fn isr_policy_from_manifest(deployment_id: &str, manifest_json: &str) -> Option<EdgeIsrPolicy> {
+    let scan: IsrManifestScan = serde_json::from_str(manifest_json).ok()?;
+    if !scan.ssr {
+        return None;
+    }
+    let pages: Vec<EdgeIsrPage> = scan
+        .pages
+        .unwrap_or_default()
+        .into_iter()
+        .map(|page| EdgeIsrPage {
+            pattern: page.pattern,
+            revalidate: page.revalidate,
+        })
+        .collect();
+    let (revalidate, revalidate_paths) = match scan.revalidate {
+        Some(IsrRevalidate::Number(n)) => (if n > 0 { Some(n) } else { None }, Vec::new()),
+        Some(IsrRevalidate::Paths(OrderedIsrTtls(entries))) => (
+            None,
+            entries
+                .into_iter()
+                .map(|(pattern, ttl)| EdgeIsrPatternTtl { pattern, ttl })
+                .collect(),
+        ),
+        None => (None, Vec::new()),
+    };
+    if revalidate.is_none() && revalidate_paths.is_empty() && pages.is_empty() {
+        return None;
+    }
+    let manifest_type = scan
+        .kind
+        .or_else(|| scan.framework.map(|_| "framework".to_string()))
+        .unwrap_or_else(|| "void".to_string());
+    Some(EdgeIsrPolicy {
+        deployment_id: deployment_id.to_string(),
+        ssr: true,
+        manifest_type,
+        revalidate,
+        revalidate_paths,
+        pages,
+        path_revalidate: scan
+            .path_revalidate
+            .unwrap_or_default()
+            .0
+            .into_iter()
+            .map(|(pattern, ttl)| EdgeIsrPatternTtl { pattern, ttl })
+            .collect(),
+        query_allowlist: scan
+            .query_allowlist
+            .unwrap_or_default()
+            .0
+            .into_iter()
+            .map(|(pattern, params)| EdgeIsrAllowlist { pattern, params })
+            .collect(),
+    })
+}
+
+/// `(app_id, source_ref) -> ISR policy` for every target with a serving Void
+/// deployment. Missing target/meta tables (unit-test pools before the boot
+/// schema apply) read as no policies.
+async fn serving_isr_policies(
+    pool: &sqlx::SqlitePool,
+) -> anyhow::Result<HashMap<(String, String), EdgeIsrPolicy>> {
+    let tables: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' \
+         AND name IN ('deployment_target', 'void_deployment_meta')",
+    )
+    .fetch_one(pool)
+    .await?;
+    if tables < 2 {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT t.app_id, t.source_ref, t.serving_deployment_id, m.manifest_json \
+         FROM deployment_target t \
+         JOIN void_deployment_meta m ON m.deployment_id = t.serving_deployment_id \
+         WHERE t.serving_deployment_id IS NOT NULL AND t.serving_deployment_id != ''",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut out = HashMap::new();
+    for (app_id, source_ref, deployment_id, manifest_json) in rows {
+        if let Some(policy) = isr_policy_from_manifest(&deployment_id, &manifest_json) {
+            out.insert((app_id, source_ref), policy);
+        }
+    }
+    Ok(out)
 }
 
 pub async fn push_routes(pool: &sqlx::SqlitePool, cfg: &Config) -> anyhow::Result<Pushed> {
@@ -1405,7 +1747,12 @@ async fn push_routes_inner(pool: &sqlx::SqlitePool, cfg: &Config) -> anyhow::Res
             .await?
             .into_iter()
             .collect();
-    void_access.extend(crate::protection::protected_ids(pool).await?);
+    let protected: std::collections::HashSet<String> = crate::protection::protected_ids(pool)
+        .await?
+        .into_iter()
+        .collect();
+    void_access.extend(protected.iter().cloned());
+    let isr = serving_isr_policies(pool).await?;
     let mut fresh = build_table_with(
         cfg,
         &apps,
@@ -1417,6 +1764,8 @@ async fn push_routes_inner(pool: &sqlx::SqlitePool, cfg: &Config) -> anyhow::Res
         &tokens,
         &telemetry,
         &void_access,
+        &protected,
+        &isr,
     );
     add_held_report_identities(cfg, &mut fresh, &held_apps, &domains, &states);
     let prev_table = std::fs::read_to_string(&cfg.routes_path)
@@ -1554,6 +1903,8 @@ mod tests {
             &std::collections::HashMap::new(),
             &std::collections::HashMap::new(),
             &void_access,
+            &std::collections::HashSet::new(),
+            &HashMap::new(),
         );
         assert!(t.exact["myapp.localhost"].void_access);
         assert!(t.exact["app.example.test"].void_access);
@@ -1585,6 +1936,8 @@ mod tests {
             &std::collections::HashMap::new(),
             &std::collections::HashMap::new(),
             &void_access,
+            &std::collections::HashSet::new(),
+            &HashMap::new(),
         );
         assert!(parked_table.exact["feat.myapp.localhost"].void_access);
         let raw = serde_json::to_value(&t).unwrap();
@@ -1683,6 +2036,174 @@ mod tests {
         assert!(!table.exact["plainapp.localhost"].void_access);
         let _ = std::fs::remove_dir_all(dir);
         drop(plain_app);
+    }
+
+    #[test]
+    fn manifest_isr_policy_preserves_order_and_opt_outs() {
+        let manifest = r#"{
+            "version": 10,
+            "type": "void",
+            "ssr": true,
+            "revalidate": 30,
+            "pages": [
+                {"pattern": "/blog/:slug", "revalidate": 120},
+                {"pattern": "/feed.xml"}
+            ],
+            "pathRevalidate": {"/feed.xml": 45, "/blog/private": 0},
+            "revalidateQueryAllowlist": {"/search": ["q"]}
+        }"#;
+        let policy = isr_policy_from_manifest("dep_1", manifest).expect("policy");
+        assert_eq!(policy.deployment_id, "dep_1");
+        assert!(policy.ssr);
+        assert_eq!(policy.manifest_type, "void");
+        assert_eq!(policy.revalidate, Some(30));
+        assert_eq!(policy.pages.len(), 2);
+        assert_eq!(policy.pages[0].revalidate, Some(120));
+        assert_eq!(policy.pages[1].revalidate, None);
+        assert_eq!(
+            policy.path_revalidate,
+            vec![
+                EdgeIsrPatternTtl {
+                    pattern: "/feed.xml".into(),
+                    ttl: 45,
+                },
+                EdgeIsrPatternTtl {
+                    pattern: "/blog/private".into(),
+                    ttl: 0,
+                },
+            ],
+            "pathRevalidate order is preserved"
+        );
+        assert_eq!(
+            policy.query_allowlist,
+            vec![EdgeIsrAllowlist {
+                pattern: "/search".into(),
+                params: vec!["q".into()],
+            }]
+        );
+
+        // Object-form revalidate becomes ordered revalidate_paths.
+        let object_form = r#"{"ssr":true,"revalidate":{"/docs/*":120,"*":30},"type":"framework"}"#;
+        let policy = isr_policy_from_manifest("dep_2", object_form).expect("policy");
+        assert_eq!(policy.revalidate, None);
+        assert_eq!(
+            policy.revalidate_paths,
+            vec![
+                EdgeIsrPatternTtl {
+                    pattern: "/docs/*".into(),
+                    ttl: 120,
+                },
+                EdgeIsrPatternTtl {
+                    pattern: "*".into(),
+                    ttl: 30,
+                },
+            ]
+        );
+        assert_eq!(policy.manifest_type, "framework");
+
+        // Non-SSR or ISR-less manifests carry no policy.
+        assert!(isr_policy_from_manifest(
+            "dep",
+            &serde_json::json!({"revalidate": 60}).to_string()
+        )
+        .is_none());
+        assert!(
+            isr_policy_from_manifest("dep", &serde_json::json!({"ssr": true}).to_string())
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn push_routes_carries_serving_isr_policy_and_protection() {
+        let (pool, mut cfg, dir) = push_env().await;
+        crate::deployment_target::store::apply_schema(&pool)
+            .await
+            .expect("targets schema");
+        let (url, _admin) = admin_server().await;
+        cfg.caddy_admin_url = url;
+        let app = crate::db::create_app(
+            &pool,
+            &cfg,
+            crate::db::NewApp {
+                name: "isr",
+                slug: "israpp",
+                user_id: "local",
+                subdomain: "israpp.localhost",
+                listen: 30116,
+                internal: 30117,
+            },
+        )
+        .await
+        .expect("isr app");
+        sqlx::query("UPDATE app SET status = 'running', last_deploy_sha = 'abc1234' WHERE id = ?")
+            .bind(&app.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO void_project (app_id, created_at) VALUES (?, ?)")
+            .bind(&app.id)
+            .bind(crate::models::now_iso())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let now = crate::models::now_iso();
+        sqlx::query(
+            "INSERT INTO deployment_target \
+             (id, app_id, kind, source_ref, serving_deployment_id, created_at, updated_at) \
+             VALUES ('tgt_isr', ?, 'production', 'production', 'dep_1', ?, ?)",
+        )
+        .bind(&app.id)
+        .bind(&now)
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .expect("target");
+        let manifest = serde_json::json!({
+            "version": 10,
+            "type": "void",
+            "ssr": true,
+            "revalidate": 30,
+            "pages": [{"pattern": "/blog/:slug", "revalidate": 120}],
+            "pathRevalidate": {"/blog/private": 0},
+            "revalidateQueryAllowlist": {"/search": ["q"]},
+        });
+        sqlx::query(
+            "INSERT INTO void_deployment_meta \
+             (deployment_id, client_sha, synthetic_sha, manifest_json, artifact_digest, asset_manifest_json, created_at) \
+             VALUES ('dep_1', NULL, 's', ?, 'd', '{}', ?)",
+        )
+        .bind(manifest.to_string())
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .expect("deployment meta");
+        assert_eq!(push_routes(&pool, &cfg).await.unwrap(), Pushed::Accepted);
+        let table: EdgeTable =
+            serde_json::from_str(&std::fs::read_to_string(&cfg.routes_path).unwrap()).unwrap();
+        assert_eq!(table.runner_upstream, cfg.caddy_api_upstream);
+        let route = &table.exact["israpp.localhost"];
+        assert!(!route.protected);
+        let policy = route.isr.as_ref().expect("route ISR policy");
+        assert_eq!(policy.deployment_id, "dep_1");
+        assert_eq!(policy.revalidate, Some(30));
+        assert_eq!(policy.pages.len(), 1);
+        assert_eq!(policy.path_revalidate.len(), 1);
+
+        crate::protection::set(
+            &pool,
+            &app.id,
+            &crate::protection::ProjectProtection {
+                protected: true,
+                allowed_groups: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(push_routes(&pool, &cfg).await.unwrap(), Pushed::Accepted);
+        let table: EdgeTable =
+            serde_json::from_str(&std::fs::read_to_string(&cfg.routes_path).unwrap()).unwrap();
+        assert!(table.exact["israpp.localhost"].protected);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2024,6 +2545,8 @@ mod tests {
             &std::collections::HashMap::new(),
             &std::collections::HashMap::new(),
             &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &HashMap::new(),
         );
         assert!(!t.exact.contains_key("expired.localhost"));
         assert!(!t.exact.contains_key("expired.example"));
@@ -2604,6 +3127,8 @@ mod tests {
             &std::collections::HashMap::new(),
             &telemetry,
             &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &HashMap::new(),
         );
         let tenant = &t.exact["myapp.localhost"];
         assert!(!tenant.browser_telemetry);
@@ -2628,6 +3153,8 @@ mod tests {
             &std::collections::HashMap::new(),
             &std::collections::HashMap::new(),
             &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &HashMap::new(),
         );
         let parked = &t.exact["feat.myapp.localhost"];
         assert_eq!(parked.kind, EdgeKind::EnvParked);

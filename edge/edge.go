@@ -159,6 +159,9 @@ type sharedState struct {
 	// (hash -> expiry unix). First presentation wins; the marks ride to
 	// the runner through /edge/counts so the next push drops them.
 	consumed map[string]int64
+	// isr is the process-wide Void ISR edge cache (bounded LRU, deployment
+	// scoped, purgeable through /edge/isr/purge).
+	isr *isrCache
 }
 
 var shared = newSharedState()
@@ -170,6 +173,7 @@ func newSharedState() *sharedState {
 		holdCap:     HoldCap,
 		newProber:   func() *Prober { return NewProber(ProbeEvery, ProbeTimeout, nil) },
 		ctr:         NewCounter(nil),
+		isr:         newISRCache(defaultISRLimits()),
 	}
 	s.cur.Store(&edgeSnapshot{phase: PhaseBooting})
 	return s
@@ -362,7 +366,9 @@ func routesEqual(a, b Route) bool {
 		a.Isolate == b.Isolate &&
 		a.BrowserTelemetry == b.BrowserTelemetry &&
 		a.EnvironmentID == b.EnvironmentID &&
-		a.Public == b.Public
+		a.Protected == b.Protected &&
+		a.Public == b.Public &&
+		isrPolicyEqual(a.ISR, b.ISR)
 }
 
 // sameRoutes compares two tables' routes. Map iteration order and the JSON
@@ -538,6 +544,14 @@ func loadTable(path string) (*Table, error) {
 	return &t, nil
 }
 
+func headerDeleteFold(h http.Header, name string) {
+	for key := range h {
+		if strings.EqualFold(key, name) {
+			delete(h, key)
+		}
+	}
+}
+
 // ServeHTTP implements caddyhttp.MiddlewareHandler.
 func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
 	// Every trusted edge->runner or edge-internal header is platform-owned.
@@ -613,7 +627,13 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 	// Void platform identity headers belong to the dispatch alone: strip
 	// client copies and neutralize Cloudflare Access artifacts on every
 	// app request, public or protected.
+	isrCredentialBypass := shouldBypassIsrHeaders(r.Header)
 	if mode.appShape() {
+		// The worker trusts the edge's forwarded host. X-Forwarded-For stays:
+		// Caddy's trusted-proxy client-IP handling uses it; Host/Forwarded are
+		// origin inputs the client must never choose.
+		headerDeleteFold(r.Header, "X-Forwarded-Host")
+		headerDeleteFold(r.Header, "Forwarded")
 		stripVoidAccessHeaders(r)
 	}
 	// The report path is carried to the product authority before any state
@@ -856,74 +876,14 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 	if route.VoidAccess {
 		caddyhttp.SetVar(r.Context(), VarVoidAccess, "1")
 	}
-	var out http.ResponseWriter = w
-	serve := func(h http.ResponseWriter) error {
-		wrapped := wrapAssetSkew(h, r, route, snap.tab.RunnerUpstream, snap.tab.EdgeInternalSecret)
-		err := next.ServeHTTP(wrapped, r)
-		if a, ok := wrapped.(*assetSkewWriter); ok {
-			a.finish()
+	chain := newEdgeResponseChain(w, r, route, cookiePrefix, authz, hookActive, recorder, telemetry)
+	if isr := prepareISR(r, route, snap.tab, hookActive, lookAdmitted, recorder, isrCredentialBypass); isr != nil {
+		if handled, err := handleISR(chain, next, r, isr); handled {
+			return err
 		}
-		return err
 	}
-	if route.VoidAccess {
-		out = &identityCacheWriter{ResponseWriter: out, req: r}
-	}
-	var lw *lookWriter
-	if recorder {
-		lw = &lookWriter{ResponseWriter: out}
-		out = lw
-	}
-	if hookActive {
-		out = &authzWriter{ResponseWriter: out, reserved: authz.reservedSet()}
-	}
-	if route.Isolate {
-		cw := &cookieWriter{ResponseWriter: out, prefix: cookiePrefix, noindex: route.NoIndex, reserved: authz.reservedSet()}
-		head := http.ResponseWriter(cw)
-		var tw *telemetryWriter
-		if telemetry {
-			tw = &telemetryWriter{ResponseWriter: cw}
-			head = tw
-		}
-		err := serve(head)
-		if tw != nil {
-			tw.finish()
-		}
-		cw.finish()
-		if lw != nil {
-			lw.finish()
-		}
-		return err
-	}
-	if route.NoIndex {
-		nw := &noindexWriter{ResponseWriter: out}
-		head := http.ResponseWriter(nw)
-		var tw *telemetryWriter
-		if telemetry {
-			tw = &telemetryWriter{ResponseWriter: nw}
-			head = tw
-		}
-		err := serve(head)
-		if tw != nil {
-			tw.finish()
-		}
-		if lw != nil {
-			lw.finish()
-		}
-		return err
-	}
-	if telemetry {
-		tw := &telemetryWriter{ResponseWriter: out}
-		err := serve(tw)
-		tw.finish()
-		if lw != nil {
-			lw.finish()
-		}
-		return err
-	}
-	err := serve(out)
-	if lw != nil {
-		lw.finish()
-	}
+	err := serveAssetSkewed(chain.head, next, r, route, snap.tab)
+	chain.finish()
 	return err
 }
 
@@ -1130,6 +1090,10 @@ func (*EdgeAdmin) Routes() []caddy.AdminRoute {
 		{
 			Pattern: "/edge/counts",
 			Handler: caddy.AdminHandlerFunc(handleCounts),
+		},
+		{
+			Pattern: "/edge/isr/purge",
+			Handler: caddy.AdminHandlerFunc(handleISRPurge),
 		},
 	}
 }

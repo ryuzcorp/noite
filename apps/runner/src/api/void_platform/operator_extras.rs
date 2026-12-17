@@ -870,11 +870,16 @@ mod tests {
     }
 
     async fn caddy_admin_stub() -> String {
-        let app = axum::Router::new().route(
-            "/edge/routes",
-            axum::routing::get(|| async { axum::Json(serde_json::json!({ "generation": 1 })) })
-                .post(|| async { axum::Json(serde_json::json!({ "accepted": true })) }),
-        );
+        let app = axum::Router::new()
+            .route(
+                "/edge/routes",
+                axum::routing::get(|| async { axum::Json(serde_json::json!({ "generation": 1 })) })
+                    .post(|| async { axum::Json(serde_json::json!({ "accepted": true })) }),
+            )
+            .route(
+                "/edge/isr/purge",
+                axum::routing::post(|| async { axum::Json(serde_json::json!({ "purged": 0 })) }),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind admin stub");
@@ -1492,10 +1497,11 @@ mod tests {
             "The operator request failed. Inspect platform events before retrying a mutation."
         );
         assert!(
-            crate::protection::get(&state.pool, "p1")
+            !crate::protection::get(&state.pool, "p1")
                 .await
                 .unwrap()
-                .protected
+                .protected,
+            "failed edge purge/push must roll the DB change back"
         );
 
         let (status, body, _) = call(

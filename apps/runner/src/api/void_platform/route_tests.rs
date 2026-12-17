@@ -18,11 +18,16 @@ fn now_iso() -> String {
 }
 
 async fn caddy_admin_stub() -> String {
-    let app = axum::Router::new().route(
-        "/edge/routes",
-        axum::routing::get(|| async { axum::Json(serde_json::json!({ "generation": 1 })) })
-            .post(|| async { axum::Json(serde_json::json!({ "accepted": true })) }),
-    );
+    let app = axum::Router::new()
+        .route(
+            "/edge/routes",
+            axum::routing::get(|| async { axum::Json(serde_json::json!({ "generation": 1 })) })
+                .post(|| async { axum::Json(serde_json::json!({ "accepted": true })) }),
+        )
+        .route(
+            "/edge/isr/purge",
+            axum::routing::post(|| async { axum::Json(serde_json::json!({ "purged": 0 })) }),
+        );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind admin stub");
@@ -651,8 +656,10 @@ async fn zero_trust_non_accepted_route_push_is_an_error() {
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     assert_eq!(body["error"], "internal_error");
     assert_eq!(body["message"], "edge route update failed");
+    // Fail closed: the failed edge purge/push rolls the DB change back so
+    // the row and the edge never disagree.
     assert!(
-        crate::protection::get(&state.pool, "app_2")
+        !crate::protection::get(&state.pool, "app_2")
             .await
             .unwrap()
             .protected
@@ -686,6 +693,109 @@ async fn zero_trust_non_accepted_route_push_is_an_error() {
     .await
     .unwrap();
     assert_eq!(outcome, "edge_push_failed");
+}
+
+#[tokio::test]
+async fn zero_trust_change_purges_edge_and_rolls_back_on_purge_failure() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    let purge_calls = Arc::new(AtomicUsize::new(0));
+    let routes_calls = Arc::new(AtomicUsize::new(0));
+    let fail_purge = Arc::new(AtomicBool::new(false));
+    let app = axum::Router::new()
+        .route(
+            "/edge/isr/purge",
+            axum::routing::post({
+                let purge_calls = Arc::clone(&purge_calls);
+                let fail_purge = Arc::clone(&fail_purge);
+                move || {
+                    let purge_calls = Arc::clone(&purge_calls);
+                    let fail_purge = Arc::clone(&fail_purge);
+                    async move {
+                        purge_calls.fetch_add(1, Ordering::SeqCst);
+                        if fail_purge.load(Ordering::SeqCst) {
+                            axum::response::IntoResponse::into_response((
+                                StatusCode::BAD_GATEWAY,
+                                "purge failed",
+                            ))
+                        } else {
+                            axum::response::IntoResponse::into_response(axum::Json(
+                                serde_json::json!({ "purged": 1 }),
+                            ))
+                        }
+                    }
+                }
+            }),
+        )
+        .route(
+            "/edge/routes",
+            axum::routing::post({
+                let routes_calls = Arc::clone(&routes_calls);
+                move || {
+                    let routes_calls = Arc::clone(&routes_calls);
+                    async move {
+                        routes_calls.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(serde_json::json!({ "accepted": true }))
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind admin stub");
+    let addr = listener.local_addr().expect("admin addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let (mut state, _, _) = two_apps().await;
+    let mut cfg = (*state.config).clone();
+    cfg.caddy_admin_url = format!("http://{addr}");
+    cfg.routes_path = format!("{}/routes-zt-purge.json", cfg.work_dir);
+    state.config = std::sync::Arc::new(cfg);
+    let (_, deployer) = mint(
+        &state,
+        "p-zt-purge",
+        vec![Scope::ProjectRead, Scope::ProjectDeploy],
+        Resource::Project {
+            project_id: "app_2".to_string(),
+        },
+    )
+    .await;
+    let put = |protected: bool| {
+        Request::builder()
+            .method("PUT")
+            .uri("/projects/app_2/zero-trust")
+            .header("authorization", format!("Bearer {deployer}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({"protected": protected}).to_string(),
+            ))
+            .expect("request")
+    };
+    let (status, body) = roundtrip(router_app(&state), put(true)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        crate::protection::get(&state.pool, "app_2")
+            .await
+            .unwrap()
+            .protected
+    );
+    assert_eq!(purge_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(routes_calls.load(Ordering::SeqCst), 1);
+
+    fail_purge.store(true, Ordering::SeqCst);
+    let (status, body) = roundtrip(router_app(&state), put(false)).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["message"], "edge route update failed");
+    assert!(
+        crate::protection::get(&state.pool, "app_2")
+            .await
+            .unwrap()
+            .protected,
+        "failed purge must roll the DB change back"
+    );
+    assert_eq!(purge_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(routes_calls.load(Ordering::SeqCst), 1);
 }
 
 /// A target-scoped grant cannot use the project-level data plane, even on

@@ -104,6 +104,12 @@ async fn audit(
 }
 
 async fn push_after_change(state: &AppState, app_id: &str) -> Result<(), ()> {
+    if let Err(error) =
+        crate::host::edge_table::purge_edge_isr(&state.config, app_id, true, &[]).await
+    {
+        tracing::warn!(%error, project = %app_id, "edge ISR purge after zero trust change failed");
+        return Err(());
+    }
     match crate::host::edge_table::push_routes(&state.pool, &state.config).await {
         Ok(crate::host::edge_table::Pushed::Accepted) => Ok(()),
         Ok(other) => {
@@ -161,15 +167,6 @@ fn parse_project_body(body: &Value) -> Result<(bool, Option<Vec<String>>), Respo
     Ok((protected, groups))
 }
 
-async fn apply_protection(
-    state: &AppState,
-    app: &App,
-    settings: &ProjectProtection,
-) -> Result<(), sqlx::Error> {
-    protection::apply_schema(&state.pool).await?;
-    protection::set(&state.pool, &app.id, settings).await
-}
-
 /// `GET /projects/{id}/zero-trust`
 pub async fn project_status_handler(
     State(state): State<AppState>,
@@ -224,7 +221,7 @@ pub async fn project_put_handler(
             "authority unavailable".into(),
         );
     }
-    let mut settings = match protection::get(&state.pool, &app.id).await {
+    let previous = match protection::get(&state.pool, &app.id).await {
         Ok(settings) => settings,
         Err(error) => {
             tracing::error!(%error, "project protection read failed");
@@ -235,32 +232,32 @@ pub async fn project_put_handler(
             );
         }
     };
+    let mut settings = previous.clone();
     settings.protected = protected;
     if let Some(groups) = groups {
         settings.allowed_groups = groups;
     }
-    if let Err(error) = apply_protection(&state, &app, &settings).await {
-        tracing::error!(%error, "project protection write failed");
-        return err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "temporarily_unavailable",
-            "authority unavailable".into(),
-        );
-    }
-    let pushed = push_after_change(&state, &app.id).await;
+    let outcome = match protection::set_with_edge(&state, &app.id, &previous, &settings).await {
+        Ok(()) => "ok",
+        Err(protection::SetProtectionError::Db(error)) => {
+            tracing::error!(%error, "project protection write failed");
+            return err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "authority unavailable".into(),
+            );
+        }
+        Err(protection::SetProtectionError::Edge) => "edge_push_failed",
+    };
     audit(
         &state.pool,
         &access,
         "project.zero_trust",
         Some(&app.id),
-        if pushed.is_ok() {
-            "ok"
-        } else {
-            "edge_push_failed"
-        },
+        outcome,
     )
     .await;
-    if pushed.is_err() {
+    if outcome != "ok" {
         return err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
@@ -595,7 +592,7 @@ pub(crate) async fn operator_project_set(
             "The operator request failed. Inspect platform events before retrying a mutation.",
         );
     }
-    let mut settings = match protection::get(&state.pool, &app.id).await {
+    let previous = match protection::get(&state.pool, &app.id).await {
         Ok(settings) => settings,
         Err(error) => {
             tracing::error!(%error, "operator zero trust project read failed");
@@ -606,6 +603,7 @@ pub(crate) async fn operator_project_set(
             );
         }
     };
+    let mut settings = previous.clone();
     if let Some(groups) = &groups {
         settings.allowed_groups = groups.clone();
     }
@@ -622,19 +620,17 @@ pub(crate) async fn operator_project_set(
             }),
         ));
     }
-    if let Err(error) = apply_protection(&state, &app, &settings).await {
-        tracing::error!(%error, "operator zero trust project write failed");
-        return err_json(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal_error",
-            "The operator request failed. Inspect platform events before retrying a mutation.",
-        );
-    }
-    let pushed = push_after_change(&state, &app.id).await;
-    let outcome = if pushed.is_ok() {
-        "ok"
-    } else {
-        "edge_push_failed"
+    let outcome = match protection::set_with_edge(&state, &app.id, &previous, &settings).await {
+        Ok(()) => "ok",
+        Err(protection::SetProtectionError::Db(error)) => {
+            tracing::error!(%error, "operator zero trust project write failed");
+            return err_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "The operator request failed. Inspect platform events before retrying a mutation.",
+            );
+        }
+        Err(protection::SetProtectionError::Edge) => "edge_push_failed",
     };
     super::operator_core::authority_audit(
         &state.pool,
@@ -654,7 +650,7 @@ pub(crate) async fn operator_project_set(
         outcome,
     )
     .await;
-    if pushed.is_err() {
+    if outcome != "ok" {
         return err_json(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
