@@ -6041,8 +6041,24 @@ pub async fn recover_orphaned_deployments(
     pool: &SqlitePool,
     orphaned: &[crate::deployment_target::OrphanSweep],
 ) {
+    let mut candidates: Vec<crate::deployment_target::OrphanSweep> = orphaned.to_vec();
+    // A crash after sweep_orphaned_attempts committed and before this
+    // cleanup finished leaves rows the sweep now skips (they are already
+    // failed). Reselect them by the sweep's error prefix so the next boot
+    // finishes the same guarded, repeat-safe cleanup.
+    match crate::deployment_target::failed_orphan_attempts(pool).await {
+        Ok(rows) => candidates.extend(rows),
+        Err(e) => tracing::warn!(
+            error = %e,
+            "orphan recovery: failed-attempt rescan failed"
+        ),
+    }
+    let mut seen = std::collections::HashSet::new();
     let mut closed = Vec::new();
-    for orphan in orphaned {
+    for orphan in &candidates {
+        if !seen.insert(orphan.deployment_id.as_str()) {
+            continue;
+        }
         if let Some(deploy_id) = orphan.deploy_id.as_deref() {
             match db::close_orphaned_deploy(pool, deploy_id, &orphan.error).await {
                 Ok(Some(target)) => closed.push(target),
@@ -12691,6 +12707,178 @@ mod tests {
                 .status,
             TargetDeployStatus::Queued
         );
+    }
+
+    /// A crash after sweep_orphaned_attempts committed but before the
+    /// follow-up cleanup ran must not strand the deploy: the next boot
+    /// reselects the sweep-failed attempt and finishes the same guarded
+    /// cleanup, and repeating recovery changes nothing.
+    #[tokio::test]
+    async fn boot_recovery_resumes_after_crash_between_sweep_and_cleanup() {
+        use crate::deployment_target::{
+            advance_desired, ensure_production_target, get_deployment, record_attempt_deploy_id,
+            transition, AdvanceOutcome, TargetDeployStatus, TargetIntent, TransitionOutcome,
+        };
+        let harness = crate::api::tests::Harness::new().await;
+        let pool = &harness.state.pool;
+        crate::deployment_target::store::apply_schema(pool)
+            .await
+            .expect("targets schema");
+        let app = harness.seed_app("restartcrash").await;
+        let target = ensure_production_target(pool, &app.id)
+            .await
+            .expect("target");
+        let sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let AdvanceOutcome::Advanced {
+            generation,
+            deployment_id,
+        } = advance_desired(pool, &target.id, sha, TargetIntent::Deploy)
+            .await
+            .expect("advance")
+        else {
+            panic!("first advance must allocate");
+        };
+        let deploy = crate::db::upsert_deploy(
+            pool,
+            None,
+            &app.id,
+            None,
+            crate::models::DeployStatus::Deploying,
+            Some(sha),
+            "▸ migrate: D1 migrations via the staged worker\n",
+        )
+        .await
+        .expect("deploy row");
+        assert!(
+            record_attempt_deploy_id(pool, &target.id, &deployment_id, generation, &deploy.id)
+                .await
+                .expect("link")
+        );
+        for next in [
+            TargetDeployStatus::Building,
+            TargetDeployStatus::Checking,
+            TargetDeployStatus::Staging,
+            TargetDeployStatus::Migrating,
+        ] {
+            assert_eq!(
+                transition(pool, &target.id, &deployment_id, generation, next, None)
+                    .await
+                    .expect("stage"),
+                TransitionOutcome::Applied,
+                "{next:?}"
+            );
+        }
+        sqlx::query(
+            "INSERT INTO void_deploy_event (deployment_id, seq, event_json) VALUES (?, 1, ?)",
+        )
+        .bind(&deployment_id)
+        .bind(r#"{"event":"start"}"#)
+        .execute(pool)
+        .await
+        .expect("event");
+        sqlx::query("UPDATE target_deployment SET updated_at = ? WHERE id = ?")
+            .bind("2020-01-01T00:00:00.000Z")
+            .bind(&deployment_id)
+            .execute(pool)
+            .await
+            .expect("backdate");
+
+        // Boot 1: the sweep commits the failed attempt, then the runner
+        // crashes before the linked-row/event cleanup runs.
+        let closed = crate::deployment_target::sweep_orphaned_attempts(pool, 0, None, &|_| false)
+            .await
+            .expect("sweep");
+        assert_eq!(closed.len(), 1);
+        assert_eq!(
+            get_deployment(pool, &deployment_id)
+                .await
+                .expect("read")
+                .expect("attempt")
+                .status,
+            TargetDeployStatus::Failed
+        );
+        let still_open = crate::db::get_deploy(pool, &app.id, &deploy.id)
+            .await
+            .expect("read v1")
+            .expect("v1 row");
+        assert_eq!(
+            still_open.status,
+            crate::models::DeployStatus::Deploying,
+            "the crash left the linked row in flight"
+        );
+        let events: Vec<(String,)> = sqlx::query_as(
+            "SELECT event_json FROM void_deploy_event WHERE deployment_id = ? ORDER BY seq",
+        )
+        .bind(&deployment_id)
+        .fetch_all(pool)
+        .await
+        .expect("events");
+        assert_eq!(events.len(), 1, "no terminal event yet");
+
+        // Boot 2: the sweep skips the already-failed row; recovery reselects
+        // it by the orphan prefix and finishes the cleanup.
+        let next_sweep =
+            crate::deployment_target::sweep_orphaned_attempts(pool, 0, None, &|_| false)
+                .await
+                .expect("second sweep");
+        assert!(next_sweep.is_empty());
+        super::recover_orphaned_deployments(pool, &next_sweep).await;
+
+        let attempt = get_deployment(pool, &deployment_id)
+            .await
+            .expect("read")
+            .expect("attempt");
+        let detail = attempt.error.clone().expect("orphan detail");
+        let v1 = crate::db::get_deploy(pool, &app.id, &deploy.id)
+            .await
+            .expect("read v1")
+            .expect("v1 row");
+        assert_eq!(v1.status, crate::models::DeployStatus::Failed);
+        assert!(v1.log.contains("ERROR: orphaned attempt"), "{}", v1.log);
+        assert_eq!(
+            crate::db::get_app(pool, &app.id)
+                .await
+                .expect("read app")
+                .expect("app")
+                .status,
+            crate::models::AppStatus::Failed
+        );
+        let events: Vec<(String,)> = sqlx::query_as(
+            "SELECT event_json FROM void_deploy_event WHERE deployment_id = ? ORDER BY seq",
+        )
+        .bind(&deployment_id)
+        .fetch_all(pool)
+        .await
+        .expect("events");
+        assert_eq!(events.len(), 2, "{events:?}");
+        let last: serde_json::Value =
+            serde_json::from_str(&events[1].0).expect("terminal event json");
+        assert_eq!(last["event"], "error", "{last}");
+        assert_eq!(last["message"], detail.as_str(), "{last}");
+
+        // Repeating recovery on the next boot is a no-op: no duplicate log
+        // line or terminal event.
+        let empty = crate::deployment_target::sweep_orphaned_attempts(pool, 0, None, &|_| false)
+            .await
+            .expect("third sweep");
+        super::recover_orphaned_deployments(pool, &empty).await;
+        let v1_again = crate::db::get_deploy(pool, &app.id, &deploy.id)
+            .await
+            .expect("read v1")
+            .expect("v1 row");
+        assert_eq!(
+            v1_again.log.matches("ERROR: orphaned attempt").count(),
+            1,
+            "{}",
+            v1_again.log
+        );
+        let event_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM void_deploy_event WHERE deployment_id = ?")
+                .bind(&deployment_id)
+                .fetch_one(pool)
+                .await
+                .expect("event count");
+        assert_eq!(event_count, 2, "no duplicate terminal event");
     }
 
     /// The migration guard skips re-invoking the migration endpoints when a

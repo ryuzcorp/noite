@@ -816,6 +816,11 @@ async fn fail_if_queued_inner(
         FailQueuedOutcome::Ignored
     })
 }
+/// Prefix of the detail the orphan sweep writes on a failed attempt, so boot
+/// recovery can reselect sweep-failed attempts when a crash interrupted the
+/// follow-up cleanup.
+pub const ORPHANED_ATTEMPT_PREFIX: &str = "orphaned attempt:";
+
 /// One orphaned attempt the sweep closed: the deployment and the target it
 /// blocked, so the caller can log both.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -899,15 +904,17 @@ pub async fn sweep_orphaned_attempts(
         if has_token(&row.id) {
             continue;
         }
-        let detail = "orphaned attempt: no live run owns this deployment \
+        let detail = format!(
+            "{ORPHANED_ATTEMPT_PREFIX} no live run owns this deployment \
              (the runner restarted or the driving run died without closing it); \
-             redeploy to retry";
+             redeploy to retry"
+        );
         let written = sqlx::query(
             "UPDATE target_deployment SET status = 'failed', error = ?, updated_at = ? \
              WHERE id = ? AND status IN \
              ('queued','building','checking','staging','migrating','activating')",
         )
-        .bind(detail)
+        .bind(&detail)
         .bind(now_iso())
         .bind(&row.id)
         .execute(pool)
@@ -918,12 +925,37 @@ pub async fn sweep_orphaned_attempts(
                 deployment_id: row.id,
                 target_id: row.target_id,
                 deploy_id: row.deploy_id,
-                error: detail.to_string(),
+                error: detail.clone(),
             });
         }
     }
     Ok(closed)
 }
+
+/// Attempts a previous boot's orphan sweep already closed as failed. The
+/// sweep only selects in-flight rows, so a crash between its commit and the
+/// linked-row/event cleanup would otherwise never be retried; selecting them
+/// by the sweep's own error prefix lets the next boot finish idempotently.
+pub async fn failed_orphan_attempts(pool: &SqlitePool) -> sqlx::Result<Vec<OrphanSweep>> {
+    let rows: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT id, target_id, deploy_id, error FROM target_deployment \
+         WHERE status = 'failed' AND error LIKE ? \
+         ORDER BY updated_at DESC LIMIT 200",
+    )
+    .bind(format!("{ORPHANED_ATTEMPT_PREFIX}%"))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(deployment_id, target_id, deploy_id, error)| OrphanSweep {
+            deployment_id,
+            target_id,
+            deploy_id,
+            error: error.unwrap_or_else(|| format!("{ORPHANED_ATTEMPT_PREFIX} redeploy to retry")),
+        })
+        .collect())
+}
+
 /// A persisted diverted-deploy route hold: the boot sweep must re-hold the
 /// route and reactivate the pins, and a later divert inherits the pins
 /// instead of capturing the current (possibly failed) pointer. A row
