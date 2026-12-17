@@ -2759,8 +2759,12 @@ mod tests {
         let probe_prefix = prefix.clone();
         let probe_dir = std::env::temp_dir();
         let mut index = 0usize;
+        // `tokio::fs::File::write_all` hands bytes to a background write and
+        // returns; the next write waits for that one to land. So when the
+        // handler polls chunk 2, chunk 0 is on disk and chunk 1 may still be
+        // in flight: between one and two chunks, never the whole 8 MiB body.
         let stream = futures::stream::iter(chunks.into_iter().map(move |chunk| {
-            if index == 1 {
+            if index == 2 {
                 let partial = std::fs::read_dir(&probe_dir)
                     .into_iter()
                     .flatten()
@@ -2772,7 +2776,7 @@ mod tests {
                             .starts_with(&probe_prefix)
                             && entry
                                 .metadata()
-                                .map(|m| m.len() == first_len)
+                                .map(|m| (first_len..=2 * first_len).contains(&m.len()))
                                 .unwrap_or(false)
                     });
                 if partial {
@@ -2791,7 +2795,7 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         assert!(
             probe_ok.load(Ordering::SeqCst),
-            "the first chunk must be on disk before the handler reads the second"
+            "earlier chunks must be on disk before the handler reads the third"
         );
         assert!(
             !std::fs::read_dir(std::env::temp_dir())

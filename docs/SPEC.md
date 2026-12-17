@@ -31,60 +31,13 @@ Noite (`v0.3`) is a single-container, self-hostable Workers-compatible PaaS and 
 
 ## Void ISR edge cache
 
-The Go edge holds a platform ISR cache in front of each Void app fleet so a
-cached ISR page is answered without invoking the worker, including while the
-app is parked (scale to zero). Semantics are ported from Void's platform
-dispatch (`platform/packages/dispatch/src/isr.ts`, the ISR sections of
-`index.ts`, and `@void/isr` `core.ts`/`index.ts`, MIT, void 1.17.1 at
-`c2e9ad3`).
+The Go edge holds a platform ISR cache in front of each Void app fleet so a cached ISR page is answered without invoking the worker, including while the app is parked (scale to zero). Semantics are ported from Void's platform dispatch (`platform/packages/dispatch/src/isr.ts`, the ISR sections of `index.ts`, and `@void/isr` `core.ts`/`index.ts`, MIT, void 1.17.1 at `c2e9ad3`).
 
-- **Policy.** The runner's route table carries each serving Void deployment's
-  ISR policy per host: deployment id, `ssr`, manifest `type`, `revalidate`
-  (number or ordered path map), ordered `pages`, ordered `pathRevalidate`,
-  and `revalidateQueryAllowlist`. A new activation carries a new deployment id
-  in the policy, so keys scoped by deployment id start cold. Protected,
-  gated, look-admitted, and recorder requests never read or fill the edge
-  cache; protection changes purge the project's edge ISR entries and push the
-  route table, rolling the DB change back if either edge step fails.
-- **Store.** Process-wide, bounded by entry count and bytes, with LRU
-  eviction and fair-share per-project entry/byte quotas; 1 MiB per entry and
-  a capped number of query variants per path. Entries record status, filtered
-  headers, body, creation time, TTL, and the full variant URL compared on read.
-  Cache keys follow `@void/isr` (`<project>/isr/v3/<deployment>/<host>/<normalized path>`,
-  optional `#rw=<fnv1a(originalUrl)>` variant token from the query allowlist),
-  separately for HTML and Pages-protocol JSON; paths use the encoded
-  `EscapedPath`. Purges are per-project epochs, checked on refresh and on
-  miss-path storage.
-- **Admission and bypass.** Client `X-Forwarded-Host` and `Forwarded` are
-  stripped on app requests, and Host values that differ from the normalized
-  form (port, case, trailing dot) bypass ISR. A shared capture-byte budget
-  passes responses through when exhausted, and responses that already prove
-  uncacheable (Set-Cookie, private/no-store/no-cache, CSP nonce, identity or
-  mismatched policy marker, non-200) stream without buffering. Only
-  policy-marked entries (shared-cache policy
-  version `4`, Pages JSON `4.1`) without a CSP nonce are served. Requests
-  with credentials (`Cookie`, `Authorization`, `Cf-Access-Jwt-Assertion`,
-  `Void-Access-*`), `Range`, live-only media negotiation, `/api` paths,
-  non-document framework requests, and dotted paths outside a non-catch-all
-  page are bypassed. An unlisted query param never fills a cold entry; a
-  response that opts out (`Cache-Control: private/no-store/no-cache`,
-  `Set-Cookie`, non-allowlisted `Vary`, CSP nonce, `x-revalidate: 0`) is not
-  stored and evicts an existing entry when the render is authoritative.
-- **Serve and revalidate.** Fresh entries serve `x-isr-cache: HIT`; expired
-  entries serve `x-isr-cache: STALE` while one background refresh per key
-  re-reads the current route (aborting if protected/gated or moved), runs a
-  Void access route through `/v1/edge/void-access`, wakes the app through the
-  runner's `/v1/edge/wake` when asleep, and fetches the key's own URL with
-  allowlisted negotiation headers plus edge-set `X-Forwarded-Host`/`Proto`
-  and a fresh `traceparent`; 404/410 evicts only after 24 h of stale grace.
-  Pages-protocol requests read JSON entries
-  (and fall back to page data embedded in cached HTML) only when the
-  `X-VoidPages-Build` value fits the request; a stale-build reload answer is
-  returned untouched and never evicts the entry.
-- **Purge.** `POST /projects/:id/revalidate` purges the matching edge entries
-  through the loopback Caddy admin route `POST /edge/isr/purge`, alongside the
-  existing ISR KV purge, so `void project purge-cache` clears the edge copies
-  (`all` or the requested paths, across deployments and hosts).
+- **Policy.** The runner's route table carries each serving Void deployment's ISR policy per host: deployment id, `ssr`, manifest `type`, `revalidate` (number or ordered path map), ordered `pages`, ordered `pathRevalidate`, and `revalidateQueryAllowlist`. A new activation carries a new deployment id in the policy, so keys scoped by deployment id start cold. Protected, gated, look-admitted, and recorder requests never read or fill the edge cache; protection changes purge the project's edge ISR entries and push the route table, rolling the DB change back if either edge step fails.
+- **Store.** Process-wide, bounded by entry count and bytes, with LRU eviction and fair-share per-project entry/byte quotas; 1 MiB per entry and a capped number of query variants per path. Entries record status, filtered headers, body, creation time, TTL, and the full variant URL compared on read. Cache keys follow `@void/isr` (`<project>/isr/v3/<deployment>/<host>/<normalized path>`, optional `#rw=<fnv1a(originalUrl)>` variant token from the query allowlist), separately for HTML and Pages-protocol JSON; paths use the encoded `EscapedPath`. Purges are per-project epochs, checked on refresh and on miss-path storage.
+- **Admission and bypass.** Client `X-Forwarded-Host` and `Forwarded` are stripped on app requests, and Host values that differ from the normalized form (port, case, trailing dot) bypass ISR. A shared capture-byte budget passes responses through when exhausted, and responses that already prove uncacheable (Set-Cookie, private/no-store/no-cache, CSP nonce, identity or mismatched policy marker, non-200) stream without buffering. Only policy-marked entries (shared-cache policy version `4`, Pages JSON `4.1`) without a CSP nonce are served. Requests with credentials (`Cookie`, `Authorization`, `Cf-Access-Jwt-Assertion`, `Void-Access-*`), `Range`, live-only media negotiation, `/api` paths, non-document framework requests, and dotted paths outside a non-catch-all page are bypassed. An unlisted query param never fills a cold entry; a response that opts out (`Cache-Control: private/no-store/no-cache`, `Set-Cookie`, non-allowlisted `Vary`, CSP nonce, `x-revalidate: 0`) is not stored and evicts an existing entry when the render is authoritative.
+- **Serve and revalidate.** Fresh entries serve `x-isr-cache: HIT`; expired entries serve `x-isr-cache: STALE` while one background refresh per key re-reads the current route (aborting if protected/gated or moved), runs a Void access route through `/v1/edge/void-access`, wakes the app through the runner's `/v1/edge/wake` when asleep, and fetches the key's own URL with allowlisted negotiation headers plus edge-set `X-Forwarded-Host`/`Proto` and a fresh `traceparent`; 404/410 evicts only after 24 h of stale grace. Pages-protocol requests read JSON entries (and fall back to page data embedded in cached HTML) only when the `X-VoidPages-Build` value fits the request; a stale-build reload answer is returned untouched and never evicts the entry.
+- **Purge.** `POST /projects/:id/revalidate` purges the matching edge entries through the loopback Caddy admin route `POST /edge/isr/purge`, alongside the existing ISR KV purge, so `void project purge-cache` clears the edge copies (`all` or the requested paths, across deployments and hosts).
 
 ### Void compatibility
 
