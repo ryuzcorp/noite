@@ -249,10 +249,13 @@ assert d['workerModuleStore'] is True, d
 # off.
 caps = d['capabilities']
 assert caps.get('customDomains') is True, caps
-assert all(v is False for k, v in caps.items() if k not in ('sandbox', 'customDomains')), caps
+assert caps.get('workerSettings') is True, caps
+assert isinstance(caps.get('workersAi'), bool), caps
+assert all(v is False for k, v in caps.items() if k not in ('sandbox', 'customDomains', 'workersAi', 'workerSettings')), caps
 assert isinstance(caps.get('sandbox'), bool), caps
-print('displayName:', d['displayName'], '| version:', d['platformVersion'], '| domain:', d['applicationDomain'], '| sandbox plane:', caps['sandbox'])
+print('displayName:', d['displayName'], '| version:', d['platformVersion'], '| domain:', d['applicationDomain'], '| sandbox plane:', caps['sandbox'], '| workersAi:', caps.get('workersAi'))
 "
+AI_ENABLED=$(python3 -c "import json; print('1' if json.load(open('$WORK/discovery.json'))['capabilities'].get('workersAi') else '')")
 curl -s "$RUNNER/capabilities" | python3 -c "
 import json,sys
 c = json.load(sys.stdin)
@@ -329,6 +332,118 @@ TSX
   echo "added d1check page + migration"
 fi
 cd "$WORK/$APP"
+# The pinned 1.17.1 CLI sends manifest v10 worker settings and the
+# `cloudflare.ai` binding; older CLIs in the matrix do not understand those
+# config fields, so only patch the fixture when the CLI supports them.
+CLI_VERSION=$("$VOID_BIN" --version 2>&1 | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+HAVE_V10=$(python3 - "$CLI_VERSION" <<'PYEOF'
+import sys
+parts = [int(p) for p in (sys.argv[1] or "0.0.0").split(".")][:3]
+parts += [0] * (3 - len(parts))
+print("1" if tuple(parts) >= (1, 17, 1) else "")
+PYEOF
+)
+if [ "$HAVE_V10" = 1 ]; then
+  V10_FIELDS='    version_metadata: { binding: "VERSION" },
+    limits: { subrequests: 50 },
+    placement: { mode: "smart" },
+'
+  if [ "$AI_ENABLED" = 1 ]; then
+    V10_FIELDS="${V10_FIELDS}    ai: { binding: \"AI\" },
+"
+  fi
+  python3 - "$WORK/$APP/void.config.ts" "$V10_FIELDS" <<'PYEOF'
+import sys
+path, fields = sys.argv[1], sys.argv[2]
+text = open(path).read()
+anchor = "  cloudflare: {\n"
+assert anchor in text, "void.config.ts has no cloudflare block"
+text = text.replace(anchor, anchor + fields, 1)
+open(path, "w").write(text)
+print("worker settings added to fixture config")
+PYEOF
+  cat > "$WORK/$APP/pages/metacheck.server.ts" <<'TS'
+import { env } from "cloudflare:workers";
+import { defineHandler, defineHead } from "void";
+
+export interface Props {
+  id: string;
+  tag: string;
+  timestamp: string;
+}
+
+export const loader = defineHandler(async (): Promise<Props> => {
+  const metadata = (
+    env as unknown as {
+      VERSION?: { id?: string; tag?: string; timestamp?: string };
+    }
+  ).VERSION;
+  return {
+    id: metadata?.id ?? "",
+    tag: metadata?.tag ?? "",
+    timestamp: metadata?.timestamp ?? "",
+  };
+});
+
+export const head = defineHead(() => ({ title: "Version check" }));
+TS
+  cat > "$WORK/$APP/pages/metacheck.tsx" <<'TSX'
+import type { Props } from "./metacheck.server.ts";
+
+export default function MetaCheck({ id, tag, timestamp }: Props) {
+  return (
+    <main>
+      <h1>metacheck</h1>
+      <p data-testid="versionid">version: {id}</p>
+      <p data-testid="versiontag">tag: {tag}</p>
+      <p data-testid="versiontimestamp">timestamp: {timestamp}</p>
+    </main>
+  );
+}
+TSX
+  cat > "$WORK/$APP/pages/aicheck.server.ts" <<'TS'
+import { env } from "cloudflare:workers";
+import { defineHandler, defineHead } from "void";
+
+export interface Props {
+  response: string;
+}
+
+export const loader = defineHandler(async (): Promise<Props> => {
+  const ai = (
+    env as unknown as {
+      AI?: { run: (model: string, inputs: unknown) => Promise<unknown> };
+    }
+  ).AI;
+  if (!ai) return { response: "missing-ai-binding" };
+  const result = await ai.run("@cf/meta/llama-3.3-70b-instruct-fp8-fast", {
+    prompt: "ping",
+  });
+  const text =
+    result &&
+    typeof result === "object" &&
+    "response" in result &&
+    typeof (result as { response: unknown }).response === "string"
+      ? (result as { response: string }).response
+      : JSON.stringify(result);
+  return { response: text };
+});
+
+export const head = defineHead(() => ({ title: "AI check" }));
+TS
+  cat > "$WORK/$APP/pages/aicheck.tsx" <<'TSX'
+import type { Props } from "./aicheck.server.ts";
+
+export default function AiCheck({ response }: Props) {
+  return (
+    <main>
+      <h1>aicheck</h1>
+      <p data-testid="airesponse">ai: {response}</p>
+    </main>
+  );
+}
+TSX
+fi
 
 log "4. first deploy (stdin closed: project auto-creates)"
 "$VOID_BIN" deploy --platform void --project "$APP" </dev/null 2>&1 | tail -8
@@ -341,6 +456,21 @@ PROJ_URL=$(proj_field url)
 echo "project url: $PROJ_URL"
 curl -s -o /dev/null -w "home: %{http_code}\n" "$PROJ_URL/"
 curl -s "$PROJ_URL/d1check" | grep -q 'seed: d1-live' && echo "d1check serves real D1 rows: ok" || { echo "FAIL: d1check D1 rows"; exit 1; }
+if [ "$HAVE_V10" = 1 ]; then
+  ACTIVE_ID=$(curl -s "$RUNNER/projects/$APP_ID/deployments" -H "Authorization: Bearer $APPROVE_TOKEN" | python3 -c "
+import json,sys
+print(json.load(sys.stdin)['activeDeploymentId'])")
+  META_HTML=$(curl -s "$PROJ_URL/metacheck")
+  printf '%s\n' "$META_HTML" | grep -qF "version: $ACTIVE_ID" \
+    && echo "versionMetadata id matches the active deployment: ok" \
+    || { echo "FAIL: versionMetadata id mismatch (want $ACTIVE_ID)"; printf '%s\n' "$META_HTML"; exit 1; }
+  if [ "$AI_ENABLED" = 1 ]; then
+    AI_HTML=$(curl -s "$PROJ_URL/aicheck")
+    printf '%s\n' "$AI_HTML" | grep -qF "ai: pong" \
+      && echo "AI binding works through Cello: ok" \
+      || { echo "FAIL: AI binding response"; printf '%s\n' "$AI_HTML"; exit 1; }
+  fi
+fi
 
 log "C. edge rules + revalidate (slice C)"
 # Redirect + header rules ship in void.config.ts routing; the uploaded
@@ -866,10 +996,14 @@ TMP_ID=""; NEW_ID=""
 trap - EXIT
 
 log "10. unsupported capability refused (direct API, stock CLI shapes)"
-AI_CODE=$(curl -s -o "$WORK/ai-refusal.json" -w "%{http_code}" -X POST "$RUNNER/projects/$APP_ID/deploy" \
-  -H "Authorization: Bearer ${APPROVE_TOKEN}" -H 'Content-Type: application/json' \
-  -d '{"manifest":{"version":7,"bindings":{"ai":true}},"assetManifest":{}}')
-[ "$AI_CODE" = 501 ] && grep -q '"capability":"ai"' "$WORK/ai-refusal.json" && echo "ai refused 501: ok" || { echo "FAIL: ai refusal"; exit 1; }
+if [ "$AI_ENABLED" = 1 ]; then
+  echo "ai enabled: fixture deploy exercised the AI binding"
+else
+  AI_CODE=$(curl -s -o "$WORK/ai-refusal.json" -w "%{http_code}" -X POST "$RUNNER/projects/$APP_ID/deploy" \
+    -H "Authorization: Bearer ${APPROVE_TOKEN}" -H 'Content-Type: application/json' \
+    -d '{"manifest":{"version":7,"bindings":{"ai":true}},"assetManifest":{}}')
+  [ "$AI_CODE" = 501 ] && grep -q '"capability":"ai"' "$WORK/ai-refusal.json" && echo "ai refused 501: ok" || { echo "FAIL: ai refusal"; exit 1; }
+fi
 EM_CODE=$(curl -s -o "$WORK/email-refusal.json" -w "%{http_code}" -X POST "$RUNNER/projects/$APP_ID/deploy" \
   -H "Authorization: Bearer ${APPROVE_TOKEN}" -H 'Content-Type: application/json' \
   -d '{"manifest":{"version":7,"emailProtocolVersion":1},"assetManifest":{}}')

@@ -52,6 +52,26 @@ Every send attempt is logged in the project's metadata store (`GET /projects/{id
 
 `GET /projects/{id}/email/settings` returns the shared domain, alias, domain management mode and inbound status, and `PUT /projects/{id}/email/alias` sets the permanent alias (it cannot be changed afterwards). Inbound receiving (`email/` handlers) is not implemented on Noite; the manifest accepts `emailProtocolVersion` for sending, and inbound-oriented routes answer the `email` capability refusal or `unavailable` status.
 
+## Direct `send_email` binding
+
+Apps that author a Wrangler config (or send a manifest carrying the field) can also declare Cloudflare's `send_email` binding:
+
+```jsonc title="wrangler.jsonc"
+{
+  "send_email": [
+    {
+      "name": "EMAIL",
+      "allowed_sender_addresses": ["my-app+noreply@mail.example.com"],
+      "allowed_destination_addresses": ["user@example.com"]
+    }
+  ]
+}
+```
+
+Noite maps each entry to Cello's native `send_email` binding with `service: "noite-void-proxy"`, so the Worker sends raw MIME through `cloudflare:email`'s `EmailMessage` (`env.EMAIL.send(new EmailMessage(from, to, raw))`) without the JS edge wrapper. Cello checks the entry's `allowed_sender_addresses` / `destination_address` / `allowed_destination_addresses` locally and posts the message to the cohosted proxy, which applies the same platform policy as `void/email`: sender domain and reserved `noreply` rules, verified-destination or `any` recipient policy, monthly and per-minute quotas, size limits and MIME hardening. Failures reject the binding call with the runner's `error` code as `code` and its `message`, and keep the HTTP status (refused sender `403`, unverified destination `403`, quota `429`, oversize `413`).
+
+The native binding delivers one raw message per call and has no idempotency key; `void/email`'s `sendEmail` with `idempotencyKey` remains the platform-proxy path (and uses that path unless a `SEND_EMAIL` binding is present). Note that `void@1.17.1` refuses `cloudflare.send_email` in `void.config.ts` on managed platforms, so declare the binding in a Wrangler config or a Void manifest. A `send_email` entry naming a different `service` is refused because the proxy is platform-owned. Inbound `email/` handlers are not implemented.
+
 ## Known limitations
 
 - **Inbound receiving is unavailable.** Noite does not run `email/` handlers or receive mail; inbound-oriented responses report `unavailable`, and mail sent to the shared domain is accepted only for outbound verification and project sending.

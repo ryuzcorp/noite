@@ -15,6 +15,19 @@ description: Quotas, fleet bounds, rate limits, and the scale-to-zero sleep mech
 | `RUNNER_BUILD_CACHE_MB` | `512` | Per-app build cache cap (Bun, npm, pnpm, Yarn and their jup-managed releases); over it, whole caches are dropped, largest first; `0` disables |
 | `RUNNER_TELEMETRY_RETENTION_DAYS` | `30` | Telemetry lifetime in bucket prune, metric tables, and glob floor |
 
+## Worker invocation limits
+
+Void manifest v10 worker settings and the matching Wrangler/Cello config keys are honoured on every app:
+
+| Setting | Manifest v10 / Wrangler | Cello config | Effect |
+| --- | --- | --- | --- |
+| CPU | `limits.cpuMs` | `limits.cpu_ms` | Per-invocation CPU limit in whole milliseconds, `1`–`300000` (default `30000`); past it the event fails with `Worker exceeded CPU limit of N ms`. |
+| Subrequests | `limits.subRequests` | `limits.subrequests` | Per-invocation cap on outgoing subrequests, positive integer up to `4294967295`. Counts global `fetch()`, service-binding calls (including the native AI and `send_email` backends), Durable Object calls and `connect()`; a failed attempt still counts, and past it the operation throws `Worker exceeded subrequest limit of N`. |
+| Version metadata | `bindings.versionMetadata` | `version_metadata` | Exposes `{ id, tag, timestamp }` on the configured binding: `id` is the active deployment id, `tag` is the deploy's tag/message or empty, and `timestamp` is the deployment creation time in RFC 3339. |
+| Placement | `placement` | accepted, dropped | Shape-checked as `{ mode: "smart" \| "off", hint?: string }` and accepted as a no-op: every app runs in one fleet on one host, so there is no placement decision. |
+
+`placement` and `limits.subRequests` require manifest version 10; older manifests are refused with a shape error. Discovery advertises `workerSettings: true` because all three settings are honoured, and `workersAi` when `NOITE_AI_BASE_URL` is set. Native Wrangler configs use Cello's `limits`/`placement` keys directly; `version_metadata` gets its `id`/`tag`/`timestamp` filled by the runner from the deployment identity (a config-supplied `tag` survives, and a missing one becomes empty). Unknown sub-keys in `limits` or `version_metadata` fail the deploy.
+
 ## Fleet bounds
 
 Every app is its own Cello fleet on one host, each in its own cgroup with its own `memory.max`. The bounds stop one account — or one busy app — from owning the machine. A fleet that hits its cap is OOM-killed inside its own group and restarted, and the kill records a tenant-visible `fleet` event and fleet log line (`fleet restarted: memory limit … MiB exceeded (Settings → Limits)`). The cgroups need the multi-only grant (`docker/compose.multi.yaml`); without it fleets share the container cgroup and `multi` stays at 503.

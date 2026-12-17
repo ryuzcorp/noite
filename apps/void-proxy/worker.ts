@@ -47,7 +47,7 @@ import {
 } from "./src/auth.ts";
 import type { ProxyConfig } from "./src/config.ts";
 import { readProxyConfig } from "./src/config.ts";
-import { handleEmailSend } from "./src/email/send.ts";
+import { handleCelloEmailSend, handleEmailSend } from "./src/email/send.ts";
 import type { Env, ProxyDeps } from "./src/env.ts";
 import { handleRevalidate } from "./src/revalidate.ts";
 import { matchRoute } from "./src/routes.ts";
@@ -132,6 +132,10 @@ const handleRoute = (
       }
 
       return handleEmailSend(env, config, body, projectId, deps);
+    }
+
+    case "Send": {
+      return handleCelloEmailSend(env, config, body, deps);
     }
 
     case "AiProvider": {
@@ -235,6 +239,14 @@ export const handleFetch = async (
   }
 
   const body = parsed;
+
+  // Cello's send_email binding calls the cohosted service binding with no
+  // body credentials; identity is the fleet proxy's own rendered env, the
+  // same values authenticateProxyRequest pins every other route against.
+  if (route._tag === "Send") {
+    return handleCelloEmailSend(env, config, body, deps);
+  }
+
   const auth = authenticateProxyRequest(env, body);
 
   if ("response" in auth) {

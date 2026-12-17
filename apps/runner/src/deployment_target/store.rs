@@ -429,7 +429,7 @@ pub async fn advance_desired(
     intent: TargetIntent,
 ) -> sqlx::Result<AdvanceOutcome> {
     let mut tx = ImmediateTx::begin(pool).await?;
-    let outcome = advance_desired_inner(tx.conn(), target_id, sha, intent, None).await;
+    let outcome = advance_desired_inner(tx.conn(), target_id, sha, intent, None, None).await;
     finish(tx, outcome).await
 }
 
@@ -446,6 +446,7 @@ pub async fn advance_desired(
 /// same transaction and the bump proceeds, so the pre-check and the strict
 /// advance share one orphan rule instead of 409ing on a dead attempt the
 /// sweep has not reached yet.
+#[cfg(test)]
 pub async fn advance_desired_unless_in_flight(
     pool: &SqlitePool,
     target_id: &str,
@@ -454,7 +455,36 @@ pub async fn advance_desired_unless_in_flight(
     orphan: &OrphanRule<'_>,
 ) -> sqlx::Result<AdvanceOutcome> {
     let mut tx = ImmediateTx::begin(pool).await?;
-    let outcome = advance_desired_inner(tx.conn(), target_id, sha, intent, Some(orphan)).await;
+    let outcome =
+        advance_desired_inner(tx.conn(), target_id, sha, intent, Some(orphan), None).await;
+    finish(tx, outcome).await
+}
+
+/// Strict upload advance with a pre-allocated attempt id and creation time.
+/// The upload path needs the deployment id before it stages the tree so a
+/// manifest `bindings.versionMetadata` can carry the exact deployment id Cello
+/// serves; a coalesce still adopts the existing row. `created_at` is the same
+/// RFC 3339 timestamp stamped on the row and the version metadata binding.
+#[allow(clippy::too_many_arguments)]
+pub async fn advance_desired_unless_in_flight_assigned(
+    pool: &SqlitePool,
+    target_id: &str,
+    sha: &str,
+    deployment_id: &str,
+    created_at: &str,
+    intent: TargetIntent,
+    orphan: &OrphanRule<'_>,
+) -> sqlx::Result<AdvanceOutcome> {
+    let mut tx = ImmediateTx::begin(pool).await?;
+    let outcome = advance_desired_inner(
+        tx.conn(),
+        target_id,
+        sha,
+        intent,
+        Some(orphan),
+        Some((deployment_id, created_at)),
+    )
+    .await;
     finish(tx, outcome).await
 }
 
@@ -473,6 +503,7 @@ async fn advance_desired_inner(
     sha: &str,
     intent: TargetIntent,
     strict_orphan: Option<&OrphanRule<'_>>,
+    assigned: Option<(&str, &str)>,
 ) -> sqlx::Result<AdvanceOutcome> {
     let target: Option<DeploymentTarget> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {TARGET_COLS} FROM deployment_target WHERE id = ?"
@@ -596,7 +627,12 @@ async fn advance_desired_inner(
     .bind(new_generation)
     .execute(&mut **conn)
     .await?;
-    let deployment_id = new_id();
+    let deployment_id = assigned
+        .map(|(id, _)| id.to_string())
+        .unwrap_or_else(new_id);
+    let created_at = assigned
+        .map(|(_, created_at)| created_at.to_string())
+        .unwrap_or_else(|| now.clone());
     sqlx::query(
         "INSERT INTO target_deployment \
          (id, target_id, generation, sha, intent, status, created_at, updated_at) \
@@ -607,7 +643,7 @@ async fn advance_desired_inner(
     .bind(new_generation)
     .bind(sha)
     .bind(intent)
-    .bind(&now)
+    .bind(&created_at)
     .bind(&now)
     .execute(&mut **conn)
     .await?;

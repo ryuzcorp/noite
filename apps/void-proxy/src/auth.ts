@@ -19,7 +19,8 @@ export const requestBodyMaxBytes = (path: string): number => {
   switch (path) {
     case "/ai/run":
     case "/ai/provider":
-    case "/ai/toMarkdown": {
+    case "/ai/toMarkdown":
+    case "/send": {
       return LARGE_JSON_BODY_MAX_BYTES;
     }
 

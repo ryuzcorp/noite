@@ -3,7 +3,7 @@ title: Void AI
 description: Run `void/ai` and `cloudflare.ai` bindings against one operator-configured OpenAI-compatible upstream.
 ---
 
-Noite implements Void's AI proxy for every hosted Void app. The operator configures one OpenAI-compatible endpoint; each app reaches it through the cohosted `noite-void-proxy` over the `__VOID_PROXY` service binding. No provider key is needed in app Worker variables.
+Noite implements Void's AI proxy for every hosted app. The operator configures one OpenAI-compatible endpoint; each app reaches it through the cohosted `noite-void-proxy` service binding. No provider key is needed in app Worker variables. Runtime `void/ai` calls use `__VOID_PROXY`, while a direct `cloudflare.ai` / Wrangler `ai` binding is served by Cello's native `ai` binding pointing at the same cohosted proxy.
 
 ## Operator configuration
 
@@ -76,14 +76,22 @@ export default defineConfig({
 });
 ```
 
-On a team platform, Void 1.17 sends manifest v10 with `bindings.workersAi: "AI"` (and `bindings.ai: true` when `void/ai` is used). Noite validates the binding name, requires AI to be enabled, and wraps the Worker entry to expose `c.env.AI` (or the configured name) backed by the same platform proxy:
+On a team platform, Void 1.17 sends manifest v10 with `bindings.workersAi: "AI"` (and `bindings.ai: true` when `void/ai` is used). Noite validates the binding name, requires AI to be enabled, and emits Cello's native `ai` binding pointing at the cohosted proxy:
 
-- `run(model, inputs, options)` — normal results, `stream` `ReadableStream`, `returnRawResponse` `Response`, and binary image results as `Blob`;
+```json
+{ "ai": { "binding": "AI", "service": "noite-void-proxy" } }
+```
+
+Cello serves the binding over the same wire protocol as the proxy (`POST https://noite-void-proxy/ai/<action>` with `projectId` and `aiToken` taken from the deployment's `__PROJECT_ID` and `__VOID_PROXY_TOKEN` vars). No generated JS wrapper is staged for AI: an app whose only edge requirement is AI deploys its own entry directly.
+
+- `run(model, inputs, options)` — JSON results, `stream: true` SSE `ReadableStream`, `returnRawResponse` `Response`, and binary outputs as `Blob`;
 - `models(params)` — the mapped model list;
 - `toMarkdown(files, options)` — local conversion (and the no-argument service form with `transform`/`supported`);
 - `gateway()` and `autorag()` throw; there is no AI Gateway or AutoRAG on Noite.
 
-Over the upstream's `429`, a direct binding call rejects with an error carrying `AI usage limit exceeded` and `status = 429`. Without the binding name in `void.config.ts`, `c.env.AI` is not provided.
+Over the upstream's `429`, a binding call rejects with an `Error` named `UsageLimit` carrying `code: "usage_limit"`, `status: 429` and any `resource`/`reason`/`retryAt` fields from the proxy response. Without the binding name in `void.config.ts` (or Wrangler's `ai`), `c.env.AI` is not provided.
+
+A Wrangler config that already carries `ai: { "binding": "AI" }` (or another binding name) is accepted too; Noite fills in `service: "noite-void-proxy"` and rejects an entry naming a different service, because the cohosted proxy is platform-owned. AI-only apps are not wrapped by the edge dispatcher.
 
 ## `void dev` on a linked project
 

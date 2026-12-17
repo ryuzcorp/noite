@@ -11,6 +11,7 @@
  *     [*] --> Removed: POST /email/relay (tombstone)
  *     [*] --> Revalidate: POST /revalidate
  *     [*] --> EmailSend: POST /email/send
+ *     [*] --> Send: POST /send (Cello send_email binding)
  *     [*] --> AiModels: POST /ai/models
  *     [*] --> AiProvider: POST /ai/provider
  *     [*] --> AiRun: POST /ai/run
@@ -31,7 +32,8 @@ export type ProxyRoute =
   | { readonly _tag: "EmailSend" }
   | { readonly _tag: "Health" }
   | { readonly _tag: "Removed" }
-  | { readonly _tag: "Revalidate" };
+  | { readonly _tag: "Revalidate" }
+  | { readonly _tag: "Send" };
 
 export type RouteDecision =
   | { readonly _tag: "Route"; readonly route: ProxyRoute }
@@ -66,6 +68,10 @@ const postRoute = (path: string): PostRoute | null => {
 
     case "/email/send": {
       return { _tag: "EmailSend" };
+    }
+
+    case "/send": {
+      return { _tag: "Send" };
     }
 
     case "/revalidate": {

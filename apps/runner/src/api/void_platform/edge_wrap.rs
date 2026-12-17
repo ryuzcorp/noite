@@ -56,7 +56,6 @@ pub fn needs_wrapper(manifest: &Value) -> bool {
                 .and_then(Value::as_array)
                 .is_some_and(|rules| !rules.is_empty())
         })
-        || super::manifest::workers_ai_binding(manifest).is_some()
 }
 
 /// The rules JSON embedded in the wrapper: only the fields the dispatcher
@@ -101,130 +100,6 @@ pub fn wrapper_source(entry: &str, manifest: &Value) -> String {
     // may legally contain quotes or semicolons.
     let entry_spec =
         serde_json::to_string(&format!("./{entry}")).unwrap_or_else(|_| "\"./index.js\"".into());
-    let workers_ai = super::manifest::workers_ai_binding(manifest);
-    let ai_binding_name = serde_json::to_string(&workers_ai).unwrap_or_else(|_| "null".into());
-    let ai_helpers = if workers_ai.is_some() {
-        r##"const __aiBindingName = __AI_BINDING_NAME__;
-function __createAiBinding(env) {
-  const proxy = env.__VOID_PROXY;
-  if (!proxy || typeof proxy.fetch !== "function") {
-    throw new Error("AI binding is unavailable: platform proxy is missing.");
-  }
-  const send = (action, payload, signal) =>
-    proxy.fetch(`https://ai-proxy/ai/${action}`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        action,
-        ...payload,
-        projectId: env.__PROJECT_ID,
-        aiToken: env.__VOID_PROXY_TOKEN,
-      }),
-      ...(signal ? { signal } : {}),
-    });
-  const limitError = async (response) => {
-    let body = null;
-    try {
-      body = await response.clone().json();
-    } catch {}
-    const error = new Error(
-      (body && typeof body.message === "string" && body.message) ||
-        "AI usage limit exceeded",
-    );
-    error.name = "UsageLimit";
-    error.code = "usage_limit";
-    error.status = 429;
-    if (body && typeof body === "object") {
-      if (body.resource !== undefined) error.resource = body.resource;
-      if (body.reason !== undefined) error.reason = body.reason;
-      if (body.retryAt !== undefined) error.retryAt = body.retryAt;
-    }
-    return error;
-  };
-  const readResult = async (response) => {
-    const type = (response.headers.get("content-type") || "").toLowerCase();
-    if (type.includes("json")) return response.json();
-    return response.blob();
-  };
-  const run = async (model, inputs, options = {}) => {
-    const { returnRawResponse = false, signal, ...rest } = options || {};
-    const response = await send("run", { model, inputs, options: rest }, signal);
-    if (returnRawResponse) return response;
-    if (response.status === 429) throw await limitError(response);
-    if (!response.ok) {
-      throw new Error(`AI binding request failed with ${response.status}: ${await response.text()}`);
-    }
-    if (inputs && typeof inputs === "object" && inputs.stream === true) {
-      return response.body;
-    }
-    return readResult(response);
-  };
-  const models = async (params) => {
-    const response = await send("models", { inputs: params });
-    if (response.status === 429) throw await limitError(response);
-    if (!response.ok) {
-      throw new Error(`AI binding models failed with ${response.status}: ${await response.text()}`);
-    }
-    return response.json();
-  };
-  const convert = async (files, options) => {
-    const response = await send("toMarkdown", { inputs: files, options });
-    if (response.status === 429) throw await limitError(response);
-    if (!response.ok) {
-      throw new Error(`AI binding toMarkdown failed with ${response.status}: ${await response.text()}`);
-    }
-    return response.json();
-  };
-  function toMarkdown(files, options) {
-    if (arguments.length === 0) {
-      return {
-        transform: (docs, opts) => convert(docs, opts),
-        supported: async () => [],
-      };
-    }
-    return convert(files, options);
-  }
-  return {
-    run,
-    models,
-    toMarkdown,
-    gateway() {
-      throw new Error("AI binding gateway() is not supported on this platform.");
-    },
-    autorag() {
-      throw new Error("AI binding autorag() is not supported on this platform.");
-    },
-  };
-}
-function __resolveEnv(env) {
-  if (!__aiBindingName || !env) return env;
-  if (env[__aiBindingName]) return env;
-  const binding = __createAiBinding(env);
-  return new Proxy(env, {
-    get(target, property, receiver) {
-      if (property === __aiBindingName) return binding;
-      return Reflect.get(target, property, receiver);
-    },
-    has(target, property) {
-      return property === __aiBindingName || Reflect.has(target, property);
-    },
-  });
-}
-"##
-        .replace("__AI_BINDING_NAME__", &ai_binding_name)
-    } else {
-        String::new()
-    };
-    let fetch_env = if workers_ai.is_some() {
-        "__resolveEnv(env)"
-    } else {
-        "env"
-    };
-    let class_env = if workers_ai.is_some() {
-        "__resolveEnv(env ?? this.env)"
-    } else {
-        "env ?? this.env"
-    };
     format!(
         r##"// Generated by the Noite runner: per-deploy edge dispatch.
 // The dispatch engine below is the generated @void/edge 1.17.1 slice
@@ -233,7 +108,6 @@ function __resolveEnv(env) {
 import * as __upstream from {entry_spec};
 const __def = __upstream.default ?? {{}};
 const __cfg = {rules};
-{ai_helpers}
 
 const __redirects = __cfg.redirectRules ?? [];
 const __fallbacks = __cfg.fallbackRules ?? [];
@@ -330,7 +204,7 @@ const __assetFallback = (request, env) => env.ASSETS.fetch(request);
 const __dispatchDefault = {{
   ...__def,
   fetch: (request, env, ctx) => {{
-    const __env = {fetch_env};
+    const __env = env;
     return __dispatchFetch(
       request,
       __env,
@@ -353,7 +227,7 @@ export default __isClass(__def)
       fetch(request, env, ctx) {{
         // Cello invokes the entry method with the request alone: fall back
         // to the constructed instance's own env/ctx when args are missing.
-        const e = {class_env};
+        const e = env ?? this.env;
         const c = ctx ?? this.ctx;
         const up = super.fetch ? super.fetch.bind(this) : (r) => __assetFallback(r, e);
         return __dispatchFetch(request, e, c, up);
@@ -366,10 +240,7 @@ export * from {entry_spec};
 // `bun docker/generate-void-edge.ts`) ---
 {void_edge}
 "##,
-        ai_helpers = ai_helpers,
-        class_env = class_env,
         entry_spec = entry_spec,
-        fetch_env = fetch_env,
         rules = rules,
         void_edge = VOID_EDGE_ARTIFACT,
     )

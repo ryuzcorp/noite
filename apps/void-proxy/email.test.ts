@@ -11,6 +11,7 @@ import {
   post,
   TEST_FROM,
   TEST_PROJECT_ID,
+  TEST_TOKEN,
 } from "./test-helpers.ts";
 import { handleFetch } from "./worker.ts";
 
@@ -287,5 +288,255 @@ describe("email forwarding", () => {
     expect(res.status).toBe(403);
     expect(await res.json()).toEqual({ error: "invalid project token" });
     expect(called).toBe(false);
+  });
+});
+
+describe("Cello send_email /send", () => {
+  const celloBody = (
+    overrides: Record<string, unknown> = {}
+  ): Record<string, unknown> => ({
+    from: TEST_FROM,
+    raw: mimeBase64(buildMime(TEST_FROM)),
+    to: ["a@example.org"],
+    ...overrides,
+  });
+
+  test("maps the Cello shape onto the runner policy path using the proxy's env identity", async () => {
+    const seen: SeenForward[] = [];
+    const deps = fakeRunner(
+      Response.json(
+        {
+          ids: [
+            {
+              messageId: "m1",
+              recipient: "a@example.org",
+              state: "provider_accepted",
+            },
+          ],
+          ok: true,
+          operationId: "op-1",
+        },
+        { headers: { "content-type": "application/json" }, status: 200 }
+      ),
+      seen
+    );
+    const body = celloBody();
+
+    const res = await handleFetch(
+      new Request("https://proxy/send", {
+        body: JSON.stringify(body),
+        headers: { "content-type": "application/json" },
+        method: "POST",
+      }),
+      emailEnv(),
+      deps
+    );
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      ids: [
+        {
+          messageId: "m1",
+          recipient: "a@example.org",
+          state: "provider_accepted",
+        },
+      ],
+      ok: true,
+      operationId: "op-1",
+    });
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.url).toBe("https://api.example.test/void-proxy/email/send");
+    const sent = JSON.parse(String(seen[0]?.init.body)) as Record<
+      string,
+      unknown
+    >;
+    expect(sent).toEqual({
+      aiToken: TEST_TOKEN,
+      from: TEST_FROM,
+      mimeBase64: body.raw,
+      projectId: TEST_PROJECT_ID,
+      recipients: ["a@example.org"],
+    });
+  });
+
+  test("flattens a refused sender into {error, message}", async () => {
+    const { status, json } = await post(
+      "/send",
+      celloBody(),
+      emailEnv(),
+      fakeRunner(
+        Response.json(
+          {
+            error: { code: "INVALID_FROM", message: "sender not allowed" },
+            ok: false,
+            operationId: "op-from",
+          },
+          { headers: { "content-type": "application/json" }, status: 403 }
+        )
+      )
+    );
+
+    expect(status).toBe(403);
+    expect(json).toEqual({
+      error: "INVALID_FROM",
+      message: "sender not allowed",
+    });
+  });
+
+  test("flattens an unverified recipient refusal inside a 200 delivery result", async () => {
+    const { status, json } = await post(
+      "/send",
+      celloBody({ to: ["b@example.org"] }),
+      emailEnv(),
+      fakeRunner(
+        Response.json(
+          {
+            deliveries: [
+              {
+                error: {
+                  code: "UNVERIFIED_DESTINATION",
+                  message: "recipient is not verified",
+                },
+                ok: false,
+                recipient: "b@example.org",
+                state: "rejected",
+              },
+            ],
+            ok: false,
+            operationId: "op-to",
+          },
+          { headers: { "content-type": "application/json" }, status: 200 }
+        )
+      )
+    );
+
+    expect(status).toBe(403);
+    expect(json).toEqual({
+      error: "UNVERIFIED_DESTINATION",
+      message: "recipient is not verified",
+    });
+  });
+
+  test("preserves a quota refusal as a non-2xx Cello error", async () => {
+    const { status, json } = await post(
+      "/send",
+      celloBody(),
+      emailEnv(),
+      fakeRunner(
+        Response.json(
+          {
+            error: {
+              code: "QUOTA_EXCEEDED",
+              message: "email attempt quota exceeded",
+            },
+            ok: false,
+            operationId: "op-q",
+          },
+          { headers: { "content-type": "application/json" }, status: 429 }
+        )
+      )
+    );
+
+    expect(status).toBe(429);
+    expect(json).toEqual({
+      error: "QUOTA_EXCEEDED",
+      message: "email attempt quota exceeded",
+    });
+  });
+
+  test("preserves an oversize MIME refusal", async () => {
+    const { status, json } = await post(
+      "/send",
+      celloBody(),
+      emailEnv(),
+      fakeRunner(
+        Response.json(
+          {
+            error: {
+              code: "MIME_TOO_LARGE",
+              message: "raw MIME exceeds the 5 MiB limit",
+            },
+            ok: false,
+            operationId: "op-size",
+          },
+          { headers: { "content-type": "application/json" }, status: 413 }
+        )
+      )
+    );
+
+    expect(status).toBe(413);
+    expect(json).toEqual({
+      error: "MIME_TOO_LARGE",
+      message: "raw MIME exceeds the 5 MiB limit",
+    });
+  });
+
+  test("rejects a malformed Cello body before forwarding", async () => {
+    let called = false;
+    const deps: ProxyDeps = {
+      fetchUpstream: () => {
+        called = true;
+
+        return Promise.resolve(new Response("{}"));
+      },
+    };
+
+    for (const body of [
+      { from: "", raw: "AAAA", to: ["a@example.org"] },
+      { from: TEST_FROM, raw: "", to: ["a@example.org"] },
+      { from: TEST_FROM, raw: "AAAA", to: [] },
+      { from: TEST_FROM, raw: "AAAA", to: "a@example.org" },
+    ]) {
+      const { status, json } = await post("/send", body, emailEnv(), deps);
+      expect(status).toBe(400);
+      expect(json).toMatchObject({ error: "invalid_request" });
+    }
+    expect(called).toBe(false);
+  });
+
+  test("requires the proxy's env identity before forwarding", async () => {
+    let called = false;
+    const deps: ProxyDeps = {
+      fetchUpstream: () => {
+        called = true;
+
+        return Promise.resolve(new Response("{}"));
+      },
+    };
+    const { status, json } = await post(
+      "/send",
+      celloBody(),
+      emailEnv({ __PROJECT_ID: "", __VOID_PROXY_TOKEN: "" }),
+      deps
+    );
+
+    expect(status).toBe(500);
+    expect(json).toMatchObject({ error: "proxy_not_configured" });
+    expect(called).toBe(false);
+  });
+
+  test("email off answers 501 on /send before any forward", async () => {
+    let called = false;
+    const deps: ProxyDeps = {
+      fetchUpstream: () => {
+        called = true;
+
+        return Promise.resolve(new Response("{}"));
+      },
+    };
+    const { status, json } = await post("/send", celloBody(), makeEnv(), deps);
+
+    expect(status).toBe(501);
+    expect(json).toMatchObject({ error: "email_not_configured" });
+    expect(called).toBe(false);
+  });
+
+  test("a transport failure answers a non-2xx OUTCOME_UNKNOWN", async () => {
+    const { status, json } = await post("/send", celloBody(), emailEnv(), {
+      fetchUpstream: () => Promise.reject(new Error("network down")),
+    });
+
+    expect(status).toBe(502);
+    expect(json).toMatchObject({ error: "OUTCOME_UNKNOWN" });
   });
 });

@@ -74,7 +74,7 @@ pub mod store;
 pub use status::{PinReason, TargetDeployStatus, TargetIntent, TargetKind};
 #[allow(unused_imports)]
 pub use store::{
-    advance_desired, advance_desired_unless_in_flight, clear_divert_hold,
+    advance_desired, advance_desired_unless_in_flight_assigned, clear_divert_hold,
     clear_divert_holds_for_environment, delete_app_attempt_rows_for, delete_target,
     ensure_preview_target, ensure_production_target, fail_if_queued, failed_orphan_attempts,
     find_void_migration_attempt, force_cancel_attempt, get_deployment, get_divert_hold, get_target,

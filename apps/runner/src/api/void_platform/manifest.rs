@@ -15,10 +15,22 @@ use sha2::{Digest, Sha256};
 /// translates exists by v5; v6+ browser/run/images fields are capability-
 /// refused, never silently dropped. v7 adds workflows, v8 flags (refused),
 /// v9 Cloudflare Images (refused), v10 worker settings: `bindings.workersAi`
-/// (`cloudflare.ai.binding`) is served by the AI proxy when the operator
-/// enables AI; `versionMetadata`, `limits.subRequests` and `placement` are
-/// capability-refused until the platform can honour them.
+/// (`cloudflare.ai.binding`) is served by Cello's native `ai` binding backed
+/// by the cohosted proxy when the operator enables AI; `versionMetadata`
+/// becomes Cello's `version_metadata` binding, `limits.subRequests` becomes
+/// Cello's `limits.subrequests`, and `placement` is accepted as a no-op on
+/// this single-host platform.
 const SUPPORTED: &[u64] = &[3, 4, 5, 6, 7, 8, 9, 10];
+
+/// Deployment identity supplied to Cello's `version_metadata` binding: the
+/// deployment id reported by the API, the deploy's optional tag/message
+/// (empty when there is none), and the deployment creation time in RFC 3339.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VersionMetadata<'a> {
+    pub id: &'a str,
+    pub tag: &'a str,
+    pub timestamp: &'a str,
+}
 
 /// The Workers AI binding name from a validated manifest:
 /// `bindings.workersAi` (`cloudflare.ai.binding`, v10 manifest) or a
@@ -214,6 +226,21 @@ fn is_application_binding_name(name: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
         && !name.starts_with("__")
         && !matches!(name, "ASSETS" | "SEND_EMAIL" | "USAGE_EVENTS_QUEUE")
+}
+
+/// Whether `name` is a valid `send_email` binding name. Keeps the standard
+/// Wrangler name `SEND_EMAIL` available for an explicit `send_email`
+/// binding while still refusing the assets binding, runner-owned `__` names
+/// and the usage queue.
+fn is_send_email_binding_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_' || b == b'$')
+        && name.len() <= 128
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+        && !name.starts_with("__")
+        && !matches!(name, "ASSETS" | "USAGE_EVENTS_QUEUE")
 }
 
 /// Upstream binding shape: `WORKFLOW_` plus 1–120 `[A-Z0-9_]`.
@@ -487,15 +514,37 @@ pub fn validate_manifest_with_capabilities(
                 "invalid manifest shape: bindings.versionMetadata requires manifest version 10 or later",
             ));
         }
-        if !binding.as_str().is_some_and(is_application_binding_name) {
+        let Some(name) = binding
+            .as_str()
+            .filter(|name| is_application_binding_name(name))
+        else {
             return Err(malformed(
                 "invalid manifest shape: bindings.versionMetadata must be a valid binding name",
             ));
+        };
+        if obj
+            .get("vars")
+            .and_then(Value::as_object)
+            .is_some_and(|vars| vars.contains_key(name))
+        {
+            return Err(malformed(&format!(
+                "bindings.versionMetadata name {name:?} conflicts with vars.{name}"
+            )));
         }
-        return Err(Refusal::Capability {
-            capability: "workerSettings",
-            message: "This Void platform does not support the version metadata binding (`bindings.versionMetadata`, worker settings).".into(),
-        });
+        if let Some(bindings_map) = bindings {
+            for (key, value) in bindings_map {
+                if key == "versionMetadata" {
+                    continue;
+                }
+                let clashes = value.as_str() == Some(name)
+                    || str_array(value).is_some_and(|names| names.iter().any(|n| n == name));
+                if clashes {
+                    return Err(malformed(&format!(
+                        "bindings.versionMetadata name {name:?} conflicts with bindings.{key}"
+                    )));
+                }
+            }
+        }
     }
     if let Some(name) = ai_binding_name {
         if obj
@@ -517,6 +566,107 @@ pub fn validate_manifest_with_capabilities(
                 if clashes {
                     return Err(malformed(&format!(
                         "bindings.workersAi name {name:?} conflicts with bindings.{key}"
+                    )));
+                }
+            }
+        }
+    }
+    // Native Wrangler-shaped `send_email` bindings map onto Cello's
+    // `send_email` binding with the cohosted proxy as delivery service. The
+    // shape is validated here; binding names must be unique across the
+    // manifest's other bindings and vars.
+    if let Some(send_email) = obj.get("send_email") {
+        let Some(entries) = send_email.as_array() else {
+            return Err(malformed(
+                "invalid manifest shape: send_email must be an array",
+            ));
+        };
+        let mut names: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (index, entry) in entries.iter().enumerate() {
+            let Some(entry) = entry.as_object() else {
+                return Err(malformed(&format!(
+                    "invalid manifest shape: send_email[{index}] must be an object"
+                )));
+            };
+            if let Some(key) = entry.keys().find(|key| {
+                !matches!(
+                    key.as_str(),
+                    "name"
+                        | "destination_address"
+                        | "allowed_destination_addresses"
+                        | "allowed_sender_addresses"
+                        | "service"
+                )
+            }) {
+                return Err(malformed(&format!(
+                    "invalid manifest shape: send_email[{index}] declares `{key}`, which this platform does not support"
+                )));
+            }
+            let Some(name) = entry
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| is_send_email_binding_name(name))
+            else {
+                return Err(malformed(&format!(
+                    "invalid manifest shape: send_email[{index}].name must be a valid binding name"
+                )));
+            };
+            if !names.insert(name.to_string()) {
+                return Err(malformed(&format!(
+                    "invalid manifest shape: duplicate send_email binding name {name:?}"
+                )));
+            }
+            if obj
+                .get("vars")
+                .and_then(Value::as_object)
+                .is_some_and(|vars| vars.contains_key(name))
+            {
+                return Err(malformed(&format!(
+                    "send_email binding name {name:?} conflicts with vars.{name}"
+                )));
+            }
+            if let Some(bindings_map) = bindings {
+                for (key, value) in bindings_map {
+                    if matches!(key.as_str(), "ai" | "flagship") {
+                        continue;
+                    }
+                    let clashes = value.as_str() == Some(name)
+                        || str_array(value).is_some_and(|names| names.iter().any(|n| n == name));
+                    if clashes {
+                        return Err(malformed(&format!(
+                            "send_email binding name {name:?} conflicts with bindings.{key}"
+                        )));
+                    }
+                }
+            }
+            if let Some(value) = entry.get("destination_address") {
+                if !value
+                    .as_str()
+                    .is_some_and(|address| !address.trim().is_empty())
+                {
+                    return Err(malformed(&format!(
+                        "invalid manifest shape: send_email[{index}].destination_address must be a non-empty string"
+                    )));
+                }
+            }
+            for field in ["allowed_destination_addresses", "allowed_sender_addresses"] {
+                if let Some(value) = entry.get(field) {
+                    let valid = value.as_array().is_some_and(|items| {
+                        items
+                            .iter()
+                            .all(|item| item.as_str().is_some_and(|s| !s.trim().is_empty()))
+                    });
+                    if !valid {
+                        return Err(malformed(&format!(
+                            "invalid manifest shape: send_email[{index}].{field} must be an array of non-empty strings"
+                        )));
+                    }
+                }
+            }
+            if let Some(service) = entry.get("service") {
+                if service.as_str() != Some(crate::host::void_deploy::PROXY_SCRIPT_NAME) {
+                    return Err(malformed(&format!(
+                        "invalid manifest shape: send_email[{index}].service is platform-owned"
                     )));
                 }
             }
@@ -684,6 +834,7 @@ pub fn validate_manifest_with_capabilities(
             "live",
             "migrations",
             "sandbox",
+            "send_email",
         ] {
             if obj.contains_key(key) {
                 return Err(Refusal::Malformed(format!(
@@ -801,12 +952,11 @@ pub fn validate_manifest_with_capabilities(
         deferred_edge.push("assetConfig(translated)".to_string());
     }
 
-    // `limits.cpuMs` is the only limit Cello honours (`limits.cpu_ms`,
-    // whole milliseconds, 1..=300000 — the workerd 5-minute ceiling; see
-    // cello/docs/reference/cloudflare-compat.md). `limits.subRequests` is
-    // a 1.17 manifest-v10 field: validated in the stock shape, then refused
-    // because the platform does not advertise `workerSettings`. Anything
-    // else in `limits` would die at activation, so refuse it here, loudly.
+    // `limits.cpuMs` becomes Cello `limits.cpu_ms` (whole milliseconds,
+    // 1..=300000 — the workerd 5-minute ceiling) and `limits.subRequests`
+    // becomes Cello `limits.subrequests` (positive integer up to
+    // 4294967295). Both are shape-checked here; anything else in `limits`
+    // would die at activation, so refuse it loudly.
     if let Some(limits) = obj.get("limits") {
         let limits_obj = limits.as_object().ok_or_else(|| {
             Refusal::Malformed("invalid manifest shape: limits must be an object".into())
@@ -824,17 +974,13 @@ pub fn validate_manifest_with_capabilities(
                     let valid = limits_obj
                         .get("subRequests")
                         .and_then(Value::as_u64)
-                        .is_some_and(|n| (1..=9_007_199_254_740_991).contains(&n));
+                        .is_some_and(|n| (1..=u64::from(u32::MAX)).contains(&n));
                     if !valid {
                         return Err(Refusal::Malformed(
-                            "invalid manifest shape: limits.subRequests must be a positive integer"
+                            "invalid manifest shape: limits.subRequests must be a positive integer up to 4294967295"
                                 .into(),
                         ));
                     }
-                    return Err(Refusal::Capability {
-                        capability: "workerSettings",
-                        message: "This Void platform does not support manifest limits.subRequests (worker settings).".into(),
-                    });
                 }
                 other => {
                     return Err(Refusal::Malformed(format!(
@@ -853,8 +999,9 @@ pub fn validate_manifest_with_capabilities(
         }
     }
     // Manifest v10 Worker settings: `placement` is validated against the
-    // stock shape, then refused (no Smart Placement on a single-host
-    // platform; the CLI gates it behind `/capabilities.workerSettings`).
+    // stock shape and accepted as a no-op. This platform runs each app in
+    // one fleet on one host, so Smart Placement has no placement decision
+    // to make; the binding and execution semantics are identical to `off`.
     if let Some(placement) = obj.get("placement") {
         if version < 10 {
             return Err(malformed(
@@ -873,11 +1020,6 @@ pub fn validate_manifest_with_capabilities(
                 "invalid manifest shape: placement must be { mode: \"smart\" | \"off\", hint?: string }",
             ));
         }
-        return Err(Refusal::Capability {
-            capability: "workerSettings",
-            message: "This Void platform does not support manifest placement (worker settings)."
-                .into(),
-        });
     }
 
     let canonical_json = canonical(manifest);
@@ -1584,7 +1726,16 @@ fn validate_edge(
 /// which are slug-prefixed (globally addressed). `entry` is the boot
 /// module the deploy handler resolved (`workerMain` or the Void default):
 /// the config and the entry check agree on it.
-pub fn cello_config(slug: &str, validated: &Validated, entry: &str) -> Value {
+///
+/// `version` supplies the deployment identity for a manifest
+/// `bindings.versionMetadata` binding. Production always passes it; the
+/// test-only [`cello_config`] wrapper covers manifests without one.
+pub fn cello_config_with_version(
+    slug: &str,
+    validated: &Validated,
+    entry: &str,
+    version: Option<&VersionMetadata<'_>>,
+) -> Value {
     let manifest = &validated.manifest;
     let bindings = manifest.get("bindings").and_then(Value::as_object);
     let names = |key: &str| -> Vec<String> {
@@ -1913,19 +2064,95 @@ pub fn cello_config(slug: &str, validated: &Validated, entry: &str) -> Value {
         }
     }
 
+    // Workers AI through Cello's native `ai` binding, backed by the
+    // cohosted void-proxy over the platform wire (`/ai/<action>`). The
+    // legacy `bindings.ai: true` marker only declares `void/ai` usage and
+    // needs no binding; a named `workersAi` (or string `ai`) binding gets it.
+    if let Some(binding) = workers_ai_binding(manifest) {
+        config.insert(
+            "ai".into(),
+            serde_json::json!({
+                "binding": binding,
+                "service": crate::host::void_deploy::PROXY_SCRIPT_NAME,
+            }),
+        );
+    }
+    if let Some(entries) = manifest.get("send_email").and_then(Value::as_array) {
+        let send_email: Vec<Value> = entries
+            .iter()
+            .filter_map(|entry| {
+                let entry = entry.as_object()?;
+                let mut out = serde_json::Map::new();
+                out.insert("name".into(), entry.get("name")?.clone());
+                out.insert(
+                    "service".into(),
+                    Value::String(crate::host::void_deploy::PROXY_SCRIPT_NAME.to_string()),
+                );
+                for field in [
+                    "destination_address",
+                    "allowed_destination_addresses",
+                    "allowed_sender_addresses",
+                ] {
+                    if let Some(value) = entry.get(field) {
+                        out.insert(field.to_string(), value.clone());
+                    }
+                }
+                Some(Value::Object(out))
+            })
+            .collect();
+        if !send_email.is_empty() {
+            config.insert("send_email".into(), Value::Array(send_email));
+        }
+    }
+    if let (Some(binding), Some(version)) = (
+        manifest
+            .get("bindings")
+            .and_then(|bindings| bindings.get("versionMetadata"))
+            .and_then(Value::as_str),
+        version,
+    ) {
+        config.insert(
+            "version_metadata".into(),
+            serde_json::json!({
+                "binding": binding,
+                "id": version.id,
+                "tag": version.tag,
+                "timestamp": version.timestamp,
+            }),
+        );
+    }
     if !vars.is_empty() {
         config.insert("vars".into(), Value::Object(vars));
     }
-    // Validated above: the only key that can be present is `cpuMs`, in
-    // Cello's 1..=300000 range. Absent `limits` means Cello's default.
+    // Validated above: `cpuMs` (Cello `cpu_ms`, 1..=300000) and
+    // `subRequests` (Cello `subrequests`, 1..=4294967295). Absent keys mean
+    // Cello's defaults.
+    let mut limits = serde_json::Map::new();
     if let Some(cpu_ms) = manifest
         .get("limits")
         .and_then(|limits| limits.get("cpuMs"))
         .and_then(Value::as_u64)
     {
-        config.insert("limits".into(), serde_json::json!({ "cpu_ms": cpu_ms }));
+        limits.insert("cpu_ms".into(), Value::from(cpu_ms));
+    }
+    if let Some(subrequests) = manifest
+        .get("limits")
+        .and_then(|limits| limits.get("subRequests"))
+        .and_then(Value::as_u64)
+    {
+        limits.insert("subrequests".into(), Value::from(subrequests));
+    }
+    if !limits.is_empty() {
+        config.insert("limits".into(), Value::Object(limits));
     }
     Value::Object(config)
+}
+
+/// Test helper: build the config for manifests that carry no deployment
+/// identity (every test not exercising `bindings.versionMetadata`).
+#[cfg(test)]
+pub fn cello_config(slug: &str, validated: &Validated, entry: &str) -> Value {
+    cello_config_with_version(slug, validated, entry, None)
 }
 
 #[cfg(test)]
@@ -2043,20 +2270,22 @@ mod tests {
         )
         .expect("enabled AI accepts both manifest markers");
         assert_eq!(workers_ai_binding(&ai_ok.manifest), Some("AI"));
-        assert!(crate::api::void_platform::edge_wrap::needs_wrapper(
-            &ai_ok.manifest
-        ));
-        let source =
-            crate::api::void_platform::edge_wrap::wrapper_source("index.js", &ai_ok.manifest);
         assert!(
-            source.contains("const __aiBindingName = \"AI\";"),
-            "binding name embedded"
+            !crate::api::void_platform::edge_wrap::needs_wrapper(&ai_ok.manifest),
+            "AI no longer forces the edge wrapper"
         );
-        assert!(
-            source.contains("__resolveEnv(env)"),
-            "fetch env carries the platform binding"
+        let config = cello_config("my-app", &ai_ok, "index.js");
+        assert_eq!(
+            config.get("ai"),
+            Some(&json!({"binding": "AI", "service": "noite-void-proxy"})),
+            "AI is a native Cello binding backed by the cohosted proxy"
         );
-        assert!(source.contains("toMarkdown"), "binding exposes toMarkdown");
+        assert_eq!(
+            config.get("main"),
+            Some(&Value::from("index.js")),
+            "AI-only deploys keep the entry unwrapped"
+        );
+        assert!(config.get("send_email").is_none());
         let conflict = validate_manifest_with_ai(
             &json!({
                 "version": 10,
@@ -2090,7 +2319,7 @@ mod tests {
     }
 
     #[test]
-    fn v10_worker_settings_are_shape_checked_then_capability_refused() {
+    fn v10_worker_settings_are_shape_checked_and_translated() {
         // Version gating follows upstream: v10-only fields fail shape on
         // older manifests before any capability check.
         for version in [7, 9] {
@@ -2117,43 +2346,58 @@ mod tests {
                 );
             }
         }
-        // Valid v10 fields are refused as the capability the CLI probes.
-        for (manifest, capability) in [
-            (
-                json!({ "version": 10, "bindings": { "workersAi": "AI" } }),
-                "workersAi",
-            ),
-            (
-                json!({ "version": 10, "bindings": { "versionMetadata": "VERSION_METADATA" } }),
-                "workerSettings",
-            ),
-            (
-                json!({ "version": 10, "bindings": {}, "limits": { "subRequests": 50 } }),
-                "workerSettings",
-            ),
-            (
-                json!({ "version": 10, "bindings": {}, "placement": { "mode": "smart" } }),
-                "workerSettings",
-            ),
-        ] {
-            let err = validate_manifest(&manifest, false, true).unwrap_err();
-            assert_eq!(
-                err.status(),
-                axum::http::StatusCode::NOT_IMPLEMENTED,
-                "{manifest}"
-            );
-            assert_eq!(
-                err.body().get("capability"),
-                Some(&Value::from(capability)),
-                "{manifest}: {:?}",
-                err.body()
-            );
-        }
+        // Workers AI still needs the operator's AI capability.
+        let workers_ai = validate_manifest(
+            &json!({ "version": 10, "bindings": { "workersAi": "AI" } }),
+            false,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(workers_ai.status(), axum::http::StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(
+            workers_ai.body().get("capability"),
+            Some(&Value::from("workersAi"))
+        );
+        let validated = validate_manifest(
+            &json!({
+                "version": 10,
+                "bindings": { "versionMetadata": "VERSION_METADATA" },
+                "limits": { "subRequests": 50, "cpuMs": 100 },
+                "placement": { "mode": "smart", "hint": "wnam" },
+            }),
+            false,
+            true,
+        )
+        .expect("v10 worker settings validate");
+        let version = VersionMetadata {
+            id: "dep-123",
+            tag: "",
+            timestamp: "2026-12-17T12:00:00.000Z",
+        };
+        let config = cello_config_with_version("my-app", &validated, "index.js", Some(&version));
+        assert_eq!(
+            config.get("version_metadata"),
+            Some(&json!({
+                "binding": "VERSION_METADATA",
+                "id": "dep-123",
+                "tag": "",
+                "timestamp": "2026-12-17T12:00:00.000Z",
+            }))
+        );
+        assert_eq!(
+            config.get("limits"),
+            Some(&json!({"cpu_ms": 100, "subrequests": 50}))
+        );
+        assert!(
+            config.get("placement").is_none(),
+            "placement is accepted as a no-op on one host"
+        );
         // Malformed v10 field shapes are 400, matching the stock shape check.
         for manifest in [
             json!({ "version": 10, "bindings": { "workersAi": "__VOID" } }),
             json!({ "version": 10, "bindings": { "versionMetadata": "bad name" } }),
             json!({ "version": 10, "bindings": {}, "limits": { "subRequests": 0 } }),
+            json!({ "version": 10, "bindings": {}, "limits": { "subRequests": 4_294_967_296_u64 } }),
             json!({ "version": 10, "bindings": {}, "placement": { "mode": "maybe" } }),
             json!({ "version": 10, "bindings": {}, "placement": { "mode": "off", "extra": 1 } }),
             json!({ "version": 10, "bindings": {}, "placement": { "mode": "off", "hint": 1 } }),
@@ -2170,6 +2414,97 @@ mod tests {
                 "{manifest}: {:?}",
                 err.body()
             );
+        }
+    }
+
+    #[test]
+    fn send_email_bindings_map_to_cello_with_the_proxy_service() {
+        let validated = validate_manifest(
+            &json!({
+                "version": 10,
+                "bindings": {},
+                "send_email": [
+                    {
+                        "name": "EMAIL",
+                        "destination_address": "verified@example.com",
+                        "allowed_sender_addresses": ["noreply@example.com"],
+                    },
+                    {
+                        "name": "SEND_EMAIL",
+                        "allowed_destination_addresses": ["a@example.com"],
+                    },
+                ],
+            }),
+            false,
+            true,
+        )
+        .expect("send_email validates");
+        let config = cello_config("my-app", &validated, "index.js");
+        assert_eq!(
+            config.get("send_email"),
+            Some(&json!([
+                {
+                    "name": "EMAIL",
+                    "service": "noite-void-proxy",
+                    "destination_address": "verified@example.com",
+                    "allowed_sender_addresses": ["noreply@example.com"],
+                },
+                {
+                    "name": "SEND_EMAIL",
+                    "service": "noite-void-proxy",
+                    "allowed_destination_addresses": ["a@example.com"],
+                },
+            ]))
+        );
+        for manifest in [
+            json!({ "version": 10, "bindings": {}, "send_email": {} }),
+            json!({ "version": 10, "bindings": {}, "send_email": [{"destination_address": "a@b"}] }),
+            json!({ "version": 10, "bindings": {}, "send_email": [{"name": "EMAIL", "service": "other"}] }),
+            json!({ "version": 10, "bindings": {}, "send_email": [{"name": "EMAIL"}, {"name": "EMAIL"}] }),
+            json!({ "version": 10, "bindings": {}, "vars": {"EMAIL": "x"}, "send_email": [{"name": "EMAIL"}] }),
+        ] {
+            let err = validate_manifest(&manifest, false, true).unwrap_err();
+            assert_eq!(
+                err.status(),
+                axum::http::StatusCode::BAD_REQUEST,
+                "{manifest}"
+            );
+        }
+        // A workerless deploy cannot carry bindings.
+        let err = validate_manifest(
+            &json!({
+                "version": 10,
+                "type": "static",
+                "bindings": {},
+                "send_email": [{"name": "EMAIL"}],
+            }),
+            false,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.status(), axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn version_metadata_binding_names_must_be_unique() {
+        for manifest in [
+            json!({
+                "version": 10,
+                "bindings": { "versionMetadata": "VERSION", "workersAi": "VERSION" },
+            }),
+            json!({
+                "version": 10,
+                "bindings": { "versionMetadata": "VERSION" },
+                "vars": { "VERSION": "x" },
+            }),
+        ] {
+            let err = validate_manifest_with_ai(&manifest, false, true, true).unwrap_err();
+            assert_eq!(
+                err.status(),
+                axum::http::StatusCode::BAD_REQUEST,
+                "{manifest}"
+            );
+            assert!(err.body().to_string().contains("conflicts"), "{manifest}");
         }
     }
 

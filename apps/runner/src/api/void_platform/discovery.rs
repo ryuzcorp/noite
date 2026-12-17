@@ -168,8 +168,10 @@ pub async fn discovery_handler(
 /// on: the runner accepts and retains the deployment's original sources
 /// separately from the Worker bundle in the `void_original_sources` CAS store.
 /// `workersAi` follows the operator's AI config (`bindings.workersAi` is served
-/// by the AI proxy). The rest stay off so the CLI refuses those features
-/// client-side with its own upgrade message before any byte is uploaded.
+/// by Cello's native AI binding). `workerSettings` is on: `versionMetadata`,
+/// `limits.subRequests` and `placement` are all honoured. The rest stay off so
+/// the CLI refuses those features client-side with its own upgrade message
+/// before any byte is uploaded.
 pub async fn capabilities_handler(State(state): State<AppState>) -> impl IntoResponse {
     Json(deploy_capabilities_json(
         state.config.void_proxy.ai_enabled(),
@@ -186,7 +188,7 @@ fn deploy_capabilities_json(ai_enabled: bool) -> Value {
         "flagship": false,
         "images": false,
         "workersAi": ai_enabled,
-        "workerSettings": false,
+        "workerSettings": true,
         "migrationProtocolVersion": 2,
         "supportedClassifierVersions": [1],
     })
@@ -270,7 +272,7 @@ mod tests {
                 ("flagship", false),
                 ("images", false),
                 ("workersAi", want),
-                ("workerSettings", false),
+                ("workerSettings", true),
             ] {
                 assert_eq!(caps.get(name), Some(&Value::Bool(expected)), "{name}");
             }

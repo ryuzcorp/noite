@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use crate::{
     db,
     deployment_target::{
-        advance_desired_unless_in_flight, ensure_production_target, get_deployment,
+        advance_desired_unless_in_flight_assigned, ensure_production_target, get_deployment,
         in_flight_deployment, open_deployment, AdvanceOutcome, TargetDeployStatus, TargetIntent,
     },
     host::{exec, s3},
@@ -234,6 +234,16 @@ pub(super) async fn drive_upload(
     }
     let manifest = validated.manifest.clone();
     let artifact_digest = validated.artifact_digest.clone();
+    // The deployment id is created before staging so a manifest's
+    // `bindings.versionMetadata` can carry the exact id this attempt serves
+    // and its creation time as the binding timestamp.
+    let attempt_id = crate::models::new_id();
+    let created_at = now_iso();
+    let version_metadata = super::manifest::VersionMetadata {
+        id: &attempt_id,
+        tag: "",
+        timestamp: &created_at,
+    };
     // Workerless targets (`type: static/spa`) carry no Worker: rules that
     // need one are refused in validation, so no wrapper is ever staged for
     // them — the assets block alone serves the site.
@@ -272,7 +282,12 @@ pub(super) async fn drive_upload(
     } else {
         entry.clone()
     };
-    let config = super::manifest::cello_config(&app.slug, &validated, &main);
+    let config = super::manifest::cello_config_with_version(
+        &app.slug,
+        &validated,
+        &main,
+        Some(&version_metadata),
+    );
     // The default sandbox recipe, staged beside the generated config when
     // the validated manifest asks for the runner default (SPEC-V2 §14
     // slice 2): the CLI-stripped `containers[]` entry never reaches the
@@ -331,10 +346,12 @@ pub(super) async fn drive_upload(
         )),
         has_token: &|id| crate::host::cancel::CANCELS.contains(id),
     };
-    let outcome = advance_desired_unless_in_flight(
+    let outcome = advance_desired_unless_in_flight_assigned(
         &state.pool,
         &target.id,
         &sha,
+        &attempt_id,
+        &created_at,
         TargetIntent::Upload,
         &orphan,
     )
@@ -373,7 +390,7 @@ pub(super) async fn drive_upload(
             return Err(conflict_in_progress(&deployment_id));
         }
     };
-    let now = now_iso();
+    let now = created_at;
     let _ = sqlx::query(
         "INSERT OR REPLACE INTO void_deployment_meta (deployment_id, client_sha, synthetic_sha, manifest_json, artifact_digest, asset_manifest_json, created_at) \
          VALUES (?, ?, ?, ?, ?, ?, ?)",

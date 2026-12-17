@@ -4178,7 +4178,7 @@ mod tests {
             ("flagship", false),
             ("images", false),
             ("workersAi", false),
-            ("workerSettings", false),
+            ("workerSettings", true),
         ] {
             assert_eq!(caps[name], want, "{name}: {caps}");
         }

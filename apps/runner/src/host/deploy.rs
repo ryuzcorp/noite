@@ -2807,6 +2807,17 @@ async fn deploy_inner_stages(
             )
             .await?;
     }
+    // A native wrangler-style app that declares Cello's `ai` or
+    // `send_email` bindings gets the same cohosted proxy script as a Void
+    // app (Cello resolves each binding's `service` target within the fleet).
+    let proxies_runtime = void_app || config_uses_void_proxy(&deploy_root)?;
+    // The version metadata binding's values come from the host: the
+    // deployment id this attempt serves and its RFC 3339 creation time.
+    let deployment_created_at = get_deployment(pool, &fence.deployment_id)
+        .await?
+        .map(|row| row.created_at)
+        .unwrap_or_else(crate::models::now_iso);
+    fill_version_metadata(&deploy_root, &fence.deployment_id, &deployment_created_at)?;
     // Artifact built and checks passed: the candidate stages next. A newer
     // generation that won the target while the build ran stops this run
     // before it stages anything, instead of burning the heavy slot further.
@@ -2977,7 +2988,7 @@ async fn deploy_inner_stages(
     // as app Worker vars, so the merges must never see them. The
     // required check above already ran on the full list; anything else
     // `VOID_PROXY_*` stays in the remainder and fails its merge loudly.
-    let (proxy_settings, worker_settings) = if void_app {
+    let (proxy_settings, worker_settings) = if proxies_runtime {
         void_proxy::split_proxy_settings(worker_settings)
     } else {
         (void_proxy::ProxySettings::default(), worker_settings)
@@ -2999,7 +3010,7 @@ async fn deploy_inner_stages(
     // cohosted scripts first. The ensured token rides along so the proxy
     // render below reuses this deploy's value instead of re-reading the
     // row (a rotation landing between the two would split app and proxy).
-    let void_proxy_token: Option<String> = if void_app {
+    let void_proxy_token: Option<String> = if proxies_runtime {
         let merged = void_deploy::merge_void_root(
             pool,
             app,
@@ -3567,8 +3578,9 @@ async fn deploy_inner_stages(
         // its pointer, so a health gate here could never pass): it migrates
         // after activation below, against the adopted fleet. A failed
         // migration still fails the deploy with nothing activated on a
-        // redeploy, so the previous generation keeps serving. There is no
-        // proxy token on a non-Void fleet, so none rides along.
+        // redeploy, so the previous generation keeps serving. A native app
+        // that declares an `ai`/`send_email` binding still carries the
+        // cohosted proxy (and its token); other non-Void apps do not.
         let staged = void_cohost::stage_fleet_in_order(
             pool,
             &app.id,
@@ -3637,7 +3649,14 @@ async fn deploy_inner_stages(
                 }
             }
         }
-        probe_staged_generation(cfg, &cello, &staged, None, &mut *progress).await?;
+        probe_staged_generation(
+            cfg,
+            &cello,
+            &staged,
+            void_proxy_token.as_deref(),
+            &mut *progress,
+        )
+        .await?;
         // A stop in the probe window must not activate: the staged pointer is
         // the last irreversible step before the fleet serves it. The commit
         // and the stop check are one atomic step, so a 200 answer for a stop
@@ -6882,24 +6901,129 @@ const RUNNER_WRANGLER_KEYS: &[&str] = &["release", "build"];
 /// translates away instead of failing the deploy:
 /// - deployment-target metadata with no Noite equivalent: `observability`,
 ///   `upload_source_maps`, `workers_dev`, `preview_urls`, `previews`;
-/// - bindings Noite does not provide: `images` (Cloudflare Images) and
-///   `send_email` (Email Service). The Worker reads both as missing
-///   (`env.IMAGES`/`env.EMAIL` are `undefined`): an app that degrades without
-///   them (Ember falls back to file previews and Resend-or-nothing email)
-///   deploys and serves; anything else fails at runtime, named in the deploy
-///   log — never silently.
+/// - `images` (Cloudflare Images), which Noite does not provide. The Worker
+///   reads it as missing (`env.IMAGES` is `undefined`): an app that degrades
+///   without it (Ember falls back to file previews) deploys and serves;
+///   anything else fails at runtime, named in the deploy log — never silently.
 ///
-/// Anything else Cello refuses still fails the deploy, so a typo'd key can
-/// never silently lose a binding.
+/// `send_email`, `ai`, `version_metadata`, `limits` and `placement` are no
+/// longer translated away: `send_email` and `ai` are mapped to Cello's native
+/// bindings backed by the cohosted void-proxy, `version_metadata` is filled
+/// from the deployment identity, and `placement` is validated and dropped as
+/// a single-host no-op. Anything else Cello refuses still fails the deploy,
+/// so a typo'd key can never silently lose a binding.
 const CELLO_UNSUPPORTED_KEYS: &[&str] = &[
     "images",
-    "send_email",
     "observability",
     "upload_source_maps",
     "workers_dev",
     "preview_urls",
     "previews",
 ];
+
+/// Map Wrangler-shaped `send_email` and `ai` declarations onto Cello's native
+/// bindings. Cello requires the delivery/AI `service` to name the cohosted
+/// script; Noite owns that script (`noite-void-proxy`), so an entry without a
+/// service gets it and an entry naming a different service is refused. A
+/// Wrangler `placement` is validated with Void's exact shape and dropped: a
+/// single-host platform has nothing to place and the Worker semantics match
+/// `mode: "off"`.
+fn translate_platform_bindings(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+) -> anyhow::Result<bool> {
+    let mut changed = false;
+    if let Some(send_email) = obj.get_mut("send_email") {
+        let entries = send_email
+            .as_array_mut()
+            .with_context(|| "wrangler config `send_email` must be an array of binding objects")?;
+        for (index, entry) in entries.iter_mut().enumerate() {
+            let entry = entry.as_object_mut().with_context(|| {
+                format!("wrangler config `send_email[{index}]` must be an object")
+            })?;
+            if let Some(key) = entry.keys().find(|key| {
+                !matches!(
+                    key.as_str(),
+                    "name"
+                        | "destination_address"
+                        | "allowed_destination_addresses"
+                        | "allowed_sender_addresses"
+                        | "service"
+                )
+            }) {
+                anyhow::bail!(
+                    "wrangler config `send_email[{index}]` declares `{key}`, which this platform does not support"
+                );
+            }
+            let name = entry
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .with_context(|| {
+                    format!("wrangler config `send_email[{index}]` needs a string `name`")
+                })?;
+            if name.is_empty() || name == "__proto__" || name.len() > 128 {
+                anyhow::bail!("wrangler config `send_email[{index}]` has an invalid binding name");
+            }
+            match entry.get("service").and_then(serde_json::Value::as_str) {
+                Some(service) if service == void_deploy::PROXY_SCRIPT_NAME => {}
+                Some(service) => anyhow::bail!(
+                    "wrangler config `send_email[{index}]` service {service:?} is platform-owned"
+                ),
+                None => {
+                    entry.insert(
+                        "service".into(),
+                        serde_json::Value::String(void_deploy::PROXY_SCRIPT_NAME.to_string()),
+                    );
+                    changed = true;
+                }
+            }
+        }
+    }
+    if let Some(ai) = obj.get_mut("ai") {
+        let ai = ai
+            .as_object_mut()
+            .with_context(|| "wrangler config `ai` must be an object")?;
+        if let Some(key) = ai
+            .keys()
+            .find(|key| !matches!(key.as_str(), "binding" | "service"))
+        {
+            anyhow::bail!(
+                "wrangler config `ai` declares `{key}`, which this platform does not support"
+            );
+        }
+        ai.get("binding")
+            .and_then(serde_json::Value::as_str)
+            .with_context(|| "wrangler config `ai` needs a string `binding`")?;
+        match ai.get("service").and_then(serde_json::Value::as_str) {
+            Some(service) if service == void_deploy::PROXY_SCRIPT_NAME => {}
+            Some(service) => {
+                anyhow::bail!("wrangler config `ai` service {service:?} is platform-owned")
+            }
+            None => {
+                ai.insert(
+                    "service".into(),
+                    serde_json::Value::String(void_deploy::PROXY_SCRIPT_NAME.to_string()),
+                );
+                changed = true;
+            }
+        }
+    }
+    if let Some(placement) = obj.remove("placement") {
+        let shape_ok = placement.as_object().is_some_and(|p| {
+            p.get("mode")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|mode| matches!(mode, "smart" | "off"))
+                && p.keys().all(|key| key == "mode" || key == "hint")
+                && p.get("hint").is_none_or(serde_json::Value::is_string)
+        });
+        if !shape_ok {
+            anyhow::bail!(
+                "invalid manifest shape: placement must be {{ mode: \"smart\" | \"off\", hint?: string }}"
+            );
+        }
+        changed = true;
+    }
+    Ok(changed)
+}
 
 /// Wrangler's default module rules (`DEFAULT_MODULE_RULES` in its bundle),
 /// minus what Cello cannot express: Text for `**/*.txt`, `**/*.html` and
@@ -7039,6 +7163,7 @@ fn translate_wrangler_config(text: &str) -> anyhow::Result<Option<(String, Vec<S
             changed = true;
         }
     }
+    changed |= translate_platform_bindings(obj)?;
     // Cello refuses `rules` next to `no_bundle` (the files deploy as-is, so
     // there is nothing to apply them to): inject only for bundled configs.
     let no_bundle = obj.get("no_bundle").and_then(serde_json::Value::as_bool) == Some(true);
@@ -7074,6 +7199,98 @@ async fn has_wrangler_config(dir: &Path) -> anyhow::Result<bool> {
         if tokio::fs::try_exists(dir.join(name)).await? {
             return Ok(true);
         }
+    }
+    Ok(false)
+}
+
+/// Fill Cello's host-supplied `version_metadata` fields for the deploy root's
+/// config. Wrangler/Void configs may carry only `{ "binding": "..." }` (or
+/// omit the fields entirely); Cello requires `id`, `tag` and `timestamp`. The
+/// id is the deployment id this run serves, the tag is the config's existing
+/// tag (empty when absent), and the timestamp is the deployment's creation
+/// time in RFC 3339. A config without `version_metadata` is left untouched.
+fn fill_version_metadata(
+    deploy_root: &Path,
+    deployment_id: &str,
+    created_at: &str,
+) -> anyhow::Result<bool> {
+    for name in ["wrangler.jsonc", "wrangler.json"] {
+        let path = deploy_root.join(name);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let mut value = crate::host::storage::parse_wrangler(&text)?;
+        let Some(obj) = value.as_object_mut() else {
+            continue;
+        };
+        let Some(version) = obj.get_mut("version_metadata") else {
+            return Ok(false);
+        };
+        let meta = version
+            .as_object_mut()
+            .with_context(|| "config `version_metadata` must be an object")?;
+        if let Some(key) = meta
+            .keys()
+            .find(|key| !matches!(key.as_str(), "binding" | "id" | "tag" | "timestamp"))
+        {
+            anyhow::bail!("config `version_metadata` declares `{key}`, which cello does not model");
+        }
+        let binding = meta
+            .get("binding")
+            .and_then(serde_json::Value::as_str)
+            .filter(|binding| !binding.is_empty())
+            .with_context(|| "config `version_metadata` has no `binding`")?
+            .to_string();
+        let tag = meta
+            .get("tag")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let next = serde_json::json!({
+            "binding": binding,
+            "id": deployment_id,
+            "tag": tag,
+            "timestamp": created_at,
+        });
+        if !meta
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|id| id == deployment_id)
+            || meta.get("tag").and_then(serde_json::Value::as_str) != Some(tag.as_str())
+            || meta.get("timestamp").and_then(serde_json::Value::as_str) != Some(created_at)
+        {
+            *version = next;
+            build_output::write_fresh(&path, &serde_json::to_string_pretty(&value)?)?;
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    Ok(false)
+}
+
+/// Whether the deploy root's config declares Node-bridged `ai` or
+/// `send_email` bindings backed by the cohosted proxy, so a native
+/// wrangler-style app gets the same proxy script as a Void app.
+fn config_uses_void_proxy(deploy_root: &Path) -> anyhow::Result<bool> {
+    for name in ["wrangler.jsonc", "wrangler.json"] {
+        let path = deploy_root.join(name);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let value = crate::host::storage::parse_wrangler(&text)?;
+        let uses = value.get("ai").is_some_and(|ai| {
+            ai.get("service").and_then(serde_json::Value::as_str)
+                == Some(void_deploy::PROXY_SCRIPT_NAME)
+        }) || value
+            .get("send_email")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    entry.get("service").and_then(serde_json::Value::as_str)
+                        == Some(void_deploy::PROXY_SCRIPT_NAME)
+                })
+            });
+        return Ok(uses);
     }
     Ok(false)
 }
@@ -8267,8 +8484,10 @@ mod tests {
     #[test]
     fn cloudflare_only_keys_are_translated_away_before_cello_deploy() {
         // Ember's shape: deployment-target metadata plus bindings Noite does
-        // not provide. Cello refuses every one, so the runner translates them
-        // away and the deploy succeeds with the bindings reading as missing.
+        // not provide. Cello refuses those, so the runner translates them
+        // away and the deploy succeeds with `env.IMAGES` missing; `send_email`
+        // is now honoured as Cello's native binding through the cohosted
+        // proxy.
         let jsonc = "{\n  \"name\": \"ember\",\n  \"main\": \"apps/worker/src/index.ts\",\n  \"compatibility_flags\": [\"nodejs_compat\"],\n  \"observability\": { \"enabled\": true },\n  \"upload_source_maps\": true,\n  \"workers_dev\": true,\n  \"preview_urls\": false,\n  \"previews\": {},\n  \"images\": { \"binding\": \"IMAGES\" },\n  \"send_email\": [{ \"name\": \"EMAIL\" }],\n  \"vars\": { \"STORAGE_BACKEND\": \"do-sqlite\" },\n  \"d1_databases\": [{ \"binding\": \"DB\" }]\n}";
         let (out, mut dropped, _) = translate_wrangler_config(jsonc)
             .unwrap()
@@ -8282,7 +8501,6 @@ mod tests {
                 "observability",
                 "preview_urls",
                 "previews",
-                "send_email",
                 "upload_source_maps",
                 "workers_dev",
             ]
@@ -8290,10 +8508,82 @@ mod tests {
         for key in dropped.iter() {
             assert!(v.get(key).is_none(), "{key} survives");
         }
+        assert_eq!(
+            v["send_email"],
+            json!([{"name": "EMAIL", "service": "noite-void-proxy"}])
+        );
         assert_eq!(v["name"], "ember");
         assert_eq!(v["main"], "apps/worker/src/index.ts");
         assert_eq!(v["vars"]["STORAGE_BACKEND"], "do-sqlite");
         assert_eq!(v["d1_databases"][0]["binding"], "DB");
+    }
+
+    #[test]
+    fn native_bindings_map_to_cello_and_placement_is_validated() {
+        let config = "{\n  \"name\": \"native\",\n  \"main\": \"worker.js\",\n  \"ai\": {\"binding\": \"AI\"},\n  \"send_email\": [{\"name\": \"EMAIL\", \"allowed_sender_addresses\": [\"a@example.com\"]}, {\"name\": \"EMAIL2\", \"destination_address\": \"b@example.com\"}],\n  \"placement\": {\"mode\": \"smart\", \"hint\": \"wnam\"},\n  \"limits\": {\"cpu_ms\": 100, \"subrequests\": 10},\n  \"version_metadata\": {\"binding\": \"VERSION\"}\n}";
+        let (out, dropped, _) = translate_wrangler_config(config)
+            .unwrap()
+            .expect("rewritten");
+        assert!(dropped.is_empty(), "{dropped:?}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            v["ai"],
+            json!({"binding": "AI", "service": "noite-void-proxy"})
+        );
+        assert_eq!(
+            v["send_email"],
+            json!([
+                {"name": "EMAIL", "service": "noite-void-proxy", "allowed_sender_addresses": ["a@example.com"]},
+                {"name": "EMAIL2", "service": "noite-void-proxy", "destination_address": "b@example.com"}
+            ])
+        );
+        assert!(v.get("placement").is_none(), "single-host no-op");
+        assert_eq!(v["limits"], json!({"cpu_ms": 100, "subrequests": 10}));
+        assert_eq!(v["version_metadata"], json!({"binding": "VERSION"}));
+        // A different delivery/AI service is platform-owned, and a malformed
+        // placement is refused with Void's exact shape message.
+        for bad in [
+            "{\"name\":\"x\",\"send_email\":[{\"name\":\"EMAIL\",\"service\":\"other\"}]}",
+            "{\"name\":\"x\",\"ai\":{\"binding\":\"AI\",\"service\":\"other\"}}",
+            "{\"name\":\"x\",\"placement\":{\"mode\":\"maybe\"}}",
+            "{\"name\":\"x\",\"placement\":{\"mode\":\"off\",\"extra\":1}}",
+        ] {
+            assert!(translate_wrangler_config(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn version_metadata_fills_from_the_deployment_identity() {
+        let tree = crate::testutil::TempDir::new("noite-version-meta");
+        std::fs::write(
+            tree.path().join("wrangler.json"),
+            r#"{"name":"v","main":"w.js","version_metadata":{"binding":"VERSION","tag":"v1"}}"#,
+        )
+        .unwrap();
+        assert!(
+            super::fill_version_metadata(tree.path(), "dep-42", "2026-12-17T12:00:00.000Z")
+                .unwrap()
+        );
+        let value: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(tree.path().join("wrangler.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            value["version_metadata"],
+            json!({
+                "binding": "VERSION",
+                "id": "dep-42",
+                "tag": "v1",
+                "timestamp": "2026-12-17T12:00:00.000Z",
+            })
+        );
+        // Configs without the binding are left alone.
+        let plain = crate::testutil::TempDir::new("noite-version-plain");
+        std::fs::write(plain.path().join("wrangler.json"), r#"{"name":"v"}"#).unwrap();
+        assert!(
+            !super::fill_version_metadata(plain.path(), "dep-42", "2026-12-17T12:00:00.000Z")
+                .unwrap()
+        );
     }
 
     #[test]

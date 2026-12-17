@@ -509,6 +509,9 @@ jobs:
           E2E_API_PORT: "9873"
           HTTP_PORT: "9880"
           RUSTFS_API_PORT: "9800"
+          # Loopback OpenAI-compatible stub started inside the runner
+          # container below (single tenancy allows loopback http).
+          NOITE_AI_BASE_URL: "http://127.0.0.1:18999/v1"
         run: |
           docker compose -p "$PROJECT" -f docker/compose.yaml -f docker/compose.e2e.yaml up -d
           for i in $(seq 1 60); do
@@ -534,6 +537,44 @@ jobs:
             --scope instance:admin --instance --label void-compat)
           echo "$grant_json" | python3 -c "import json,sys,os; open(os.environ['GITHUB_ENV'],'a').write('APPROVE_TOKEN=%s\n' % json.load(sys.stdin)['bearer'])"
           echo "grant minted"
+      # The conformance fixture deploys through the stock CLI with the
+      # `cloudflare.ai` binding when the platform advertises workersAi, so
+      # the lane needs a real reachable OpenAI-compatible upstream. The
+      # release image carries node; run the stub on loopback inside the
+      # runner container (the fleet shares its network namespace) and fail
+      # early if it is not answering.
+      - name: start AI stub
+        env:
+          PROJECT: void-compat
+        run: |
+          compose="docker compose -p $PROJECT -f docker/compose.yaml -f docker/compose.e2e.yaml"
+          cat > /tmp/ai-stub.cjs <<'EOF'
+          const http = require("node:http");
+          const server = http.createServer((req, res) => {
+            let body = "";
+            req.on("data", (chunk) => (body += chunk));
+            req.on("end", () => {
+              res.setHeader("content-type", "application/json");
+              if (req.url && req.url.endsWith("/models")) {
+                res.end(JSON.stringify({ object: "list", data: [{ id: "stub-model", object: "model" }] }));
+                return;
+              }
+              res.end(
+                JSON.stringify({
+                  id: "stub",
+                  object: "chat.completion",
+                  choices: [
+                    { index: 0, message: { role: "assistant", content: "pong" }, finish_reason: "stop" },
+                  ],
+                })
+              );
+            });
+          });
+          server.listen(18999, "127.0.0.1");
+          EOF
+          $compose cp /tmp/ai-stub.cjs noite:/tmp/ai-stub.cjs
+          $compose exec -d noite node /tmp/ai-stub.cjs
+          $compose exec -T noite curl -fsS http://127.0.0.1:18999/v1/models
       # Pinned stock CLI per matrix entry, installed into scratch (never
       # the real ~/.void: the script redirects HOME/registry itself).
       - name: install stock void CLI
