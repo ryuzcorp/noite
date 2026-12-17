@@ -294,6 +294,11 @@ function ErrorDetailPanel({
   });
 
   const backHref = projectHref(instanceId, projectRef, "errors");
+  const replayHref = projectHref(
+    instanceId,
+    projectRef,
+    `labs/replay?error=${encodeURIComponent(fingerprint)}`,
+  );
   const loadingValue = loading();
   const failureValue = failure();
   const detailValue = detail();
@@ -358,6 +363,9 @@ function ErrorDetailPanel({
               {statusLabel(issue.status)}
             </span>
             {issue.regressed ? <span class={badge({ variant: "warning" })}>Regressed</span> : null}
+            <Link href={replayHref} class={button({ variant: "outline", size: "sm" })}>
+              Reproduce in Replay
+            </Link>
           </Row>
         }
       >

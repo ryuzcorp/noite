@@ -30,6 +30,7 @@ import { hasScope, readSession } from "../../../../_lib/console.ts";
 import { absoluteTime, shortSha, span, timeAgo } from "../../../../_lib/format.ts";
 import { projectHref, useConsoleRoute } from "../../../../_lib/route.ts";
 import { listCiRuns, queueCiRun, RunnerError, shaError } from "../../../../_lib/runner.ts";
+import { DeploymentsSubNav } from "../../../../_project-kit.tsx";
 import { CopyChip, LoadingRows, NeedsScope } from "../../../../_ui.tsx";
 
 const TERMINAL: Record<string, true> = {
@@ -152,6 +153,7 @@ export default function CiPage() {
 
   return (
     <Stack>
+      <DeploymentsSubNav section="ci" instanceId={route.instanceId} projectRef={route.projectRef} />
       <Section
         title="CI runs"
         aside={

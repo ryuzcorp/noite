@@ -48,6 +48,7 @@ import {
   type LogLevelFilter,
   type ParsedLogLine,
 } from "../../../../_observe-kit.tsx";
+import { ObservabilitySubNav } from "../../../../_project-kit.tsx";
 import { LoadingRows, Unpaired } from "../../../../_ui.tsx";
 
 const LIVE_LIMIT = 1000;
@@ -256,13 +257,22 @@ export default function Logs() {
   return (
     <LogsPanel
       key={`${route.instanceId}:${route.projectRef}`}
+      instanceId={route.instanceId}
       projectRef={route.projectRef}
       runnerUrl={route.runnerUrl}
     />
   );
 }
 
-function LogsPanel({ projectRef, runnerUrl }: { projectRef: string; runnerUrl: string }) {
+function LogsPanel({
+  instanceId,
+  projectRef,
+  runnerUrl,
+}: {
+  instanceId: string;
+  projectRef: string;
+  runnerUrl: string;
+}) {
   const mode = atom<Mode>("live");
 
   const liveLines = atom<string[]>([]);
@@ -556,6 +566,7 @@ function LogsPanel({ projectRef, runnerUrl }: { projectRef: string; runnerUrl: s
 
   return (
     <div class={stylex.attrs(styles.pageStack).class}>
+      <ObservabilitySubNav section="logs" instanceId={instanceId} projectRef={projectRef} />
       <Panel>
         <div class={stylex.attrs(styles.toolbar).class}>
           <div class={stylex.attrs(styles.toolbarGroup).class}>

@@ -24,7 +24,7 @@ import {
   type DeploymentRow,
   type FilterChoice,
 } from "../../../../_lib/api-deploys.ts";
-import { hasScope } from "../../../../_lib/console.ts";
+import { hasScope, readSession } from "../../../../_lib/console.ts";
 import { shortSha } from "../../../../_lib/format.ts";
 import {
   opsCancelled,
@@ -36,6 +36,7 @@ import {
   OpsConfirm,
 } from "../../../../_lib/machines.ts";
 import {
+  getProject,
   listDeployments,
   listTargets,
   newIdempotencyKey,
@@ -54,7 +55,13 @@ import {
   type Failure,
   type RowMenuAction,
 } from "../../../../_deploys-kit.tsx";
-import type { TargetSummary } from "../../../../_lib/api.ts";
+import type { Project, TargetSummary } from "../../../../_lib/api.ts";
+import {
+  DeploymentsSubNav,
+  deriveGitUrl,
+  gitDeployCommands,
+  voidDeployCommands,
+} from "../../../../_project-kit.tsx";
 
 const styles = stylex.create({
   stack: {
@@ -91,7 +98,56 @@ const styles = stylex.create({
     justifyContent: "center",
     paddingBlock: "0.25rem",
   },
+  emptyBody: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "0.75rem",
+    padding: "1rem",
+  },
+  emptyTitle: {
+    fontSize: "0.875rem",
+    color: colors.foreground,
+  },
+  snippetGrid: {
+    display: "grid",
+    gap: "0.75rem",
+    gridTemplateColumns: "repeat(auto-fit, minmax(16rem, 1fr))",
+  },
+  snippetCard: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "0.5rem",
+    padding: "0.75rem 0.875rem",
+    borderRadius: "0.5rem",
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: colors.border,
+    backgroundColor: colors.muted,
+    minWidth: 0,
+  },
+  snippetTitle: {
+    fontSize: "0.8125rem",
+    fontWeight: 600,
+    color: colors.foreground,
+  },
+  snippetCode: {
+    margin: 0,
+    fontFamily: "var(--font-mono)",
+    fontSize: "0.75rem",
+    lineHeight: 1.6,
+    color: colors.mutedForeground,
+    overflowX: "auto",
+    whiteSpace: "pre",
+  },
 });
+
+function projectSection(pathname: string): string {
+  const parts = pathname.split("/").filter((part) => part !== "");
+  if (parts[0] !== "i" || parts[2] !== "p" || parts[4] === undefined) {
+    return "";
+  }
+  return parts.slice(4).join("/");
+}
 
 interface PendingAction {
   kind: "rollback" | "promote";
@@ -135,6 +191,7 @@ export default function DeploymentsPage() {
   const targetFilter = atom(router.query.get("target") ?? "");
   const targets = atom<TargetSummary[]>([]);
   const deployments = atom<DeploymentAttempt[]>([]);
+  const project = atom<Project | null>(null);
   const nextCursor = atom<string | null>(null);
   const loading = atom(true);
   const loadingMore = atom(false);
@@ -151,13 +208,14 @@ export default function DeploymentsPage() {
     loading.set(true);
     failure.set(null);
     try {
-      const [page, targetList] = await Promise.all([
+      const [page, targetList, projectRow] = await Promise.all([
         listDeployments(
           runnerUrl,
           projectRef,
           deploymentFilters({ status: statusFilter(), targetId: targetFilter() }),
         ),
         listTargets(runnerUrl, projectRef).catch((): TargetSummary[] => []),
+        getProject(runnerUrl, projectRef).catch((): Project | null => null),
       ]);
       if (token !== loadToken) {
         return;
@@ -165,6 +223,7 @@ export default function DeploymentsPage() {
       deployments.set(page.deployments as DeploymentAttempt[]);
       nextCursor.set(page.nextCursor ?? null);
       targets.set(targetList);
+      project.set(projectRow);
     } catch (error) {
       if (token === loadToken) {
         failure.set(failureOf(error));
@@ -412,9 +471,19 @@ export default function DeploymentsPage() {
   const dialogCopy = action === null ? null : actionCopy(action);
   const dialogBusy = confirmState._tag === "Sending";
   const dialogError = confirmState._tag === "Failed" ? confirmState.error : null;
+  const apiOrigin = readSession()?.apiOrigin ?? "";
+  const projectRow = project();
+  const gitUrl = deriveGitUrl(apiOrigin, projectRow?.slug ?? projectRef, projectRow?.gitUrl);
+  const gitCommands = gitDeployCommands(gitUrl);
+  const voidCommands = voidDeployCommands(apiOrigin);
 
   return (
     <div class={stylex.attrs(styles.stack).class}>
+      <DeploymentsSubNav
+        section={projectSection(router.path)}
+        instanceId={instanceId}
+        projectRef={projectRef}
+      />
       <Section
         title="Deployments"
         aside={<Status status={live() ? "ok" : "idle"} label={live() ? "Live" : "Connecting"} />}
@@ -463,11 +532,10 @@ export default function DeploymentsPage() {
         <LoadingRows count={4} />
       ) : attempts.length === 0 && failure() === null ? (
         <Panel>
-          <Blank
-            text={hasFilters ? "No deployments match these filters." : "No deployments yet."}
-            cli={hasFilters ? undefined : "void deploy"}
-            action={
-              hasFilters ? (
+          {hasFilters ? (
+            <Blank
+              text="No deployments match these filters."
+              action={
                 <button
                   type="button"
                   class={button({ variant: "outline", size: "sm" })}
@@ -475,9 +543,25 @@ export default function DeploymentsPage() {
                 >
                   Clear filters
                 </button>
-              ) : undefined
-            }
-          />
+              }
+            />
+          ) : (
+            <div class={stylex.attrs(styles.emptyBody).class}>
+              <span class={stylex.attrs(styles.emptyTitle).class}>No deployments yet.</span>
+              <div class={stylex.attrs(styles.snippetGrid).class}>
+                <div class={stylex.attrs(styles.snippetCard).class}>
+                  <span class={stylex.attrs(styles.snippetTitle).class}>Deploy with Git</span>
+                  <pre class={stylex.attrs(styles.snippetCode).class}>{gitCommands.join("\n")}</pre>
+                </div>
+                <div class={stylex.attrs(styles.snippetCard).class}>
+                  <span class={stylex.attrs(styles.snippetTitle).class}>Deploy with Void CLI</span>
+                  <pre class={stylex.attrs(styles.snippetCode).class}>
+                    {voidCommands.join("\n")}
+                  </pre>
+                </div>
+              </div>
+            </div>
+          )}
         </Panel>
       ) : attempts.length === 0 ? null : (
         <Panel>

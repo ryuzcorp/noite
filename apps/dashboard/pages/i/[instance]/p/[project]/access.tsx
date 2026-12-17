@@ -30,6 +30,7 @@ import {
   type ProjectProtection,
 } from "../../../../_lib/protection.ts";
 import { useConsoleRoute } from "../../../../_lib/route.ts";
+import { SettingsSubNav } from "../../../../_project-kit.tsx";
 import { LoadingRows, NeedsScope } from "../../../../_ui.tsx";
 
 const styles = stylex.create({
@@ -203,6 +204,7 @@ export default function ProjectAccessPage() {
 
   return (
     <Stack>
+      <SettingsSubNav section="access" instanceId={route.instanceId} projectRef={projectRef} />
       <Section title="Sign in with Noite ID">
         {loadError() === null ? null : (
           <NeedsScope
@@ -285,7 +287,9 @@ export default function ProjectAccessPage() {
                         <ErrorText>Pick at least one group, or choose everyone.</ErrorText>
                       ) : null}
                       {!canAdmin ? (
-                        <MutedText>Pair with instance:admin to change group access.</MutedText>
+                        <MutedText>
+                          You need instance admin permissions to change group access.
+                        </MutedText>
                       ) : null}
                     </TightStack>
                   </FieldBox>

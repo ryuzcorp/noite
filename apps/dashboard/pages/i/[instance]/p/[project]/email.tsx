@@ -65,6 +65,7 @@ import {
 } from "../../../../_lib/email.ts";
 import { absoluteTime, timeAgo } from "../../../../_lib/format.ts";
 import { useConsoleRoute } from "../../../../_lib/route.ts";
+import { SettingsSubNav } from "../../../../_project-kit.tsx";
 import { CopyChip, LoadingRows, NeedsScope } from "../../../../_ui.tsx";
 
 const styles = stylex.create({
@@ -418,30 +419,46 @@ export default function ProjectEmailPage() {
 
   const infoLoading = instanceInfo.loading();
   const infoError = instanceInfo.error();
+  const subNav = (
+    <SettingsSubNav section="email" instanceId={route.instanceId} projectRef={projectRef} />
+  );
   if (infoLoading && emailStatus === undefined) {
-    return <LoadingRows count={4} />;
+    return (
+      <div class={stylex.attrs(styles.stack).class}>
+        {subNav}
+        <LoadingRows count={4} />
+      </div>
+    );
   }
   if (infoError !== null && emailStatus === undefined) {
-    return <FailureNote error={infoError} scope="project:read" />;
+    return (
+      <div class={stylex.attrs(styles.stack).class}>
+        {subNav}
+        <FailureNote error={infoError} scope="project:read" />
+      </div>
+    );
   }
   if (emailStatus?.enabled !== true) {
     return (
-      <Panel>
-        <div class={stylex.attrs(styles.disabledBox).class}>
-          <p class={stylex.attrs(styles.rowValue).class}>
-            Email isn't set up on this instance. An administrator configures SMTP in the instance
-            settings.
-          </p>
-          <a
-            href="https://noite.now/apps/email"
-            target="_blank"
-            rel="noopener"
-            class={button({ variant: "link", size: "sm" })}
-          >
-            Email docs
-          </a>
-        </div>
-      </Panel>
+      <div class={stylex.attrs(styles.stack).class}>
+        {subNav}
+        <Panel>
+          <div class={stylex.attrs(styles.disabledBox).class}>
+            <p class={stylex.attrs(styles.rowValue).class}>
+              Email isn't set up on this instance. An administrator configures SMTP in the instance
+              settings.
+            </p>
+            <a
+              href="https://noite.now/apps/email"
+              target="_blank"
+              rel="noopener"
+              class={button({ variant: "link", size: "sm" })}
+            >
+              Email docs
+            </a>
+          </div>
+        </Panel>
+      </div>
     );
   }
 
@@ -466,6 +483,7 @@ export default function ProjectEmailPage() {
 
   return (
     <div class={stylex.attrs(styles.stack).class}>
+      {subNav}
       {loadError() === null || unsupported(loadError()) ? null : (
         <NeedsScope
           status={failureOf(loadError()).status}

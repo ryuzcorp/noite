@@ -16,6 +16,7 @@ import {
   tableHeader,
   tableRow,
 } from "coatx/table";
+import { colors } from "coatx/tokens.stylex";
 import { atom, watch } from "ilha";
 import type { View } from "ilha";
 
@@ -62,6 +63,7 @@ import {
 } from "../../../../_lib/runner.ts";
 import { clearActiveProject } from "../../../../_lib/store.ts";
 import { CopyChip, LoadingRows, NeedsScope, Note } from "../../../../_ui.tsx";
+import { RepoOriginBar, SettingsSubNav } from "../../../../_project-kit.tsx";
 
 const styles = stylex.create({
   infoGrid: {
@@ -93,6 +95,11 @@ const styles = stylex.create({
   },
   logWrap: {
     padding: "0.75rem 1rem",
+  },
+  repoLink: {
+    color: { default: colors.mutedForeground, ":hover": colors.foreground },
+    fontSize: "0.8125rem",
+    textDecoration: { default: "none", ":hover": "underline" },
   },
 });
 
@@ -601,6 +608,7 @@ export default function SettingsPage() {
 
   return (
     <Stack>
+      <SettingsSubNav section="settings" instanceId={route.instanceId} projectRef={projectRef} />
       <Section title="General">
         {settingsFailureSnapshot !== null ? (
           <NeedsScope
@@ -731,6 +739,29 @@ export default function SettingsPage() {
               </div>
             </Panel>
           </TightStack>
+        )}
+      </Section>
+
+      <Section
+        title="Repository"
+        aside={
+          <a href="#deploy-tokens" class={stylex.attrs(styles.repoLink).class}>
+            Deploy tokens
+          </a>
+        }
+      >
+        {project === null ? (
+          loading() ? (
+            <LoadingRows count={1} />
+          ) : null
+        ) : (
+          <RepoOriginBar
+            project={project}
+            apiOrigin={session?.apiOrigin ?? ""}
+            variant="card"
+            instanceId={route.instanceId}
+            projectRef={projectRef}
+          />
         )}
       </Section>
 
@@ -882,97 +913,99 @@ export default function SettingsPage() {
         )}
       </Section>
 
-      <Section
-        title="Deploy tokens"
-        aside={
-          canTokens ? (
-            <button type="button" class={button()} onclick={openCreateToken}>
-              Create token
-            </button>
-          ) : undefined
-        }
-      >
-        {tokenNotice() === null ? null : (
-          <Note tone="success" title="Deploy tokens">
-            {tokenNotice()}
-          </Note>
-        )}
-        {tokenFailureSnapshot !== null ? (
-          <NeedsScope
-            status={tokenFailureSnapshot.status}
-            code={tokenFailureSnapshot.code}
-            message={tokenFailureSnapshot.message}
-            scope="instance:admin"
-          />
-        ) : tokensLoading() ? (
-          <LoadingRows count={2} />
-        ) : (
-          <Panel>
-            {tokens().length === 0 ? (
-              <Blank text="No deploy tokens yet." cli="void project token create" />
-            ) : (
-              <div class={tableContainer()}>
-                <table class={table()}>
-                  <thead class={tableHeader()}>
-                    <tr class={tableRow()}>
-                      <th class={tableHead()}>Name</th>
-                      <th class={tableHead()}>Scopes</th>
-                      <th class={tableHead()}>Created</th>
-                      <th class={tableHead()}>Expires</th>
-                      <th class={tableHead()}>Last used</th>
-                      {canTokens ? <TableActionsHead /> : null}
-                    </tr>
-                  </thead>
-                  <tbody class={tableBody()}>
-                    {tokens().map((token) => {
-                      const revoked = token.revokedAt !== null && token.revokedAt !== undefined;
-                      return (
-                        <tr key={token.id} class={tableRow()}>
-                          <td class={tableCell()}>
-                            <Mono title={token.id}>{token.name}</Mono>
-                          </td>
-                          <td class={tableCell()}>
-                            <Mono title={token.scopes.join(" ")}>
-                              {token.scopes.length === 0 ? "—" : token.scopes.join(", ")}
-                            </Mono>
-                          </td>
-                          <td class={tableCell()} title={absoluteTime(token.createdAt)}>
-                            {timeAgo(token.createdAt)}
-                          </td>
-                          <td class={tableCell()} title={absoluteTime(token.expiresAt)}>
-                            {revoked ? "Revoked" : shortDate(token.expiresAt)}
-                          </td>
-                          <td class={tableCell()} title={absoluteTime(token.lastUsedAt)}>
-                            {token.lastUsedAt === null || token.lastUsedAt === undefined
-                              ? "Never"
-                              : timeAgo(token.lastUsedAt)}
-                          </td>
-                          {canTokens ? (
+      <div id="deploy-tokens">
+        <Section
+          title="Deploy tokens"
+          aside={
+            canTokens ? (
+              <button type="button" class={button()} onclick={openCreateToken}>
+                Create token
+              </button>
+            ) : undefined
+          }
+        >
+          {tokenNotice() === null ? null : (
+            <Note tone="success" title="Deploy tokens">
+              {tokenNotice()}
+            </Note>
+          )}
+          {tokenFailureSnapshot !== null ? (
+            <NeedsScope
+              status={tokenFailureSnapshot.status}
+              code={tokenFailureSnapshot.code}
+              message={tokenFailureSnapshot.message}
+              scope="instance:admin"
+            />
+          ) : tokensLoading() ? (
+            <LoadingRows count={2} />
+          ) : (
+            <Panel>
+              {tokens().length === 0 ? (
+                <Blank text="No deploy tokens yet." cli="void project token create" />
+              ) : (
+                <div class={tableContainer()}>
+                  <table class={table()}>
+                    <thead class={tableHeader()}>
+                      <tr class={tableRow()}>
+                        <th class={tableHead()}>Name</th>
+                        <th class={tableHead()}>Scopes</th>
+                        <th class={tableHead()}>Created</th>
+                        <th class={tableHead()}>Expires</th>
+                        <th class={tableHead()}>Last used</th>
+                        {canTokens ? <TableActionsHead /> : null}
+                      </tr>
+                    </thead>
+                    <tbody class={tableBody()}>
+                      {tokens().map((token) => {
+                        const revoked = token.revokedAt !== null && token.revokedAt !== undefined;
+                        return (
+                          <tr key={token.id} class={tableRow()}>
                             <td class={tableCell()}>
-                              {revoked ? (
-                                <MutedText>Revoked</MutedText>
-                              ) : (
-                                <button
-                                  type="button"
-                                  class={button({ variant: "ghost", size: "sm" })}
-                                  onclick={() => askRevoke(token)}
-                                >
-                                  Revoke
-                                </button>
-                              )}
+                              <Mono title={token.id}>{token.name}</Mono>
                             </td>
-                          ) : null}
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </Panel>
-        )}
-        {canTokens ? null : <MutedText>Deploy token changes need `project:deploy`.</MutedText>}
-      </Section>
+                            <td class={tableCell()}>
+                              <Mono title={token.scopes.join(" ")}>
+                                {token.scopes.length === 0 ? "—" : token.scopes.join(", ")}
+                              </Mono>
+                            </td>
+                            <td class={tableCell()} title={absoluteTime(token.createdAt)}>
+                              {timeAgo(token.createdAt)}
+                            </td>
+                            <td class={tableCell()} title={absoluteTime(token.expiresAt)}>
+                              {revoked ? "Revoked" : shortDate(token.expiresAt)}
+                            </td>
+                            <td class={tableCell()} title={absoluteTime(token.lastUsedAt)}>
+                              {token.lastUsedAt === null || token.lastUsedAt === undefined
+                                ? "Never"
+                                : timeAgo(token.lastUsedAt)}
+                            </td>
+                            {canTokens ? (
+                              <td class={tableCell()}>
+                                {revoked ? (
+                                  <MutedText>Revoked</MutedText>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    class={button({ variant: "ghost", size: "sm" })}
+                                    onclick={() => askRevoke(token)}
+                                  >
+                                    Revoke
+                                  </button>
+                                )}
+                              </td>
+                            ) : null}
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </Panel>
+          )}
+          {canTokens ? null : <MutedText>Deploy token changes need `project:deploy`.</MutedText>}
+        </Section>
+      </div>
 
       <Section title="Danger zone">
         <DangerPanel>

@@ -1,7 +1,7 @@
 // Project workspace chrome: name, production URL, live status and the tab
 // bar. Every project tab renders only its body inside this layout.
 
-import { Link, useRouter } from "@ilha/void";
+import { useRouter } from "@ilha/void";
 import * as stylex from "@stylexjs/stylex";
 import { button } from "coatx/button";
 import { colors } from "coatx/tokens.stylex";
@@ -14,10 +14,11 @@ import { Note } from "../../../../_ui.tsx";
 import { Icon } from "../../../../_shell.tsx";
 import type { Project } from "../../../../_lib/api.ts";
 import { timeAgo, shortSha } from "../../../../_lib/format.ts";
-import { parseConsolePath, projectHref, useConsoleRoute } from "../../../../_lib/route.ts";
+import { useConsoleRoute } from "../../../../_lib/route.ts";
+import { readSession } from "../../../../_lib/console.ts";
 import { getProject, readStream, RunnerError } from "../../../../_lib/runner.ts";
 import { setActiveProject } from "../../../../_lib/store.ts";
-import { PROJECT_TABS } from "../../../../_nav.ts";
+import { DeployDialog, ProjectTabs } from "../../../../_project-kit.tsx";
 
 const styles = stylex.create({
   header: {
@@ -61,36 +62,8 @@ const styles = stylex.create({
   },
   actions: {
     display: "flex",
+    alignItems: "center",
     gap: "0.5rem",
-  },
-  tabs: {
-    display: "flex",
-    gap: "0.25rem",
-    overflowX: "auto",
-    scrollbarWidth: "none",
-    borderBottomWidth: 1,
-    borderBottomStyle: "solid",
-    borderBottomColor: colors.border,
-    marginBlockEnd: "1.5rem",
-  },
-  tab: {
-    position: "relative",
-    flexShrink: 0,
-    paddingBlock: "0.625rem",
-    paddingInline: "0.625rem",
-    fontSize: "0.875rem",
-    color: { default: colors.mutedForeground, ":hover": colors.foreground },
-    textDecoration: "none",
-    whiteSpace: "nowrap",
-    borderBottomWidth: 2,
-    borderBottomStyle: "solid",
-    borderBottomColor: "transparent",
-    marginBlockEnd: -1,
-  },
-  tabActive: {
-    color: colors.foreground,
-    fontWeight: 600,
-    borderBottomColor: colors.foreground,
   },
   skeletonName: {
     display: "inline-block",
@@ -115,11 +88,21 @@ function hostOf(url: string): string {
   }
 }
 
+/** The subpath below `/p/:project` ("" for the overview). */
+function projectSection(pathname: string): string {
+  const parts = pathname.split("/").filter((part) => part !== "");
+  if (parts[0] !== "i" || parts[2] !== "p" || parts[4] === undefined) {
+    return "";
+  }
+  return parts.slice(4).join("/");
+}
+
 export default function ProjectLayout({ children }: { children?: View }) {
   const route = useConsoleRoute();
   const path = useRouter().path;
   const project = atom<Project | null>(null);
   const failure = atom<{ status: number; message: string } | null>(null);
+  const deployOpen = atom(false);
 
   watch.once((ctx) => {
     if (ctx.ssr || typeof window === "undefined") {
@@ -165,10 +148,11 @@ export default function ProjectLayout({ children }: { children?: View }) {
     };
   });
 
-  const section = parseConsolePath(path).section;
+  const section = projectSection(path);
   const current = project();
   const error = failure();
   const url = current === null ? null : projectUrl(current);
+  const apiOrigin = readSession()?.apiOrigin ?? "";
 
   return (
     <div>
@@ -214,29 +198,17 @@ export default function ProjectLayout({ children }: { children?: View }) {
               <Icon icon={ArrowUpRight} />
             </a>
           )}
-          <Link
-            href={projectHref(route.instanceId, route.projectRef, "deployments")}
+          <button
+            type="button"
             class={button({ size: "sm" })}
+            disabled={current === null}
+            onclick={() => deployOpen.set(true)}
           >
-            Deployments
-          </Link>
+            Deploy
+          </button>
         </div>
       </div>
-      <nav aria-label="Project" class={stylex.attrs(styles.tabs).class}>
-        {PROJECT_TABS.map((tab) => {
-          const active = section === tab.segment;
-          return (
-            <Link
-              key={tab.segment}
-              href={projectHref(route.instanceId, route.projectRef, tab.segment)}
-              aria-current={active ? "page" : undefined}
-              class={stylex.attrs(styles.tab, active && styles.tabActive).class}
-            >
-              {tab.label}
-            </Link>
-          );
-        })}
-      </nav>
+      <ProjectTabs section={section} instanceId={route.instanceId} projectRef={route.projectRef} />
       {error === null ? null : error.status === 404 ? (
         <Note tone="warning" title="Project not found">
           No project matches “{route.projectRef}” on this instance.
@@ -247,6 +219,16 @@ export default function ProjectLayout({ children }: { children?: View }) {
         </Note>
       )}
       {error?.status === 404 ? null : children}
+      {current === null ? null : (
+        <DeployDialog
+          open={deployOpen()}
+          onClose={() => deployOpen.set(false)}
+          apiOrigin={apiOrigin}
+          project={current}
+          instanceId={route.instanceId}
+          projectRef={route.projectRef}
+        />
+      )}
     </div>
   );
 }

@@ -2,6 +2,7 @@
 // the immutable redacted diff and display summary, cancel a queued run, and
 // dump the live D1 schema. Needs `project:replay` to start runs.
 
+import { useRouter } from "@ilha/void";
 import * as stylex from "@stylexjs/stylex";
 import { button } from "coatx/button";
 import { input } from "coatx/input";
@@ -45,6 +46,7 @@ import {
   shaError,
   startReplay,
 } from "../../../../../_lib/runner.ts";
+import { DeploymentsSubNav } from "../../../../../_project-kit.tsx";
 import { Mono, NeedsScope, Note } from "../../../../../_ui.tsx";
 
 const styles = stylex.create({
@@ -67,14 +69,16 @@ function failureOf(error: unknown): Failure {
 
 export default function ReplayPage() {
   const route = useConsoleRoute();
+  const router = useRouter();
   const runnerUrl = route.runnerUrl;
   const projectRef = route.projectRef;
+  const errorHint = (router.query.get("error") ?? "").trim();
   const session = readSession();
   const canRun = session !== null && (hasScope("project:replay") || hasScope("instance:admin"));
 
   const baseSha = atom("");
   const headSha = atom("");
-  const scenario = atom("");
+  const scenario = atom(errorHint === "" ? "" : `Reproduce error ${errorHint}`);
   const replayId = atom("");
   const run = atom<ReplayRunSummary | null>(null);
   const diff = atom<ReplayDiff | null>(null);
@@ -194,6 +198,16 @@ export default function ReplayPage() {
 
   return (
     <Stack>
+      <DeploymentsSubNav
+        section="labs/replay"
+        instanceId={route.instanceId}
+        projectRef={route.projectRef}
+      />
+      {errorHint === "" ? null : (
+        <Note tone="info" title="Error replay">
+          Reproducing error <KitMono>{errorHint}</KitMono> from the Errors page.
+        </Note>
+      )}
       <Section title="Replay a D1 regression">
         {failureSnapshot === null ? null : failureSnapshot.status === 0 ? (
           <Note tone="destructive" title="Replay failed">

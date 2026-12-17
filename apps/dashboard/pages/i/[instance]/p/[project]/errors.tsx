@@ -42,6 +42,7 @@ import {
   ObserveDenied,
   type Failure,
 } from "../../../../_observe-kit.tsx";
+import { ObservabilitySubNav } from "../../../../_project-kit.tsx";
 import { LoadingRows, Note, Unpaired } from "../../../../_ui.tsx";
 
 type IssueStatus = "open" | "resolved" | "ignored";
@@ -305,6 +306,7 @@ function ErrorsPanel({
 
   return (
     <div class={stylex.attrs(styles.pageStack).class}>
+      <ObservabilitySubNav section="errors" instanceId={instanceId} projectRef={projectRef} />
       <div class={stylex.attrs(styles.toolbar).class}>
         <SegmentedControl
           aria-label="Issue status"

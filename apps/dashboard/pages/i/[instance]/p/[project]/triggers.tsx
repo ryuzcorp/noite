@@ -20,6 +20,7 @@ import { getProjectTriggers } from "../../../../_lib/api-config.ts";
 import { absoluteTime, compact, timeAgo } from "../../../../_lib/format.ts";
 import { useConsoleRoute } from "../../../../_lib/route.ts";
 import { RunnerError } from "../../../../_lib/runner.ts";
+import { SettingsSubNav } from "../../../../_project-kit.tsx";
 import { LoadingRows, NeedsScope } from "../../../../_ui.tsx";
 
 const styles = stylex.create({
@@ -516,6 +517,7 @@ export default function TriggersPage() {
 
   return (
     <Stack>
+      <SettingsSubNav section="triggers" instanceId={route.instanceId} projectRef={projectRef} />
       {failureSnapshot !== null ? (
         <NeedsScope
           status={failureSnapshot.status}

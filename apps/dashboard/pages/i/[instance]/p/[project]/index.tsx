@@ -1,6 +1,6 @@
-// Project Overview tab: production panel with its live URL and actions,
-// 24 h KPI strip from metrics, recent deployments, previews and a resource
-// count summary. The project header/tabs come from the scoped layout.
+// Project Overview tab: repository origin and service shortcuts, production
+// actions, 24 h KPI strip from metrics, recent deployments, previews and a
+// resource count summary. The project header/tabs come from the scoped layout.
 
 import { Link, useRouter } from "@ilha/void";
 import * as stylex from "@stylexjs/stylex";
@@ -25,7 +25,7 @@ import {
   type PreviewDetail,
   type ProjectDeployView,
 } from "../../../../_lib/api-deploys.ts";
-import { hasScope } from "../../../../_lib/console.ts";
+import { hasScope, readSession } from "../../../../_lib/console.ts";
 import {
   absoluteTime,
   compact,
@@ -55,7 +55,7 @@ import {
   opsSucceeded,
   OpsConfirm,
 } from "../../../../_lib/machines.ts";
-import { CopyChip, LoadingRows, Subtle } from "../../../../_ui.tsx";
+import { LoadingRows, Subtle } from "../../../../_ui.tsx";
 import {
   ConfirmDialog,
   createNotifier,
@@ -67,6 +67,7 @@ import {
   type RowMenuAction,
 } from "../../../../_deploys-kit.tsx";
 import type { AppMetric, TargetSummary } from "../../../../_lib/api.ts";
+import { RepoOriginBar } from "../../../../_project-kit.tsx";
 
 const styles = stylex.create({
   stack: {
@@ -89,17 +90,8 @@ const styles = stylex.create({
     display: "flex",
     flexWrap: "wrap",
     alignItems: "center",
-    justifyContent: "space-between",
+    justifyContent: "flex-end",
     gap: "0.75rem",
-  },
-  url: {
-    fontFamily: "var(--font-mono)",
-    fontSize: "0.9375rem",
-    fontWeight: 600,
-    color: colors.foreground,
-    textDecoration: "none",
-    wordBreak: "break-all",
-    backgroundColor: { default: "transparent", ":hover": colors.primary },
   },
   actions: {
     display: "flex",
@@ -183,12 +175,11 @@ const styles = stylex.create({
     fontSize: "0.875rem",
   },
   previewLink: {
-    color: colors.foreground,
+    color: { default: colors.foreground, ":hover": colors.primary },
     fontWeight: 500,
-    textDecoration: "none",
+    textDecoration: { default: "none", ":hover": "underline" },
     fontFamily: "var(--font-mono)",
     fontSize: "0.8125rem",
-    backgroundColor: { default: "transparent", ":hover": colors.primary },
   },
   previewSide: {
     display: "flex",
@@ -200,9 +191,8 @@ const styles = stylex.create({
   previewUrl: {
     fontFamily: "var(--font-mono)",
     fontSize: "0.75rem",
-    color: colors.mutedForeground,
-    textDecoration: "none",
-    backgroundColor: { default: "transparent", ":hover": colors.primary },
+    color: { default: colors.mutedForeground, ":hover": colors.primary },
+    textDecoration: { default: "none", ":hover": "underline" },
   },
   resources: {
     display: "grid",
@@ -230,10 +220,29 @@ const styles = stylex.create({
     color: colors.foreground,
   },
   asideLink: {
-    color: colors.mutedForeground,
+    color: { default: colors.mutedForeground, ":hover": colors.foreground },
     fontSize: "0.8125rem",
-    textDecoration: "none",
-    backgroundColor: { default: "transparent", ":hover": colors.foreground },
+    textDecoration: { default: "none", ":hover": "underline" },
+  },
+  serviceBar: {
+    display: "flex",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: "0.5rem",
+  },
+  servicePill: {
+    display: "inline-flex",
+    alignItems: "center",
+    paddingBlock: "0.3rem",
+    paddingInline: "0.7rem",
+    borderRadius: "999px",
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    color: { default: colors.foreground, ":hover": colors.primary },
+    fontSize: "0.8125rem",
+    textDecoration: { default: "none", ":hover": "underline" },
   },
   field: {
     display: "flex",
@@ -268,6 +277,14 @@ interface PendingAction {
   targetLabel: string;
   idempotencyKey: string;
 }
+
+const SERVICE_LINKS: readonly { label: string; tab: string }[] = [
+  { label: "Data", tab: "data" },
+  { label: "Access", tab: "access" },
+  { label: "Email", tab: "email" },
+  { label: "Triggers", tab: "triggers" },
+  { label: "CI", tab: "ci" },
+];
 
 const RESOURCE_LINKS: readonly {
   key: keyof Pick<ResourceState, "d1" | "r2" | "do" | "kv">;
@@ -312,6 +329,7 @@ export default function ProjectOverviewPage() {
   const router = useRouter();
   const { instanceId, projectRef, runnerUrl } = route;
   const canDeploy = hasScope("project:deploy");
+  const apiOrigin = readSession()?.apiOrigin ?? "";
   const canReadData = hasScope("project:data:read");
 
   const project = atom<ProjectDeployView | null>(null);
@@ -434,7 +452,6 @@ export default function ProjectOverviewPage() {
       : servingAttempt?.status !== undefined && servingAttempt.status !== ""
         ? servingAttempt.status
         : (detail?.status ?? "");
-  const url = detail?.url ?? "";
   const domains = detail?.domains ?? [];
   const kpis = metricKpis(metrics());
   const hasMetrics = metrics().length > 0;
@@ -653,32 +670,31 @@ export default function ProjectOverviewPage() {
         <LoadingRows count={3} />
       ) : detail === null ? null : (
         <div class={stylex.attrs(styles.stack).class}>
+          <Section title="Repository">
+            <RepoOriginBar
+              project={detail}
+              apiOrigin={apiOrigin}
+              variant="card"
+              instanceId={instanceId}
+              projectRef={projectRef}
+            />
+            <div class={stylex.attrs(styles.serviceBar).class}>
+              {SERVICE_LINKS.map((item) => (
+                <Link
+                  key={item.tab}
+                  href={projectHref(instanceId, projectRef, item.tab)}
+                  class={stylex.attrs(styles.servicePill).class}
+                >
+                  {item.label}
+                </Link>
+              ))}
+            </div>
+          </Section>
+
           <Section title="Production" aside={<Status status={productionStatus} />}>
             <div class={stylex.attrs(styles.prodPanel).class}>
               <div class={stylex.attrs(styles.prodTop).class}>
-                {url === "" ? (
-                  <Muted>No production URL assigned</Muted>
-                ) : (
-                  <a
-                    href={url}
-                    target="_blank"
-                    rel="noreferrer"
-                    class={stylex.attrs(styles.url).class}
-                  >
-                    {url}
-                  </a>
-                )}
                 <div class={stylex.attrs(styles.actions).class}>
-                  {url === "" ? null : (
-                    <a
-                      href={url}
-                      target="_blank"
-                      rel="noreferrer"
-                      class={button({ variant: "outline", size: "sm" })}
-                    >
-                      Visit
-                    </a>
-                  )}
                   {canDeploy ? (
                     <button
                       type="button"
@@ -703,14 +719,11 @@ export default function ProjectOverviewPage() {
               </div>
               <div class={stylex.attrs(styles.prodGrid).class}>
                 <div class={stylex.attrs(styles.metaCell).class}>
-                  <span class={stylex.attrs(styles.metaLabel).class}>Serving commit</span>
+                  <span class={stylex.attrs(styles.metaLabel).class}>Latest commit</span>
                   <div class={stylex.attrs(styles.metaValue).class}>
-                    {servingSha === "" ? (
-                      <Muted>Nothing deployed</Muted>
+                    {commitMessage === "" ? (
+                      <Muted>{servingSha === "" ? "Nothing deployed" : "No commit message"}</Muted>
                     ) : (
-                      <CopyChip value={servingSha} display={shortSha(servingSha)} />
-                    )}
-                    {commitMessage === "" ? null : (
                       <span class={stylex.attrs(styles.message).class} title={commitMessage}>
                         {commitMessage}
                       </span>

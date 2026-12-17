@@ -79,7 +79,11 @@ export function sourceModeOf(project: ProjectSource): SourceMode {
 }
 
 export function gitDeployCommands(gitUrl: string): readonly string[] {
-  return [`git remote add noite ${gitUrl}`, 'git add -A && git commit -m "deploy"', "git push noite main"];
+  return [
+    `git remote add noite ${gitUrl}`,
+    'git add -A && git commit -m "deploy"',
+    "git push noite main",
+  ];
 }
 
 export function voidDeployCommands(apiOrigin: string): readonly string[] {
@@ -615,12 +619,18 @@ export function DeployDialog({
           </DialogDescription>
         </div>
         <div class={stylex.attrs(styles.dialogBody).class}>
-          <div role="tablist" aria-label="Deploy method" class={stylex.attrs(styles.dialogTabs).class}>
+          <div
+            role="tablist"
+            aria-label="Deploy method"
+            class={stylex.attrs(styles.dialogTabs).class}
+          >
             <button
               type="button"
               role="tab"
               aria-selected={tab() === "git"}
-              class={stylex.attrs(styles.dialogTab, tab() === "git" && styles.dialogTabActive).class}
+              class={
+                stylex.attrs(styles.dialogTab, tab() === "git" && styles.dialogTabActive).class
+              }
               onclick={() => tab.set("git")}
             >
               Git
@@ -629,7 +639,9 @@ export function DeployDialog({
               type="button"
               role="tab"
               aria-selected={tab() === "void"}
-              class={stylex.attrs(styles.dialogTab, tab() === "void" && styles.dialogTabActive).class}
+              class={
+                stylex.attrs(styles.dialogTab, tab() === "void" && styles.dialogTabActive).class
+              }
               onclick={() => tab.set("void")}
             >
               Void CLI
@@ -640,7 +652,11 @@ export function DeployDialog({
               <span class={stylex.attrs(styles.fieldLabel).class}>Repository Origin</span>
               <div class={stylex.attrs(styles.repoRow).class}>
                 <code class={stylex.attrs(styles.commandText).class}>{gitUrl}</code>
-                <CopyChip value={gitUrl} display="Copy" title={`Copy repository origin ${gitUrl}`} />
+                <CopyChip
+                  value={gitUrl}
+                  display="Copy"
+                  title={`Copy repository origin ${gitUrl}`}
+                />
               </div>
               <p class={stylex.attrs(styles.note).class}>
                 Git pushes authenticate with a deploy token from{" "}
@@ -652,7 +668,11 @@ export function DeployDialog({
               <CommandList commands={gitDeployCommands(gitUrl)} />
             </div>
           ) : (
-            <div role="tabpanel" aria-label="Void CLI" class={stylex.attrs(styles.dialogPanel).class}>
+            <div
+              role="tabpanel"
+              aria-label="Void CLI"
+              class={stylex.attrs(styles.dialogPanel).class}
+            >
               <p class={stylex.attrs(styles.note).class}>
                 Connect this machine to <code>{apiOrigin}</code> and deploy the current directory.
               </p>
@@ -691,10 +711,12 @@ export function RepoOriginBar({
   return (
     <>
       <div
-        class={stylex.attrs(
-          styles.originBar,
-          variant === "card" ? styles.originCard : styles.originInline,
-        ).class}
+        class={
+          stylex.attrs(
+            styles.originBar,
+            variant === "card" ? styles.originCard : styles.originInline,
+          ).class
+        }
       >
         <div class={stylex.attrs(styles.originMain).class}>
           <span class={badge({ variant: SOURCE_MODE_VARIANT[mode] })}>
@@ -725,4 +747,3 @@ export function RepoOriginBar({
     </>
   );
 }
-

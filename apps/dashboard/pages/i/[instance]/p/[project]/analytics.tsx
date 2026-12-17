@@ -31,6 +31,7 @@ import {
   type ChartSeries,
   type Failure,
 } from "../../../../_observe-kit.tsx";
+import { ObservabilitySubNav } from "../../../../_project-kit.tsx";
 import { LoadingRows, Unpaired } from "../../../../_ui.tsx";
 
 const RANGES: readonly { value: AnalyticsRange; label: string }[] = [
@@ -213,13 +214,22 @@ export default function Analytics() {
   return (
     <AnalyticsPanel
       key={`${route.instanceId}:${route.projectRef}`}
+      instanceId={route.instanceId}
       projectRef={route.projectRef}
       runnerUrl={route.runnerUrl}
     />
   );
 }
 
-function AnalyticsPanel({ projectRef, runnerUrl }: { projectRef: string; runnerUrl: string }) {
+function AnalyticsPanel({
+  instanceId,
+  projectRef,
+  runnerUrl,
+}: {
+  instanceId: string;
+  projectRef: string;
+  runnerUrl: string;
+}) {
   const range = atom<AnalyticsRange>("7d");
   const analytics = atom<AnalyticsResponse | null>(null);
   const analyticsLoading = atom(true);
@@ -405,6 +415,7 @@ function AnalyticsPanel({ projectRef, runnerUrl }: { projectRef: string; runnerU
 
   return (
     <div class={stylex.attrs(styles.pageStack).class}>
+      <ObservabilitySubNav section="analytics" instanceId={instanceId} projectRef={projectRef} />
       <div class={stylex.attrs(styles.toolbar).class}>
         <SegmentedControl
           aria-label="Traffic range"
