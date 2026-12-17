@@ -10,6 +10,7 @@ import { SCOPES } from "../scopes.ts";
 import {
   clearOAuthNonceCookie,
   completeConnect,
+  defaultDisplayNameForOrigin,
   disconnectInstance,
   fetchRunnerMe,
   oauthNonceCookieName,
@@ -1053,6 +1054,10 @@ describe("instance sign-in flows", () => {
     expect(instance?.owner_user_id).toBe(result.userId);
     expect(instance?.principal_id).toBe("principal-1");
     expect(instance?.signin_enabled).toBe(1);
+    expect(instance?.display_name).toBe("example.com");
+    expect(defaultDisplayNameForOrigin("https://api.noite.now")).toBe("noite.now");
+    expect(defaultDisplayNameForOrigin("https://API.Example.COM")).toBe("example.com");
+    expect(defaultDisplayNameForOrigin("https://noite.now")).toBe("noite.now");
     expect(await getPending(db, started.state)).toBeNull();
     const session = await db
       .prepare("SELECT * FROM console_session WHERE user_id = ?")
@@ -1655,7 +1660,47 @@ describe("instance sign-in flows", () => {
     ]);
     const pending = await getPending(db, started.state);
     expect(pending?.api_origin).toBe("https://api.noite.now");
-    expect(pending?.display_name).toBe("api.noite.now");
+    expect(pending?.display_name).toBe("noite.now");
+    expect(pending?.return_to).toBe("/");
+    expect(new URL(started.authorizeUrl).origin).toBe("https://api.noite.now");
+  });
+
+  test("connect retries https://api.<host> when discovery fails on a non-api origin", async () => {
+    const calls: string[] = [];
+    const fetchImpl = (async (input: string | URL | Request) => {
+      const url = String(input instanceof Request ? input.url : input);
+      calls.push(url);
+      if (url === "https://noite.now/.well-known/oauth-authorization-server") {
+        return new Response("not found", { status: 404 });
+      }
+      if (url === "https://api.noite.now/.well-known/oauth-authorization-server") {
+        return Response.json({
+          issuer: "https://api.noite.now",
+          authorization_endpoint: "https://api.noite.now/oauth/authorize",
+          token_endpoint: "https://api.noite.now/oauth/token",
+          revocation_endpoint: "https://api.noite.now/oauth/revoke",
+        });
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    }) as typeof fetch;
+    await seedConsoleUser("user-1");
+    const started = await startConnect(
+      {
+        db,
+        allowLoopback: false,
+        now: () => NOW,
+        fetchImpl,
+        resolveHost: publicResolver,
+      },
+      { userId: "user-1", consoleOrigin: CONSOLE_ORIGIN, rawUrl: "noite.now" },
+    );
+    expect(calls).toEqual([
+      "https://noite.now/.well-known/oauth-authorization-server",
+      "https://api.noite.now/.well-known/oauth-authorization-server",
+    ]);
+    const pending = await getPending(db, started.state);
+    expect(pending?.api_origin).toBe("https://api.noite.now");
+    expect(pending?.display_name).toBe("noite.now");
     expect(new URL(started.authorizeUrl).origin).toBe("https://api.noite.now");
   });
 
@@ -1823,6 +1868,87 @@ describe("instance sign-in flows", () => {
     const lastAgain = await callPatch("inst-b", "inst-b", false);
     expect(lastAgain.status).toBe(409);
     expect(await lastAgain.json()).toMatchObject({ code: "last_signin_instance" });
+  });
+
+  test("rename route updates displayName without step-up and validates input and ownership", async () => {
+    await seedConsoleUser("user-1");
+    await seedConsoleUser("user-2");
+    await seedInstanceFor("user-1", { id: "inst-a", signin_enabled: 1 });
+    await seedInstanceFor("user-2", {
+      id: "inst-foreign",
+      principal_id: "principal-2",
+      api_origin: "https://api2.example.com",
+    });
+    const runPatch = async (
+      instanceId: string,
+      body: Record<string, unknown>,
+      options: { freshAuthInstanceId?: string | null; freshAuthAt?: number; userId?: string } = {},
+    ): Promise<Response> => {
+      const request = new Request(`https://app.noite.now/api/instances/${instanceId}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const headers = new Headers(request.headers);
+      headers.set("origin", CONSOLE_ORIGIN);
+      headers.set("x-noite-console", "1");
+      const wrapped = new Proxy(request, {
+        get(target, property) {
+          if (property === "headers") {
+            return headers;
+          }
+          const value = Reflect.get(target, property, target) as unknown;
+          return typeof value === "function"
+            ? (value as (...args: unknown[]) => unknown).bind(target)
+            : value;
+        },
+      });
+      const context = {
+        req: {
+          raw: wrapped,
+          url: wrapped.url,
+          method: "PATCH",
+          param: (name: string) => (name === "id" ? instanceId : undefined),
+        },
+        env: { DB: db, CONSOLE_ORIGIN },
+        json: (body: unknown, status = 200, responseHeaders: HeadersInit = {}) =>
+          Response.json(body, { status, headers: responseHeaders }),
+      };
+      return t.run(async () => {
+        const now = Date.now();
+        const info: ConsoleSessionInfo = {
+          user: { id: options.userId ?? "user-1", name: "Ada", email: "ada@example.com" },
+          session: {
+            id: "session-1",
+            createdAt: new Date(now).toISOString(),
+            expiresAt: new Date(now + 60_000).toISOString(),
+            freshAuthAt: new Date(options.freshAuthAt ?? now - 10 * 60_000).toISOString(),
+            freshAuthInstanceId: options.freshAuthInstanceId ?? null,
+          },
+        };
+        setConsoleSession(info);
+        return patchInstanceSignin(context as never) as Promise<Response>;
+      });
+    };
+
+    const renamed = await runPatch("inst-a", { displayName: "  My Noite  " });
+    expect(renamed.status).toBe(200);
+    expect(await renamed.json()).toMatchObject({ instance: { displayName: "My Noite" } });
+    expect((await getInstance(db, "inst-a"))?.display_name).toBe("My Noite");
+
+    const empty = await runPatch("inst-a", { displayName: "   " });
+    expect(empty.status).toBe(400);
+    const tooLong = await runPatch("inst-a", { displayName: "x".repeat(81) });
+    expect(tooLong.status).toBe(400);
+    const missing = await runPatch("inst-a", {});
+    expect(missing.status).toBe(400);
+    const foreign = await runPatch("inst-foreign", { displayName: "Mine" });
+    expect(foreign.status).toBe(404);
+    expect((await getInstance(db, "inst-foreign"))?.display_name).toBe("Production");
+
+    const gated = await runPatch("inst-a", { displayName: "Gated", signinEnabled: true });
+    expect(gated.status).toBe(403);
+    expect((await getInstance(db, "inst-a"))?.display_name).not.toBe("Gated");
   });
 
   test("sign-in toggle enables another instance and refuses disabling the last sign-in instance", async () => {

@@ -154,6 +154,13 @@ export function normalizeInstanceInput(raw: string, options: { allowLoopback: bo
   return normalizeInstanceOrigin(withScheme, options);
 }
 
+/** Default display name for an instance origin: strip one leading `api.`
+ * label from the host (`https://api.noite.now` -> `noite.now`). */
+export function defaultDisplayNameForOrigin(apiOrigin: string): string {
+  const hostname = new URL(apiOrigin).hostname;
+  return hostname.toLowerCase().startsWith("api.") ? hostname.slice(4) : hostname;
+}
+
 /** Parse + validate an RFC 8414 discovery document: issuer and every
  * endpoint must live on the instance origin itself. */
 export function parseDiscovery(apiOrigin: string, body: unknown): DiscoveryMetadata {
@@ -416,19 +423,21 @@ export async function startConnect(
   const apiOrigin = normalizeInstanceInput(input.rawUrl, {
     allowLoopback: options.allowLoopback,
   });
+  const resolved = await discoverSigninInstance(apiOrigin, options);
   const displayName =
     input.displayName !== undefined && input.displayName.trim() !== ""
       ? input.displayName.trim()
-      : new URL(apiOrigin).hostname;
+      : defaultDisplayNameForOrigin(resolved.apiOrigin);
   return createPendingAndAuthorize(options, {
     consoleOrigin: input.consoleOrigin,
     ownerUserId: input.userId,
     mode: "connect",
     returnTo: "/instances",
     existingInstanceId: null,
-    apiOrigin,
+    apiOrigin: resolved.apiOrigin,
     displayName,
     kind: "connected",
+    metadata: resolved.metadata,
   });
 }
 
@@ -465,10 +474,10 @@ export async function startSignin(
       consoleOrigin: input.consoleOrigin,
       ownerUserId: null,
       mode: "signin",
-      returnTo: sanitizeReturnTo(input.returnTo, "/instances"),
+      returnTo: sanitizeReturnTo(input.returnTo, "/"),
       existingInstanceId: null,
       apiOrigin: resolved.apiOrigin,
-      displayName: new URL(resolved.apiOrigin).hostname,
+      displayName: defaultDisplayNameForOrigin(resolved.apiOrigin),
       kind: "connected",
     },
   });
@@ -900,7 +909,7 @@ export async function completeConnect(
       }
     } else {
       ownerUserId = crypto.randomUUID();
-      const fallbackName = new URL(row.api_origin).hostname;
+      const fallbackName = defaultDisplayNameForOrigin(row.api_origin);
       try {
         await insertUserAndInstance(
           options.db,

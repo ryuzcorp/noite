@@ -12,13 +12,16 @@ import {
   ActivityRows,
   ensureConsole,
   FailureNote,
+  NewProjectDialog,
+  PanelPad,
   ProjectCard,
+  QuickstartTabs,
   loadProjectActivity,
   openDeployEventStreams,
   uptimeLabel,
   useInstanceInfo,
 } from "../../_instance-kit.tsx";
-import { Blank, Panel, Section, Status } from "../../_kit.tsx";
+import { Panel, Section, Status } from "../../_kit.tsx";
 import type { AppMetric } from "../../_lib/api.ts";
 import {
   listAllProjects,
@@ -29,7 +32,7 @@ import {
 import { readConsoleState, type InstanceSummary } from "../../_lib/console.ts";
 import { instanceHref, useConsoleRoute } from "../../_lib/route.ts";
 import { getMetrics } from "../../_lib/runner.ts";
-import { LoadingRows, PageHeader, Unpaired } from "../../_ui.tsx";
+import { LoadingRows, PageHeader, Row, Unpaired } from "../../_ui.tsx";
 
 const styles = stylex.create({
   stack: {
@@ -60,6 +63,17 @@ const styles = stylex.create({
     color: colors.foreground,
     fontWeight: 600,
   },
+  firstAppTitle: {
+    margin: 0,
+    fontSize: "0.9375rem",
+    fontWeight: 600,
+    color: colors.foreground,
+  },
+  firstAppText: {
+    margin: 0,
+    fontSize: "0.8125rem",
+    color: colors.mutedForeground,
+  },
   link: {
     color: colors.primary,
     textDecoration: "none",
@@ -83,6 +97,7 @@ function OverviewBody({
   const projectsError = atom<unknown | null>(null);
   const metricsByProject = atom<Record<string, AppMetric[] | undefined>>({});
   const metricsLoaded = atom(false);
+  const newOpen = atom(false);
   const activity = atom<DeploymentWithProject[]>([]);
   const activityLoading = atom(true);
   const activityError = atom<unknown | null>(null);
@@ -156,14 +171,24 @@ function OverviewBody({
   });
 
   const info = instanceInfo.info();
+  const projectList = projects();
+  const awake = projectList.filter((project) => project.status === "running").length;
+  const sleeping = projectList.filter((project) => project.status === "sleeping").length;
   const healthLine =
     info === null
       ? instanceInfo.error() === null
         ? "Loading instance health…"
         : "Instance health unavailable"
-      : `Noite ${info.version} · Cello ${info.celloVersion} · up ${uptimeLabel(info.startedAt)} · ${info.projects} ${info.projects === 1 ? "project" : "projects"}`;
+      : [
+          info.version ? `Noite ${info.version}` : null,
+          info.celloVersion ? `Cello ${info.celloVersion}` : null,
+          info.startedAt ? `up ${uptimeLabel(info.startedAt)}` : null,
+          `${awake} awake / ${sleeping} sleeping`,
+        ]
+          .filter((part): part is string => part !== null)
+          .join(" · ");
 
-  const cards = projectCardModels(projects(), metricsByProject(), info?.baseDomain);
+  const cards = projectCardModels(projectList, metricsByProject(), info?.baseDomain);
 
   return (
     <div class={stylex.attrs(styles.stack).class}>
@@ -171,12 +196,17 @@ function OverviewBody({
         title="Overview"
         description={`${instance.displayName} · ${instance.apiOrigin}`}
         actions={
-          <Link
-            href={instanceHref(instanceId, "projects")}
-            class={button({ variant: "outline", size: "sm" })}
-          >
-            Projects
-          </Link>
+          <Row>
+            <button type="button" class={button({ size: "sm" })} onclick={() => newOpen.set(true)}>
+              New project
+            </button>
+            <Link
+              href={instanceHref(instanceId, "projects")}
+              class={button({ variant: "outline", size: "sm" })}
+            >
+              Projects
+            </Link>
+          </Row>
         }
       />
 
@@ -197,9 +227,15 @@ function OverviewBody({
         <FailureNote error={projectsError()} scope="project:read" />
         {projectsLoading() ? (
           <LoadingRows count={3} />
-        ) : projects().length === 0 ? (
+        ) : projectList.length === 0 ? (
           <Panel>
-            <Blank text="No projects yet." cli="void connect <instance>" />
+            <PanelPad>
+              <h3 class={stylex.attrs(styles.firstAppTitle).class}>Deploy your first app</h3>
+              <p class={stylex.attrs(styles.firstAppText).class}>
+                Connect from your terminal with the Void CLI or push to your instance's git remote.
+              </p>
+              <QuickstartTabs apiOrigin={instance.apiOrigin} />
+            </PanelPad>
           </Panel>
         ) : (
           <div class={stylex.attrs(styles.grid).class}>
@@ -234,6 +270,12 @@ function OverviewBody({
           )}
         </Panel>
       </Section>
+
+      <NewProjectDialog
+        open={newOpen()}
+        onOpenChange={(open) => newOpen.set(open)}
+        apiOrigin={instance.apiOrigin}
+      />
     </div>
   );
 }

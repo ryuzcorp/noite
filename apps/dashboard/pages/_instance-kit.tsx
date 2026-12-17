@@ -202,6 +202,23 @@ const styles = stylex.create({
     flexDirection: "column",
     gap: "0.75rem",
   },
+  quickstart: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "0.5rem",
+  },
+  quickstartTabs: {
+    display: "flex",
+    gap: "0.5rem",
+  },
+  quickstartTab: {
+    flexGrow: 1,
+    flexBasis: 0,
+  },
+  quickstartNote: {
+    fontSize: "0.75rem",
+    color: colors.mutedForeground,
+  },
   chipWrap: {
     display: "flex",
     flexWrap: "wrap",
@@ -565,23 +582,103 @@ export function ConfirmDialog({
   );
 }
 
-export function NewProjectDialog({
-  open,
-  onOpenChange,
-}: {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-}) {
-  const copied = atom(false);
-  const commands = "void connect <instance>\nvoid deploy";
+/** Derive the git origin from an instance's API origin: swap a leading
+ * `api.` label for `git.`, or prepend `git.` when there is none. */
+export function gitOriginFor(apiOrigin: string): string {
+  let url: URL;
+  try {
+    url = new URL(apiOrigin);
+  } catch {
+    return apiOrigin;
+  }
+  const hostname = url.hostname;
+  const gitHost = hostname.toLowerCase().startsWith("api.")
+    ? `git.${hostname.slice(4)}`
+    : `git.${hostname}`;
+  return `${url.protocol}//${gitHost}${url.port === "" ? "" : `:${url.port}`}`;
+}
+
+export function quickstartCommands(apiOrigin: string): {
+  cli: string;
+  git: string;
+} {
+  return {
+    cli: `void connect ${apiOrigin}\nvoid deploy`,
+    git: `git remote add noite ${gitOriginFor(apiOrigin)}/<app-slug>\ngit add -A && git commit -m "init"\ngit push noite main`,
+  };
+}
+
+/** Two-tab quickstart (Void CLI | Git Push) with copy-paste ready commands
+ * for the instance's real API and git origins. */
+export function QuickstartTabs({ apiOrigin }: { apiOrigin: string }) {
+  const active = atom<"cli" | "git">("cli");
+  const copied = atom<"cli" | "git" | null>(null);
+  const commands = quickstartCommands(apiOrigin);
+  const tabs = [
+    { id: "cli", label: "Void CLI", command: commands.cli },
+    { id: "git", label: "Git Push", command: commands.git },
+  ] as const;
+  const current = tabs.find((tab) => tab.id === active()) ?? tabs[0];
+
   function copy(): void {
     if (typeof navigator !== "undefined" && navigator.clipboard !== undefined) {
-      void navigator.clipboard.writeText(commands).then(() => {
-        copied.set(true);
-        setTimeout(() => copied.set(false), 1500);
+      void navigator.clipboard.writeText(current.command).then(() => {
+        copied.set(current.id);
+        setTimeout(() => copied.set(null), 1500);
       });
     }
   }
+
+  return (
+    <div class={stylex.attrs(styles.quickstart).class}>
+      <div
+        role="tablist"
+        aria-label="Deploy method"
+        class={stylex.attrs(styles.quickstartTabs).class}
+      >
+        {tabs.map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            role="tab"
+            aria-selected={active() === tab.id}
+            class={`${button({ variant: active() === tab.id ? "default" : "outline", size: "sm" })} ${stylex.attrs(styles.quickstartTab).class}`}
+            onclick={() => active.set(tab.id)}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </div>
+      <div
+        role="tabpanel"
+        aria-label={`${current.label} commands`}
+        class={stylex.attrs(styles.quickstart).class}
+      >
+        <pre class={stylex.attrs(styles.codeBlock).class}>{current.command}</pre>
+        {current.id === "git" ? (
+          <span class={stylex.attrs(styles.quickstartNote).class}>
+            Use a deploy token as the password when Git asks for credentials.
+          </span>
+        ) : null}
+        <div>
+          <button type="button" class={button({ variant: "outline", size: "sm" })} onclick={copy}>
+            {copied() === current.id ? "Copied" : `Copy ${current.label} commands`}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function NewProjectDialog({
+  open,
+  onOpenChange,
+  apiOrigin,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  apiOrigin: string;
+}) {
   return (
     <Dialog open={open} onOpenChange={(next) => onOpenChange(next)}>
       <div>
@@ -594,16 +691,7 @@ export function NewProjectDialog({
             </DialogDescription>
           </div>
           <div class={stylex.attrs(styles.dialogStack).class}>
-            <pre class={stylex.attrs(styles.codeBlock).class}>{commands}</pre>
-            <div>
-              <button
-                type="button"
-                class={button({ variant: "outline", size: "sm" })}
-                onclick={copy}
-              >
-                {copied() ? "Copied" : "Copy commands"}
-              </button>
-            </div>
+            <QuickstartTabs apiOrigin={apiOrigin} />
           </div>
           <div class={dialogFooter()}>
             <DialogClose type="button" class={button({ variant: "outline" })}>

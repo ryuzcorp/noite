@@ -16,6 +16,36 @@ import { BrandMark } from "./layout.tsx";
 export const LAST_INSTANCE_KEY = "noite.lastInstance";
 const DOCS_INSTALL_URL = "https://noite.now/self-hosting/install/";
 
+const SIGN_IN_STEPS = [
+  { title: "Enter your instance domain", detail: "The Noite instance you run." },
+  { title: "Approve with your passkey", detail: "Confirm the sign-in on that instance." },
+  { title: "Deploy with Git or Void CLI", detail: "Your console is ready to use." },
+] as const;
+
+/** Same-origin console path, else `fallback`. Mirrors the server check so an
+ * absent or unsafe `next` falls back to "/" (which opens your instance). */
+function sanitizeReturnTo(raw: string | null | undefined, fallback: string): string {
+  if (typeof raw !== "string" || raw === "" || !raw.startsWith("/")) {
+    return fallback;
+  }
+  if (raw.startsWith("//") || raw.startsWith("/\\")) {
+    return fallback;
+  }
+  try {
+    const parsed = new URL(raw, "https://console.invalid");
+    if (parsed.origin !== "https://console.invalid") {
+      return fallback;
+    }
+    const normalized = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+    if (normalized.startsWith("//") || normalized.startsWith("/\\")) {
+      return fallback;
+    }
+    return normalized;
+  } catch {
+    return fallback;
+  }
+}
+
 const styles = stylex.create({
   stack: {
     display: "flex",
@@ -66,6 +96,50 @@ const styles = stylex.create({
   link: {
     color: colors.foreground,
   },
+  steps: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "0.625rem",
+    margin: 0,
+    padding: 0,
+    listStyle: "none",
+  },
+  step: {
+    display: "flex",
+    alignItems: "flex-start",
+    gap: "0.625rem",
+  },
+  stepNumber: {
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    width: "1.375rem",
+    height: "1.375rem",
+    flexShrink: 0,
+    borderRadius: "9999px",
+    backgroundColor: colors.muted,
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: colors.border,
+    fontSize: "0.75rem",
+    fontWeight: 600,
+    color: colors.foreground,
+  },
+  stepCopy: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "0.1rem",
+    minWidth: 0,
+  },
+  stepTitle: {
+    fontSize: "0.8125rem",
+    fontWeight: 600,
+    color: colors.foreground,
+  },
+  stepDetail: {
+    fontSize: "0.75rem",
+    color: colors.mutedForeground,
+  },
 });
 
 export default function Login() {
@@ -111,7 +185,7 @@ export default function Login() {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           instanceUrl: rawUrl,
-          ...(next() === null ? {} : { next: next() }),
+          next: sanitizeReturnTo(next(), "/"),
         }),
       });
       if (!response.ok) {
@@ -149,11 +223,24 @@ export default function Login() {
     <div class={stylex.attrs(styles.stack).class}>
       <BrandMark class={stylex.attrs(styles.brand).class} />
       <div class={stylex.attrs(styles.heading).class}>
-        <h1 class={stylex.attrs(styles.title).class}>Sign in to Noite</h1>
+        <h1 class={stylex.attrs(styles.title).class}>Welcome to Noite</h1>
         <p class={stylex.attrs(styles.lead).class}>
           Sign in with the Noite instance you run. Your passkey on that instance is all you need.
         </p>
       </div>
+      <ol class={stylex.attrs(styles.steps).class} aria-label="How sign-in works">
+        {SIGN_IN_STEPS.map((step, index) => (
+          <li key={step.title} class={stylex.attrs(styles.step).class}>
+            <span class={stylex.attrs(styles.stepNumber).class} aria-hidden="true">
+              {index + 1}
+            </span>
+            <span class={stylex.attrs(styles.stepCopy).class}>
+              <span class={stylex.attrs(styles.stepTitle).class}>{step.title}</span>
+              <span class={stylex.attrs(styles.stepDetail).class}>{step.detail}</span>
+            </span>
+          </li>
+        ))}
+      </ol>
       {problem() === null ? null : (
         <Note tone="destructive" title="Sign-in failed">
           {problem()}
@@ -161,7 +248,7 @@ export default function Login() {
       )}
       <div class={stylex.attrs(styles.field).class}>
         <label class={label()} for="instance">
-          Instance
+          Instance domain
         </label>
         <input
           id="instance"
@@ -187,7 +274,7 @@ export default function Login() {
         disabled={working()}
         onclick={() => void signIn()}
       >
-        {working() ? "Connecting…" : "Continue"}
+        {working() ? "Connecting…" : "Continue with passkey"}
       </button>
       <p class={stylex.attrs(styles.foot).class}>
         No instance yet?{" "}

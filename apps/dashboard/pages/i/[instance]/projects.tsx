@@ -18,7 +18,14 @@ import {
 import { colors } from "coatx/tokens.stylex";
 import { atom } from "ilha";
 
-import { ensureConsole, FailureNote, NewProjectDialog, useProjects } from "../../_instance-kit.tsx";
+import {
+  ensureConsole,
+  FailureNote,
+  NewProjectDialog,
+  PanelPad,
+  QuickstartTabs,
+  useProjects,
+} from "../../_instance-kit.tsx";
 import { Blank, Mono, Panel, Section, Status } from "../../_kit.tsx";
 import { filterProjectCards, projectCardModels, projectStatuses } from "../../_lib/api-instance.ts";
 import { readConsoleState, type InstanceSummary } from "../../_lib/console.ts";
@@ -129,19 +136,10 @@ function ProjectsBody({
         <LoadingRows count={5} />
       ) : projects().length === 0 ? (
         <Panel>
-          <Blank
-            text="No projects yet."
-            cli="void connect <instance>"
-            action={
-              <button
-                type="button"
-                class={button({ size: "sm" })}
-                onclick={() => newOpen.set(true)}
-              >
-                New project
-              </button>
-            }
-          />
+          <PanelPad>
+            <span>No projects yet. Deploy your first app:</span>
+            <QuickstartTabs apiOrigin={instance.apiOrigin} />
+          </PanelPad>
         </Panel>
       ) : (
         <Section title="All projects" aside={<span>{rows.length} shown</span>}>
@@ -239,7 +237,11 @@ function ProjectsBody({
         </Section>
       )}
 
-      <NewProjectDialog open={newOpen()} onOpenChange={(open) => newOpen.set(open)} />
+      <NewProjectDialog
+        open={newOpen()}
+        onOpenChange={(open) => newOpen.set(open)}
+        apiOrigin={instance.apiOrigin}
+      />
     </div>
   );
 }

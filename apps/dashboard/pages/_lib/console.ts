@@ -297,3 +297,25 @@ export function hasScope(scope: string): boolean {
 export function sessionGrantLabel(session: ConsoleSession): string {
   return session.scope === "" ? "no scopes" : session.scope;
 }
+
+export async function renameInstance(id: string, displayName: string): Promise<InstanceSummary> {
+  const response = await consoleFetch(`/api/instances/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ displayName }),
+  });
+  if (!response.ok) {
+    let message = `Rename answered ${response.status}.`;
+    try {
+      const body = (await response.json()) as { message?: unknown };
+      if (typeof body.message === "string" && body.message !== "") {
+        message = body.message;
+      }
+    } catch {
+      // Keep the fallback message for non-JSON errors.
+    }
+    throw new Error(message);
+  }
+  const data = (await response.json()) as { instance: InstanceSummary };
+  return data.instance;
+}

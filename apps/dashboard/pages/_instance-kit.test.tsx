@@ -1,8 +1,12 @@
 // Instance kit models: project grid card derivation/filtering, deployment
 // activity ordering, and the invite flow state machine + validation.
 
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { renderHtml, render } from "ilha/test";
 import { expect, test } from "vite-plus/test";
 
+import { gitOriginFor, QuickstartTabs, quickstartCommands } from "./_instance-kit.tsx";
 import type { AppMetric } from "./_lib/api.ts";
 import {
   deploymentActivity,
@@ -48,6 +52,56 @@ function project(overrides: Partial<ProjectView> = {}): ProjectView {
     ...overrides,
   };
 }
+
+test("gitOriginFor swaps a leading api label for git, preserving scheme and port", () => {
+  expect(gitOriginFor("https://api.noite.now")).toBe("https://git.noite.now");
+  expect(gitOriginFor("https://api.noite.now/")).toBe("https://git.noite.now");
+  expect(gitOriginFor("http://API.Noite.Now:8443")).toBe("http://git.noite.now:8443");
+  expect(gitOriginFor("https://noite.now")).toBe("https://git.noite.now");
+  expect(gitOriginFor("http://127.0.0.1:8787")).toBe("http://git.127.0.0.1:8787");
+});
+
+test("quickstart commands use the real origins and never a placeholder instance", () => {
+  const commands = quickstartCommands("https://api.noite.now");
+  expect(commands.cli).toBe("void connect https://api.noite.now\nvoid deploy");
+  expect(commands.git).toContain("git remote add noite https://git.noite.now/<app-slug>");
+  expect(commands.git).toContain('git add -A && git commit -m "init"');
+  expect(commands.git).toContain("git push noite main");
+});
+
+test("QuickstartTabs renders both real-origin tabs with Copy buttons", async () => {
+  const html = await renderHtml(() => <QuickstartTabs apiOrigin="https://api.noite.now" />, {
+    markers: false,
+    snapshot: false,
+  });
+  expect(html).toContain("Void CLI");
+  expect(html).toContain("Git Push");
+  expect(html).toContain("void connect https://api.noite.now");
+  expect(html).toContain("Copy Void CLI commands");
+  expect(html).not.toContain("&lt;instance&gt;");
+  expect(html).not.toContain("<instance>");
+
+  const ui = render(() => <QuickstartTabs apiOrigin="https://api.noite.now" />);
+  try {
+    await ui.settled();
+    await ui.dispatch('[role="tab"]:last-child', new MouseEvent("click", { bubbles: true }));
+    await ui.settled();
+    const text = ui.query<HTMLElement>('[role="tabpanel"]')?.textContent ?? "";
+    expect(text).toContain("git remote add noite https://git.noite.now/<app-slug>");
+    expect(text).toContain("git push noite main");
+    expect(text).toContain("deploy token as the password");
+    expect(text).toContain("Copy Git Push commands");
+  } finally {
+    ui.unmount();
+  }
+});
+
+test("instance pages contain no literal <instance> placeholder", () => {
+  for (const file of ["_instance-kit.tsx", "i/[instance]/index.tsx", "i/[instance]/projects.tsx"]) {
+    const source = readFileSync(join(import.meta.dirname, file), "utf8");
+    expect(source).not.toContain("<instance>");
+  }
+});
 
 test("formatProjectUrl prefers the runner url and otherwise derives from the base domain", () => {
   expect(formatProjectUrl(project({ url: "https://app.example.com" }), "noite.now")).toBe(

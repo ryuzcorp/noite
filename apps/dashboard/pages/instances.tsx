@@ -12,6 +12,7 @@ import {
   DialogTitle,
 } from "@ilha/ui-sdk/dialog";
 import * as stylex from "@stylexjs/stylex";
+import { badge } from "coatx/badge";
 import { button } from "coatx/button";
 import { card } from "coatx/card";
 import {
@@ -29,6 +30,7 @@ import { connectErrorMessage } from "./_lib/connect-errors.ts";
 
 import {
   ConfirmDialog,
+  consoleFailure,
   disconnectConsoleInstance,
   ensureConsole,
   FormField,
@@ -37,9 +39,16 @@ import {
   ScopeChips,
 } from "./_instance-kit.tsx";
 import { Blank, Panel, Section, Status, Truncate } from "./_kit.tsx";
-import { loadConsole, readConsoleState, type InstanceSummary } from "./_lib/console.ts";
+import {
+  consoleFetch,
+  loadConsole,
+  readConsoleState,
+  renameInstance,
+  type InstanceSummary,
+} from "./_lib/console.ts";
 import { timeAgo } from "./_lib/format.ts";
 import { instanceHref } from "./_lib/route.ts";
+import { beginStepUp } from "./_lib/step-up.ts";
 import { LoadingRows, Note, PageHeader, Row } from "./_ui.tsx";
 
 const styles = stylex.create({
@@ -95,6 +104,19 @@ const styles = stylex.create({
     flexDirection: "column",
     gap: "0.75rem",
   },
+  hint: {
+    fontSize: "0.75rem",
+    color: colors.mutedForeground,
+  },
+  renameForm: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "0.5rem",
+  },
+  renameError: {
+    fontSize: "0.75rem",
+    color: colors.destructive,
+  },
 });
 
 interface RetryState {
@@ -109,6 +131,7 @@ function ConnectDialog({
   url,
   name,
   working,
+  problem,
   onOpenChange,
   onUrl,
   onName,
@@ -118,6 +141,7 @@ function ConnectDialog({
   url: string;
   name: string;
   working: boolean;
+  problem: string | null;
   onOpenChange: (open: boolean) => void;
   onUrl: (value: string) => void;
   onName: (value: string) => void;
@@ -131,17 +155,31 @@ function ConnectDialog({
           <div class={dialogHeader()}>
             <DialogTitle class={dialogTitle()}>Connect an instance</DialogTitle>
             <DialogDescription class={dialogDescription()}>
-              Enter the instance origin. You will approve the connection with a passkey on the
-              instance; allow offline access so the console can keep the connection alive.
+              Enter the address of your Noite instance. You will approve the connection on the
+              instance with your passkey.
             </DialogDescription>
           </div>
-          <div class={stylex.attrs(styles.dialogForm).class}>
+          <form
+            class={stylex.attrs(styles.dialogForm).class}
+            onsubmit={(event) => {
+              event.preventDefault();
+              if (working || url.trim() === "") {
+                return;
+              }
+              onConnect();
+            }}
+          >
+            {problem === null ? null : (
+              <Note tone="destructive" title="Connection problem">
+                {problem}
+              </Note>
+            )}
             <FormField id="instance-url" labelText="Instance URL">
               <PlainInput
                 id="instance-url"
                 value={url}
-                type="url"
-                placeholder="https://api.noite.now"
+                type="text"
+                placeholder="noite.example.com"
                 onInput={onUrl}
               />
             </FormField>
@@ -153,20 +191,15 @@ function ConnectDialog({
                 onInput={onName}
               />
             </FormField>
-          </div>
-          <div class={dialogFooter()}>
-            <DialogClose type="button" class={button({ variant: "outline" })} disabled={working}>
-              Cancel
-            </DialogClose>
-            <button
-              type="button"
-              class={button()}
-              disabled={working || url.trim() === ""}
-              onclick={onConnect}
-            >
-              {working ? "Connecting…" : "Connect instance"}
-            </button>
-          </div>
+            <div class={dialogFooter()}>
+              <DialogClose type="button" class={button({ variant: "outline" })} disabled={working}>
+                Cancel
+              </DialogClose>
+              <button type="submit" class={button()} disabled={working || url.trim() === ""}>
+                {working ? "Connecting…" : "Connect instance"}
+              </button>
+            </div>
+          </form>
         </DialogContent>
       </div>
     </Dialog>
@@ -176,15 +209,39 @@ function ConnectDialog({
 function InstanceCard({
   instance,
   working,
+  toggling,
+  lastSignin,
+  renaming,
+  renameDraft,
+  renameError,
+  renameBusy,
   onReconnect,
   onDisconnect,
+  onStartRename,
+  onRenameDraft,
+  onSaveRename,
+  onCancelRename,
+  onToggleSignin,
 }: {
   instance: InstanceSummary;
   working: boolean;
+  toggling: boolean;
+  lastSignin: boolean;
+  renaming: boolean;
+  renameDraft: string;
+  renameError: string | null;
+  renameBusy: boolean;
   onReconnect: () => void;
   onDisconnect: () => void;
+  onStartRename: () => void;
+  onRenameDraft: (value: string) => void;
+  onSaveRename: () => void;
+  onCancelRename: () => void;
+  onToggleSignin: () => void;
 }) {
   const canReconnect = instance.status !== "ok";
+  const busy = working || toggling || renameBusy;
+  const renameInputId = `instance-name-${instance.id}`;
   return (
     <article class={`${card()} ${stylex.attrs(styles.card).class}`}>
       <div class={stylex.attrs(styles.cardHead).class}>
@@ -192,9 +249,51 @@ function InstanceCard({
         <Status status={instance.status} />
       </div>
       <span class={stylex.attrs(styles.origin).class}>{instance.apiOrigin}</span>
+      {renaming ? (
+        <form
+          class={stylex.attrs(styles.renameForm).class}
+          onsubmit={(event) => {
+            event.preventDefault();
+            if (renameBusy || working) {
+              return;
+            }
+            onSaveRename();
+          }}
+        >
+          <FormField id={renameInputId} labelText="Display name">
+            <PlainInput
+              id={renameInputId}
+              value={renameDraft}
+              placeholder="Production"
+              onInput={onRenameDraft}
+            />
+          </FormField>
+          {renameError === null ? null : (
+            <span class={stylex.attrs(styles.renameError).class} role="alert">
+              {renameError}
+            </span>
+          )}
+          <Row>
+            <button type="submit" class={button({ size: "sm" })} disabled={renameBusy || working}>
+              {renameBusy ? "Saving…" : "Save"}
+            </button>
+            <button
+              type="button"
+              class={button({ variant: "outline", size: "sm" })}
+              disabled={renameBusy}
+              onclick={onCancelRename}
+            >
+              Cancel
+            </button>
+          </Row>
+        </form>
+      ) : null}
       <div class={stylex.attrs(styles.meta).class}>
         <span>{instance.kind}</span>
         <span>last used {timeAgo(instance.lastUsedAt)}</span>
+        {instance.signinEnabled ? (
+          <span class={badge({ variant: "outline" })}>Sign-in enabled</span>
+        ) : null}
       </div>
       <ScopeChips scopes={instance.scopes} />
       {instance.statusMessage === null || instance.statusMessage === "" ? null : (
@@ -210,7 +309,7 @@ function InstanceCard({
           <button
             type="button"
             class={button({ variant: "outline", size: "sm" })}
-            disabled={working}
+            disabled={busy}
             onclick={onReconnect}
           >
             Reconnect
@@ -219,12 +318,35 @@ function InstanceCard({
         <button
           type="button"
           class={button({ variant: "outline", size: "sm" })}
-          disabled={working}
+          disabled={busy || renaming}
+          aria-label={`Rename ${instance.displayName}`}
+          onclick={onStartRename}
+        >
+          Rename
+        </button>
+        <button
+          type="button"
+          class={button({ variant: "outline", size: "sm" })}
+          disabled={busy || lastSignin}
+          aria-label={`${instance.signinEnabled ? "Disable" : "Enable"} sign-in on ${instance.displayName}`}
+          onclick={onToggleSignin}
+        >
+          {toggling ? "Updating…" : instance.signinEnabled ? "Disable sign-in" : "Enable sign-in"}
+        </button>
+        <button
+          type="button"
+          class={button({ variant: "outline", size: "sm" })}
+          disabled={busy}
           onclick={onDisconnect}
         >
           Disconnect
         </button>
       </Row>
+      {lastSignin ? (
+        <span class={stylex.attrs(styles.hint).class}>
+          At least one instance must allow sign-in.
+        </span>
+      ) : null}
     </article>
   );
 }
@@ -239,7 +361,13 @@ export default function Instances() {
   const notice = atom<string | null>(null);
   const retry = atom<RetryState | null>(null);
   const connectOpen = atom(false);
+  const dialogProblem = atom<string | null>(null);
   const confirmDisconnect = atom<InstanceSummary | null>(null);
+  const togglingId = atom<string | null>(null);
+  const renamingId = atom<string | null>(null);
+  const renameDraft = atom("");
+  const renameError = atom<string | null>(null);
+  const renameBusy = atom(false);
 
   watch.once(() => {
     if (typeof location !== "undefined") {
@@ -268,6 +396,7 @@ export default function Instances() {
   async function connect(url: string, name: string): Promise<void> {
     problem.set(null);
     notice.set(null);
+    dialogProblem.set(null);
     working.set(true);
     try {
       const result = await requestAuthorizeUrl("/api/instances", {
@@ -275,13 +404,104 @@ export default function Instances() {
         ...(name === "" ? {} : { name }),
       });
       if (!result.ok) {
-        problem.set(result.failure.message);
+        if (connectOpen()) {
+          dialogProblem.set(result.failure.message);
+        } else {
+          problem.set(result.failure.message);
+        }
         return;
       }
       connectOpen.set(false);
       window.location.assign(result.authorizeUrl);
     } finally {
       working.set(false);
+    }
+  }
+
+  function openConnectDialog(): void {
+    problem.set(null);
+    dialogProblem.set(null);
+    connectOpen.set(true);
+  }
+
+  function startRename(instance: InstanceSummary): void {
+    problem.set(null);
+    notice.set(null);
+    renamingId.set(instance.id);
+    renameDraft.set(instance.displayName);
+    renameError.set(null);
+  }
+
+  function cancelRename(): void {
+    renamingId.set(null);
+    renameError.set(null);
+  }
+
+  async function saveRename(instance: InstanceSummary): Promise<void> {
+    if (renameBusy()) {
+      return;
+    }
+    const trimmed = renameDraft().trim();
+    if (trimmed.length < 1 || trimmed.length > 80) {
+      renameError.set("Enter a display name between 1 and 80 characters.");
+      return;
+    }
+    renameBusy.set(true);
+    renameError.set(null);
+    try {
+      await renameInstance(instance.id, trimmed);
+      renamingId.set(null);
+      await loadConsole(true);
+    } catch (error) {
+      renameError.set(error instanceof Error ? error.message : "Could not rename the instance.");
+    } finally {
+      renameBusy.set(false);
+    }
+  }
+
+  async function toggleSignin(instance: InstanceSummary, enabled: boolean): Promise<void> {
+    if (togglingId() !== null) {
+      return;
+    }
+    togglingId.set(instance.id);
+    problem.set(null);
+    notice.set(null);
+    try {
+      const response = await consoleFetch(`/api/instances/${encodeURIComponent(instance.id)}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ signinEnabled: enabled }),
+      });
+      if (response.status === 403) {
+        const failure = await consoleFailure(response);
+        if (failure.code === "fresh_auth_required") {
+          const stepUpInstance = instance.signinEnabled
+            ? instance
+            : state.instances.find((item) => item.signinEnabled);
+          if (stepUpInstance === undefined) {
+            problem.set("Enable sign-in on an instance first.");
+            return;
+          }
+          try {
+            await beginStepUp({ instanceId: stepUpInstance.id, next: "/instances" });
+          } catch (error) {
+            problem.set(error instanceof Error ? error.message : "Verification failed.");
+          }
+          return;
+        }
+        problem.set(failure.message);
+        return;
+      }
+      if (!response.ok) {
+        const failure = await consoleFailure(response);
+        problem.set(failure.message);
+        return;
+      }
+      await loadConsole(true);
+    } catch (error) {
+      problem.set(error instanceof Error ? error.message : "Could not update sign-in.");
+    } finally {
+      togglingId.set(null);
     }
   }
 
@@ -333,6 +553,7 @@ export default function Instances() {
   const instances = state.instances;
   const pendingRetry = retry();
   const pendingDisconnect = confirmDisconnect();
+  const enabledCount = instances.filter((instance) => instance.signinEnabled).length;
 
   return (
     <div class={stylex.attrs(styles.stack).class}>
@@ -340,14 +561,7 @@ export default function Instances() {
         title="Instances"
         description="Connect a Noite instance once. The console refreshes its access server-side so you stay signed in."
         actions={
-          <button
-            type="button"
-            class={button({ size: "sm" })}
-            onclick={() => {
-              problem.set(null);
-              connectOpen.set(true);
-            }}
-          >
+          <button type="button" class={button({ size: "sm" })} onclick={openConnectDialog}>
             Connect instance
           </button>
         }
@@ -399,11 +613,7 @@ export default function Instances() {
             <Blank
               text="No instances connected yet. Add one once; the console keeps the connection alive."
               action={
-                <button
-                  type="button"
-                  class={button({ size: "sm" })}
-                  onclick={() => connectOpen.set(true)}
-                >
+                <button type="button" class={button({ size: "sm" })} onclick={openConnectDialog}>
                   Connect instance
                 </button>
               }
@@ -416,8 +626,22 @@ export default function Instances() {
                 key={instance.id}
                 instance={instance}
                 working={working()}
+                toggling={togglingId() === instance.id}
+                lastSignin={instance.signinEnabled && enabledCount <= 1}
+                renaming={renamingId() === instance.id}
+                renameDraft={renameDraft()}
+                renameError={renamingId() === instance.id ? renameError() : null}
+                renameBusy={renameBusy()}
                 onReconnect={() => void reconnect(instance.id)}
                 onDisconnect={() => confirmDisconnect.set(instance)}
+                onStartRename={() => startRename(instance)}
+                onRenameDraft={(value) => {
+                  renameDraft.set(value);
+                  renameError.set(null);
+                }}
+                onSaveRename={() => void saveRename(instance)}
+                onCancelRename={cancelRename}
+                onToggleSignin={() => void toggleSignin(instance, !instance.signinEnabled)}
               />
             ))}
           </div>
@@ -429,9 +653,21 @@ export default function Instances() {
         url={urlInput()}
         name={nameInput()}
         working={working()}
-        onOpenChange={(open) => connectOpen.set(open)}
-        onUrl={(value) => urlInput.set(value)}
-        onName={(value) => nameInput.set(value)}
+        problem={dialogProblem()}
+        onOpenChange={(open) => {
+          connectOpen.set(open);
+          if (open) {
+            dialogProblem.set(null);
+          }
+        }}
+        onUrl={(value) => {
+          urlInput.set(value);
+          dialogProblem.set(null);
+        }}
+        onName={(value) => {
+          nameInput.set(value);
+          dialogProblem.set(null);
+        }}
         onConnect={() => void connect(urlInput().trim(), nameInput().trim())}
       />
 

@@ -494,6 +494,26 @@ export async function setInstanceSigninEnabled(
   return (result.meta.changes ?? 0) === 1;
 }
 
+export async function updateInstanceDisplayName(
+  db: D1Database,
+  id: string,
+  ownerUserId: string,
+  displayName: string,
+  nowMs: number,
+): Promise<InstanceRow | null> {
+  const result = await db
+    .prepare(
+      `UPDATE instance SET display_name = ?, updated_at = ?
+       WHERE id = ? AND owner_user_id = ?`,
+    )
+    .bind(displayName, nowMs, id, ownerUserId)
+    .run();
+  if ((result.meta.changes ?? 0) !== 1) {
+    return null;
+  }
+  return getInstance(db, id);
+}
+
 export async function touchInstanceUsed(
   db: D1Database,
   id: string,
