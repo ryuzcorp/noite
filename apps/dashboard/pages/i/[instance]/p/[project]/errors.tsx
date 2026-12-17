@@ -1,16 +1,29 @@
 // Errors: grouped issues by status with counts, title/count/users/first-last
-// seen/status columns, and a link into the per-fingerprint detail. Reads need
-// `project:read`; triage lives on the detail page behind `project:deploy`.
+// seen/status columns, a link into the per-fingerprint detail, and the
+// project's error alert setting. Reads need `project:read`; triage and alert
+// edits need `project:deploy`.
 
 import { SegmentedControl, SegmentedControlItem } from "@ilha/ui-sdk/segmented-control";
+import { Switch, SwitchThumb } from "@ilha/ui-sdk/switch";
 import { Link } from "@ilha/void";
 import * as stylex from "@stylexjs/stylex";
 import { badge, type BadgeVariant } from "coatx/badge";
+import { button } from "coatx/button";
+import { input } from "coatx/input";
 import { segmentedControl, segmentedControlItem } from "coatx/segmented-control";
+import { switchRoot, switchThumb } from "coatx/switch";
 import { colors } from "coatx/tokens.stylex";
 import { atom, watch } from "ilha";
 
+import { Actions, ErrorText, Field } from "../../../../_config-kit.tsx";
 import type { ErrorIssueList, ErrorIssueView } from "../../../../_lib/api.ts";
+import {
+  getProjectAlerts,
+  parseRecipients,
+  putProjectAlerts,
+  type ProjectAlerts,
+} from "../../../../_lib/alerts.ts";
+import { hasScope } from "../../../../_lib/console.ts";
 import { absoluteTime, compact, timeAgo } from "../../../../_lib/format.ts";
 import { projectHref, useConsoleRoute } from "../../../../_lib/route.ts";
 import { listErrors } from "../../../../_lib/runner.ts";
@@ -21,7 +34,7 @@ import {
   ObserveDenied,
   type Failure,
 } from "../../../../_observe-kit.tsx";
-import { LoadingRows, Unpaired } from "../../../../_ui.tsx";
+import { LoadingRows, Note, Unpaired } from "../../../../_ui.tsx";
 
 type IssueStatus = "open" | "resolved" | "ignored";
 type IssueRow = ErrorIssueView & { users?: number };
@@ -112,6 +125,24 @@ const styles = stylex.create({
     whiteSpace: "nowrap",
     fontVariantNumeric: "tabular-nums",
   },
+  alertsBody: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "0.75rem",
+    padding: "1rem",
+  },
+  alertsStack: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "0.5rem",
+  },
+  alertsRow: {
+    display: "flex",
+    alignItems: "center",
+    gap: "0.5rem",
+    fontSize: "0.8125rem",
+    color: colors.mutedForeground,
+  },
 });
 
 function isIssueStatus(value: string | null): value is IssueStatus {
@@ -164,6 +195,50 @@ function ErrorsPanel({
   const loading = atom(true);
   const failure = atom<Failure | null>(null);
   const seq = atom(0);
+  const alerts = atom<ProjectAlerts | null>(null);
+  const alertsLoading = atom(true);
+  const alertsFailure = atom<Failure | null>(null);
+  const alertsSaveFailure = atom<Failure | null>(null);
+  const alertRecipients = atom("");
+  const alertBusy = atom(false);
+  const alertNotice = atom<string | null>(null);
+  const canDeploy = hasScope("project:deploy");
+
+  async function loadAlerts(): Promise<void> {
+    alertsLoading.set(true);
+    alertsFailure.set(null);
+    try {
+      const view = await getProjectAlerts(runnerUrl, projectRef);
+      alerts.set(view);
+      alertRecipients.set(view.usesDefaultRecipients ? "" : view.recipients.join(", "));
+    } catch (error) {
+      alertsFailure.set(failureOf(error));
+    } finally {
+      alertsLoading.set(false);
+    }
+  }
+
+  async function saveAlerts(nextEnabled: boolean): Promise<void> {
+    if (!canDeploy || alertBusy()) {
+      return;
+    }
+    alertBusy.set(true);
+    alertsSaveFailure.set(null);
+    alertNotice.set(null);
+    try {
+      const view = await putProjectAlerts(runnerUrl, projectRef, {
+        enabled: nextEnabled,
+        recipients: parseRecipients(alertRecipients()),
+      });
+      alerts.set(view);
+      alertRecipients.set(view.usesDefaultRecipients ? "" : view.recipients.join(", "));
+      alertNotice.set("Saved error alert settings.");
+    } catch (error) {
+      alertsSaveFailure.set(failureOf(error));
+    } finally {
+      alertBusy.set(false);
+    }
+  }
 
   async function load(which: IssueStatus): Promise<void> {
     const token = seq() + 1;
@@ -198,6 +273,7 @@ function ErrorsPanel({
 
   watch.once(() => {
     void load(status());
+    void loadAlerts();
   });
 
   const statusValue = status();
@@ -209,6 +285,9 @@ function ErrorsPanel({
     counts === undefined
       ? undefined
       : `${counts.open} open, ${counts.resolved} resolved, ${counts.ignored} ignored`;
+  const alertsValue = alerts();
+  const alertsFailureValue = alertsFailure();
+  const alertSaveFailureValue = alertsSaveFailure();
 
   return (
     <div class={stylex.attrs(styles.pageStack).class}>
@@ -300,6 +379,88 @@ function ErrorsPanel({
             </ul>
           </Panel>
         )}
+      </Section>
+
+      <Section title="Error alerts">
+        <Panel>
+          <div class={stylex.attrs(styles.alertsBody).class}>
+            {alertsLoading() ? (
+              <LoadingRows count={2} />
+            ) : alertsFailureValue !== null ? (
+              <ObserveDenied
+                failure={alertsFailureValue}
+                scope="project:read"
+                what="Error alert settings"
+              />
+            ) : alertsValue === null ? (
+              <Blank text="Error alert settings are unavailable." />
+            ) : (
+              <div class={stylex.attrs(styles.alertsStack).class}>
+                <div class={stylex.attrs(styles.alertsRow).class}>
+                  <Switch
+                    checked={alertsValue.enabled}
+                    disabled={alertBusy() || !canDeploy || !alertsValue.smtpConfigured}
+                    onCheckedChange={(checked) => void saveAlerts(checked === true)}
+                    class={(state) => switchRoot({ checked: state.checked })}
+                  >
+                    <SwitchThumb class={(state) => switchThumb({ checked: state.checked })} />
+                  </Switch>
+                  <span>{alertsValue.enabled ? "Enabled" : "Disabled"}</span>
+                </div>
+                {alertsValue.disabledReason === undefined ? null : (
+                  <Muted>{alertsValue.disabledReason}</Muted>
+                )}
+                <Muted>
+                  Email the recipients when errors spike. Alerts wait for errors to settle and
+                  repeat at most once every 24 hours.
+                </Muted>
+                <Field label="Recipients">
+                  <input
+                    class={input()}
+                    type="text"
+                    placeholder={
+                      alertsValue.defaultRecipients.length === 0
+                        ? "admin@example.com"
+                        : alertsValue.defaultRecipients.join(", ")
+                    }
+                    autocomplete="off"
+                    spellcheck={false}
+                    value={alertRecipients()}
+                    disabled={!canDeploy || alertBusy()}
+                    oninput={(event) =>
+                      alertRecipients.set((event.target as HTMLInputElement).value)
+                    }
+                  />
+                </Field>
+                <Muted>
+                  {alertsValue.usesDefaultRecipients
+                    ? alertsValue.defaultRecipients.length === 0
+                      ? "No default recipients. Add addresses separated by commas."
+                      : `Using instance admins: ${alertsValue.defaultRecipients.join(", ")}`
+                    : "Leave empty to use the instance admins linked to Noite ID."}
+                </Muted>
+                <Actions>
+                  <button
+                    type="button"
+                    class={button()}
+                    disabled={!canDeploy || alertBusy()}
+                    onclick={() => void saveAlerts(alertsValue.enabled)}
+                  >
+                    {alertBusy() ? "Saving…" : "Save recipients"}
+                  </button>
+                </Actions>
+                {alertNotice() === null ? null : (
+                  <Note tone="success" title="Error alerts">
+                    {alertNotice()}
+                  </Note>
+                )}
+                {alertSaveFailureValue === null ? null : (
+                  <ErrorText>{alertSaveFailureValue.message}</ErrorText>
+                )}
+              </div>
+            )}
+          </div>
+        </Panel>
       </Section>
     </div>
   );

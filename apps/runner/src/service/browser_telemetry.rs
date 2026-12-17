@@ -432,9 +432,24 @@ async fn submit_error(
         path: path.to_string(),
         user_agent: user_agent.to_string(),
     };
-    ingest_browser(&state.pool, app_id, environment_id, &[beacon])
+    let (_, inserted) = ingest_browser(&state.pool, app_id, environment_id, &[beacon])
         .await
         .map_err(|_| BeaconRejection::Internal)?;
+    if inserted > 0 && environment_id.is_empty() {
+        let now = crate::host::error_alerts::now_ms();
+        if let Err(err) = crate::host::error_alerts::record_occurrences(
+            &state.pool,
+            app_id,
+            inserted,
+            now,
+            now,
+            now,
+        )
+        .await
+        {
+            tracing::warn!(error = %err, app = %app_id, "error alert record failed");
+        }
+    }
     Ok(BeaconOutcome::Recorded)
 }
 

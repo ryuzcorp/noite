@@ -19,6 +19,7 @@ pub mod edge_table;
 pub mod env_gate;
 pub mod env_label;
 pub mod env_teardown;
+pub mod error_alerts;
 pub mod errors;
 pub mod exec;
 pub mod fleet_env;

@@ -1017,6 +1017,12 @@ async fn main() -> anyhow::Result<()> {
     // `d1_bytes`. Off the boot path, skips sleeping apps, never measures on
     // a request.
     tokio::spawn(host::d1_usage::run_scheduler(pool.clone(), config.clone()));
+    // Error spike email alerts (Void error-alert-monitor port): every tick,
+    // fire due per-project alerts through the operator SMTP relay.
+    tokio::spawn(host::error_alerts::run_scheduler(
+        pool.clone(),
+        config.clone(),
+    ));
 
     // Farol runs no local control UI: nothing to deploy, supervise, or
     // migrate. First-boot admin bootstrap is the local admin socket

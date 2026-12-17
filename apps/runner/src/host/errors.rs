@@ -499,11 +499,43 @@ fn take_request(requests: &mut RequestIndex, trace_id: &str) -> Option<RequestCt
     }
 }
 
+/// Newly stored production error occurrences for one project in an ingest
+/// pass, in microseconds (the alert monitor converts to milliseconds).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AlertBurst {
+    pub count: i64,
+    pub first_us: i64,
+    pub last_us: i64,
+}
+
+impl AlertBurst {
+    fn add(&mut self, count: i64, first_us: i64, last_us: i64) {
+        if self.count == 0 {
+            self.count = count;
+            self.first_us = first_us;
+            self.last_us = last_us;
+            return;
+        }
+        self.count = self.count.saturating_add(count);
+        self.first_us = self.first_us.min(first_us);
+        self.last_us = self.last_us.max(last_us);
+    }
+}
+
+/// What one telemetry ingest pass changed: the touched (app id, environment
+/// id) pairs, and the newly inserted production error bursts for the alert
+/// monitor. A re-read of the same window inserts no new event rows, so it
+/// reports no burst instead of double-counting the alert.
+pub struct IngestOutcome {
+    pub touched: Vec<(String, String)>,
+    pub alerts: Vec<(String, AlertBurst)>,
+}
+
 /// Turn one ingest pass into stored issues. `slug_id` maps each fleet key to
 /// its app id, `slug_env` to its environment id (`''` for production), and
 /// `fleet_sha` carries each fleet's own deploy sha (an environment's errors
 /// symbolicate against the environment's deploy). Returns the touched
-/// (app id, environment id) pairs.
+/// (app id, environment id) pairs and the new production alert bursts.
 pub async fn ingest(
     pool: &SqlitePool,
     slug_id: &HashMap<String, String>,
@@ -512,7 +544,7 @@ pub async fn ingest(
     spans: &[SpanErrorRow],
     logs: &[LogRow],
     requests: &mut RequestIndex,
-) -> anyhow::Result<Vec<(String, String)>> {
+) -> anyhow::Result<IngestOutcome> {
     let mut by_trace: HashMap<&str, Vec<&str>> = HashMap::new();
     for row in logs {
         if !row.trace_id.is_empty() {
@@ -529,6 +561,7 @@ pub async fn ingest(
             .unwrap_or_default()
     };
     let mut touched = Vec::new();
+    let mut alert_bursts: HashMap<String, AlertBurst> = HashMap::new();
     // (app_id, environment_id, fingerprint, hour) -> occurrences, and the
     // issues whose derived count must be refreshed. Kept in memory for the
     // pass so one hour-bucket is written exactly once (replace semantics),
@@ -559,10 +592,16 @@ pub async fn ingest(
             release: String::new(),
             environment: String::new(),
         };
-        let (fp, hour, n) = record(pool, &occ, None).await?;
+        let (fp, hour, n, inserted) = record(pool, &occ, None).await?;
         *hours
             .entry((app_id.clone(), env_id.to_string(), fp.clone(), hour))
             .or_default() += n;
+        if inserted && env_id.is_empty() {
+            alert_bursts
+                .entry(app_id.clone())
+                .or_default()
+                .add(n, occ.first_us, occ.last_us);
+        }
         issues.insert((app_id.clone(), env_id.to_string(), fp));
         touched.push((app_id.clone(), env_id.to_string()));
     }
@@ -600,10 +639,16 @@ pub async fn ingest(
             environment: String::new(),
             release: String::new(),
         };
-        let (fp, hour, c) = record(pool, &occ, None).await?;
+        let (fp, hour, c, inserted) = record(pool, &occ, None).await?;
         *hours
             .entry((app_id.clone(), env_id.to_string(), fp.clone(), hour))
             .or_default() += c;
+        if inserted && env_id.is_empty() {
+            alert_bursts
+                .entry(app_id.clone())
+                .or_default()
+                .add(c, occ.first_us, occ.last_us);
+        }
         issues.insert((app_id.clone(), env_id.to_string(), fp));
         touched.push((app_id.clone(), env_id.to_string()));
     }
@@ -618,18 +663,21 @@ pub async fn ingest(
     }
     touched.sort();
     touched.dedup();
-    Ok(touched)
+    let mut alerts: Vec<(String, AlertBurst)> = alert_bursts.into_iter().collect();
+    alerts.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(IngestOutcome { touched, alerts })
 }
 
 /// Store one occurrence: fold the issue (min/max, latest wins), insert the
 /// occurrence event unless it is already stored, and keep the newest
-/// `EVENTS_PER_ISSUE`. Returns `(fingerprint, hour bucket, count)` so the
-/// caller can aggregate hour buckets and refresh the derived issue count.
+/// `EVENTS_PER_ISSUE`. Returns `(fingerprint, hour bucket, count, inserted)`
+/// so the caller can aggregate hour buckets, refresh the derived issue count,
+/// and meter only newly stored occurrences to the alert monitor.
 async fn record(
     pool: &SqlitePool,
     occ: &Occurrence<'_>,
     fp_override: Option<&str>,
-) -> anyhow::Result<(String, String, i64)> {
+) -> anyhow::Result<(String, String, i64, bool)> {
     let fp = fp_override
         .map(str::to_string)
         .unwrap_or_else(|| fingerprint(&occ.parsed));
@@ -651,7 +699,7 @@ async fn record(
     .await?;
     let hour = hour_bucket(occ.last_us);
     let req = occ.request.as_ref();
-    db::insert_error_event(
+    let inserted = db::insert_error_event(
         pool,
         &db::NewErrorEvent {
             app_id: occ.app_id,
@@ -680,7 +728,7 @@ async fn record(
     )
     .await?;
     db::prune_error_events(pool, occ.app_id, occ.environment_id, &fp, EVENTS_PER_ISSUE).await?;
-    Ok((fp, hour, occ.count))
+    Ok((fp, hour, occ.count, inserted))
 }
 
 /// One Sentry stack frame as the UI forwards it: oldest-first, exactly as the
@@ -782,12 +830,15 @@ fn sdk_parsed(event: &SdkEvent) -> ParsedError {
 /// aggregate in memory first (replace semantics, like `ingest`), so two
 /// events of one issue in one envelope count twice instead of overwriting
 /// each other.
+/// Turn SDK events into stored issues and report how many occurrences were
+/// newly stored (the alert monitor counts those; a duplicate envelope reports
+/// zero). Returns `(fingerprints, new_count)`.
 pub async fn ingest_sdk(
     pool: &SqlitePool,
     app_id: &str,
     sha: Option<&str>,
     events: &[SdkEvent],
-) -> anyhow::Result<Vec<String>> {
+) -> anyhow::Result<(Vec<String>, i64)> {
     // The SDK envelope carries no runner environment id (the DSN is
     // app-scoped), so browser/SDK occurrences land on production. A
     // same-text telemetry twin in an environment stays separate.
@@ -795,6 +846,7 @@ pub async fn ingest_sdk(
     let mut counts: HashMap<(String, String, String, String), i64> = HashMap::new();
     let mut issues: HashSet<(String, String, String)> = HashSet::new();
     let mut fps = Vec::new();
+    let mut inserted_total = 0i64;
     for event in events {
         // Sentry lists frames oldest-first; phase 1 stores newest-first, and
         // the fingerprint reads the first in-app frames — reverse so the same
@@ -836,7 +888,10 @@ pub async fn ingest_sdk(
             release: clip(&event.release, MAX_MESSAGE),
             environment: clip(&event.environment, MAX_MESSAGE),
         };
-        let (fp, hour, n) = record(pool, &occ, None).await?;
+        let (fp, hour, n, inserted) = record(pool, &occ, None).await?;
+        if inserted {
+            inserted_total = inserted_total.saturating_add(n);
+        }
         *counts
             .entry((
                 app_id.to_string(),
@@ -854,7 +909,7 @@ pub async fn ingest_sdk(
     for (app_id, env_id, fp) in &issues {
         db::refresh_error_issue_count(pool, app_id, env_id, fp).await?;
     }
-    Ok(fps)
+    Ok((fps, inserted_total))
 }
 
 /// Browser-source issues kept per (app, environment) scope: beacons are
@@ -876,14 +931,17 @@ const BROWSER_OVERFLOW_MESSAGE: &str = "browser error overflow (issue cap reache
 /// accumulate ([`db::add_error_hour`]) because beacons arrive live, one
 /// at a time, with no ingest boundary to recompute from. Returns the
 /// fingerprints that gained occurrences.
+/// Turn browser-beacon events into stored issues and report how many were
+/// newly stored. Returns `(fingerprints, new_count)`.
 pub async fn ingest_browser(
     pool: &SqlitePool,
     app_id: &str,
     environment_id: &str,
     events: &[BrowserEvent],
-) -> anyhow::Result<Vec<String>> {
+) -> anyhow::Result<(Vec<String>, i64)> {
     let mut issues: HashSet<(String, String, String)> = HashSet::new();
     let mut fps = Vec::new();
+    let mut inserted_total = 0i64;
     for event in events {
         let parsed = parse_browser_stack(&event.message, &event.stack);
         let fp = fingerprint(&parsed);
@@ -928,8 +986,11 @@ pub async fn ingest_browser(
             release: String::new(),
             environment: String::new(),
         };
-        let (fp, hour, n) =
+        let (fp, hour, n, inserted) =
             record(pool, &occ, fold.then_some(BROWSER_OVERFLOW_FINGERPRINT)).await?;
+        if inserted {
+            inserted_total = inserted_total.saturating_add(n);
+        }
         db::add_error_hour(pool, app_id, environment_id, &fp, &hour, n).await?;
         issues.insert((app_id.to_string(), environment_id.to_string(), fp.clone()));
         fps.push(fp);
@@ -937,7 +998,7 @@ pub async fn ingest_browser(
     for (app_id, env_id, fp) in &issues {
         db::refresh_error_issue_count(pool, app_id, env_id, fp).await?;
     }
-    Ok(fps)
+    Ok((fps, inserted_total))
 }
 
 #[cfg(test)]
@@ -1157,7 +1218,7 @@ mod tests {
     #[tokio::test]
     async fn ingest_sdk_stores_browser_occurrences_with_extras() {
         let pool = metrics_pool().await;
-        let fps = ingest_sdk(&pool, "app-x", Some("abc123"), &[sdk_twin()])
+        let (fps, _) = ingest_sdk(&pool, "app-x", Some("abc123"), &[sdk_twin()])
             .await
             .expect("ingest");
         assert_eq!(fps.len(), 1);
@@ -1190,7 +1251,7 @@ mod tests {
     #[tokio::test]
     async fn stored_frames_stay_raw_for_read_time_symbolication() {
         let pool = metrics_pool().await;
-        let fps = ingest_sdk(&pool, "app-x", Some("abc123"), &[sdk_twin()])
+        let (fps, _) = ingest_sdk(&pool, "app-x", Some("abc123"), &[sdk_twin()])
             .await
             .expect("ingest");
         let events = crate::db::list_error_events(&pool, "app-x", "", &fps[0])
@@ -1216,7 +1277,7 @@ mod tests {
         let pool = metrics_pool().await;
         let mut second = sdk_twin();
         second.trace_id = "sdk-trace-2".to_string();
-        let fps = ingest_sdk(&pool, "app-x", None, &[sdk_twin(), second])
+        let (fps, _) = ingest_sdk(&pool, "app-x", None, &[sdk_twin(), second])
             .await
             .expect("ingest");
         assert_eq!(fps[0], fps[1]);
@@ -1269,7 +1330,7 @@ mod tests {
             "TypeError: boom",
             "TypeError: boom\n    at chargeCard (https://shop.example.com/app.js:21:27)",
         );
-        let fps = ingest_browser(&pool, "app-x", "env-1", std::slice::from_ref(&event))
+        let (fps, _) = ingest_browser(&pool, "app-x", "env-1", std::slice::from_ref(&event))
             .await
             .expect("ingest");
         let issue = crate::db::get_error_issue(&pool, "app-x", "env-1", &fps[0])
@@ -1307,7 +1368,7 @@ mod tests {
             let lo = char::from(b'a' + (i % 26) as u8);
             events.push(browser_event(&format!("unique {hi}{lo}failure alpha"), ""));
         }
-        let fps = ingest_browser(&pool, "app-x", "", &events)
+        let (fps, _) = ingest_browser(&pool, "app-x", "", &events)
             .await
             .expect("seed");
         assert_eq!(fps.len(), MAX_BROWSER_ERROR_ISSUES as usize);
@@ -1318,7 +1379,7 @@ mod tests {
             MAX_BROWSER_ERROR_ISSUES
         );
         // A new distinct failure folds into the overflow issue.
-        let folded = ingest_browser(
+        let (folded, _) = ingest_browser(
             &pool,
             "app-x",
             "",
@@ -1340,7 +1401,7 @@ mod tests {
             "the fold-in itself does not grow the distinct count"
         );
         // A known fingerprint still updates its own issue past the cap.
-        let again = ingest_browser(&pool, "app-x", "", &[events[0].clone()])
+        let (again, _) = ingest_browser(&pool, "app-x", "", &[events[0].clone()])
             .await
             .expect("known again");
         assert_eq!(again, vec![fps[0].clone()]);

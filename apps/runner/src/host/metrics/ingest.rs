@@ -65,18 +65,36 @@ async fn write_ingest_rows(
     let mut touched: HashSet<(String, String)> = HashSet::new();
     // Errors before the log ring takes the rows: an occurrence keeps the log
     // lines of its own trace (host/errors.rs).
-    touched.extend(
-        errors::ingest(
+    let outcome = errors::ingest(
+        pool,
+        &keys.ids,
+        &keys.envs,
+        &keys.shas,
+        &rows.errors,
+        &rows.logs,
+        requests,
+    )
+    .await?;
+    touched.extend(outcome.touched);
+    // New production error occurrences feed the error alert monitor: its
+    // window/threshold/cooldown decisions are cheap SQLite writes, and the
+    // background job owns the SMTP send. Alert bookkeeping never fails the
+    // telemetry ingest.
+    let now = crate::host::error_alerts::now_ms();
+    for (app_id, burst) in outcome.alerts {
+        if let Err(err) = crate::host::error_alerts::record_occurrences(
             pool,
-            &keys.ids,
-            &keys.envs,
-            &keys.shas,
-            &rows.errors,
-            &rows.logs,
-            requests,
+            &app_id,
+            burst.count,
+            burst.first_us.div_euclid(1000),
+            burst.last_us.div_euclid(1000),
+            now,
         )
-        .await?,
-    );
+        .await
+        {
+            tracing::warn!(error = %err, app = %app_id, "error alert record failed");
+        }
+    }
     // Replace each app's window in the log ring. The window is that app's
     // chunk; a slug appears at most once in `bounds`.
     let mut log_groups: HashMap<String, Vec<(i64, String)>> = HashMap::new();

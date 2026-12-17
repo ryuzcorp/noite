@@ -181,8 +181,8 @@ pub struct NewErrorEvent<'a> {
 /// A span ingested before its access line was tailed stores empty request
 /// columns; the tail fills them with `backfill_error_request` when the line
 /// lands, which is the only writer that touches a stored row's request.
-pub async fn insert_error_event(pool: &SqlitePool, e: &NewErrorEvent<'_>) -> sqlx::Result<()> {
-    sqlx::query(
+pub async fn insert_error_event(pool: &SqlitePool, e: &NewErrorEvent<'_>) -> sqlx::Result<bool> {
+    let result = sqlx::query(
         r#"INSERT INTO metrics.app_error_event
            (app_id, environment_id, fingerprint, ts_us, trace_id, source, handler, cell, kind, message,
             context, frames, logs, method, path, http_status, browser, os, sha,
@@ -222,7 +222,7 @@ pub async fn insert_error_event(pool: &SqlitePool, e: &NewErrorEvent<'_>) -> sql
     .bind(e.trace_id)
     .execute(pool)
     .await?;
-    Ok(())
+    Ok(result.rows_affected() > 0)
 }
 
 /// The request columns a late access-log line attaches to an occurrence.

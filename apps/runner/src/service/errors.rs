@@ -478,9 +478,32 @@ pub async fn ingest(state: &AppState, batch: SdkIngestBatch) -> Result<Vec<Strin
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
         .and_then(|app| app.last_deploy_sha);
-    ingest_sdk(&state.pool, &app_id, sha.as_deref(), &batch.events)
+    let (fingerprints, inserted) = ingest_sdk(&state.pool, &app_id, sha.as_deref(), &batch.events)
         .await
-        .map_err(ApiError::from_anyhow)
+        .map_err(ApiError::from_anyhow)?;
+    if inserted > 0 {
+        let now = crate::host::error_alerts::now_ms();
+        let first = batch
+            .events
+            .first()
+            .map(|event| event.timestamp_us)
+            .filter(|timestamp| *timestamp > 0)
+            .map(|timestamp| timestamp.div_euclid(1000))
+            .unwrap_or(now);
+        if let Err(err) = crate::host::error_alerts::record_occurrences(
+            &state.pool,
+            &app_id,
+            inserted,
+            first,
+            first,
+            now,
+        )
+        .await
+        {
+            tracing::warn!(error = %err, app = %app_id, "error alert record failed");
+        }
+    }
+    Ok(fingerprints)
 }
 
 #[cfg(test)]

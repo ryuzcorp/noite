@@ -1759,3 +1759,32 @@ CREATE TABLE IF NOT EXISTS email_limit (
   burst INTEGER,
   updated_at TEXT NOT NULL
 );
+
+-- Per-project error alert settings (Void error-alert-monitor port). Absent row
+-- means enabled with the default recipients: the linked Noite ID emails of
+-- principals holding `instance:admin`. `recipients_json` is the explicit list
+-- ([] = use defaults). New CREATE-only tables apply at boot on existing
+-- installs with no forward step.
+CREATE TABLE IF NOT EXISTS error_alert_setting (
+  app_id TEXT PRIMARY KEY NOT NULL REFERENCES app(id) ON DELETE CASCADE,
+  enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+  recipients_json TEXT NOT NULL DEFAULT '[]',
+  updated_at TEXT NOT NULL
+);
+
+-- Monitor window state per project (the Durable Object storage of Void's
+-- ErrorAlertMonitor): accumulated occurrence count, the first/last error
+-- bounds in Unix milliseconds, the last alert time and the scheduled alarm
+-- (`due_at_ms`). The runner job fires due alerts through the operator SMTP
+-- relay and keeps the count on a failed send so the next tick retries.
+CREATE TABLE IF NOT EXISTS error_alert_state (
+  app_id TEXT PRIMARY KEY NOT NULL REFERENCES app(id) ON DELETE CASCADE,
+  count INTEGER NOT NULL DEFAULT 0,
+  first_error_ms INTEGER,
+  last_error_ms INTEGER,
+  last_alert_ms INTEGER,
+  due_at_ms INTEGER,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_error_alert_state_due
+  ON error_alert_state(due_at_ms) WHERE due_at_ms IS NOT NULL;

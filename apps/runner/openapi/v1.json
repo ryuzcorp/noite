@@ -47,6 +47,71 @@
         ],
         "type": "object"
       },
+      "AlertsBody": {
+        "additionalProperties": false,
+        "description": "`PUT .../alerts` body: the project's switch and explicit recipients.\n`recipients: []` resets to the instance admin defaults.",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "recipients": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "enabled"
+        ],
+        "type": "object"
+      },
+      "AlertsView": {
+        "description": "The project's alerts resource as served to the API and console.",
+        "properties": {
+          "defaultRecipients": {
+            "description": "Recipient addresses resolved from `instance:admin` principals.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "disabledReason": {
+            "description": "Why alerts are disabled, when they are unavailable or switched off.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "description": "Effective switch: stored enabled, SMTP configured, and at least one\nrecipient.",
+            "type": "boolean"
+          },
+          "recipients": {
+            "description": "Effective recipients: the explicit list when set, otherwise the\ninstance admin defaults.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "smtpConfigured": {
+            "description": "Whether the operator SMTP relay and platform sender are configured.",
+            "type": "boolean"
+          },
+          "usesDefaultRecipients": {
+            "description": "Whether `recipients` currently comes from the default list.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled",
+          "recipients",
+          "defaultRecipients",
+          "usesDefaultRecipients",
+          "smtpConfigured"
+        ],
+        "type": "object"
+      },
       "AnalyticsPoint": {
         "description": "One time bucket of the report series (`ts` is an ISO-8601 UTC bucket\nstart).",
         "properties": {
@@ -9180,6 +9245,100 @@
               }
             },
             "description": "The project"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
+    "/api/v1/projects/{project_id}/alerts": {
+      "get": {
+        "operationId": "get_alerts_handler",
+        "parameters": [
+          {
+            "description": "Project id or slug",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertsView"
+                }
+              }
+            },
+            "description": "Project error alert setting"
+          },
+          "403": {
+            "description": "Denied: missing project:read"
+          },
+          "404": {
+            "description": "Project not found"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      },
+      "put": {
+        "operationId": "put_alerts_handler",
+        "parameters": [
+          {
+            "description": "Project id or slug",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AlertsBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertsView"
+                }
+              }
+            },
+            "description": "Updated project error alert setting"
+          },
+          "400": {
+            "description": "Invalid body or recipient address"
+          },
+          "403": {
+            "description": "Denied: missing project:deploy"
+          },
+          "404": {
+            "description": "Project not found"
+          },
+          "409": {
+            "description": "Email is not configured on this runner"
           }
         },
         "security": [

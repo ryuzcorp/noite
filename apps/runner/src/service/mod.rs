@@ -14,6 +14,7 @@ pub mod edge_state;
 pub mod env;
 pub mod env_gate;
 pub mod environments;
+pub mod error_alerts;
 pub mod errors;
 pub mod events;
 pub mod fence;
