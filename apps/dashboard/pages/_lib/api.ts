@@ -29,6 +29,10 @@ export interface Project {
   desiredState: string;
   /** SHA the production target serves; absent before the first deploy and while stopped. */
   servingSha?: string;
+  /** Repository origin for Git-based projects. */
+  gitUrl?: string;
+  /** Source delivery mode; absent on older rows. */
+  sourceMode?: "git" | "void" | "unlinked";
   createdAt: string;
   updatedAt: string;
 }
