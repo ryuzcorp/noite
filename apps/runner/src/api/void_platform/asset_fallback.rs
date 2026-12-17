@@ -16,19 +16,28 @@
 //! `X-Noite-Asset-Fallback: <deployment id>`.
 //!
 //! This path is reached over loopback from the Go edge only; the handler
-//! refuses non-loopback peers like the beacon intake.
+//! requires both a loopback peer and the boot-random edge secret, checked
+//! before any lookup.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 
 use axum::{
     body::Body,
     extract::{Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
-use chrono::{Duration, Utc};
+use chrono::{Duration as ChronoDuration, Utc};
 use serde::Deserialize;
 use sqlx::SqlitePool;
 
-use crate::{api::edge_beacon::LoopbackPeer, config::Config, AppState};
+use crate::{
+    api::edge_beacon::{EdgeSecret, LoopbackPeer},
+    config::Config,
+    AppState,
+};
 
 use super::deploy::{asset_ext, asset_key, cas_read, is_hex32, wrangler_asset_hash};
 
@@ -38,8 +47,106 @@ pub(crate) const VITE_CLIENT_MANIFEST_PATH: &str = "/.vite/manifest.json";
 pub(crate) const FALLBACK_HEADER: &str = "x-noite-asset-fallback";
 /// Cache policy for a content-addressed file the old manifest marked immutable.
 pub(crate) const IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
+/// Largest old asset served through the fallback; anything larger is refused
+/// from the manifest size before the CAS blob is read, so one request cannot
+/// tie up memory/disk or outlast the edge's lookup timeout.
+pub(crate) const MAX_FALLBACK_BYTES: u64 = 4 * 1024 * 1024;
 /// Longest asset pathname accepted from the edge.
 const MAX_PATH_BYTES: usize = 8192;
+/// Concurrent old-asset lookups allowed in this runner.
+const FALLBACK_CONCURRENCY: usize = 16;
+/// How long a lookup may wait for a concurrency slot before answering 204.
+const FALLBACK_QUEUE_TIMEOUT: Duration = Duration::from_millis(1200);
+/// Parsed old deployment manifests/immutable sets kept in memory.
+const DEPLOYMENT_CACHE_CAP: usize = 64;
+
+static FALLBACK_SEMAPHORE: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(FALLBACK_CONCURRENCY);
+
+/// Wait for a fallback concurrency slot. `None` means the lane is saturated
+/// past the lookup deadline and the caller should answer 204.
+async fn acquire_fallback_permit(
+    sem: &tokio::sync::Semaphore,
+    timeout: Duration,
+) -> Option<tokio::sync::SemaphorePermit<'_>> {
+    match tokio::time::timeout(timeout, sem.acquire()).await {
+        Ok(Ok(permit)) => Some(permit),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedAssetEntry {
+    digest: String,
+    size: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+struct HeaderRule {
+    pattern: String,
+    headers: Vec<(String, String)>,
+}
+
+#[derive(Debug)]
+struct CachedDeployment {
+    assets: HashMap<String, CachedAssetEntry>,
+    immutable: HashSet<String>,
+    header_rules: Vec<HeaderRule>,
+}
+
+struct DeploymentLru {
+    map: HashMap<String, Arc<CachedDeployment>>,
+    order: VecDeque<String>,
+    cap: usize,
+}
+
+static DEPLOYMENT_CACHE: LazyLock<Mutex<DeploymentLru>> = LazyLock::new(|| {
+    Mutex::new(DeploymentLru {
+        map: HashMap::new(),
+        order: VecDeque::new(),
+        cap: DEPLOYMENT_CACHE_CAP,
+    })
+});
+
+fn deployment_cache_key(
+    deployment_id: &str,
+    manifest_json: &str,
+    asset_manifest_json: &str,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(manifest_json.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(asset_manifest_json.as_bytes());
+    format!("{deployment_id}:{}", hasher.finalize().to_hex())
+}
+
+fn cache_get(key: &str) -> Option<Arc<CachedDeployment>> {
+    let mut cache = DEPLOYMENT_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let value = cache.map.get(key).cloned()?;
+    cache.order.retain(|entry| entry != key);
+    cache.order.push_back(key.to_string());
+    Some(value)
+}
+
+fn cache_insert(key: String, value: Arc<CachedDeployment>) {
+    let mut cache = DEPLOYMENT_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cache.map.contains_key(&key) {
+        cache.order.retain(|entry| entry != &key);
+    } else {
+        while cache.map.len() >= cache.cap {
+            let Some(oldest) = cache.order.pop_front() else {
+                break;
+            };
+            cache.map.remove(&oldest);
+        }
+    }
+    cache.map.insert(key.clone(), value);
+    cache.order.push_back(key);
+}
 
 /// Query parameters the edge sends: the escaped request pathname and whether
 /// the client asked for HEAD (headers only, no body).
@@ -51,9 +158,11 @@ pub(crate) struct FallbackQuery {
 
 /// One resolved fallback asset ready to hand back to the edge.
 pub(crate) struct FallbackAsset {
-    pub(crate) bytes: Vec<u8>,
+    pub(crate) bytes: Option<Vec<u8>>,
+    pub(crate) length: u64,
     pub(crate) content_type: &'static str,
     pub(crate) deployment_id: String,
+    pub(crate) rule_headers: Vec<(String, String)>,
 }
 
 /// Asset keys named by a deployment's stored asset manifest JSON.
@@ -85,12 +194,12 @@ pub(crate) async fn recent_fallback_deployments(
     current_id: &str,
     limit: usize,
     cutoff: &str,
-) -> sqlx::Result<Vec<(String, String)>> {
+) -> sqlx::Result<Vec<(String, String, String)>> {
     if limit == 0 {
         return Ok(Vec::new());
     }
     sqlx::query_as(
-        "SELECT td.id, m.asset_manifest_json FROM target_deployment td \
+        "SELECT td.id, m.manifest_json, m.asset_manifest_json FROM target_deployment td \
          JOIN void_deployment_meta m ON m.deployment_id = td.id \
          JOIN deployment_served s ON s.deployment_id = td.id \
          WHERE td.target_id = ? AND td.id != ? \
@@ -185,7 +294,8 @@ pub(crate) async fn recent_fallback_references_asset(
 /// The cutoff timestamp for the configured fallback time bound.
 pub(crate) fn fallback_cutoff(cfg: &Config) -> String {
     let window = cfg.void_asset_fallback_window_s.min(i64::MAX as u64) as i64;
-    (Utc::now() - Duration::seconds(window)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    (Utc::now() - ChronoDuration::seconds(window))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -201,6 +311,34 @@ fn valid_id(value: &str, max: usize) -> bool {
         && !value.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FallbackTarget {
+    Production,
+    Preview(String),
+}
+
+fn parse_target(headers: &HeaderMap) -> Result<FallbackTarget, (StatusCode, &'static str)> {
+    let route_kind = header_text(headers, "x-noite-asset-route")
+        .ok_or((StatusCode::BAD_REQUEST, "missing route"))?;
+    let environment_id = match headers.get("x-noite-asset-env") {
+        Some(_) => match header_text(headers, "x-noite-asset-env") {
+            Some(value) if valid_id(value, 128) => Some(value.to_string()),
+            _ => return Err((StatusCode::BAD_REQUEST, "invalid environment")),
+        },
+        None => None,
+    };
+    match route_kind {
+        // Tenant and custom hosts resolve production only; an environment
+        // header on them is never honored.
+        "tenant" | "custom" => Ok(FallbackTarget::Production),
+        "env" => match environment_id {
+            Some(env_id) => Ok(FallbackTarget::Preview(env_id)),
+            None => Err((StatusCode::BAD_REQUEST, "missing environment")),
+        },
+        _ => Err((StatusCode::BAD_REQUEST, "invalid route")),
+    }
+}
+
 /// `GET /v1/edge/asset-fallback`: the edge's retry for a hashed asset the
 /// routed deployment answered with a 404 or the not-found HTML shell.
 /// 200 with the old bytes and [`FALLBACK_HEADER`] when one qualifies; 204
@@ -209,6 +347,7 @@ fn valid_id(value: &str, max: usize) -> bool {
 pub async fn handler(
     State(state): State<AppState>,
     _peer: LoopbackPeer,
+    _secret: EdgeSecret,
     headers: HeaderMap,
     Query(query): Query<FallbackQuery>,
 ) -> Response {
@@ -218,12 +357,9 @@ pub async fn handler(
     if !valid_id(project_id, 128) {
         return (StatusCode::BAD_REQUEST, "invalid project").into_response();
     }
-    let environment_id = match headers.get("x-noite-asset-env") {
-        Some(_) => match header_text(&headers, "x-noite-asset-env") {
-            Some(value) if valid_id(value, 128) => Some(value.to_string()),
-            _ => return (StatusCode::BAD_REQUEST, "invalid environment").into_response(),
-        },
-        None => None,
+    let target = match parse_target(&headers) {
+        Ok(target) => target,
+        Err((status, message)) => return (status, message).into_response(),
     };
     let Some(path) = query.path.as_deref() else {
         return (StatusCode::BAD_REQUEST, "missing path").into_response();
@@ -235,24 +371,43 @@ pub async fn handler(
         return (StatusCode::BAD_REQUEST, "invalid path").into_response();
     }
     let head = matches!(query.head.as_deref(), Some("1") | Some("true"));
-    match lookup_asset(&state, project_id, environment_id.as_deref(), path).await {
+    let Some(_permit) = acquire_fallback_permit(&FALLBACK_SEMAPHORE, FALLBACK_QUEUE_TIMEOUT).await
+    else {
+        return StatusCode::NO_CONTENT.into_response();
+    };
+    match lookup_asset(&state, project_id, &target, path, head).await {
         Ok(Some(asset)) => {
-            let length = asset.bytes.len();
             let body = if head {
                 Body::empty()
             } else {
-                Body::from(asset.bytes)
+                Body::from(asset.bytes.unwrap_or_default())
             };
             let mut response = Response::new(body);
             *response.status_mut() = StatusCode::OK;
             let headers = response.headers_mut();
-            if let Ok(value) = asset.content_type.parse() {
+            if let Ok(value) = HeaderValue::from_str(asset.content_type) {
                 headers.insert("content-type", value);
             }
-            headers.insert("cache-control", IMMUTABLE_CACHE_CONTROL.parse().unwrap());
-            headers.insert(FALLBACK_HEADER, asset.deployment_id.parse().unwrap());
-            // Content-Length is the asset's byte length even for HEAD.
-            if let Ok(value) = length.to_string().parse() {
+            headers.insert(
+                "cache-control",
+                HeaderValue::from_static(IMMUTABLE_CACHE_CONTROL),
+            );
+            for (name, value) in asset.rule_headers {
+                if let (Ok(name), Ok(value)) = (
+                    HeaderName::from_bytes(name.as_bytes()),
+                    HeaderValue::from_str(&value),
+                ) {
+                    headers.insert(name, value);
+                }
+            }
+            headers.insert(
+                "x-content-type-options",
+                HeaderValue::from_static("nosniff"),
+            );
+            if let Ok(value) = HeaderValue::from_str(&asset.deployment_id) {
+                headers.insert(FALLBACK_HEADER, value);
+            }
+            if let Ok(value) = HeaderValue::from_str(&asset.length.to_string()) {
                 headers.insert("content-length", value);
             }
             response
@@ -269,11 +424,12 @@ pub async fn handler(
 async fn lookup_asset(
     state: &AppState,
     project_id: &str,
-    environment_id: Option<&str>,
+    target: &FallbackTarget,
     escaped_path: &str,
+    head: bool,
 ) -> anyhow::Result<Option<FallbackAsset>> {
-    let target: Option<(String, Option<String>)> = match environment_id {
-        Some(env_id) => {
+    let target_row: Option<(String, Option<String>)> = match target {
+        FallbackTarget::Preview(env_id) => {
             sqlx::query_as(
                 "SELECT t.id, t.serving_deployment_id FROM deployment_target t \
                  JOIN environment e ON e.app_id = t.app_id AND e.git_ref = t.source_ref \
@@ -284,7 +440,7 @@ async fn lookup_asset(
             .fetch_optional(&state.pool)
             .await?
         }
-        None => {
+        FallbackTarget::Production => {
             sqlx::query_as(
                 "SELECT t.id, t.serving_deployment_id FROM deployment_target t \
                  WHERE t.app_id = ? AND t.kind = 'production' AND t.source_ref = 'production'",
@@ -294,7 +450,7 @@ async fn lookup_asset(
             .await?
         }
     };
-    let Some((target_id, Some(current_id))) = target else {
+    let Some((target_id, Some(current_id))) = target_row else {
         return Ok(None);
     };
     let current_manifest: Option<(String,)> =
@@ -326,15 +482,21 @@ async fn lookup_asset(
         &cutoff,
     )
     .await?;
-    for (deployment_id, manifest_json) in rows {
-        if let Some(asset) = asset_from_deployment(
+    for (deployment_id, serving_manifest_json, asset_manifest_json) in rows {
+        let Some(cached) = cached_deployment(
             cfg,
             project_id,
             &deployment_id,
-            &manifest_json,
-            escaped_path,
+            &serving_manifest_json,
+            &asset_manifest_json,
         )
         .await
+        else {
+            continue;
+        };
+        if let Some(asset) =
+            asset_from_deployment(cfg, project_id, &deployment_id, &cached, escaped_path, head)
+                .await
         {
             return Ok(Some(asset));
         }
@@ -408,74 +570,248 @@ fn client_manifest_immutable_files(raw: &[u8]) -> Option<Vec<String>> {
     Some(immutable)
 }
 
+/// Parse the old deployment's serving-manifest `headerRules` (pattern +
+/// headers arrays). Malformed entries are ignored; deploy validation already
+/// refuses invalid names/values.
+fn parse_header_rules(manifest_json: &str) -> Vec<HeaderRule> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(manifest_json) else {
+        return Vec::new();
+    };
+    let Some(rules) = value
+        .get("headerRules")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Vec::new();
+    };
+    rules
+        .iter()
+        .filter_map(|rule| {
+            let obj = rule.as_object()?;
+            let pattern = obj.get("pattern")?.as_str()?.to_string();
+            let headers = obj
+                .get("headers")?
+                .as_array()?
+                .iter()
+                .filter_map(|pair| {
+                    let pair = pair.as_array()?;
+                    let name = pair.first()?.as_str()?;
+                    let value = pair.get(1)?.as_str()?;
+                    Some((name.to_string(), value.to_string()))
+                })
+                .collect();
+            Some(HeaderRule { pattern, headers })
+        })
+        .collect()
+}
+
+/// Literal pattern match with only `*` special (Void's `matchLiteralPattern`
+/// / `parseStars`: `*` matches any zero-or-more characters, including `/`).
+fn literal_pattern_matches(pattern: &str, pathname: &str) -> bool {
+    let pattern = pattern.as_bytes();
+    let path = pathname.as_bytes();
+    let mut previous = vec![false; path.len() + 1];
+    previous[0] = true;
+    for &byte in pattern {
+        let mut current = vec![false; path.len() + 1];
+        if byte == b'*' {
+            current[0] = previous[0];
+            for i in 1..=path.len() {
+                current[i] = previous[i] || current[i - 1];
+            }
+        } else {
+            for i in 1..=path.len() {
+                current[i] = previous[i - 1] && path[i - 1] == byte;
+            }
+        }
+        previous = current;
+    }
+    previous[path.len()]
+}
+
+fn skip_rule_header(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "content-length"
+            | "content-encoding"
+            | "transfer-encoding"
+            | "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "upgrade"
+            | "x-noite-asset-fallback"
+            | "x-noite-edge-secret"
+            | "x-content-type-options"
+    )
+}
+
+/// Headers from every matching rule, last match wins per header name. Framing
+/// and edge-owned headers are never overridden by an old rule.
+fn matching_rule_headers(rules: &[HeaderRule], pathname: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for rule in rules {
+        if !literal_pattern_matches(&rule.pattern, pathname) {
+            continue;
+        }
+        for (name, value) in &rule.headers {
+            let lower = name.to_ascii_lowercase();
+            if skip_rule_header(&lower) {
+                continue;
+            }
+            if let Some(existing) = out
+                .iter_mut()
+                .find(|(current, _)| current.eq_ignore_ascii_case(&lower))
+            {
+                *existing = (name.clone(), value.clone());
+            } else {
+                out.push((name.clone(), value.clone()));
+            }
+        }
+    }
+    out
+}
+
 /// Read one CAS blob and prove the stored bytes still match the manifest's
-/// content hash label (and declared size, when present).
+/// content hash label and declared size. The declared size is checked before
+/// the read so an oversized entry never downloads to disk or memory.
 async fn verified_cas_bytes(
     cfg: &Config,
     project_id: &str,
     digest: &str,
     path: &str,
-    manifest_meta: &serde_json::Value,
+    expected_size: u64,
+    max_bytes: u64,
 ) -> Option<Vec<u8>> {
+    if expected_size > max_bytes {
+        return None;
+    }
     let bytes = cas_read(cfg, &asset_key(project_id, digest)).await.ok()?;
+    if bytes.len() as u64 != expected_size {
+        return None;
+    }
     if wrangler_asset_hash(&bytes, asset_ext(path)) != digest {
         return None;
     }
-    if let Some(size) = manifest_meta
-        .get("size")
-        .and_then(serde_json::Value::as_i64)
-    {
-        if size >= 0 && size as usize != bytes.len() {
-            return None;
-        }
-    }
     Some(bytes)
+}
+
+async fn parse_deployment(
+    cfg: &Config,
+    project_id: &str,
+    serving_manifest_json: &str,
+    asset_manifest_json: &str,
+) -> Option<Arc<CachedDeployment>> {
+    let asset_manifest: serde_json::Value = serde_json::from_str(asset_manifest_json).ok()?;
+    let obj = asset_manifest.as_object()?;
+    let mut assets = HashMap::new();
+    for (path, meta) in obj {
+        if path == VITE_CLIENT_MANIFEST_PATH {
+            continue;
+        }
+        let Some(digest) = entry_digest(meta) else {
+            continue;
+        };
+        assets.insert(
+            path.clone(),
+            CachedAssetEntry {
+                digest,
+                size: meta.get("size").and_then(serde_json::Value::as_u64),
+            },
+        );
+    }
+    let vite_meta = obj.get(VITE_CLIENT_MANIFEST_PATH)?;
+    let vite_digest = entry_digest(vite_meta)?;
+    let vite_size = vite_meta.get("size").and_then(serde_json::Value::as_u64)?;
+    let vite_bytes = verified_cas_bytes(
+        cfg,
+        project_id,
+        &vite_digest,
+        VITE_CLIENT_MANIFEST_PATH,
+        vite_size,
+        MAX_FALLBACK_BYTES,
+    )
+    .await?;
+    let immutable = client_manifest_immutable_files(&vite_bytes)?
+        .into_iter()
+        .collect::<HashSet<_>>();
+    let header_rules = parse_header_rules(serving_manifest_json);
+    Some(Arc::new(CachedDeployment {
+        assets,
+        immutable,
+        header_rules,
+    }))
+}
+
+/// Load one old deployment's parsed manifest and immutable set, reusing the
+/// bounded LRU across requests. The cache key includes both manifest bodies,
+/// so reused test deployment ids or changed rows can never hit stale data.
+async fn cached_deployment(
+    cfg: &Config,
+    project_id: &str,
+    deployment_id: &str,
+    serving_manifest_json: &str,
+    asset_manifest_json: &str,
+) -> Option<Arc<CachedDeployment>> {
+    let key = deployment_cache_key(deployment_id, serving_manifest_json, asset_manifest_json);
+    if let Some(hit) = cache_get(&key) {
+        return Some(hit);
+    }
+    let parsed =
+        parse_deployment(cfg, project_id, serving_manifest_json, asset_manifest_json).await?;
+    cache_insert(key, parsed.clone());
+    Some(parsed)
 }
 
 async fn asset_from_deployment(
     cfg: &Config,
     project_id: &str,
     deployment_id: &str,
-    manifest_json: &str,
+    cached: &CachedDeployment,
     escaped_path: &str,
+    head: bool,
 ) -> Option<FallbackAsset> {
-    let manifest: serde_json::Value = serde_json::from_str(manifest_json).ok()?;
-    let obj = manifest.as_object()?;
-    let (path, meta) = match obj
-        .get(escaped_path)
-        .map(|meta| (escaped_path.to_string(), meta))
-    {
-        Some(found) => found,
+    let (path, entry) = match cached.assets.get(escaped_path) {
+        Some(entry) => (escaped_path.to_string(), entry),
         None => {
             let decoded = percent_decode_path(escaped_path)?;
             if decoded == escaped_path {
                 return None;
             }
-            let meta = obj.get(&decoded)?;
-            (decoded, meta)
+            let entry = cached.assets.get(&decoded)?;
+            (decoded, entry)
         }
     };
-    let digest = entry_digest(meta)?;
-    let vite_digest = entry_digest(obj.get(VITE_CLIENT_MANIFEST_PATH)?)?;
-    let vite_meta = obj.get(VITE_CLIENT_MANIFEST_PATH)?;
-    let vite_bytes = verified_cas_bytes(
-        cfg,
-        project_id,
-        &vite_digest,
-        VITE_CLIENT_MANIFEST_PATH,
-        vite_meta,
-    )
-    .await?;
-    let immutable = client_manifest_immutable_files(&vite_bytes)?;
     let relative = path.strip_prefix('/')?;
-    if !immutable.iter().any(|file| file == relative) {
+    if !cached.immutable.contains(relative) {
         return None;
     }
-    let bytes = verified_cas_bytes(cfg, project_id, &digest, &path, meta).await?;
+    let length = entry.size?;
+    if length > MAX_FALLBACK_BYTES {
+        return None;
+    }
+    let bytes = if head {
+        // HEAD answers from the manifest size without reading the CAS blob.
+        None
+    } else {
+        let bytes = verified_cas_bytes(
+            cfg,
+            project_id,
+            &entry.digest,
+            &path,
+            length,
+            MAX_FALLBACK_BYTES,
+        )
+        .await?;
+        Some(bytes)
+    };
     Some(FallbackAsset {
         bytes,
+        length,
         content_type: content_type_for(&path),
         deployment_id: deployment_id.to_string(),
+        rule_headers: matching_rule_headers(&cached.header_rules, escaped_path),
     })
 }
 
@@ -547,6 +883,52 @@ mod unit_tests {
             client_manifest_immutable_files(br#"{"main":{"file":2}}"#),
             None
         );
+    }
+
+    #[test]
+    fn literal_pattern_matches_stars_across_slashes() {
+        assert!(literal_pattern_matches("/assets/*", "/assets/main.js"));
+        assert!(literal_pattern_matches("/assets/*", "/assets/a/b.js"));
+        assert!(!literal_pattern_matches("/assets/*", "/other/main.js"));
+        assert!(literal_pattern_matches("*", "/anything/here"));
+        assert!(literal_pattern_matches("/a*b*c", "/aXXbYYc"));
+        assert!(!literal_pattern_matches("/a*b*c", "/aXXbYYd"));
+    }
+
+    #[test]
+    fn matching_header_rules_last_wins_and_skips_framing() {
+        let rules = parse_header_rules(
+            r#"{
+                "headerRules": [
+                    {"pattern": "/assets/*", "headers": [["X-Test", "one"], ["Content-Length", "999"]]},
+                    {"pattern": "/assets/*.js", "headers": [["x-test", "two"], ["X-Noite-Asset-Fallback", "spoof"], ["Cache-Control", "public, max-age=60"]]},
+                    {"pattern": "/other/*", "headers": [["X-Other", "no"]]}
+                ]
+            }"#,
+        );
+        let headers = matching_rule_headers(&rules, "/assets/main-abc.js");
+        assert_eq!(
+            headers,
+            vec![
+                ("x-test".to_string(), "two".to_string()),
+                (
+                    "Cache-Control".to_string(),
+                    "public, max-age=60".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn fallback_semaphore_times_out_when_saturated() {
+        let sem = tokio::sync::Semaphore::new(1);
+        let first = acquire_fallback_permit(&sem, Duration::from_millis(50)).await;
+        assert!(first.is_some());
+        let second = acquire_fallback_permit(&sem, Duration::from_millis(10)).await;
+        assert!(second.is_none());
+        drop(first);
+        let third = acquire_fallback_permit(&sem, Duration::from_millis(50)).await;
+        assert!(third.is_some());
     }
 }
 
@@ -644,8 +1026,9 @@ mod tests {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn seed_deployment(
+    async fn seed_deployment_on(
         state: &AppState,
+        target_id: &str,
         id: &str,
         generation: i64,
         status: &str,
@@ -658,9 +1041,10 @@ mod tests {
         sqlx::query(
             "INSERT INTO target_deployment \
              (id, target_id, generation, sha, intent, status, created_at, updated_at) \
-             VALUES (?, 'tgt_1', ?, 'sha', 'upload', ?, ?, ?)",
+             VALUES (?, ?, ?, 'sha', 'upload', ?, ?, ?)",
         )
         .bind(id)
+        .bind(target_id)
         .bind(generation)
         .bind(status)
         .bind(updated_at)
@@ -688,6 +1072,31 @@ mod tests {
                 .await
                 .expect("served");
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn seed_deployment(
+        state: &AppState,
+        id: &str,
+        generation: i64,
+        status: &str,
+        manifest_json: &str,
+        asset_manifest_json: &str,
+        updated_at: &str,
+        served: bool,
+    ) {
+        seed_deployment_on(
+            state,
+            "tgt_1",
+            id,
+            generation,
+            status,
+            manifest_json,
+            asset_manifest_json,
+            updated_at,
+            served,
+        )
+        .await;
     }
 
     fn hash_asset(path: &str, bytes: &[u8]) -> String {
@@ -738,11 +1147,19 @@ mod tests {
     }
 
     fn headers(project: &str) -> HeaderMap {
+        headers_for_route(project, "tenant", None)
+    }
+
+    fn headers_for_route(project: &str, route: &str, env: Option<&str>) -> HeaderMap {
         let mut h = HeaderMap::new();
         h.insert(
             "x-noite-asset-project",
             HeaderValue::from_str(project).unwrap(),
         );
+        h.insert("x-noite-asset-route", HeaderValue::from_str(route).unwrap());
+        if let Some(env) = env {
+            h.insert("x-noite-asset-env", HeaderValue::from_str(env).unwrap());
+        }
         h
     }
 
@@ -750,7 +1167,29 @@ mod tests {
         handler(
             State(state.clone()),
             crate::api::edge_beacon::LoopbackPeer,
+            EdgeSecret,
             headers(project),
+            Query(FallbackQuery {
+                path: Some(path.to_string()),
+                head: head.then(|| "1".to_string()),
+            }),
+        )
+        .await
+    }
+
+    async fn fetch_for(
+        state: &AppState,
+        project: &str,
+        route: &str,
+        env: Option<&str>,
+        path: &str,
+        head: bool,
+    ) -> Response {
+        handler(
+            State(state.clone()),
+            crate::api::edge_beacon::LoopbackPeer,
+            EdgeSecret,
+            headers_for_route(project, route, env),
             Query(FallbackQuery {
                 path: Some(path.to_string()),
                 head: head.then(|| "1".to_string()),
@@ -827,6 +1266,13 @@ mod tests {
         assert_eq!(
             response
                 .headers()
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            response
+                .headers()
                 .get("content-type")
                 .and_then(|v| v.to_str().ok()),
             Some("text/javascript; charset=utf-8")
@@ -897,11 +1343,12 @@ mod tests {
             true,
         )
         .await;
-        // The manifest names the old digest, but the CAS blob holds other bytes.
+        // The manifest names the old digest, but the CAS blob holds other bytes
+        // of the same length (a true hash mismatch, not a size mismatch).
         let old_path = "/assets/main-old111.js";
         let digest = hash_asset(old_path, b"console.log('old');");
         let wrong_key = asset_key("app_1", &digest);
-        seed_s3_object(&objects, &wrong_key, "tampered bytes", None, &[]);
+        seed_s3_object(&objects, &wrong_key, "xxxxxxxxxxxxxxxxxxx", None, &[]);
         let asset_manifest = serde_json::json!({
             old_path: {"blake3": digest, "size": 19},
         });
@@ -1008,8 +1455,8 @@ mod tests {
         );
 
         // A time bound excludes an old deployment even inside the count.
-        let stale =
-            (Utc::now() - Duration::hours(2)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let stale = (Utc::now() - ChronoDuration::hours(2))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         sqlx::query("UPDATE target_deployment SET updated_at = ? WHERE id = 'dep-old'")
             .bind(&stale)
             .execute(&state.pool)
@@ -1028,13 +1475,354 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn head_answers_from_manifest_size_without_reading_the_blob() {
+        let (state, objects) = test_state().await;
+        standard_fixture(&state, &objects).await;
+        let digest = hash_asset("/assets/main-old111.js", b"console.log('old');");
+        let key = asset_key("app_1", &digest);
+        objects.lock().unwrap().remove(&key);
+
+        let head = fetch(&state, "app_1", "/assets/main-old111.js", true).await;
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(
+            head.headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok()),
+            Some("19")
+        );
+        // The blob is gone, so GET cannot verify it.
+        assert_eq!(
+            fetch(&state, "app_1", "/assets/main-old111.js", false)
+                .await
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_entries_are_refused_before_reading() {
+        let (state, objects) = test_state().await;
+        seed_target(&state, "dep-new").await;
+        let now = now_iso();
+        seed_deployment(
+            &state,
+            "dep-new",
+            2,
+            "serving",
+            r#"{"version":7,"hashedAssetsPrefix":"assets"}"#,
+            &old_manifest(
+                &objects,
+                &[("/assets/main-new.js", b"new")],
+                &["/assets/main-new.js"],
+            ),
+            &now,
+            true,
+        )
+        .await;
+        let path = "/assets/huge-abc123.js";
+        let digest = hash_asset(path, b"small bytes");
+        let mut manifest = serde_json::Map::new();
+        manifest.insert(
+            path.to_string(),
+            serde_json::json!({"blake3": digest, "size": MAX_FALLBACK_BYTES + 1}),
+        );
+        let mut vite = serde_json::Map::new();
+        vite.insert(
+            "main".to_string(),
+            serde_json::json!({"file":"assets/huge-abc123.js","immutableFiles":["assets/huge-abc123.js"]}),
+        );
+        let vite_text = serde_json::Value::Object(vite).to_string();
+        let vite_digest = seed_asset(&objects, VITE_CLIENT_MANIFEST_PATH, vite_text.as_bytes());
+        manifest.insert(
+            VITE_CLIENT_MANIFEST_PATH.to_string(),
+            serde_json::json!({"blake3": vite_digest, "size": vite_text.len()}),
+        );
+        seed_deployment(
+            &state,
+            "dep-old",
+            1,
+            "superseded",
+            r#"{"version":7,"hashedAssetsPrefix":"assets"}"#,
+            &serde_json::Value::Object(manifest).to_string(),
+            &now,
+            true,
+        )
+        .await;
+        assert_eq!(
+            fetch(&state, "app_1", path, true).await.status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            fetch(&state, "app_1", path, false).await.status(),
+            StatusCode::NO_CONTENT
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_immutable_set_survives_a_missing_vite_blob() {
+        let (state, objects) = test_state().await;
+        seed_target(&state, "dep-new").await;
+        let now = now_iso();
+        seed_deployment(
+            &state,
+            "dep-new",
+            2,
+            "serving",
+            r#"{"version":7,"hashedAssetsPrefix":"assets"}"#,
+            &old_manifest(
+                &objects,
+                &[("/assets/main-cache-new.js", b"new-cache")],
+                &["/assets/main-cache-new.js"],
+            ),
+            &now,
+            true,
+        )
+        .await;
+        let path = "/assets/cache-distinct-entry.js";
+        let bytes = b"console.log('cache');";
+        let asset_manifest = old_manifest(&objects, &[(path, bytes)], &[path]);
+        let vite_digest = entry_digest(
+            serde_json::from_str::<serde_json::Value>(&asset_manifest)
+                .unwrap()
+                .get(VITE_CLIENT_MANIFEST_PATH)
+                .unwrap(),
+        )
+        .unwrap();
+        seed_deployment(
+            &state,
+            "dep-cache",
+            1,
+            "superseded",
+            r#"{"version":7,"hashedAssetsPrefix":"assets"}"#,
+            &asset_manifest,
+            &now,
+            true,
+        )
+        .await;
+        // First HEAD parses the deployment and proves immutable without reading
+        // the asset blob; then remove the Vite blob from S3.
+        assert_eq!(
+            fetch(&state, "app_1", path, true).await.status(),
+            StatusCode::OK
+        );
+        objects
+            .lock()
+            .unwrap()
+            .remove(&asset_key("app_1", &vite_digest));
+        let get = fetch(&state, "app_1", path, false).await;
+        assert_eq!(get.status(), StatusCode::OK);
+        assert_eq!(body_bytes(get).await, bytes);
+    }
+
+    #[tokio::test]
+    async fn carries_old_deployment_matching_header_rules() {
+        let (state, objects) = test_state().await;
+        seed_target(&state, "dep-new").await;
+        let now = now_iso();
+        seed_deployment(
+            &state,
+            "dep-new",
+            2,
+            "serving",
+            r#"{"version":7,"hashedAssetsPrefix":"assets"}"#,
+            &old_manifest(
+                &objects,
+                &[("/assets/main-rule-new.js", b"new")],
+                &["/assets/main-rule-new.js"],
+            ),
+            &now,
+            true,
+        )
+        .await;
+        let path = "/assets/main-rule-old111.js";
+        let rule_bytes = b"console.log('rule');";
+        seed_deployment(
+            &state,
+            "dep-rules",
+            1,
+            "superseded",
+            r#"{"version":7,"hashedAssetsPrefix":"assets","headerRules":[
+                {"pattern":"/assets/main-rule*.js","headers":[
+                    ["Cross-Origin-Opener-Policy","same-origin"],
+                    ["Cache-Control","public, max-age=60"],
+                    ["X-Noite-Asset-Fallback","spoof"],
+                    ["Content-Length","999"]
+                ]},
+                {"pattern":"/other/*","headers":[["X-Wrong","1"]]}
+            ]}"#,
+            &old_manifest(&objects, &[(path, rule_bytes)], &[path]),
+            &now,
+            true,
+        )
+        .await;
+        let response = fetch(&state, "app_1", path, false).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let headers = response.headers();
+        assert_eq!(
+            headers
+                .get("cross-origin-opener-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("same-origin")
+        );
+        assert_eq!(
+            headers.get("cache-control").and_then(|v| v.to_str().ok()),
+            Some("public, max-age=60")
+        );
+        assert_eq!(
+            headers.get(FALLBACK_HEADER).and_then(|v| v.to_str().ok()),
+            Some("dep-rules")
+        );
+        assert_eq!(
+            headers
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            headers.get("content-length").and_then(|v| v.to_str().ok()),
+            Some(rule_bytes.len().to_string().as_str())
+        );
+        assert!(headers.get("x-wrong").is_none());
+    }
+
+    #[tokio::test]
+    async fn route_kind_selects_production_or_preview_target() {
+        let (state, objects) = test_state().await;
+        seed_target(&state, "dep-prod").await;
+        let now = now_iso();
+        seed_deployment_on(
+            &state,
+            "tgt_1",
+            "dep-prod",
+            2,
+            "serving",
+            r#"{"version":7,"hashedAssetsPrefix":"assets"}"#,
+            &old_manifest(
+                &objects,
+                &[("/assets/main-new.js", b"prod-new")],
+                &["/assets/main-new.js"],
+            ),
+            &now,
+            true,
+        )
+        .await;
+        let prod_path = "/assets/main-prod-old.js";
+        seed_deployment_on(
+            &state,
+            "tgt_1",
+            "dep-prod-old",
+            1,
+            "superseded",
+            r#"{"version":7,"hashedAssetsPrefix":"assets"}"#,
+            &old_manifest(&objects, &[(prod_path, b"prod-old")], &[prod_path]),
+            &now,
+            true,
+        )
+        .await;
+
+        sqlx::query(
+            "INSERT INTO environment (id, app_id, label, kind, git_ref, fleet_bucket, created_at, updated_at) \
+             VALUES ('env_1', 'app_1', 'feat', 'branch', 'refs/heads/feat', 'b', ?, ?)",
+        )
+        .bind(&now)
+        .bind(&now)
+        .execute(&state.pool)
+        .await
+        .expect("env");
+        sqlx::query(
+            "INSERT INTO deployment_target \
+             (id, app_id, kind, source_ref, serving_deployment_id, created_at, updated_at) \
+             VALUES ('tgt_prev', 'app_1', 'preview', 'refs/heads/feat', 'dep-prev', ?, ?)",
+        )
+        .bind(&now)
+        .bind(&now)
+        .execute(&state.pool)
+        .await
+        .expect("preview target");
+        let preview_path = "/assets/main-preview-old.js";
+        let preview_only = "/assets/main-preview-only.js";
+        seed_deployment_on(
+            &state,
+            "tgt_prev",
+            "dep-prev",
+            1,
+            "serving",
+            r#"{"version":7,"hashedAssetsPrefix":"assets"}"#,
+            &old_manifest(&objects, &[(preview_path, b"prev-new")], &[preview_path]),
+            &now,
+            true,
+        )
+        .await;
+        seed_deployment_on(
+            &state,
+            "tgt_prev",
+            "dep-prev-old",
+            0,
+            "superseded",
+            r#"{"version":7,"hashedAssetsPrefix":"assets"}"#,
+            &old_manifest(
+                &objects,
+                &[(preview_path, b"prev-old"), (preview_only, b"prev-only")],
+                &[preview_path, preview_only],
+            ),
+            &now,
+            true,
+        )
+        .await;
+
+        // Tenant custom-production route: production asset resolves, preview
+        // asset does not, even when an environment header is supplied.
+        assert_eq!(
+            fetch_for(&state, "app_1", "tenant", None, prod_path, false)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            fetch_for(
+                &state,
+                "app_1",
+                "tenant",
+                Some("env_1"),
+                preview_path,
+                false
+            )
+            .await
+            .status(),
+            StatusCode::NO_CONTENT
+        );
+        // Environment route resolves the preview target, including a path
+        // only its old superseded deployment carries.
+        assert_eq!(
+            fetch_for(&state, "app_1", "env", Some("env_1"), preview_only, false)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        // Environment route without an environment id is refused.
+        assert_eq!(
+            fetch_for(&state, "app_1", "env", None, preview_only, false)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        // Unknown route kind is refused.
+        assert_eq!(
+            fetch_for(&state, "app_1", "env-parked", None, prod_path, false)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
     async fn cas_gc_keeps_blobs_of_recent_fallback_deployments() {
         let (state, objects) = test_state().await;
         seed_target(&state, "dep-new").await;
         let now = now_iso();
         // Make the old asset object older than the GC retention window.
-        let old_mtime =
-            (Utc::now() - Duration::hours(2)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let old_mtime = (Utc::now() - ChronoDuration::hours(2))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         seed_deployment(
             &state,
             "dep-new",
@@ -1087,8 +1875,8 @@ mod tests {
         assert!(objects.lock().unwrap().contains_key(&old_key));
 
         // Outside the fallback window the pin releases and the blob is collected.
-        let stale =
-            (Utc::now() - Duration::days(8)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let stale = (Utc::now() - ChronoDuration::days(8))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         sqlx::query("UPDATE target_deployment SET updated_at = ? WHERE id = 'dep-old'")
             .bind(&stale)
             .execute(&state.pool)
@@ -1102,23 +1890,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refuses_non_loopback_peer_via_router() {
+    async fn refuses_missing_secret_or_non_loopback_via_router() {
         use tower::ServiceExt;
         let (state, _objects) = test_state().await;
-        let req = axum::http::Request::builder()
-            .method("GET")
-            .uri("/v1/edge/asset-fallback?path=%2Fassets%2Fold.js")
-            .header("x-noite-asset-project", "app_1")
-            .body(axum::body::Body::empty())
-            .unwrap();
-        let mut req = req;
-        req.extensions_mut().insert(axum::extract::ConnectInfo(
-            "203.0.113.9:41000".parse::<std::net::SocketAddr>().unwrap(),
-        ));
-        let response = crate::api::router::router_for_tests(state)
-            .oneshot(req)
+        let secret = state.config.edge_internal_secret.clone();
+        let make_req = |peer: Option<&str>, secret: Option<&str>| {
+            let mut req = axum::http::Request::builder()
+                .method("GET")
+                .uri("/v1/edge/asset-fallback?path=%2Fassets%2Fold.js")
+                .header("x-noite-asset-project", "app_1")
+                .header("x-noite-asset-route", "tenant");
+            if let Some(secret) = secret {
+                req = req.header("x-noite-edge-secret", secret);
+            }
+            let mut req = req.body(axum::body::Body::empty()).unwrap();
+            if let Some(peer) = peer {
+                req.extensions_mut().insert(axum::extract::ConnectInfo(
+                    peer.parse::<std::net::SocketAddr>().unwrap(),
+                ));
+            }
+            req
+        };
+        // Non-loopback peer refused even with the right secret.
+        let response = crate::api::router::router_for_tests(state.clone())
+            .oneshot(make_req(Some("203.0.113.9:41000"), Some(&secret)))
             .await
             .expect("router");
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        // Loopback peer without the secret refused.
+        let response = crate::api::router::router_for_tests(state.clone())
+            .oneshot(make_req(Some("127.0.0.1:41000"), None))
+            .await
+            .expect("router");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        // Wrong secret refused.
+        let response = crate::api::router::router_for_tests(state.clone())
+            .oneshot(make_req(Some("127.0.0.1:41000"), Some("wrong-secret")))
+            .await
+            .expect("router");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        // Right secret + loopback reaches the handler (204: no matching asset).
+        let response = crate::api::router::router_for_tests(state.clone())
+            .oneshot(make_req(Some("127.0.0.1:41000"), Some(&secret)))
+            .await
+            .expect("router");
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
     }
 }

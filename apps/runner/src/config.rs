@@ -2600,6 +2600,10 @@ pub struct Config {
     /// forwarding and fails closed on any non-allow decision. Absent (the
     /// default) leaves native Noite routing untouched.
     pub edge_auth: Option<EdgeAuthConfig>,
+    /// Boot-random shared secret for edge-to-runner control calls
+    /// (`/v1/edge/asset-fallback`, `/v1/edge/beacon`). Carried in the edge
+    /// table and sent by the edge; never accepted from a client.
+    pub edge_internal_secret: String,
     /// Cookie isolation on shared base domains (stack spec §4.5,
     /// `NOITE_COOKIE_ISOLATION=1`): app cookies are rewritten to
     /// [`cookie_prefix`] `__Host-` names on the way out and mapped back on
@@ -3297,6 +3301,7 @@ impl Config {
             external_ingress_uids,
             state_path_prefix,
             edge_auth,
+            edge_internal_secret: crate::models::new_id(),
             cookie_isolation,
             cookie_prefix,
             cf_api_token,
@@ -4177,6 +4182,7 @@ pub(crate) fn config_for_tests() -> Config {
         external_ingress_uids: Vec::new(),
         state_path_prefix: "/.noite".into(),
         edge_auth: None,
+        edge_internal_secret: "test-edge-internal-secret".into(),
         cookie_isolation: false,
         cookie_prefix: "__Host-n.".into(),
         cf_api_token: None,
@@ -5221,6 +5227,8 @@ mod tests {
         "RUNNER_VOID_CAS_GC_S",
         "RUNNER_VOID_CAS_RETENTION_S",
         "RUNNER_VOID_CAS_GC_BATCH",
+        "RUNNER_VOID_ASSET_FALLBACK_DEPLOYS",
+        "RUNNER_VOID_ASSET_FALLBACK_WINDOW_S",
         "NOITE_STOP_BUDGET_MS",
         "RUNNER_BUILD_MAX_MB",
         "RUNNER_BUILD_CACHE_MB",

@@ -1,7 +1,8 @@
 //! Router-level tests for the loopback beacon intake
 //! (`POST /v1/edge/beacon`): every case drives the real router with an
-//! explicit TCP-peer `ConnectInfo`, because loopback is the credential
-//! — a handler-level call without a peer would test a different door.
+//! explicit TCP-peer `ConnectInfo` and the boot-random edge secret header,
+//! because both are required — a handler-level call without them would test
+//! a different door.
 //!
 //! Identity comes only from the trusted edge-set headers; the body is
 //! visitor-writable and never names its project.
@@ -19,6 +20,7 @@ use crate::models::{App, EnvironmentKind};
 const UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36";
 const HOST: &str = "app.example.com";
+const EDGE_SECRET: &str = "test-edge-internal-secret";
 
 fn loopback() -> SocketAddr {
     "127.0.0.1:41000".parse().expect("loopback addr")
@@ -37,6 +39,7 @@ fn valid_headers(app_id: &str, env_id: Option<&str>) -> Vec<(&'static str, Strin
         ("user-agent", UA.to_string()),
         ("x-noite-beacon-project", app_id.to_string()),
         ("x-noite-client-ip", "203.0.113.9".to_string()),
+        ("x-noite-edge-secret", EDGE_SECRET.to_string()),
     ];
     if let Some(env_id) = env_id {
         headers.push(("x-noite-beacon-env", env_id.to_string()));
@@ -89,9 +92,10 @@ async fn browser_issues(h: &Harness, app: &App, env: &str) -> usize {
     .len()
 }
 
-/// Only a loopback peer may set trusted identity: remote peers and
-/// peer-less calls are refused before budgets or storage, even with
-/// perfect headers — and even bearer-less, the route is not public.
+/// Only a loopback peer with the edge secret may set trusted identity:
+/// remote peers, peer-less calls, and loopback calls without the secret are
+/// refused before budgets or storage, even with perfect headers — and even
+/// bearer-less, the route is not public.
 #[tokio::test]
 async fn beacon_refuses_non_loopback_peers() {
     let h = Harness::new().await;
@@ -100,6 +104,25 @@ async fn beacon_refuses_non_loopback_peers() {
     let (status, _) = beacon(&h, Some(remote()), &headers, &error_body("boom")).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, _) = beacon(&h, None, &headers, &error_body("boom")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let no_secret: Vec<(&str, String)> = headers
+        .iter()
+        .filter(|(name, _)| *name != "x-noite-edge-secret")
+        .cloned()
+        .collect();
+    let (status, _) = beacon(&h, Some(loopback()), &no_secret, &error_body("boom")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let wrong_secret: Vec<(&str, String)> = headers
+        .iter()
+        .map(|(name, value)| {
+            if *name == "x-noite-edge-secret" {
+                (*name, "wrong-secret".to_string())
+            } else {
+                (*name, value.clone())
+            }
+        })
+        .collect();
+    let (status, _) = beacon(&h, Some(loopback()), &wrong_secret, &error_body("boom")).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(browser_issues(&h, &app, "").await, 0, "nothing recorded");
     // Unknown project (or a missing project header) is a plain 404 for

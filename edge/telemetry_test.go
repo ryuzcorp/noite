@@ -100,13 +100,16 @@ func TestTelemetryRouteValidation(t *testing.T) {
 	}
 }
 
+const testEdgeInternalSecret = "edge-secret-test"
+
 func telemetryTable(route Route) *Table {
 	return &Table{
-		Generation:   1,
-		Exact:        map[string]Route{"myapp.example": route},
-		StatePrefix:  "/.noite",
-		CookiePrefix: "__Host-n.",
-		ApiUpstream:  "127.0.0.1:8080",
+		Generation:         1,
+		Exact:              map[string]Route{"myapp.example": route},
+		StatePrefix:        "/.noite",
+		CookiePrefix:       "__Host-n.",
+		ApiUpstream:        "127.0.0.1:8080",
+		EdgeInternalSecret: testEdgeInternalSecret,
 	}
 }
 
@@ -568,6 +571,8 @@ func TestBeaconOptOutDropAndHandback(t *testing.T) {
 		"Cookie":                 "session=abc",
 		"X-Noite-Beacon-Project": "evil-project",
 		"X-Noite-Beacon-Env":     "evil-env",
+		"X-Noite-Edge-Secret":    "evil-secret",
+		"X-Noite-Asset-Project":  "evil-asset",
 		"X-Noite-Client-Ip":      "198.51.100.7",
 	})
 	if err := h.ServeHTTP(rec, r, next); err != nil {
@@ -588,6 +593,12 @@ func TestBeaconOptOutDropAndHandback(t *testing.T) {
 	}
 	if v := got.header.Get("X-Noite-Client-Ip"); v != "203.0.113.9" {
 		t.Fatalf("client ip = %q, want attested 203.0.113.9", v)
+	}
+	if v := got.header.Get(edgeSecretHeader); v != testEdgeInternalSecret {
+		t.Fatalf("edge secret = %q, want table secret", v)
+	}
+	if v := got.header.Get(assetProjectHeader); v != "" {
+		t.Fatalf("forged asset header reached runner: %q", v)
 	}
 	if got.host != "myapp.example" || got.header.Get("Origin") != "https://myapp.example" ||
 		got.header.Get("Sec-Fetch-Site") != "same-origin" || got.header.Get("User-Agent") != "TestAgent/1.0" ||

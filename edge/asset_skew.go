@@ -2,12 +2,13 @@
 //
 // After a cutover a page loaded before it requests old content-addressed
 // chunks the new deployment does not carry. On an app route, a GET/HEAD for
-// an extension-bearing, non-HTML asset path whose routed answer is a 404 or
-// the not-found HTML shell is retried once against the runner's loopback
-// endpoint. The runner serves the exact old path from an eligible recent
-// deployment of the same target when the old manifest proves its hash and
-// marks it immutable; otherwise it answers 204 and the routed response is
-// written unchanged. HTML documents and navigation requests never fall back.
+// an extension-bearing, non-HTML asset path whose fleet upstream answered
+// with a 404 or the not-found HTML shell is retried once against the
+// runner's loopback endpoint. The runner serves the exact old path from an
+// eligible recent deployment of the same target when the old manifest proves
+// its hash and marks it immutable; otherwise it answers 204 and the routed
+// response is written unchanged. HTML documents and navigation requests never
+// fall back.
 package edge
 
 import (
@@ -18,40 +19,65 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/caddyserver/caddy/v2"
 )
 
 const (
-	// assetFallbackTimeout bounds the runner lookup; a timeout never
-	// worsens the routed response.
-	assetFallbackTimeout = time.Second
+	// assetFallbackTimeout bounds the runner lookup headers and waiting for a
+	// concurrency slot; the body itself streams with the size cap below.
+	assetFallbackTimeout = 2 * time.Second
 	// assetFallbackMaxBuffer bounds the routed HTML shell body held while
 	// the fallback lookup runs. A larger body streams through unchanged.
 	assetFallbackMaxBuffer = 1 << 20
-	// assetFallbackMaxBytes bounds the fallback asset body before it is
-	// committed to the client (the runner cas cap is 64 MiB).
-	assetFallbackMaxBytes = 64*1024*1024 + 1
+	// assetFallbackMaxBytes bounds the fallback asset body (matches the
+	// runner's MAX_FALLBACK_BYTES; larger entries are refused before reading).
+	assetFallbackMaxBytes = 4 * 1024 * 1024
+	// assetFallbackConcurrency bounds concurrent fallback lookups this edge
+	// process performs; excess requests keep the routed answer immediately.
+	assetFallbackConcurrency = 32
 	// assetFallbackHeader names the previous deployment that answered.
 	assetFallbackHeader = "X-Noite-Asset-Fallback"
 	assetFallbackPath   = "/v1/edge/asset-fallback"
 	assetProjectHeader  = "X-Noite-Asset-Project"
 	assetEnvHeader      = "X-Noite-Asset-Env"
+	assetRouteHeader    = "X-Noite-Asset-Route"
+	// edgeSecretHeader carries the boot-random edge-to-runner secret.
+	edgeSecretHeader = "X-Noite-Edge-Secret"
 )
 
+// assetFallbackSlots bounds concurrent fallback lookups without an unbounded
+// goroutine pileup.
+var assetFallbackSlots = make(chan struct{}, assetFallbackConcurrency)
+
 // assetFallbackClient talks to the runner over loopback only: no proxy
-// environment, no redirect following, no automatic decompression.
+// environment, no redirect following, no automatic decompression. The
+// response-header timeout bounds the lookup while the body streams once a 200
+// arrives.
 var assetFallbackClient = &http.Client{
-	Transport: &http.Transport{Proxy: nil, DisableCompression: true},
-	Timeout:   assetFallbackTimeout,
+	Transport: &http.Transport{
+		Proxy:                 nil,
+		DisableCompression:    true,
+		ResponseHeaderTimeout: assetFallbackTimeout,
+	},
 	CheckRedirect: func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	},
 }
 
 // assetSkewCandidate reports whether a request may attempt a fallback:
-// app-shaped route with a project id, GET or HEAD, non-navigation request,
-// and an extension-bearing path that is not an HTML document.
+// fleet or live-env route with a project id, GET or HEAD, non-navigation
+// request, and an extension-bearing path that is not an HTML document.
+// Parked preview hosts are never candidates.
 func assetSkewCandidate(r *http.Request, route Route, runnerUpstream string) bool {
-	if runnerUpstream == "" || route.ProjectID == "" || !route.mode().appShape() {
+	if runnerUpstream == "" || route.ProjectID == "" {
+		return false
+	}
+	shape := route.mode().shape
+	if shape != ShapeFleet && shape != ShapeEnv {
+		return false
+	}
+	if shape == ShapeEnv && route.EnvironmentID == "" {
 		return false
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -101,9 +127,9 @@ func isHashedAssetPath(path string) bool {
 }
 
 // wrapAssetSkew returns w unchanged for non-candidates, or a writer that
-// retries a 404/HTML-shell answer against the runner and otherwise keeps
-// the routed response verbatim.
-func wrapAssetSkew(w http.ResponseWriter, r *http.Request, route Route, runnerUpstream string) http.ResponseWriter {
+// retries a fleet 404/HTML-shell answer against the runner and otherwise
+// keeps the routed response verbatim.
+func wrapAssetSkew(w http.ResponseWriter, r *http.Request, route Route, runnerUpstream, edgeSecret string) http.ResponseWriter {
 	if !assetSkewCandidate(r, route, runnerUpstream) {
 		return w
 	}
@@ -112,6 +138,7 @@ func wrapAssetSkew(w http.ResponseWriter, r *http.Request, route Route, runnerUp
 		req:      r,
 		route:    route,
 		upstream: runnerUpstream,
+		secret:   edgeSecret,
 		header:   make(http.Header),
 	}
 }
@@ -121,6 +148,7 @@ type assetSkewWriter struct {
 	req      *http.Request
 	route    Route
 	upstream string
+	secret   string
 
 	header      http.Header
 	status      int
@@ -206,6 +234,18 @@ func (a *assetSkewWriter) flushOriginal() {
 	}
 }
 
+// fleetMiss reports whether this request's response actually came from the
+// route's fleet upstream. A gate/hook hop (forward_auth) can answer 404 without
+// ever reaching the fleet; those responses must never trigger a fallback.
+func (a *assetSkewWriter) fleetMiss() bool {
+	repl, ok := a.req.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
+	if !ok || repl == nil {
+		return false
+	}
+	upstream, _ := repl.GetString("http.reverse_proxy.upstream.hostport")
+	return upstream != "" && upstream == a.route.Upstream
+}
+
 // finish is called once the downstream handler returned. While the routed
 // answer is buffered it tries the runner fallback; on any failure or 204 it
 // writes the original response unchanged.
@@ -217,33 +257,105 @@ func (a *assetSkewWriter) finish() {
 	if !a.buffering || a.flushed || !a.wroteHeader {
 		return
 	}
-	if body, header, ok := a.fetchFallback(); ok {
-		if header.contentType != "" {
-			a.w.Header().Set("Content-Type", header.contentType)
-		}
-		a.w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-		a.w.Header().Set(assetFallbackHeader, header.deploymentID)
-		a.w.Header().Set("Content-Length", strconv.Itoa(header.length))
-		a.w.WriteHeader(http.StatusOK)
-		if a.req.Method != http.MethodHead {
-			_, _ = a.w.Write(body)
-		}
+	if a.fleetMiss() && a.writeFallback() {
 		return
 	}
 	a.flushOriginal()
 }
 
-type assetFallbackResponse struct {
-	contentType  string
-	deploymentID string
-	length       int
+// writeFallback asks the runner for the old asset and streams a 200 answer
+// using the runner's Content-Length. Everything else (204, error, timeout,
+// oversized/missing length) reports false so the routed answer stands.
+func (a *assetSkewWriter) writeFallback() bool {
+	select {
+	case assetFallbackSlots <- struct{}{}:
+		defer func() { <-assetFallbackSlots }()
+	case <-a.req.Context().Done():
+		return false
+	case <-time.After(assetFallbackTimeout):
+		return false
+	}
+	resp, ok := a.fetchFallbackResponse()
+	if !ok {
+		return false
+	}
+	defer resp.Body.Close()
+	deploymentID := resp.Header.Get(assetFallbackHeader)
+	if deploymentID == "" {
+		return false
+	}
+	length := resp.ContentLength
+	if length < 0 {
+		raw := resp.Header.Get("Content-Length")
+		parsed, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			return false
+		}
+		length = parsed
+	}
+	if length < 0 || length > assetFallbackMaxBytes {
+		return false
+	}
+	dst := a.w.Header()
+	for name, values := range resp.Header {
+		if !copyableFallbackHeader(name) {
+			continue
+		}
+		for _, value := range values {
+			dst.Add(name, value)
+		}
+	}
+	dst.Set(assetFallbackHeader, deploymentID)
+	dst.Set("Content-Length", strconv.FormatInt(length, 10))
+	dst.Set("X-Content-Type-Options", "nosniff")
+	if privateFallbackCache(a.route) {
+		cc := dst.Get("Cache-Control")
+		if cc == "" {
+			dst.Set("Cache-Control", "private, max-age=31536000, immutable")
+		} else if rewritten, ok := privateCacheControl(cc); ok {
+			dst.Set("Cache-Control", rewritten)
+		}
+	}
+	a.w.WriteHeader(http.StatusOK)
+	if a.req.Method != http.MethodHead {
+		_, _ = io.Copy(a.w, resp.Body)
+	}
+	return true
 }
 
-// fetchFallback asks the runner for the old asset. Returns the bytes and
-// response metadata only for a complete 200 answer; everything else (204,
-// error, timeout, oversized body) reports no fallback so the routed answer
-// stands.
-func (a *assetSkewWriter) fetchFallback() (body []byte, header assetFallbackResponse, ok bool) {
+func privateFallbackCache(route Route) bool {
+	return route.Gated || (route.Kind == KindEnv && !route.Public)
+}
+
+// privateCacheControl turns a cache-control value's `public` directive into
+// `private`, keeping every other directive. Non-public policies (for example
+// `no-store` from an old header rule) are left untouched.
+func privateCacheControl(value string) (string, bool) {
+	parts := strings.Split(value, ",")
+	changed := false
+	for i, part := range parts {
+		trimmed := strings.TrimSpace(part)
+		if strings.EqualFold(trimmed, "public") {
+			parts[i] = strings.Replace(part, trimmed, "private", 1)
+			changed = true
+		}
+	}
+	return strings.Join(parts, ","), changed
+}
+
+func copyableFallbackHeader(name string) bool {
+	switch strings.ToLower(name) {
+	case "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+		"te", "trailer", "transfer-encoding", "upgrade", "content-length",
+		"x-content-type-options", strings.ToLower(assetFallbackHeader),
+		strings.ToLower(edgeSecretHeader), strings.ToLower(assetProjectHeader),
+		strings.ToLower(assetEnvHeader), strings.ToLower(assetRouteHeader):
+		return false
+	}
+	return true
+}
+
+func (a *assetSkewWriter) fetchFallbackResponse() (*http.Response, bool) {
 	query := url.Values{}
 	query.Set("path", a.req.URL.EscapedPath())
 	method := http.MethodGet
@@ -254,35 +366,22 @@ func (a *assetSkewWriter) fetchFallback() (body []byte, header assetFallbackResp
 	target := "http://" + a.upstream + assetFallbackPath + "?" + query.Encode()
 	req, err := http.NewRequestWithContext(a.req.Context(), method, target, nil)
 	if err != nil {
-		return nil, header, false
+		return nil, false
 	}
 	req.Header.Set(assetProjectHeader, a.route.ProjectID)
-	if a.route.EnvironmentID != "" {
+	req.Header.Set(assetRouteHeader, a.route.Kind)
+	if a.route.Kind == KindEnv && a.route.EnvironmentID != "" {
 		req.Header.Set(assetEnvHeader, a.route.EnvironmentID)
 	}
+	req.Header.Set(edgeSecretHeader, a.secret)
 	resp, err := assetFallbackClient.Do(req)
 	if err != nil {
-		return nil, header, false
+		return nil, false
 	}
-	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return nil, header, false
+		_ = resp.Body.Close()
+		return nil, false
 	}
-	body, err = io.ReadAll(io.LimitReader(resp.Body, assetFallbackMaxBytes))
-	if err != nil || len(body) >= assetFallbackMaxBytes {
-		return nil, header, false
-	}
-	header.deploymentID = resp.Header.Get(assetFallbackHeader)
-	if header.deploymentID == "" {
-		return nil, header, false
-	}
-	header.contentType = resp.Header.Get("Content-Type")
-	header.length = len(body)
-	if raw := resp.Header.Get("Content-Length"); raw != "" {
-		if parsed, err := strconv.Atoi(raw); err == nil && parsed >= 0 {
-			header.length = parsed
-		}
-	}
-	return body, header, true
+	return resp, true
 }
