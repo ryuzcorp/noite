@@ -195,6 +195,8 @@ jobs:
           env_secret
           environment
           environment_env
+          error_alert_setting
+          error_alert_state
           fleet_operator_token
           grant
           identity_access_token

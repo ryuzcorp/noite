@@ -21,10 +21,10 @@ use utoipa::{
 use crate::{authority, AppState};
 
 use super::{
-    farol_audit, farol_builds, farol_commits, farol_console, farol_data, farol_fence, farol_grants,
-    farol_hosted, farol_kv, farol_mcp, farol_observe, farol_ops, farol_pairing, farol_previews,
-    farol_projects, farol_replay, farol_sandbox, farol_snapshots, farol_streams, farol_transfer,
-    farol_usage, farol_workflows,
+    farol_alerts, farol_audit, farol_builds, farol_commits, farol_console, farol_data, farol_fence,
+    farol_grants, farol_hosted, farol_kv, farol_mcp, farol_observe, farol_ops, farol_pairing,
+    farol_previews, farol_projects, farol_replay, farol_sandbox, farol_snapshots, farol_streams,
+    farol_transfer, farol_usage, farol_workflows,
 };
 
 #[derive(Serialize, ToSchema)]
@@ -251,6 +251,7 @@ static OPENAPI_JSON: std::sync::LazyLock<bytes::Bytes> = std::sync::LazyLock::ne
 fn build_openapi() -> utoipa::openapi::OpenApi {
     let mut api = RunnerApi::openapi();
     api.merge(farol_projects::ProjectApi::openapi());
+    api.merge(farol_alerts::AlertsApi::openapi());
     api.merge(farol_console::ConsoleApi::openapi());
     api.merge(farol_audit::AuditApi::openapi());
     api.merge(farol_grants::GrantsApi::openapi());
@@ -343,6 +344,7 @@ pub(super) fn router(state: &AppState, origins: DashboardOrigins) -> Router<AppS
         .merge(farol_workflows::router())
         .merge(farol_data::router())
         .merge(farol_kv::router())
+        .merge(farol_alerts::router())
         .merge(farol_observe::router())
         .merge(farol_pairing::authenticated_router().route_layer(refuse()))
         // Invites mint human access: operator-only over loopback on hosted
