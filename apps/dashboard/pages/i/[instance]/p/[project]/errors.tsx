@@ -435,9 +435,8 @@ function ErrorsPanel({
                   />
                 </Field>
                 <MutedText>
-                  {alertsValue.defaultRecipients.length === 0
-                    ? "No instance admin has a linked email yet. Add addresses separated by commas."
-                    : "Separate addresses with commas. Leave empty to email the instance admins."}
+                  Separate addresses with commas. Use verified email destinations or members' Noite
+                  ID emails. Leave empty to email the instance admins.
                 </MutedText>
                 <Actions>
                   <button

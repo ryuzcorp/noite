@@ -252,6 +252,21 @@ mod tests {
         (status, value)
     }
 
+    async fn seed_verified_destination(pool: &sqlx::SqlitePool, project_id: &str, address: &str) {
+        let now = crate::models::now_iso();
+        sqlx::query(
+            "INSERT INTO email_destination (id, project_id, address, status, created_at) \
+             VALUES (?, ?, ?, 'verified', ?)",
+        )
+        .bind(new_id())
+        .bind(project_id)
+        .bind(address)
+        .bind(&now)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
     async fn seed_admin(pool: &sqlx::SqlitePool, email: &str) {
         let now = crate::models::now_iso();
         let principal = new_id();
@@ -384,6 +399,23 @@ mod tests {
         let (status, _) = send(&h, "PUT", &path, Some(&other), Some("not json")).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
 
+        // An unverified external address is refused by name.
+        seed_verified_destination(&h.state.pool, &app.id, "ops@example.com").await;
+        let (status, body) = send(
+            &h,
+            "PUT",
+            &path,
+            Some(&deployer),
+            Some(r#"{"enabled":false,"recipients":["ops@example.com","stranger@example.com"]}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "recipient_not_verified");
+        assert!(body["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("stranger@example.com"));
+
         // Disabling without SMTP is allowed and persists.
         let (status, body) = send(
             &h,
@@ -415,6 +447,7 @@ mod tests {
         )
         .await;
         seed_admin(&h.state.pool, "Admin@Example.com").await;
+        seed_verified_destination(&h.state.pool, &app.id, "ops@example.com").await;
 
         // Default setting: enabled, defaults to the linked admin email.
         let (status, body) = send(&h, "GET", &path, Some(&admin), None).await;

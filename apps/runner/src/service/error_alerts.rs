@@ -116,7 +116,9 @@ pub async fn view(state: &AppState, app_id: &str) -> Result<AlertsView, ApiError
 }
 
 /// Replace the project's alerts setting. Enabling requires the operator SMTP
-/// relay; an empty recipient list resets the project to the admin defaults.
+/// relay; explicit recipients must be verified for the project (members'
+/// linked Noite ID emails, instance admins, or verified void/email
+/// destinations); an empty list resets the project to the admin defaults.
 pub async fn update(
     state: &AppState,
     app_id: &str,
@@ -130,6 +132,19 @@ pub async fn update(
         ));
     }
     let recipients = validate_recipients(recipients)?;
+    if !recipients.is_empty() {
+        let allowed = error_alerts::allowed_recipients(&state.pool, app_id)
+            .await
+            .map_err(internal)?;
+        for address in &recipients {
+            if !allowed.contains(address) {
+                return Err(ApiError::conflict_code(
+                    "recipient_not_verified",
+                    format!("recipient address is not verified for this project: {address}"),
+                ));
+            }
+        }
+    }
     error_alerts::save_setting(
         &state.pool,
         app_id,

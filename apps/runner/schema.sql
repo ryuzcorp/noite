@@ -1775,8 +1775,9 @@ CREATE TABLE IF NOT EXISTS error_alert_setting (
 -- Monitor window state per project (the Durable Object storage of Void's
 -- ErrorAlertMonitor): accumulated occurrence count, the first/last error
 -- bounds in Unix milliseconds, the last alert time and the scheduled alarm
--- (`due_at_ms`). The runner job fires due alerts through the operator SMTP
--- relay and keeps the count on a failed send so the next tick retries.
+-- (`due_at_ms`). The runner job claims a due alert (`claim_token`, lease
+-- `claimed_until_ms`), tracks per-recipient deliveries in `delivered_json`
+-- so a retry only sends to the rest, and keeps the count on a failed send.
 CREATE TABLE IF NOT EXISTS error_alert_state (
   app_id TEXT PRIMARY KEY NOT NULL REFERENCES app(id) ON DELETE CASCADE,
   count INTEGER NOT NULL DEFAULT 0,
@@ -1784,6 +1785,9 @@ CREATE TABLE IF NOT EXISTS error_alert_state (
   last_error_ms INTEGER,
   last_alert_ms INTEGER,
   due_at_ms INTEGER,
+  delivered_json TEXT NOT NULL DEFAULT '[]',
+  claim_token TEXT,
+  claimed_until_ms INTEGER,
   updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_error_alert_state_due

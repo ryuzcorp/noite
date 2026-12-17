@@ -31,6 +31,9 @@ pub const DEBOUNCE_MS: i64 = 120_000;
 pub const COUNT_CAP: i64 = 100;
 /// Minimum time between two alert emails for one project.
 pub const COOLDOWN_MS: i64 = 86_400_000;
+/// Lease for one claimed sending attempt. A crashed runner's claim expires
+/// and the alert retries; the SMTP deadline is 30 s per recipient.
+const CLAIM_TTL_MS: i64 = 3_600_000;
 
 /// How often the runner job looks for due alerts.
 const TICK_INTERVAL: Duration = Duration::from_secs(15);
@@ -52,14 +55,18 @@ impl Default for AlertSetting {
     }
 }
 
-/// One project's accumulated alert window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// One project's accumulated alert window and the active send claim.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AlertState {
     pub count: i64,
     pub first_error_ms: Option<i64>,
     pub last_error_ms: Option<i64>,
     pub last_alert_ms: Option<i64>,
     pub due_at_ms: Option<i64>,
+    /// Recipients already delivered for the claimed alert (retry progress).
+    pub delivered: Vec<String>,
+    pub claim_token: Option<String>,
+    pub claimed_until_ms: Option<i64>,
 }
 
 /// The mail body of one error alert.
@@ -185,40 +192,117 @@ pub async fn default_recipients(pool: &SqlitePool) -> sqlx::Result<Vec<String>> 
     Ok(emails.into_iter().collect())
 }
 
-type StateRow = (i64, Option<i64>, Option<i64>, Option<i64>, Option<i64>);
+/// The explicit recipient allowlist for one project: the linked Noite ID
+/// emails of live principals holding `instance:admin` or access scoped to
+/// this project (project or target grants/entitlements), plus the project's
+/// verified Void email destinations.
+pub async fn allowed_recipients(pool: &SqlitePool, app_id: &str) -> sqlx::Result<BTreeSet<String>> {
+    let now = now_iso();
+    let rows: Vec<(String, Option<String>, String, String)> = sqlx::query_as(
+        "SELECT g.resource_type, g.project_id, g.scopes, u.email FROM grant g \
+         JOIN principal p ON p.id = g.principal_id \
+         JOIN principal_identity pi ON pi.principal_id = p.id \
+         JOIN identity_user u ON u.id = pi.identity_user_id \
+         WHERE g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at > ?) \
+           AND p.disabled_at IS NULL AND u.disabled_at IS NULL AND u.email <> '' \
+         UNION ALL \
+         SELECT e.resource_type, e.project_id, e.scopes, u.email FROM entitlement e \
+         JOIN principal p ON p.id = e.principal_id \
+         JOIN principal_identity pi ON pi.principal_id = p.id \
+         JOIN identity_user u ON u.id = pi.identity_user_id \
+         WHERE e.revoked_at IS NULL \
+           AND p.disabled_at IS NULL AND u.disabled_at IS NULL AND u.email <> ''",
+    )
+    .bind(&now)
+    .fetch_all(pool)
+    .await?;
+    let mut emails = BTreeSet::new();
+    for (resource_type, project_id, scopes_json, email) in rows {
+        let allowed = match resource_type.as_str() {
+            "instance" => parse_scopes(&scopes_json).contains(&Scope::InstanceAdmin),
+            "project" | "target" => project_id.as_deref() == Some(app_id),
+            _ => false,
+        };
+        if !allowed {
+            continue;
+        }
+        let Some(address) = email::normalize_address(&email) else {
+            continue;
+        };
+        emails.insert(address);
+    }
+    let destinations: Vec<String> = sqlx::query_scalar(
+        "SELECT address FROM email_destination WHERE project_id = ? AND status = 'verified'",
+    )
+    .bind(app_id)
+    .fetch_all(pool)
+    .await?;
+    for address in destinations {
+        let Some(address) = email::normalize_address(&address) else {
+            continue;
+        };
+        emails.insert(address);
+    }
+    Ok(emails)
+}
+
+#[derive(sqlx::FromRow)]
+struct StateRow {
+    count: i64,
+    first_error_ms: Option<i64>,
+    last_error_ms: Option<i64>,
+    last_alert_ms: Option<i64>,
+    due_at_ms: Option<i64>,
+    delivered_json: String,
+    claim_token: Option<String>,
+    claimed_until_ms: Option<i64>,
+}
+
+impl StateRow {
+    fn into_state(self) -> AlertState {
+        AlertState {
+            count: self.count,
+            first_error_ms: self.first_error_ms,
+            last_error_ms: self.last_error_ms,
+            last_alert_ms: self.last_alert_ms,
+            due_at_ms: self.due_at_ms,
+            delivered: serde_json::from_str(&self.delivered_json).unwrap_or_default(),
+            claim_token: self.claim_token,
+            claimed_until_ms: self.claimed_until_ms,
+        }
+    }
+}
 
 async fn load_state(pool: &SqlitePool, app_id: &str) -> sqlx::Result<AlertState> {
     let row: Option<StateRow> = sqlx::query_as(
-        "SELECT count, first_error_ms, last_error_ms, last_alert_ms, due_at_ms \
+        "SELECT count, first_error_ms, last_error_ms, last_alert_ms, due_at_ms, \
+                delivered_json, claim_token, claimed_until_ms \
          FROM error_alert_state WHERE app_id = ?",
     )
     .bind(app_id)
     .fetch_optional(pool)
     .await?;
-    Ok(row
-        .map(
-            |(count, first_error_ms, last_error_ms, last_alert_ms, due_at_ms)| AlertState {
-                count,
-                first_error_ms,
-                last_error_ms,
-                last_alert_ms,
-                due_at_ms,
-            },
-        )
-        .unwrap_or_default())
+    Ok(row.map(StateRow::into_state).unwrap_or_default())
 }
 
+#[cfg(test)]
 async fn save_state(pool: &SqlitePool, app_id: &str, state: &AlertState) -> sqlx::Result<()> {
+    let delivered_json =
+        serde_json::to_string(&state.delivered).unwrap_or_else(|_| "[]".to_string());
     sqlx::query(
         "INSERT INTO error_alert_state \
-           (app_id, count, first_error_ms, last_error_ms, last_alert_ms, due_at_ms, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?) \
+           (app_id, count, first_error_ms, last_error_ms, last_alert_ms, due_at_ms, \
+            delivered_json, claim_token, claimed_until_ms, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
          ON CONFLICT(app_id) DO UPDATE SET \
            count = excluded.count, \
            first_error_ms = excluded.first_error_ms, \
            last_error_ms = excluded.last_error_ms, \
            last_alert_ms = excluded.last_alert_ms, \
            due_at_ms = excluded.due_at_ms, \
+           delivered_json = excluded.delivered_json, \
+           claim_token = excluded.claim_token, \
+           claimed_until_ms = excluded.claimed_until_ms, \
            updated_at = excluded.updated_at",
     )
     .bind(app_id)
@@ -227,25 +311,23 @@ async fn save_state(pool: &SqlitePool, app_id: &str, state: &AlertState) -> sqlx
     .bind(state.last_error_ms)
     .bind(state.last_alert_ms)
     .bind(state.due_at_ms)
+    .bind(&delivered_json)
+    .bind(&state.claim_token)
+    .bind(state.claimed_until_ms)
     .bind(now_iso())
     .execute(pool)
     .await?;
     Ok(())
 }
 
-fn reset_window(state: &mut AlertState) {
-    state.count = 0;
-    state.first_error_ms = None;
-    state.last_error_ms = None;
-    state.due_at_ms = None;
-}
-
-/// Record `count` production error occurrences for one project. `first_ms`
-/// and `last_ms` are the batch's error times in Unix milliseconds (the job
-/// widens the stored window with min/max, so out-of-order batches stay
-/// truthful). Mirrors Void's monitor: a burst inside the cooldown accumulates
-/// without scheduling, reaching [`COUNT_CAP`] schedules now, otherwise the
-/// debounce timer resets to `now_ms + DEBOUNCE_MS`.
+/// Record `count` production error occurrences for one project in a single
+/// atomic upsert, so a concurrent send/reset can never be overwritten by a
+/// lost read-modify-write. `first_ms` and `last_ms` are the batch's error
+/// times in Unix milliseconds (the window widens with min/max, so
+/// out-of-order batches stay truthful). Mirrors Void's monitor: a burst
+/// inside the cooldown accumulates without scheduling, reaching
+/// [`COUNT_CAP`] schedules now, otherwise the debounce timer resets to
+/// `now_ms + DEBOUNCE_MS`.
 pub async fn record_occurrences(
     pool: &SqlitePool,
     app_id: &str,
@@ -258,12 +340,19 @@ pub async fn record_occurrences(
         return Ok(());
     }
     let setting = load_setting(pool, app_id).await?;
-    let mut state = load_state(pool, app_id).await?;
     if !setting.enabled {
-        if state.count != 0 || state.due_at_ms.is_some() {
-            reset_window(&mut state);
-            save_state(pool, app_id, &state).await?;
-        }
+        // Do not clear a window an active sender has claimed; its finalize or
+        // retry owns the row until the claim clears.
+        sqlx::query(
+            "UPDATE error_alert_state \
+             SET count = 0, first_error_ms = NULL, last_error_ms = NULL, due_at_ms = NULL, \
+                 delivered_json = '[]', updated_at = ? \
+             WHERE app_id = ? AND claim_token IS NULL",
+        )
+        .bind(now_iso())
+        .bind(app_id)
+        .execute(pool)
+        .await?;
         return Ok(());
     }
     let (first, last) = if first_ms <= last_ms {
@@ -271,30 +360,51 @@ pub async fn record_occurrences(
     } else {
         (last_ms, first_ms)
     };
-    if state.count == 0 {
-        state.first_error_ms = Some(first);
-        state.last_error_ms = Some(last);
+    let insert_due = if count >= COUNT_CAP {
+        now_ms
     } else {
-        state.first_error_ms = Some(
-            state
-                .first_error_ms
-                .map_or(first, |stored| stored.min(first)),
-        );
-        state.last_error_ms = Some(state.last_error_ms.map_or(last, |stored| stored.max(last)));
-    }
-    state.count = state.count.saturating_add(count);
-    if state
-        .last_alert_ms
-        .is_some_and(|last_alert| now_ms - last_alert < COOLDOWN_MS)
-    {
-        // Inside the cooldown: keep accumulating, never schedule.
-        state.due_at_ms = None;
-    } else if state.count >= COUNT_CAP {
-        state.due_at_ms = Some(now_ms);
-    } else {
-        state.due_at_ms = Some(now_ms + DEBOUNCE_MS);
-    }
-    save_state(pool, app_id, &state).await
+        now_ms + DEBOUNCE_MS
+    };
+    sqlx::query(
+        "INSERT INTO error_alert_state \
+           (app_id, count, first_error_ms, last_error_ms, last_alert_ms, due_at_ms, \
+            delivered_json, claim_token, claimed_until_ms, updated_at) \
+         VALUES (?, ?, ?, ?, NULL, ?, '[]', NULL, NULL, ?) \
+         ON CONFLICT(app_id) DO UPDATE SET \
+           count = error_alert_state.count + excluded.count, \
+           first_error_ms = CASE \
+             WHEN error_alert_state.count = 0 THEN excluded.first_error_ms \
+             WHEN error_alert_state.first_error_ms IS NULL THEN excluded.first_error_ms \
+             ELSE min(error_alert_state.first_error_ms, excluded.first_error_ms) END, \
+           last_error_ms = CASE \
+             WHEN error_alert_state.count = 0 THEN excluded.last_error_ms \
+             WHEN error_alert_state.last_error_ms IS NULL THEN excluded.last_error_ms \
+             ELSE max(error_alert_state.last_error_ms, excluded.last_error_ms) END, \
+           delivered_json = CASE \
+             WHEN error_alert_state.count = 0 THEN '[]' \
+             ELSE error_alert_state.delivered_json END, \
+           due_at_ms = CASE \
+             WHEN error_alert_state.last_alert_ms IS NOT NULL \
+                  AND ? - error_alert_state.last_alert_ms < ? THEN NULL \
+             WHEN error_alert_state.count + excluded.count >= ? THEN ? \
+             ELSE ? + ? END, \
+           updated_at = excluded.updated_at",
+    )
+    .bind(app_id)
+    .bind(count)
+    .bind(first)
+    .bind(last)
+    .bind(insert_due)
+    .bind(now_iso())
+    .bind(now_ms)
+    .bind(COOLDOWN_MS)
+    .bind(COUNT_CAP)
+    .bind(now_ms)
+    .bind(now_ms)
+    .bind(DEBOUNCE_MS)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Format an epoch-ms instant as `YYYY-MM-DD HH:MM UTC` (Void's digest stamp).
@@ -380,6 +490,27 @@ pub async fn process_due_at(
     Ok(sent)
 }
 
+async fn release_reset(pool: &SqlitePool, app_id: &str, claim_token: &str) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE error_alert_state \
+         SET count = 0, first_error_ms = NULL, last_error_ms = NULL, due_at_ms = NULL, \
+             delivered_json = '[]', claim_token = NULL, claimed_until_ms = NULL, updated_at = ? \
+         WHERE app_id = ? AND claim_token = ?",
+    )
+    .bind(now_iso())
+    .bind(app_id)
+    .bind(claim_token)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Claim one due alert and deliver it. The claim is a conditional UPDATE so
+/// two senders (or a second tick) can never both send the same alert; the
+/// window stays intact until delivery finishes, and the reset plus cooldown
+/// are persisted only after the send succeeds. Occurrences arriving during
+/// the send increment the row atomically and are cleared by that reset
+/// rather than resurrecting the window.
 async fn fire_one(
     pool: &SqlitePool,
     config: &Config,
@@ -387,34 +518,60 @@ async fn fire_one(
     now_ms: i64,
     mailer: &dyn AlertMailer,
 ) -> anyhow::Result<bool> {
-    let mut state = load_state(pool, app_id).await?;
-    if state.due_at_ms.is_none_or(|due| due > now_ms) {
+    let claim_token = crate::models::new_id();
+    let claim_until = now_ms + CLAIM_TTL_MS;
+    let claimed = sqlx::query(
+        "UPDATE error_alert_state \
+         SET claim_token = ?, claimed_until_ms = ?, updated_at = ? \
+         WHERE app_id = ? AND due_at_ms IS NOT NULL AND due_at_ms <= ? AND count > 0 \
+           AND (claim_token IS NULL OR claimed_until_ms IS NULL OR claimed_until_ms <= ?) \
+           AND (last_alert_ms IS NULL OR ? - last_alert_ms >= ?)",
+    )
+    .bind(&claim_token)
+    .bind(claim_until)
+    .bind(now_iso())
+    .bind(app_id)
+    .bind(now_ms)
+    .bind(now_ms)
+    .bind(now_ms)
+    .bind(COOLDOWN_MS)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if claimed == 0 {
+        // A due window inside the cooldown is dropped without sending
+        // (Void's alarm guard); a row claimed by another sender is left to
+        // its owner, and a not-yet-due row is left for its deadline.
+        sqlx::query(
+            "UPDATE error_alert_state \
+             SET count = 0, first_error_ms = NULL, last_error_ms = NULL, due_at_ms = NULL, \
+                 delivered_json = '[]', updated_at = ? \
+             WHERE app_id = ? AND due_at_ms IS NOT NULL AND due_at_ms <= ? AND count > 0 \
+               AND claim_token IS NULL \
+               AND last_alert_ms IS NOT NULL AND ? - last_alert_ms < ?",
+        )
+        .bind(now_iso())
+        .bind(app_id)
+        .bind(now_ms)
+        .bind(now_ms)
+        .bind(COOLDOWN_MS)
+        .execute(pool)
+        .await?;
         return Ok(false);
     }
-    if state.count <= 0 {
-        reset_window(&mut state);
-        save_state(pool, app_id, &state).await?;
-        return Ok(false);
-    }
-    if state
-        .last_alert_ms
-        .is_some_and(|last_alert| now_ms - last_alert < COOLDOWN_MS)
-    {
-        reset_window(&mut state);
-        save_state(pool, app_id, &state).await?;
+    let state = load_state(pool, app_id).await?;
+    if state.claim_token.as_deref() != Some(claim_token.as_str()) || state.count <= 0 {
         return Ok(false);
     }
     if !smtp_configured(config) {
         // Without a transport the alert cannot be delivered: drop the window
         // instead of accumulating stale counts (Void's `if (!env.EMAIL)`).
-        reset_window(&mut state);
-        save_state(pool, app_id, &state).await?;
+        release_reset(pool, app_id, &claim_token).await?;
         return Ok(false);
     }
     let setting = load_setting(pool, app_id).await?;
     if !setting.enabled {
-        reset_window(&mut state);
-        save_state(pool, app_id, &state).await?;
+        release_reset(pool, app_id, &claim_token).await?;
         return Ok(false);
     }
     let slug: Option<String> = sqlx::query_scalar("SELECT slug FROM app WHERE id = ?")
@@ -422,8 +579,9 @@ async fn fire_one(
         .fetch_optional(pool)
         .await?;
     let Some(slug) = slug else {
-        sqlx::query("DELETE FROM error_alert_state WHERE app_id = ?")
+        sqlx::query("DELETE FROM error_alert_state WHERE app_id = ? AND claim_token = ?")
             .bind(app_id)
+            .bind(&claim_token)
             .execute(pool)
             .await?;
         return Ok(false);
@@ -435,8 +593,7 @@ async fn fire_one(
     };
     if recipients.is_empty() {
         // No address on record: not a transient failure, do not retry.
-        reset_window(&mut state);
-        save_state(pool, app_id, &state).await?;
+        release_reset(pool, app_id, &claim_token).await?;
         return Ok(false);
     }
     let window = match (state.first_error_ms, state.last_error_ms) {
@@ -446,7 +603,11 @@ async fn fire_one(
     let from = email::platform_from(config);
     let subject = digest_subject(&slug);
     let text = digest_text(&slug, platform_name(config), state.count, window);
+    let mut delivered = state.delivered.clone();
     for to in &recipients {
+        if delivered.iter().any(|address| address == to) {
+            continue;
+        }
         let mail = OutboundAlert {
             from: from.clone(),
             to: to.clone(),
@@ -460,14 +621,52 @@ async fn fire_one(
                 recipient = %to,
                 "error alert email failed; scheduling a retry"
             );
-            state.due_at_ms = Some(now_ms + DEBOUNCE_MS);
-            save_state(pool, app_id, &state).await?;
+            // Keep the window, the last alert time, and the per-recipient
+            // progress; only reschedule the retry.
+            sqlx::query(
+                "UPDATE error_alert_state \
+                 SET due_at_ms = ?, claim_token = NULL, claimed_until_ms = NULL, updated_at = ? \
+                 WHERE app_id = ? AND claim_token = ?",
+            )
+            .bind(now_ms + DEBOUNCE_MS)
+            .bind(now_iso())
+            .bind(app_id)
+            .bind(&claim_token)
+            .execute(pool)
+            .await?;
             return Ok(false);
         }
+        delivered.push(to.clone());
+        let delivered_json = serde_json::to_string(&delivered).unwrap_or_else(|_| "[]".to_string());
+        sqlx::query(
+            "UPDATE error_alert_state SET delivered_json = ?, updated_at = ? \
+             WHERE app_id = ? AND claim_token = ?",
+        )
+        .bind(&delivered_json)
+        .bind(now_iso())
+        .bind(app_id)
+        .bind(&claim_token)
+        .execute(pool)
+        .await?;
     }
-    state.last_alert_ms = Some(now_ms);
-    reset_window(&mut state);
-    save_state(pool, app_id, &state).await?;
+    let finalized = sqlx::query(
+        "UPDATE error_alert_state \
+         SET last_alert_ms = ?, count = 0, first_error_ms = NULL, last_error_ms = NULL, \
+             due_at_ms = NULL, delivered_json = '[]', claim_token = NULL, \
+             claimed_until_ms = NULL, updated_at = ? \
+         WHERE app_id = ? AND claim_token = ?",
+    )
+    .bind(now_ms)
+    .bind(now_iso())
+    .bind(app_id)
+    .bind(&claim_token)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if finalized == 0 {
+        tracing::warn!(app = %app_id, "error alert claim expired before finalize");
+        return Ok(false);
+    }
     Ok(true)
 }
 
@@ -523,6 +722,77 @@ mod tests {
     impl AlertMailer for RecordingMailer {
         async fn send(&self, mail: &OutboundAlert) -> Result<(), EmailError> {
             if self.fail {
+                return Err(EmailError::Smtp("relay refused".into()));
+            }
+            self.sent.lock().expect("mailer lock").push(mail.clone());
+            Ok(())
+        }
+    }
+
+    struct RacingMailer {
+        pool: SqlitePool,
+        app_id: String,
+        at_ms: i64,
+        sent: std::sync::Mutex<Vec<OutboundAlert>>,
+    }
+
+    impl RacingMailer {
+        fn new(pool: SqlitePool, app_id: String, at_ms: i64) -> Self {
+            Self {
+                pool,
+                app_id,
+                at_ms,
+                sent: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn sent(&self) -> Vec<OutboundAlert> {
+            self.sent.lock().expect("mailer lock").clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AlertMailer for RacingMailer {
+        async fn send(&self, mail: &OutboundAlert) -> Result<(), EmailError> {
+            self.sent.lock().expect("mailer lock").push(mail.clone());
+            // Simulate an error ingest landing while the SMTP send is in
+            // flight: it must not resurrect the window after the send reset.
+            record_occurrences(
+                &self.pool,
+                &self.app_id,
+                100,
+                self.at_ms,
+                self.at_ms,
+                self.at_ms,
+            )
+            .await
+            .expect("racing record");
+            Ok(())
+        }
+    }
+
+    struct FlakyMailer {
+        fail_to: String,
+        sent: std::sync::Mutex<Vec<OutboundAlert>>,
+    }
+
+    impl FlakyMailer {
+        fn new(fail_to: &str) -> Self {
+            Self {
+                fail_to: fail_to.to_string(),
+                sent: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn sent(&self) -> Vec<OutboundAlert> {
+            self.sent.lock().expect("mailer lock").clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AlertMailer for FlakyMailer {
+        async fn send(&self, mail: &OutboundAlert) -> Result<(), EmailError> {
+            if mail.to == self.fail_to {
                 return Err(EmailError::Smtp("relay refused".into()));
             }
             self.sent.lock().expect("mailer lock").push(mail.clone());
@@ -806,6 +1076,9 @@ mod tests {
                 last_error_ms: Some(start + 1_000),
                 last_alert_ms: Some(start),
                 due_at_ms: Some(start + 500),
+                delivered: Vec::new(),
+                claim_token: None,
+                claimed_until_ms: None,
             },
         )
         .await
@@ -1021,5 +1294,240 @@ mod tests {
         let fallback = digest_text("recappi", "noite.example", 5, None);
         assert!(fallback.contains("recently"), "{fallback}");
         assert_eq!(digest_subject("recappi"), "Error alert: recappi");
+    }
+
+    #[tokio::test]
+    async fn racing_ingest_during_send_does_not_resurrect_window_or_skip_cooldown() {
+        let (pool, _guard) = alert_pool("noite-alert-race").await;
+        let app_id = seed_app(&pool, "race").await;
+        seed_alert_recipient(&pool, &app_id, &["ops@example.com"]).await;
+        let config = smtp_config();
+        let start = 1_700_000_000_000i64;
+
+        record_occurrences(&pool, &app_id, 100, start - 1_000, start, start)
+            .await
+            .expect("record");
+        let mailer = RacingMailer::new(pool.clone(), app_id.clone(), start + 1);
+        assert_eq!(
+            process_due_at(&pool, &config, start, &mailer)
+                .await
+                .expect("process"),
+            1
+        );
+        assert_eq!(mailer.sent().len(), 1);
+        let state = load_state(&pool, &app_id).await.expect("state");
+        assert_eq!(
+            state.count, 0,
+            "the racing ingest must not resurrect the window"
+        );
+        assert_eq!(state.first_error_ms, None);
+        assert_eq!(state.last_error_ms, None);
+        assert_eq!(state.due_at_ms, None);
+        assert_eq!(state.last_alert_ms, Some(start));
+        assert!(state.delivered.is_empty());
+        assert_eq!(state.claim_token, None);
+
+        // An ingest after the send accumulates inside the cooldown without
+        // scheduling another alert.
+        record_occurrences(
+            &pool,
+            &app_id,
+            5,
+            start + 2_000,
+            start + 2_000,
+            start + 2_000,
+        )
+        .await
+        .expect("post-send record");
+        let state = load_state(&pool, &app_id).await.expect("state");
+        assert_eq!(state.count, 5);
+        assert_eq!(state.due_at_ms, None);
+        assert_eq!(
+            process_due_at(&pool, &config, start + 2_000, &mailer)
+                .await
+                .expect("process"),
+            0
+        );
+        assert_eq!(mailer.sent().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn active_claim_blocks_a_second_sender() {
+        let (pool, _guard) = alert_pool("noite-alert-claim").await;
+        let app_id = seed_app(&pool, "claim").await;
+        seed_alert_recipient(&pool, &app_id, &["ops@example.com"]).await;
+        let config = smtp_config();
+        let start = 1_700_000_000_000i64;
+        save_state(
+            &pool,
+            &app_id,
+            &AlertState {
+                count: 100,
+                first_error_ms: Some(start - 1_000),
+                last_error_ms: Some(start),
+                last_alert_ms: None,
+                due_at_ms: Some(start),
+                delivered: Vec::new(),
+                claim_token: Some("other-sender".into()),
+                claimed_until_ms: Some(start + CLAIM_TTL_MS),
+            },
+        )
+        .await
+        .expect("state");
+
+        let mailer = RecordingMailer::new();
+        assert_eq!(
+            process_due_at(&pool, &config, start, &mailer)
+                .await
+                .expect("process"),
+            0
+        );
+        assert!(mailer.sent().is_empty());
+        let state = load_state(&pool, &app_id).await.expect("state");
+        assert_eq!(state.due_at_ms, Some(start));
+        assert_eq!(state.claim_token.as_deref(), Some("other-sender"));
+
+        // After the lease expires the alert is claimable again.
+        assert_eq!(
+            process_due_at(&pool, &config, start + CLAIM_TTL_MS + 1, &mailer)
+                .await
+                .expect("process"),
+            1
+        );
+        assert_eq!(mailer.sent().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn partial_delivery_retries_only_undelivered_recipients() {
+        let (pool, _guard) = alert_pool("noite-alert-partial").await;
+        let app_id = seed_app(&pool, "partial").await;
+        seed_alert_recipient(&pool, &app_id, &["one@example.com", "two@example.com"]).await;
+        let config = smtp_config();
+        let start = 1_700_000_000_000i64;
+
+        record_occurrences(&pool, &app_id, 100, start - 1_000, start, start)
+            .await
+            .expect("record");
+        let flaky = FlakyMailer::new("two@example.com");
+        assert_eq!(
+            process_due_at(&pool, &config, start, &flaky)
+                .await
+                .expect("first attempt"),
+            0
+        );
+        let sent = flaky.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].to, "one@example.com");
+        let state = load_state(&pool, &app_id).await.expect("state");
+        assert_eq!(state.count, 100);
+        assert_eq!(state.due_at_ms, Some(start + DEBOUNCE_MS));
+        assert_eq!(state.last_alert_ms, None);
+        assert_eq!(state.delivered, vec!["one@example.com"]);
+        assert_eq!(state.claim_token, None);
+
+        let ok = RecordingMailer::new();
+        assert_eq!(
+            process_due_at(&pool, &config, start + DEBOUNCE_MS, &ok)
+                .await
+                .expect("retry"),
+            1
+        );
+        let sent = ok.sent();
+        assert_eq!(sent.len(), 1, "only the undelivered recipient is retried");
+        assert_eq!(sent[0].to, "two@example.com");
+        let state = load_state(&pool, &app_id).await.expect("state");
+        assert_eq!(state.count, 0);
+        assert_eq!(state.delivered, Vec::<String>::new());
+        assert_eq!(state.last_alert_ms, Some(start + DEBOUNCE_MS));
+        assert_eq!(state.claim_token, None);
+    }
+
+    #[tokio::test]
+    async fn allowed_recipients_cover_project_members_and_verified_destinations() {
+        let (pool, _guard) = alert_pool("noite-alert-allowed").await;
+        let app_id = seed_app(&pool, "allowed").await;
+        let other_app = seed_app(&pool, "other-app").await;
+        let now = now_iso();
+
+        for (id, email) in [
+            ("u-member", "member@example.com"),
+            ("u-target", "target@example.com"),
+            ("u-admin", "admin@example.com"),
+            ("u-outsider", "outsider@example.com"),
+            ("u-disabled", "disabled@example.com"),
+        ] {
+            sqlx::query(
+                "INSERT INTO identity_user (id, email, created_at, updated_at) VALUES (?, ?, ?, ?)",
+            )
+            .bind(id)
+            .bind(email)
+            .bind(&now)
+            .bind(&now)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        for (pid, uid, disabled) in [
+            ("p-member", "u-member", false),
+            ("p-target", "u-target", false),
+            ("p-admin", "u-admin", false),
+            ("p-outsider", "u-outsider", false),
+            ("p-disabled", "u-disabled", true),
+        ] {
+            sqlx::query("INSERT INTO principal (id, kind, display, created_at, disabled_at) VALUES (?, 'operator', ?, ?, ?)")
+                .bind(pid).bind(pid).bind(&now).bind(disabled.then_some(now.as_str())).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO principal_identity (principal_id, identity_user_id, created_at) VALUES (?, ?, ?)")
+                .bind(pid).bind(uid).bind(&now).execute(&pool).await.unwrap();
+        }
+        // Project-scoped member, target-scoped member, instance admin,
+        // another project's member, and a disabled project member.
+        sqlx::query("INSERT INTO entitlement (id, principal_id, scopes, resource_type, project_id, created_at) VALUES ('e-member', 'p-member', '[\"project:read\"]', 'project', ?, ?)")
+            .bind(&app_id).bind(&now).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO grant (id, principal_id, token_digest, scopes, resource_type, project_id, created_at) VALUES ('g-target', 'p-target', 'digest-target', '[\"project:deploy\"]', 'target', ?, ?)")
+            .bind(&app_id).bind(&now).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO entitlement (id, principal_id, scopes, resource_type, created_at) VALUES ('e-admin', 'p-admin', '[\"instance:admin\"]', 'instance', ?)")
+            .bind(&now).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO entitlement (id, principal_id, scopes, resource_type, project_id, created_at) VALUES ('e-out', 'p-outsider', '[\"project:read\"]', 'project', ?, ?)")
+            .bind(&other_app).bind(&now).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO entitlement (id, principal_id, scopes, resource_type, project_id, created_at) VALUES ('e-disabled', 'p-disabled', '[\"project:read\"]', 'project', ?, ?)")
+            .bind(&app_id).bind(&now).execute(&pool).await.unwrap();
+
+        // Verified destination allowed; pending destination and another
+        // project's verified destination stay out.
+        for (id, project, address, status) in [
+            (
+                "d-verified",
+                app_id.as_str(),
+                "dest@example.com",
+                "verified",
+            ),
+            (
+                "d-pending",
+                app_id.as_str(),
+                "pending@example.com",
+                "pending",
+            ),
+            (
+                "d-other",
+                other_app.as_str(),
+                "other-dest@example.com",
+                "verified",
+            ),
+        ] {
+            sqlx::query("INSERT INTO email_destination (id, project_id, address, status, created_at) VALUES (?, ?, ?, ?, ?)")
+                .bind(id).bind(project).bind(address).bind(status).bind(&now).execute(&pool).await.unwrap();
+        }
+
+        let allowed = allowed_recipients(&pool, &app_id).await.expect("allowed");
+        let got: Vec<String> = allowed.into_iter().collect();
+        assert_eq!(
+            got,
+            vec![
+                "admin@example.com".to_string(),
+                "dest@example.com".to_string(),
+                "member@example.com".to_string(),
+                "target@example.com".to_string(),
+            ]
+        );
     }
 }
