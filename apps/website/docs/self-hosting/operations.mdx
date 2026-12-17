@@ -51,13 +51,16 @@ that silently falls back to a default is a bug, not an upgrade path.
 
 ## Updating
 
-Re-run the installer, or pull and recreate by hand:
+Re-run the installer, or update by hand. By hand, replace the compose files with the ones from the release you are moving to before you pull: `compose.yaml` lists every setting the runner receives from `.env`, so an old file silently drops settings that newer releases added (a configured AI upstream or SMTP relay never reaches the runner, for example).
 
 ```bash
 curl -fsSL https://noite.now/run.sh | bash -s install
-# or
-cd /opt/noite && docker compose pull && docker compose up -d
-# multi installs add the cgroup grant to every recreating command:
+# or, by hand (ref is the release tag your NOITE_IMAGE points at):
+cd /opt/noite && ref=vX.Y.Z
+cp compose.yaml compose.yaml.bak
+curl -fsSLo compose.yaml "https://raw.githubusercontent.com/ryuzcorp/noite/$ref/docker/compose.yaml"
+docker compose pull && docker compose up -d
+# multi installs also fetch docker/compose.multi.yaml and add the cgroup grant to every recreating command:
 # docker compose -f compose.yaml -f compose.multi.yaml pull && docker compose -f compose.yaml -f compose.multi.yaml up -d
 ```
 
