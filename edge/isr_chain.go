@@ -4,7 +4,11 @@
 // tag, noindex, authz private headers) exactly like a live render.
 package edge
 
-import "net/http"
+import (
+	"net/http"
+
+	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+)
 
 type edgeResponseChain struct {
 	head   http.ResponseWriter
@@ -82,4 +86,20 @@ func newEdgeResponseChain(w http.ResponseWriter, r *http.Request, route Route, c
 		}
 	}
 	return &edgeResponseChain{head: out, finish: finishLook}
+}
+
+// serveAssetSkewed wraps the call to next with the hashed-asset fallback
+// writer at the bottom of the response chain (below the cookie/noindex/
+// telemetry/look/authz writers): next writes into the asset writer, which
+// retries fleet 404/HTML-shell asset misses against the runner, and finish()
+// runs after next returned. ISR uses the same helper with its capture writer
+// as w so a fallback response is visible to (and never stored by) ISR; cache
+// hits return before next and never invoke this.
+func serveAssetSkewed(w http.ResponseWriter, next caddyhttp.Handler, r *http.Request, route Route, table *Table) error {
+	wrapped := wrapAssetSkew(w, r, route, table.RunnerUpstream, table.EdgeInternalSecret)
+	err := next.ServeHTTP(wrapped, r)
+	if a, ok := wrapped.(*assetSkewWriter); ok {
+		a.finish()
+	}
+	return err
 }

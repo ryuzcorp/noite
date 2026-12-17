@@ -221,6 +221,10 @@ type Route struct {
 	// ISR is the serving deployment's Void ISR policy (nil when the
 	// deployment declares none). Keys are scoped by its deployment id.
 	ISR *ISRPolicy `json:"isr,omitempty"`
+	// Public marks a public preview environment route: private preview
+	// routes send private cache headers on hashed-asset fallbacks. Only
+	// env shapes may set it; absent (an older table) is private.
+	Public bool `json:"public,omitempty"`
 }
 
 // LookToken is one one-time admission hash: the SHA-256 hex of the raw
@@ -254,9 +258,16 @@ type Table struct {
 	// route upstream; absent leaves beacon hand-back unavailable.
 	ApiUpstream string `json:"api_upstream,omitempty"`
 	// RunnerUpstream is the runner's loopback API base (127.0.0.1:<port>)
-	// the ISR background refresh calls for /v1/edge/wake before fetching a
-	// stale page from the fleet. Boot-constant.
+	// used by the ISR background refresh (/v1/edge/wake, /v1/edge/void-access)
+	// and the hashed-asset fallback retry (GET /v1/edge/asset-fallback).
+	// Boot-constant; absent leaves those runner calls unavailable.
 	RunnerUpstream string `json:"runner_upstream,omitempty"`
+	// EdgeInternalSecret is the boot-random shared secret the edge sends
+	// on internal runner control calls (/v1/edge/asset-fallback,
+	// /v1/edge/beacon, /v1/edge/wake, /v1/edge/void-access). Boot-constant;
+	// absent leaves internal calls with an empty secret, which the runner
+	// refuses.
+	EdgeInternalSecret string `json:"edge_internal_secret,omitempty"`
 	// auth is the compiled hook, built by Validate so requests never parse
 	// config or construct a client.
 	auth *authzRuntime
@@ -304,6 +315,9 @@ func (t *Table) Validate() error {
 	}
 	if t.RunnerUpstream != "" && !validUpstream(t.RunnerUpstream) {
 		return fmt.Errorf("edge: runner_upstream %q must be 127.0.0.1:<port>", t.RunnerUpstream)
+	}
+	if strings.ContainsAny(t.EdgeInternalSecret, "\r\n") {
+		return fmt.Errorf("edge: edge_internal_secret must not contain newlines")
 	}
 	for host, r := range t.Exact {
 		if strings.TrimSpace(host) == "" {
@@ -365,8 +379,8 @@ func (r Route) validate() error {
 		if len(r.LookTokens) > 0 {
 			return fmt.Errorf("deny route must not set look tokens")
 		}
-		if r.State != "" || r.NoIndex || r.MonthlyCap > 0 || r.MonthUsed > 0 || r.MonthWindow != "" || r.Isolate || r.ProjectID != "" || r.BrowserTelemetry || r.EnvironmentID != "" || r.VoidAccess || r.Protected || r.ISR != nil {
-			return fmt.Errorf("deny route must not set state, indexing, caps, isolation, telemetry, void access, protection, isr or a project id")
+		if r.State != "" || r.NoIndex || r.MonthlyCap > 0 || r.MonthUsed > 0 || r.MonthWindow != "" || r.Isolate || r.ProjectID != "" || r.BrowserTelemetry || r.EnvironmentID != "" || r.VoidAccess || r.Protected || r.ISR != nil || r.Public {
+			return fmt.Errorf("deny route must not set state, indexing, caps, isolation, telemetry, void access, protection, isr, public or a project id")
 		}
 		return nil
 	}
@@ -383,8 +397,8 @@ func (r Route) validate() error {
 		if r.ClientRPM > 0 || r.ClientZone != "" || r.AppRPM > 0 || r.AppZone != "" || r.UploadRPM > 0 || r.UploadZone != "" {
 			return fmt.Errorf("report route must not set rate limits")
 		}
-		if r.State != "" || r.NoIndex || r.MonthlyCap > 0 || r.MonthUsed > 0 || r.MonthWindow != "" || r.Isolate || r.BrowserTelemetry || r.EnvironmentID != "" || r.VoidAccess || r.Protected || r.ISR != nil {
-			return fmt.Errorf("report route must not set state, indexing, caps, isolation, telemetry, void access, protection or isr")
+		if r.State != "" || r.NoIndex || r.MonthlyCap > 0 || r.MonthUsed > 0 || r.MonthWindow != "" || r.Isolate || r.BrowserTelemetry || r.EnvironmentID != "" || r.VoidAccess || r.Protected || r.ISR != nil || r.Public {
+			return fmt.Errorf("report route must not set state, indexing, caps, isolation, telemetry, void access, protection, isr or public")
 		}
 		if len(r.LookTokens) > 0 {
 			return fmt.Errorf("report route must not set look tokens")
@@ -430,6 +444,9 @@ func (r Route) validate() error {
 	}
 	if r.VoidAccess && !(shape == ShapeFleet || shape == ShapeEnv || shape == ShapeParked) {
 		return fmt.Errorf("kind %q must not set void_access", r.Kind)
+	}
+	if r.Public && !(shape == ShapeEnv || shape == ShapeParked) {
+		return fmt.Errorf("kind %q must not set public", r.Kind)
 	}
 	if r.VoidAccess && r.ProjectID == "" {
 		return fmt.Errorf("void_access needs a project_id")

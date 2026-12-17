@@ -1,6 +1,7 @@
 package edge
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 )
 
@@ -255,7 +257,7 @@ func TestISRRefreshRouteGuardAndVoidAccessGate(t *testing.T) {
 
 	t.Run("void-access-gate", func(t *testing.T) {
 		var gateCalls atomic.Int32
-		var gateHost, gateProject atomic.Value
+		var gateHost, gateProject, gateSecret atomic.Value
 		var deny atomic.Bool
 		deny.Store(true)
 		gate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -265,6 +267,7 @@ func TestISRRefreshRouteGuardAndVoidAccessGate(t *testing.T) {
 			gateCalls.Add(1)
 			gateHost.Store(r.Host)
 			gateProject.Store(r.Header.Get("X-Noite-Project"))
+			gateSecret.Store(r.Header.Get(edgeSecretHeader))
 			if deny.Load() {
 				w.Header().Set("Void-Access-Project", "proj_1")
 			}
@@ -273,7 +276,8 @@ func TestISRRefreshRouteGuardAndVoidAccessGate(t *testing.T) {
 		defer gate.Close()
 
 		table := &Table{
-			RunnerUpstream: strings.TrimPrefix(gate.URL, "http://"),
+			RunnerUpstream:     strings.TrimPrefix(gate.URL, "http://"),
+			EdgeInternalSecret: "edge-secret-test",
 			Exact: map[string]Route{
 				"app.test": {
 					Kind:       KindTenant,
@@ -307,6 +311,9 @@ func TestISRRefreshRouteGuardAndVoidAccessGate(t *testing.T) {
 		waitRefresh(t, done)
 		if gateCalls.Load() != 1 || gateHost.Load() != "app.test" || gateProject.Load() != "proj_1" {
 			t.Fatalf("gate call = %d host=%v project=%v", gateCalls.Load(), gateHost.Load(), gateProject.Load())
+		}
+		if gateSecret.Load() != "edge-secret-test" {
+			t.Fatalf("gate edge secret = %v, want edge-secret-test", gateSecret.Load())
 		}
 		if upstreamCalls.Load() != before {
 			t.Fatal("denied gate must abort refresh before upstream")
@@ -621,6 +628,101 @@ func TestISRRefreshEpochPerProject(t *testing.T) {
 			}
 		})
 	}
+}
+
+// ISR and hashed-asset fallback share the edge response chain:
+// hits never run the fallback, and fallback responses are never stored.
+func TestISRAssetFallbackOrdering(t *testing.T) {
+	var fallbackCalls atomic.Int32
+	fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fallbackCalls.Add(1)
+		if r.URL.Path != assetFallbackPath {
+			t.Errorf("fallback path = %q", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+		w.Header().Set(assetFallbackHeader, "dep-old")
+		w.Header().Set("Content-Length", "9")
+		_, _ = w.Write([]byte("old asset"))
+	}))
+	defer fallback.Close()
+
+	makeTable := func() *Table {
+		tab := isrTable(t, func(r *Route) {
+			r.ISR.Pages = []ISRPage{{Pattern: "/assets/app.js", Revalidate: new(uint64(60))}}
+			r.ISR.Revalidate = nil
+		})
+		tab.RunnerUpstream = strings.TrimPrefix(fallback.URL, "http://")
+		tab.EdgeInternalSecret = "edge-secret-test"
+		return tab
+	}
+
+	t.Run("hit-never-triggers-fallback", func(t *testing.T) {
+		table := makeTable()
+		h := testHandler(t, table)
+		route := table.Exact["app.test"]
+		cache := isrStoreFromShared()
+		now := time.Unix(1_700_000_000, 0)
+		key := isrEntryKey("proj_1", "dep_1", "app.test", "/assets/app.js", "", "html")
+		headers := make(http.Header)
+		headers.Set("Content-Type", "text/html")
+		headers.Set(sharedCachePolicyHeader, sharedCachePolicyVersion)
+		cache.put(&isrEntry{
+			key: key, projectID: "proj_1", deploymentID: "dep_1", host: "app.test",
+			normalizedPath: "assets/app.js", kind: "html", status: http.StatusOK,
+			headers: headers,
+			body:    []byte("<html>cached page</html>"), createdAt: now, ttl: 60,
+			fingerprint: routeFingerprint(route, table.CookiePrefix),
+		})
+		cache.now = func() time.Time { return now }
+		req := isrTestRequest("GET", "http://app.test/assets/app.js", nil)
+		repl := caddy.NewReplacer()
+		repl.Set("http.reverse_proxy.upstream.hostport", route.Upstream)
+		req = req.WithContext(context.WithValue(req.Context(), caddy.ReplacerCtxKey, repl))
+		res := serveISRRequest(t, h, req, caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+			t.Error("ISR hit called next")
+			return nil
+		}))
+		if res.Header().Get(isrCacheHeader) != "HIT" || res.Body.String() != "<html>cached page</html>" {
+			t.Fatalf("hit = %q body=%q", res.Header().Get(isrCacheHeader), res.Body.String())
+		}
+		if fallbackCalls.Load() != 0 {
+			t.Fatalf("ISR hit triggered asset fallback %d times", fallbackCalls.Load())
+		}
+	})
+
+	t.Run("fallback-response-never-stored", func(t *testing.T) {
+		table := makeTable()
+		h := testHandler(t, table)
+		route := table.Exact["app.test"]
+		next := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte("not found"))
+			return nil
+		})
+		doRequest := func() *httptest.ResponseRecorder {
+			req := isrTestRequest("GET", "http://app.test/assets/app.js", nil)
+			repl := caddy.NewReplacer()
+			repl.Set("http.reverse_proxy.upstream.hostport", route.Upstream)
+			req = req.WithContext(context.WithValue(req.Context(), caddy.ReplacerCtxKey, repl))
+			return serveISRRequest(t, h, req, next)
+		}
+		first := doRequest()
+		if first.Code != http.StatusOK || first.Body.String() != "old asset" ||
+			first.Header().Get(assetFallbackHeader) != "dep-old" {
+			t.Fatalf("first fallback = %d %q header=%q", first.Code, first.Body.String(), first.Header().Get(assetFallbackHeader))
+		}
+		second := doRequest()
+		if second.Code != http.StatusOK || second.Body.String() != "old asset" {
+			t.Fatalf("second fallback = %d %q", second.Code, second.Body.String())
+		}
+		if fallbackCalls.Load() != 2 {
+			t.Fatalf("fallback calls = %d, want 2 (fallback response must not be cached)", fallbackCalls.Load())
+		}
+		key := isrEntryKey("proj_1", "dep_1", "app.test", "/assets/app.js", "", "html")
+		if isrStoreFromShared().get(key) != nil {
+			t.Fatal("asset fallback response was stored by ISR")
+		}
+	})
 }
 
 // L2: key on EscapedPath; Go normalize vector agrees with Rust (incl. `//`).

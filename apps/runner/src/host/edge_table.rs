@@ -126,6 +126,11 @@ pub struct EdgeRoute {
     /// Serving deployment's Void ISR policy (mirrors `edge.Route.ISR`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isr: Option<EdgeIsrPolicy>,
+    /// Public preview marker for environment routes (mirrors
+    /// `edge.Route.Public`): private previews send `private` on old-asset
+    /// fallbacks so shared caches never retain them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub public: bool,
 }
 
 /// One route's Void ISR policy, extracted from the serving deployment's
@@ -241,10 +246,16 @@ pub struct EdgeTable {
     /// Runner loopback API upstream (`POST /v1/edge/beacon` hand-back).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub api_upstream: String,
-    /// Runner loopback API base used by ISR background refresh to call
-    /// `/v1/edge/wake` before fetching a stale past a sleeping fleet.
+    /// Runner loopback API upstream shared by the ISR background refresh
+    /// (`/v1/edge/wake`, `/v1/edge/void-access`) and the hashed-asset
+    /// fallback retry (`GET /v1/edge/asset-fallback`); always boot-configured.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub runner_upstream: String,
+    /// Boot-random shared secret for edge-to-runner control calls
+    /// (`/v1/edge/asset-fallback`, `/v1/edge/beacon`, `/v1/edge/wake`,
+    /// `/v1/edge/void-access`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub edge_internal_secret: String,
     /// External authorization hook; absent leaves native routing unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authz: Option<EdgeAuthWire>,
@@ -413,6 +424,7 @@ fn fleet_route(
         } else {
             None
         },
+        public: false,
     }
 }
 
@@ -443,6 +455,7 @@ fn client_zoned(cfg: &Config, kind: EdgeKind, upstream: String, zone: &str, rpm:
         void_access: false,
         protected: false,
         isr: None,
+        public: false,
     }
 }
 
@@ -489,6 +502,7 @@ fn report_route(project_id: &str) -> EdgeRoute {
         void_access: false,
         protected: false,
         isr: None,
+        public: false,
     }
 }
 
@@ -852,7 +866,7 @@ pub fn build_table_with(
                 protected,
                 isr,
             };
-            let route = if edge::env_live(env) {
+            let mut route = if edge::env_live(env) {
                 // A gate that admits an asleep environment wakes it, so a
                 // gated site needs no separate wake hop (and an
                 // unauthenticated visitor never spawns a fleet).
@@ -890,6 +904,7 @@ pub fn build_table_with(
                     "",
                 )
             };
+            route.public = env.public;
             insert_env_route(
                 &mut exact,
                 &platform,
@@ -978,6 +993,7 @@ pub fn build_table_with(
             String::new()
         },
         runner_upstream: cfg.caddy_api_upstream.clone(),
+        edge_internal_secret: cfg.edge_internal_secret.clone(),
         authz: cfg.edge_auth.as_ref().map(|a| EdgeAuthWire {
             socket: a.socket.clone(),
             secret: a.secret.clone(),
@@ -1355,6 +1371,7 @@ fn apply_table(prev: Option<&EdgeTable>, mut fresh: EdgeTable) -> (EdgeTable, bo
                 && prev.cookie_prefix == fresh.cookie_prefix
                 && prev.api_upstream == fresh.api_upstream
                 && prev.runner_upstream == fresh.runner_upstream
+                && prev.edge_internal_secret == fresh.edge_internal_secret
                 && prev.authz == fresh.authz =>
         {
             fresh.generation = prev.generation;
@@ -1895,6 +1912,12 @@ mod tests {
             t.exact["feat.myapp.localhost"].void_access,
             "public preview hosts must carry void_access"
         );
+        assert_eq!(t.edge_internal_secret, cfg.edge_internal_secret);
+        assert!(
+            t.exact["feat.myapp.localhost"].public,
+            "public preview hosts must carry the public marker"
+        );
+        assert!(!t.exact["myapp.localhost"].public);
         assert!(t
             .exact
             .values()

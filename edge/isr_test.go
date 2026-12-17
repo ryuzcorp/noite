@@ -811,19 +811,21 @@ func TestISRStaleWhileRevalidateRefreshesOnceAndWakes(t *testing.T) {
 	defer upstream.Close()
 
 	var wakeCalls atomic.Int32
-	var wakeHost atomic.Value
+	var wakeHost, wakeSecret atomic.Value
 	wake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/edge/wake" {
 			t.Errorf("wake path = %q", r.URL.Path)
 		}
 		wakeCalls.Add(1)
 		wakeHost.Store(r.Host)
+		wakeSecret.Store(r.Header.Get(edgeSecretHeader))
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer wake.Close()
 
 	table := &Table{
-		RunnerUpstream: strings.TrimPrefix(wake.URL, "http://"),
+		RunnerUpstream:     strings.TrimPrefix(wake.URL, "http://"),
+		EdgeInternalSecret: "edge-secret-test",
 		Exact: map[string]Route{
 			"app.test": {
 				Kind:      KindTenant,
@@ -884,6 +886,9 @@ func TestISRStaleWhileRevalidateRefreshesOnceAndWakes(t *testing.T) {
 	}
 	if got := wakeHost.Load(); got != "app.test" {
 		t.Fatalf("wake host = %v, want app.test", got)
+	}
+	if got := wakeSecret.Load(); got != "edge-secret-test" {
+		t.Fatalf("wake edge secret = %v, want edge-secret-test", got)
 	}
 	close(releaseUpstream)
 	select {

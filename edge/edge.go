@@ -367,6 +367,7 @@ func routesEqual(a, b Route) bool {
 		a.BrowserTelemetry == b.BrowserTelemetry &&
 		a.EnvironmentID == b.EnvironmentID &&
 		a.Protected == b.Protected &&
+		a.Public == b.Public &&
 		isrPolicyEqual(a.ISR, b.ISR)
 }
 
@@ -374,7 +375,7 @@ func routesEqual(a, b Route) bool {
 // key order the runner's HashMap serializes with are irrelevant, so equal
 // content compares equal however it was decoded.
 func sameRoutes(a, b *Table) bool {
-	if a.StatePrefix != b.StatePrefix || a.CookiePrefix != b.CookiePrefix || a.ApiUpstream != b.ApiUpstream || a.RunnerUpstream != b.RunnerUpstream || !authzEqual(a.Authz, b.Authz) {
+	if a.StatePrefix != b.StatePrefix || a.CookiePrefix != b.CookiePrefix || a.ApiUpstream != b.ApiUpstream || a.RunnerUpstream != b.RunnerUpstream || a.EdgeInternalSecret != b.EdgeInternalSecret || !authzEqual(a.Authz, b.Authz) {
 		return false
 	}
 	if len(a.Exact) != len(b.Exact) || len(a.Wildcards) != len(b.Wildcards) {
@@ -553,13 +554,22 @@ func headerDeleteFold(h http.Header, name string) {
 
 // ServeHTTP implements caddyhttp.MiddlewareHandler.
 func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
-	// The project input header is platform-owned. Delete any client copy
-	// before route dispatch on every shape — api, id, git and fallback,
-	// not only app routes: Caddy's forward_auth sets it only for
-	// @void_access, while the plain platform proxies pass request headers
-	// straight to the runner, where /v1/edge/void-access and the beacon
-	// endpoints would otherwise treat a forged project id as trusted input.
-	r.Header.Del(accessProjectInputHeader)
+	// Every trusted edge->runner or edge-internal header is platform-owned.
+	// Delete client copies before route dispatch on every shape - api, id,
+	// git and fallback, not only app routes: the plain platform proxies
+	// pass request headers straight to the runner, where control endpoints
+	// would otherwise treat forged identity or secret headers as trusted.
+	for _, name := range []string{
+		accessProjectInputHeader,
+		assetProjectHeader,
+		assetEnvHeader,
+		assetRouteHeader,
+		beaconProjectHeader,
+		beaconEnvHeader,
+		edgeSecretHeader,
+	} {
+		r.Header.Del(name)
+	}
 	snap := shared.snapshot()
 	if snap.phase != PhaseLoaded {
 		// Booting (nothing pushed yet) and Draining (the last instance
@@ -595,6 +605,14 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 		mode = route.mode()
 	}
 	if mode.Deny() {
+		http.Error(w, "not found", http.StatusNotFound)
+		return nil
+	}
+	// Platform host proxies never expose the runner's internal edge control
+	// endpoints. Caddy's forward_auth calls the runner directly, so the
+	// public api./id. hosts have no legitimate use for /v1/edge/*.
+	if mode.shape == ShapeProxy &&
+		(strings.HasPrefix(r.URL.Path, "/v1/edge/") || strings.HasPrefix(r.URL.EscapedPath(), "/v1/edge/")) {
 		http.Error(w, "not found", http.StatusNotFound)
 		return nil
 	}
@@ -731,7 +749,7 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 		return nil
 	}
 	if telemetryPaths && r.Method == http.MethodPost && r.URL.EscapedPath() == beaconPath {
-		serveBeacon(w, r, route, authz, lookAdmitted, snap.tab.ApiUpstream)
+		serveBeacon(w, r, route, authz, lookAdmitted, snap.tab.ApiUpstream, snap.tab.EdgeInternalSecret)
 		return nil
 	}
 	// The reserved prefix is the edge's own: it answers there on every
@@ -864,7 +882,7 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 			return err
 		}
 	}
-	err := next.ServeHTTP(chain.head, r)
+	err := serveAssetSkewed(chain.head, next, r, route, snap.tab)
 	chain.finish()
 	return err
 }

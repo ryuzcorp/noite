@@ -45,6 +45,10 @@ pub fn router_with_github(
         .route("/v1/edge/env-auth", get(host::env_gate::env_auth))
         .route("/v1/edge/void-access", get(api::void_access::void_access))
         .route(
+            "/v1/edge/asset-fallback",
+            get(api::void_platform::asset_fallback::handler),
+        )
+        .route(
             "/v1/edge/beacon",
             // 16 KiB at the route layer: the `Bytes` extractor can never
             // buffer past the beacon cap (413), whatever the peer sent.

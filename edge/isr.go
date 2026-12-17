@@ -324,7 +324,8 @@ func (isr *isrRequest) evictSharedEntry(cache *isrCache) {
 }
 
 func (isr *isrRequest) isStorable(status int, headers http.Header, ttl int) bool {
-	if ttl <= 0 || !isSharedCacheable(status, headers) || isEventStreamHeaders(headers) || isAPIPath(isr.pathname) {
+	if ttl <= 0 || !isSharedCacheable(status, headers) || isEventStreamHeaders(headers) || isAPIPath(isr.pathname) ||
+		hasHeaderPresent(headers, assetFallbackHeader) {
 		return false
 	}
 	if isr.policy.ManifestType == "framework" && !isHtmlHeaders(headers) {
@@ -449,7 +450,7 @@ func (c *captureResponseWriter) startPassthrough() {
 // stale/foreign representation and is passed through.
 func headersProveUncacheable(h http.Header) bool {
 	if hasSharedCacheOptOut(h) || usesCspNonce(h) || isEventStreamHeaders(h) ||
-		hasHeaderPresent(h, voidAccessProjectHeader) {
+		hasHeaderPresent(h, voidAccessProjectHeader) || hasHeaderPresent(h, assetFallbackHeader) {
 		return true
 	}
 	if hasHeaderPresent(h, sharedCachePolicyHeader) && h.Get(sharedCachePolicyHeader) != sharedCachePolicyVersion {
@@ -541,6 +542,7 @@ type isrRefreshJob struct {
 	staleSince time.Time
 	maxEntry   int64
 	epoch      uint64
+	edgeSecret string
 }
 
 // isrBlocksStore refuses to cache a representation that carries Void access
@@ -611,7 +613,7 @@ func handleISR(chain *edgeResponseChain, next caddyhttp.Handler, r *http.Request
 		// an authoritative opt-out, but never store a Pages response.
 		cap := newCaptureResponseWriter(chain.head, isrMaxEntry())
 		defer cap.releaseCapture()
-		err := next.ServeHTTP(cap, r)
+		err := serveAssetSkewed(cap, next, r, isr.route, isr.table)
 		if cap.passthrough {
 			if cap.uncacheable && !isStaleBuildReload(r.Header, cap.status, cap.header) {
 				ttl := resolveRevalidateTtl(cap.header.Get(isrRevalidateHeader), isr.ttl)
@@ -672,7 +674,7 @@ func handleISR(chain *edgeResponseChain, next caddyhttp.Handler, r *http.Request
 	r.Header.Del("If-Modified-Since")
 	cap := newCaptureResponseWriter(chain.head, isrMaxEntry())
 	defer cap.releaseCapture()
-	err := next.ServeHTTP(cap, r)
+	err := serveAssetSkewed(cap, next, r, isr.route, isr.table)
 	if cap.passthrough {
 		if cap.uncacheable {
 			ttl := resolveRevalidateTtl(cap.header.Get(isrRevalidateHeader), isr.ttl)
@@ -723,6 +725,7 @@ func (isr *isrRequest) snapshotRefreshJob(cache *isrCache, entry *isrEntry) *isr
 		staleSince: entry.createdAt.Add(time.Duration(entry.ttl) * time.Second),
 		maxEntry:   cache.limits.maxEntry,
 		epoch:      cache.epochNow(isr.projectID),
+		edgeSecret: isr.table.EdgeInternalSecret,
 	}
 }
 
@@ -740,7 +743,7 @@ func (isr *isrRequest) refreshTarget() string {
 var isrHTTPClient = &http.Client{Timeout: 30 * time.Second}
 var isrWakeClient = &http.Client{Timeout: 130 * time.Second}
 
-func isrWake(runnerUp, host string) bool {
+func isrWake(runnerUp, host, edgeSecret string) bool {
 	if runnerUp == "" {
 		return false
 	}
@@ -749,6 +752,7 @@ func isrWake(runnerUp, host string) bool {
 		return false
 	}
 	wakeReq.Host = host
+	wakeReq.Header.Set(edgeSecretHeader, edgeSecret)
 	wakeResp, err := isrWakeClient.Do(wakeReq)
 	if err != nil {
 		return false
@@ -762,7 +766,7 @@ func isrWake(runnerUp, host string) bool {
 // 200 without an identity header means the project is still public; a
 // protected project (redirect/login), identity response or failure aborts the
 // refresh so it cannot anonymously render and cache protected content.
-func isrGateAllowed(runnerUp, host, projectID string) bool {
+func isrGateAllowed(runnerUp, host, projectID, edgeSecret string) bool {
 	if runnerUp == "" || projectID == "" {
 		return false
 	}
@@ -772,6 +776,7 @@ func isrGateAllowed(runnerUp, host, projectID string) bool {
 	}
 	req.Host = host
 	req.Header.Set(accessProjectInputHeader, projectID)
+	req.Header.Set(edgeSecretHeader, edgeSecret)
 	resp, err := isrWakeClient.Do(req)
 	if err != nil {
 		return false
@@ -858,20 +863,21 @@ func runISRRefresh(cache *isrCache, job *isrRefreshJob) {
 	job.isr.route = route
 	job.isr.policy = route.ISR
 	job.runnerUp = tab.RunnerUpstream
+	job.edgeSecret = tab.EdgeInternalSecret
 	job.upstream = route.Upstream
 	job.asleep = route.Asleep
 	job.defaultTTL = ttl
-	if route.VoidAccess && !isrGateAllowed(job.runnerUp, job.isr.host, job.isr.projectID) {
+	if route.VoidAccess && !isrGateAllowed(job.runnerUp, job.isr.host, job.isr.projectID, job.edgeSecret) {
 		return
 	}
-	if job.asleep && !isrWake(job.runnerUp, job.isr.host) {
+	if job.asleep && !isrWake(job.runnerUp, job.isr.host, job.edgeSecret) {
 		return
 	}
 	resp, err := isrFetchRefresh(job)
 	if err != nil && !job.asleep {
 		// The route table may still say awake while the fleet just parked;
 		// wake through the runner and retry once.
-		if !isrWake(job.runnerUp, job.isr.host) {
+		if !isrWake(job.runnerUp, job.isr.host, job.edgeSecret) {
 			return
 		}
 		resp, err = isrFetchRefresh(job)

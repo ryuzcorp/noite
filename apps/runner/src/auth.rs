@@ -41,6 +41,7 @@ pub async fn require_bearer(state: AppState, req: Request, next: Next) -> Respon
         || path == "/v1/edge/env-auth"
         || path == "/v1/edge/preview-auth"
         || path == "/v1/edge/void-access"
+        || path == "/v1/edge/asset-fallback"
         || path == "/v1/edge/beacon"
     {
         return next.run(req).await;
