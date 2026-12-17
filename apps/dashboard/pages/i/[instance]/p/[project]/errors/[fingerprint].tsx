@@ -184,6 +184,18 @@ function Meta({ label, children }: { label: string; children?: View }) {
   );
 }
 
+function hourlyLabels(count: number): string[] {
+  return Array.from({ length: count }, (_, index) => {
+    if (index === 0) {
+      return "24h ago";
+    }
+    if (index === count - 1) {
+      return "now";
+    }
+    return `${count - 1 - index}h ago`;
+  });
+}
+
 function frameLines(event: ErrorEventView): string {
   return event.frames
     .map((frame) => {
@@ -466,6 +478,8 @@ function ErrorDetailPanel({
               height={100}
               stacked={false}
               legend={false}
+              labels={hourlyLabels(issue.hourly.length)}
+              unit="events"
               xStart="24h ago"
               xEnd="now"
             />

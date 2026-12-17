@@ -27,7 +27,15 @@ import { hasScope } from "../../../../_lib/console.ts";
 import { absoluteTime, compact, timeAgo } from "../../../../_lib/format.ts";
 import { projectHref, useConsoleRoute } from "../../../../_lib/route.ts";
 import { listErrors } from "../../../../_lib/runner.ts";
-import { Blank, Muted, Panel, Section, statusLabel, Truncate } from "../../../../_kit.tsx";
+import {
+  Blank,
+  Muted,
+  Panel,
+  Section,
+  Sparkline,
+  statusLabel,
+  Truncate,
+} from "../../../../_kit.tsx";
 import {
   failureOf,
   microsecondsToIso,
@@ -62,7 +70,7 @@ const styles = stylex.create({
     display: "grid",
     alignItems: "center",
     gap: "0.75rem",
-    gridTemplateColumns: "minmax(0, 1fr) 4rem 4rem 6.5rem 6.5rem 5.5rem",
+    gridTemplateColumns: "minmax(0, 1fr) 4rem 4rem 5rem 6.5rem 6.5rem 5.5rem",
     paddingBlock: "0.5rem",
     paddingInline: "1rem",
     borderBottomWidth: 1,
@@ -88,7 +96,7 @@ const styles = stylex.create({
     display: "grid",
     alignItems: "center",
     gap: "0.75rem",
-    gridTemplateColumns: "minmax(0, 1fr) 4rem 4rem 6.5rem 6.5rem 5.5rem",
+    gridTemplateColumns: "minmax(0, 1fr) 4rem 4rem 5rem 6.5rem 6.5rem 5.5rem",
     paddingBlock: "0.625rem",
     paddingInline: "1rem",
     color: colors.foreground,
@@ -119,6 +127,12 @@ const styles = stylex.create({
   },
   numeric: {
     fontVariantNumeric: "tabular-nums",
+  },
+  sparkCell: {
+    display: "flex",
+    alignItems: "center",
+    minWidth: 0,
+    color: colors.mutedForeground,
   },
   time: {
     color: colors.mutedForeground,
@@ -327,6 +341,7 @@ function ErrorsPanel({
             <div class={stylex.attrs(styles.issueHead).class}>
               <span>Issue</span>
               <span class={stylex.attrs(styles.hideMobile).class}>Count</span>
+              <span class={stylex.attrs(styles.hideMobile).class}>24h</span>
               <span class={stylex.attrs(styles.hideMobile).class}>Users</span>
               <span class={stylex.attrs(styles.hideMobile).class}>First seen</span>
               <span class={stylex.attrs(styles.hideMobile).class}>Last seen</span>
@@ -357,6 +372,17 @@ function ErrorsPanel({
                       </span>
                       <span class={stylex.attrs(styles.numeric, styles.hideMobile).class}>
                         {compact(issue.count)}
+                      </span>
+                      <span class={stylex.attrs(styles.sparkCell, styles.hideMobile).class}>
+                        {issue.hourly.length === 0 ? (
+                          <Muted>—</Muted>
+                        ) : (
+                          <Sparkline
+                            values={issue.hourly}
+                            label={`${issue.kind}: ${issue.message} occurrences over the last 24 hours`}
+                            formatValue={compact}
+                          />
+                        )}
                       </span>
                       <span class={stylex.attrs(styles.numeric, styles.hideMobile).class}>
                         {users === undefined ? "—" : compact(users)}

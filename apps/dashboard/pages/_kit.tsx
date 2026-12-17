@@ -6,7 +6,7 @@ import { Link } from "@ilha/void";
 import * as stylex from "@stylexjs/stylex";
 import { tableHead } from "coatx/table";
 import { colors } from "coatx/tokens.stylex";
-import type { View } from "ilha";
+import { atom, type View } from "ilha";
 
 const pulse = stylex.keyframes({
   "0%": { opacity: 1 },
@@ -98,6 +98,64 @@ const styles = stylex.create({
   },
   kpiSparkBad: {
     color: colors.destructive,
+  },
+  sparkWrap: {
+    position: "relative",
+    display: "block",
+    width: "100%",
+    lineHeight: 0,
+    cursor: "crosshair",
+    outlineWidth: { default: 0, ":focus-visible": "2px" },
+    outlineStyle: { default: "none", ":focus-visible": "solid" },
+    outlineColor: colors.primary,
+    outlineOffset: "2px",
+    borderRadius: "2px",
+  },
+  sparkHairline: {
+    position: "absolute",
+    top: 0,
+    bottom: 0,
+    width: 1,
+    backgroundColor: "currentColor",
+    opacity: 0.35,
+    pointerEvents: "none",
+  },
+  sparkDot: {
+    position: "absolute",
+    width: "0.5rem",
+    height: "0.5rem",
+    borderRadius: "9999px",
+    backgroundColor: "currentColor",
+    borderWidth: 2,
+    borderStyle: "solid",
+    borderColor: colors.card,
+    transform: "translate(-50%, -50%)",
+    pointerEvents: "none",
+  },
+  sparkReadout: {
+    position: "absolute",
+    top: 0,
+    right: 0,
+    display: "inline-flex",
+    alignItems: "baseline",
+    gap: "0.25rem",
+    paddingBlock: "0.125rem",
+    paddingInline: "0.375rem",
+    borderRadius: "0.25rem",
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    color: colors.foreground,
+    fontSize: "0.6875rem",
+    lineHeight: 1.2,
+    fontVariantNumeric: "tabular-nums",
+    whiteSpace: "nowrap",
+    pointerEvents: "none",
+    zIndex: 1,
+  },
+  sparkReadoutTime: {
+    color: colors.mutedForeground,
   },
   status: {
     display: "inline-flex",
@@ -330,12 +388,16 @@ export function Kpi({
   unit,
   series,
   bad,
+  formatValue,
+  interactive,
 }: {
   label: string;
   value: string;
   unit?: string;
   series?: readonly number[];
   bad?: boolean;
+  formatValue?: (n: number) => string;
+  interactive?: boolean;
 }) {
   return (
     <div class={stylex.attrs(styles.kpi).class}>
@@ -346,7 +408,7 @@ export function Kpi({
       </span>
       {series === undefined || series.length < 2 ? null : (
         <span class={stylex.attrs(styles.kpiSpark, bad === true && styles.kpiSparkBad).class}>
-          <Sparkline values={series} />
+          <Sparkline values={series} formatValue={formatValue} interactive={interactive} />
         </span>
       )}
     </div>
@@ -354,7 +416,22 @@ export function Kpi({
 }
 
 /** Area sparkline in currentColor; scales to its container. */
-export function Sparkline({ values, height = 28 }: { values: readonly number[]; height?: number }) {
+export function Sparkline({
+  values,
+  height = 28,
+  timestamps,
+  formatValue,
+  label,
+  interactive = false,
+}: {
+  values: readonly number[];
+  height?: number;
+  timestamps?: readonly number[];
+  formatValue?: (n: number) => string;
+  label?: string;
+  interactive?: boolean;
+}) {
+  const hovered = atom<number | null>(null);
   const width = 120;
   const max = Math.max(1, ...values);
   const step = values.length > 1 ? width / (values.length - 1) : width;
@@ -363,7 +440,7 @@ export function Sparkline({ values, height = 28 }: { values: readonly number[]; 
   );
   const line = points.join(" ");
   const area = `0,${height} ${line} ${width},${height}`;
-  return (
+  const svg = (
     <svg
       aria-hidden="true"
       viewBox={`0 0 ${width} ${height}`}
@@ -380,6 +457,91 @@ export function Sparkline({ values, height = 28 }: { values: readonly number[]; 
         vector-effect="non-scaling-stroke"
       />
     </svg>
+  );
+  if (!interactive) {
+    return svg;
+  }
+  const count = values.length;
+  const clampIndex = (index: number): number => Math.min(count - 1, Math.max(0, index));
+  const activeRaw = hovered();
+  const active = activeRaw === null || count === 0 ? null : clampIndex(activeRaw);
+  const format = formatValue ?? ((n: number) => String(n));
+  let xPercent = 0;
+  let yPercent = 0;
+  let readout: View = null;
+  if (active !== null) {
+    const value = values[active] ?? 0;
+    const y = height - (value / max) * (height - 2) - 1;
+    xPercent = ((active * step) / width) * 100;
+    yPercent = height > 0 ? (y / height) * 100 : 0;
+    const stamp = timestamps?.[active];
+    readout = (
+      <span class={stylex.attrs(styles.sparkReadout).class}>
+        {format(value)}
+        {stamp === undefined ? null : (
+          <span class={stylex.attrs(styles.sparkReadoutTime).class}>{String(stamp)}</span>
+        )}
+      </span>
+    );
+  }
+  return (
+    <div
+      class={stylex.attrs(styles.sparkWrap).class}
+      role="img"
+      aria-label={label ?? "Sparkline"}
+      tabindex="0"
+      onpointermove={(event) => {
+        if (count === 0) {
+          return;
+        }
+        const rect = event.currentTarget.getBoundingClientRect();
+        if (rect.width <= 0) {
+          return;
+        }
+        const ratio = (event.clientX - rect.left) / rect.width;
+        hovered.set(clampIndex(Math.round(ratio * (count - 1))));
+      }}
+      onpointerleave={() => hovered.set(null)}
+      onblur={() => hovered.set(null)}
+      onkeydown={(event) => {
+        if (count === 0) {
+          return;
+        }
+        const current = active;
+        if (event.key === "ArrowRight" || event.key === "ArrowUp") {
+          event.preventDefault();
+          hovered.set(current === null ? 0 : clampIndex(current + 1));
+        } else if (event.key === "ArrowLeft" || event.key === "ArrowDown") {
+          event.preventDefault();
+          hovered.set(current === null ? count - 1 : clampIndex(current - 1));
+        } else if (event.key === "Home") {
+          event.preventDefault();
+          hovered.set(0);
+        } else if (event.key === "End") {
+          event.preventDefault();
+          hovered.set(count - 1);
+        } else if (event.key === "Escape") {
+          hovered.set(null);
+        }
+      }}
+    >
+      {svg}
+      {active === null ? null : (
+        <>
+          <span
+            aria-hidden="true"
+            class={stylex.attrs(styles.sparkHairline).class}
+            style={`left:${xPercent}%;`}
+          />
+          <span
+            aria-hidden="true"
+            class={stylex.attrs(styles.sparkDot).class}
+            style={`left:${xPercent}%;top:${yPercent}%;`}
+          />
+          {readout}
+        </>
+      )}
+    </div>
   );
 }
 

@@ -24,6 +24,7 @@ import {
   type DetailItem,
 } from "../../_instance-kit.tsx";
 import { Blank, Kpi, KpiStrip, Mono, Muted, Panel, Section } from "../../_kit.tsx";
+import { AreaChart, type ChartSeries } from "../../_observe-kit.tsx";
 import type { SettingsLimits } from "../../_lib/api.ts";
 import {
   listAllProjects,
@@ -65,6 +66,32 @@ const styles = stylex.create({
     alignItems: "center",
     gap: "0.5rem",
   },
+  sectionBody: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "0.75rem",
+  },
+  chartPanel: {
+    padding: "0.875rem 1rem",
+  },
+  chartHead: {
+    display: "flex",
+    flexWrap: "wrap",
+    alignItems: "baseline",
+    justifyContent: "space-between",
+    gap: "0.5rem",
+    marginBottom: "0.5rem",
+  },
+  chartTitle: {
+    margin: 0,
+    fontSize: "0.875rem",
+    fontWeight: 600,
+    color: colors.foreground,
+  },
+  chartNote: {
+    fontSize: "0.75rem",
+    color: colors.mutedForeground,
+  },
 });
 
 const RANGES = [
@@ -104,6 +131,27 @@ function maxKind(records: readonly UsageRecord[], kind: string): number | null {
   return values.length === 0 ? null : Math.max(...values);
 }
 
+function windowPoints(
+  records: readonly UsageRecord[],
+  kind: string,
+): { timestamps: number[]; values: number[] } {
+  const byWindow = new Map<string, number>();
+  for (const record of records) {
+    if (record.kind !== kind) {
+      continue;
+    }
+    byWindow.set(record.window, (byWindow.get(record.window) ?? 0) + record.value);
+  }
+  const ordered = [...byWindow.entries()]
+    .map(([window, value]) => ({ at: Date.parse(window), value }))
+    .filter((point) => Number.isFinite(point.at))
+    .sort((left, right) => left.at - right.at);
+  return {
+    timestamps: ordered.map((point) => point.at),
+    values: ordered.map((point) => point.value),
+  };
+}
+
 function latestKind(records: readonly UsageRecord[], kind: string): number | null {
   const matching = records
     .filter((record) => record.kind === kind)
@@ -117,6 +165,7 @@ function UsageBody({ instance, runnerUrl }: { instance: InstanceSummary; runnerU
   const projectsError = atom<unknown | null>(null);
   const selectedProject = atom("");
   const range = atom<UsageRange>("24h");
+  const kind = atom("requests");
   const activeSince = atom("");
   const records = atom<UsageRecord[]>([]);
   const nextCursor = atom<string | null>(null);
@@ -243,6 +292,13 @@ function UsageBody({ instance, runnerUrl }: { instance: InstanceSummary; runnerU
 
   const rows = records();
   const projectId = selectedProject();
+  const kindValue = kind();
+  const loadedKinds = [...new Set(rows.map((record) => record.kind))].sort();
+  const kindOptions = loadedKinds.includes(kindValue) ? loadedKinds : [kindValue, ...loadedKinds];
+  const chartPoints = windowPoints(rows, kindValue);
+  const chartSeries: ChartSeries[] = [
+    { name: kindValue, values: chartPoints.values, tone: "chart1" },
+  ];
   const limitValues = limits();
   const limitItems: DetailItem[] =
     limitValues === null
@@ -333,6 +389,20 @@ function UsageBody({ instance, runnerUrl }: { instance: InstanceSummary; runnerU
                 ))}
               </select>
             </FormField>
+            <FormField id="usage-kind" labelText="Chart kind">
+              <select
+                id="usage-kind"
+                class={`${input()} ${stylex.attrs(styles.select).class}`}
+                value={kindValue}
+                onchange={(event) => kind.set((event.target as HTMLSelectElement).value)}
+              >
+                {kindOptions.map((option) => (
+                  <option key={option} value={option}>
+                    {option}
+                  </option>
+                ))}
+              </select>
+            </FormField>
             <Row>
               <button
                 type="button"
@@ -379,58 +449,80 @@ function UsageBody({ instance, runnerUrl }: { instance: InstanceSummary; runnerU
                 <Blank text="No usage recorded in this window." />
               </Panel>
             ) : (
-              <Panel>
-                <div class={tableContainer()}>
-                  <table class={table()}>
-                    <thead class={tableHeader()}>
-                      <tr class={tableRow()}>
-                        <th class={tableHead()}>Window</th>
-                        <th class={tableHead()}>Kind</th>
-                        <th class={tableHead()}>Value</th>
-                        <th class={tableHead()}>Record</th>
-                      </tr>
-                    </thead>
-                    <tbody class={tableBody()}>
-                      {rows.map((record, index) => (
-                        <tr key={`${record.recordId}:${index}`} class={tableRow()}>
-                          <td class={tableCell()}>
-                            <Muted title={record.window}>{record.window}</Muted>
-                          </td>
-                          <td class={tableCell()}>
-                            <Mono>{record.kind}</Mono>
-                          </td>
-                          <td class={tableCell()}>
-                            <span class={stylex.attrs(styles.cellMono).class}>
-                              {formatUsageValue(record.kind, record.value)}
-                            </span>
-                          </td>
-                          <td class={tableCell()}>
-                            <span
-                              class={stylex.attrs(styles.cellMono).class}
-                              title={record.recordId}
-                            >
-                              {record.recordId}
-                            </span>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-                {nextCursor() === null ? null : (
-                  <div class={stylex.attrs(styles.footer).class}>
-                    <button
-                      type="button"
-                      class={button({ variant: "outline", size: "sm" })}
-                      disabled={loadingMore()}
-                      onclick={() => void loadUsage(projectId, "more")}
-                    >
-                      {loadingMore() ? "Loading…" : "Load more"}
-                    </button>
-                    <Muted>cursor-paged</Muted>
+              <div class={stylex.attrs(styles.sectionBody).class}>
+                <Panel>
+                  <div class={stylex.attrs(styles.chartPanel).class}>
+                    <div class={stylex.attrs(styles.chartHead).class}>
+                      <h3 class={stylex.attrs(styles.chartTitle).class}>{kindValue} over time</h3>
+                      <span class={stylex.attrs(styles.chartNote).class}>
+                        {chartPoints.values.length === 0
+                          ? "No points for this kind in the loaded records."
+                          : `${chartPoints.values.length} windows`}
+                      </span>
+                    </div>
+                    <AreaChart
+                      series={chartSeries}
+                      label={`${kindValue} over time`}
+                      height={180}
+                      stacked={false}
+                      timestamps={chartPoints.timestamps}
+                      valueFormat={(value) => formatUsageValue(kindValue, value)}
+                    />
                   </div>
-                )}
-              </Panel>
+                </Panel>
+                <Panel>
+                  <div class={tableContainer()}>
+                    <table class={table()}>
+                      <thead class={tableHeader()}>
+                        <tr class={tableRow()}>
+                          <th class={tableHead()}>Window</th>
+                          <th class={tableHead()}>Kind</th>
+                          <th class={tableHead()}>Value</th>
+                          <th class={tableHead()}>Record</th>
+                        </tr>
+                      </thead>
+                      <tbody class={tableBody()}>
+                        {rows.map((record, index) => (
+                          <tr key={`${record.recordId}:${index}`} class={tableRow()}>
+                            <td class={tableCell()}>
+                              <Muted title={record.window}>{record.window}</Muted>
+                            </td>
+                            <td class={tableCell()}>
+                              <Mono>{record.kind}</Mono>
+                            </td>
+                            <td class={tableCell()}>
+                              <span class={stylex.attrs(styles.cellMono).class}>
+                                {formatUsageValue(record.kind, record.value)}
+                              </span>
+                            </td>
+                            <td class={tableCell()}>
+                              <span
+                                class={stylex.attrs(styles.cellMono).class}
+                                title={record.recordId}
+                              >
+                                {record.recordId}
+                              </span>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                  {nextCursor() === null ? null : (
+                    <div class={stylex.attrs(styles.footer).class}>
+                      <button
+                        type="button"
+                        class={button({ variant: "outline", size: "sm" })}
+                        disabled={loadingMore()}
+                        onclick={() => void loadUsage(projectId, "more")}
+                      >
+                        {loadingMore() ? "Loading…" : "Load more"}
+                      </button>
+                      <Muted>cursor-paged</Muted>
+                    </div>
+                  )}
+                </Panel>
+              </div>
             )}
           </Section>
 

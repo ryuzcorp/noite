@@ -20,7 +20,7 @@ import {
 } from "../../../../_lib/api-observe.ts";
 import type { AppMetric, MetricsBreakdown } from "../../../../_lib/api.ts";
 import { hasScope } from "../../../../_lib/console.ts";
-import { bytes, compact, duration } from "../../../../_lib/format.ts";
+import { bytes, compact, duration, percent } from "../../../../_lib/format.ts";
 import { useConsoleRoute } from "../../../../_lib/route.ts";
 import { getBreakdown, getMetrics } from "../../../../_lib/runner.ts";
 import { Blank, Kpi, KpiStrip, Muted, Panel, Section, Truncate } from "../../../../_kit.tsx";
@@ -149,14 +149,6 @@ const styles = stylex.create({
 
 function isAnalyticsRange(value: string | null): value is AnalyticsRange {
   return value === "24h" || value === "7d" || value === "30d" || value === "90d";
-}
-
-function axisLabel(ts: string): string {
-  const ms = Date.parse(ts);
-  if (!Number.isFinite(ms)) {
-    return ts;
-  }
-  return new Date(ms).toISOString().slice(5, 16).replace("T", " ");
 }
 
 function sum(values: readonly number[]): number {
@@ -401,6 +393,8 @@ function AnalyticsPanel({ projectRef, runnerUrl }: { projectRef: string; runnerU
       tone: "chart2",
     },
   ];
+  const seriesTimestamps = seriesPoints.map((point) => Date.parse(point.ts));
+  const bucketTimestamps = metricsValue.map((row) => Date.parse(row.bucketTs));
 
   const totalRequests = sum(metricsValue.map((row) => row.requests));
   const totalErrors = sum(metricsValue.map((row) => row.errors));
@@ -408,10 +402,6 @@ function AnalyticsPanel({ projectRef, runnerUrl }: { projectRef: string; runnerU
   const p50Peak = peak(metricsValue.map((row) => row.p50Ms));
   const p95Peak = peak(metricsValue.map((row) => row.p95Ms));
   const memoryPeak = peak(metricsValue.map((row) => row.memoryMaxBytes));
-  const firstBucket = metricsValue[0]?.bucketTs;
-  const lastBucket = metricsValue[metricsValue.length - 1]?.bucketTs;
-  const firstSeries = seriesPoints[0]?.ts;
-  const lastSeries = seriesPoints[seriesPoints.length - 1]?.ts;
 
   return (
     <div class={stylex.attrs(styles.pageStack).class}>
@@ -471,9 +461,27 @@ function AnalyticsPanel({ projectRef, runnerUrl }: { projectRef: string; runnerU
         ) : (
           <>
             <KpiStrip>
-              <Kpi label="Views" value={compact(analyticsValue.totals.views)} />
-              <Kpi label="Humans" value={compact(analyticsValue.totals.humans)} />
-              <Kpi label="Bots" value={compact(analyticsValue.totals.bots)} />
+              <Kpi
+                label="Views"
+                value={compact(analyticsValue.totals.views)}
+                series={seriesPoints.map((point) => point.humans + point.bots)}
+                formatValue={compact}
+                interactive
+              />
+              <Kpi
+                label="Humans"
+                value={compact(analyticsValue.totals.humans)}
+                series={seriesPoints.map((point) => point.humans)}
+                formatValue={compact}
+                interactive
+              />
+              <Kpi
+                label="Bots"
+                value={compact(analyticsValue.totals.bots)}
+                series={seriesPoints.map((point) => point.bots)}
+                formatValue={compact}
+                interactive
+              />
             </KpiStrip>
             <Panel>
               <div class={stylex.attrs(styles.chartPanel).class}>
@@ -490,8 +498,8 @@ function AnalyticsPanel({ projectRef, runnerUrl }: { projectRef: string; runnerU
                   label="Views over time: humans stacked below bots"
                   height={180}
                   stacked
-                  xStart={firstSeries === undefined ? undefined : axisLabel(firstSeries)}
-                  xEnd={lastSeries === undefined ? undefined : axisLabel(lastSeries)}
+                  timestamps={seriesTimestamps}
+                  unit="views"
                 />
               </div>
             </Panel>
@@ -525,12 +533,48 @@ function AnalyticsPanel({ projectRef, runnerUrl }: { projectRef: string; runnerU
         ) : (
           <>
             <KpiStrip>
-              <Kpi label="Requests" value={compact(totalRequests)} />
-              <Kpi label="Errors" value={compact(totalErrors)} />
-              <Kpi label="p50 latency" value={duration(p50Peak)} />
-              <Kpi label="p95 latency" value={duration(p95Peak)} />
-              <Kpi label="CPU" value={duration(totalCpu)} />
-              <Kpi label="Memory peak" value={bytes(memoryPeak)} />
+              <Kpi
+                label="Requests"
+                value={compact(totalRequests)}
+                series={metricsValue.map((row) => row.requests)}
+                formatValue={compact}
+                interactive
+              />
+              <Kpi
+                label="Errors"
+                value={compact(totalErrors)}
+                series={metricsValue.map((row) => row.errors)}
+                formatValue={compact}
+                interactive
+              />
+              <Kpi
+                label="p50 latency"
+                value={duration(p50Peak)}
+                series={metricsValue.map((row) => row.p50Ms)}
+                formatValue={duration}
+                interactive
+              />
+              <Kpi
+                label="p95 latency"
+                value={duration(p95Peak)}
+                series={metricsValue.map((row) => row.p95Ms)}
+                formatValue={duration}
+                interactive
+              />
+              <Kpi
+                label="CPU"
+                value={duration(totalCpu)}
+                series={metricsValue.map((row) => row.cpuMs)}
+                formatValue={duration}
+                interactive
+              />
+              <Kpi
+                label="Memory peak"
+                value={bytes(memoryPeak)}
+                series={metricsValue.map((row) => row.memoryMaxBytes)}
+                formatValue={bytes}
+                interactive
+              />
             </KpiStrip>
             <div class={stylex.attrs(styles.chartGrid).class}>
               <Panel>
@@ -543,8 +587,15 @@ function AnalyticsPanel({ projectRef, runnerUrl }: { projectRef: string; runnerU
                     label="Requests and errors per hour"
                     height={150}
                     stacked={false}
-                    xStart={firstBucket === undefined ? undefined : axisLabel(firstBucket)}
-                    xEnd={lastBucket === undefined ? undefined : axisLabel(lastBucket)}
+                    timestamps={bucketTimestamps}
+                    unit="req"
+                    tooltipExtra={(index) => {
+                      const row = metricsValue[index];
+                      if (row === undefined || row.requests <= 0) {
+                        return null;
+                      }
+                      return `Error rate ${percent(row.errors / row.requests)}`;
+                    }}
                   />
                 </div>
               </Panel>
@@ -558,8 +609,8 @@ function AnalyticsPanel({ projectRef, runnerUrl }: { projectRef: string; runnerU
                     label="p50 and p95 latency per hour in milliseconds"
                     height={150}
                     stacked={false}
-                    xStart={firstBucket === undefined ? undefined : axisLabel(firstBucket)}
-                    xEnd={lastBucket === undefined ? undefined : axisLabel(lastBucket)}
+                    timestamps={bucketTimestamps}
+                    unit="ms"
                   />
                 </div>
               </Panel>
@@ -573,8 +624,8 @@ function AnalyticsPanel({ projectRef, runnerUrl }: { projectRef: string; runnerU
                     label="CPU milliseconds per hour"
                     height={150}
                     stacked={false}
-                    xStart={firstBucket === undefined ? undefined : axisLabel(firstBucket)}
-                    xEnd={lastBucket === undefined ? undefined : axisLabel(lastBucket)}
+                    timestamps={bucketTimestamps}
+                    unit="ms"
                   />
                 </div>
               </Panel>
@@ -588,8 +639,9 @@ function AnalyticsPanel({ projectRef, runnerUrl }: { projectRef: string; runnerU
                     label="Memory bytes per hour, peak and average"
                     height={150}
                     stacked={false}
-                    xStart={firstBucket === undefined ? undefined : axisLabel(firstBucket)}
-                    xEnd={lastBucket === undefined ? undefined : axisLabel(lastBucket)}
+                    timestamps={bucketTimestamps}
+                    valueFormat={bytes}
+                    unit="B"
                   />
                 </div>
               </Panel>

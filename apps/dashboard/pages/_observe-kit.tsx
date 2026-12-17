@@ -4,9 +4,17 @@
 
 import * as stylex from "@stylexjs/stylex";
 import { badge, type BadgeVariant } from "coatx/badge";
+import {
+  chartTooltip,
+  chartTooltipIndicator,
+  chartTooltipItem,
+  chartTooltipLabel,
+} from "coatx/chart";
 import { colors } from "coatx/tokens.stylex";
+import { atom } from "ilha";
 
 import type { LogEntry } from "./_lib/api-observe.ts";
+import { compact } from "./_lib/format.ts";
 import { Note, NeedsScope } from "./_ui.tsx";
 
 // --- Failures & scope notes ---------------------------------------------------
@@ -402,6 +410,74 @@ export function areaGeometry(
   return { height, layers, max, width };
 }
 
+const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
+const SHORT_MONTHS = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+] as const;
+
+/** Map a pointer's clientX to a bucket index across `count` bucket slots, or
+ * null when the chart has no buckets or measurable width. */
+export function bucketIndexForPointer(
+  clientX: number,
+  left: number,
+  width: number,
+  count: number,
+): number | null {
+  if (count <= 0 || width <= 0) {
+    return null;
+  }
+  const index = Math.floor(((clientX - left) / width) * count);
+  return Math.min(count - 1, Math.max(0, index));
+}
+
+/** Local bucket time: HH:mm for spans up to 24h, otherwise "MMM d, HH:mm". */
+export function formatBucketTime(tsMs: number, spanMs: number): string {
+  if (!Number.isFinite(tsMs) || !Number.isFinite(spanMs)) {
+    return "";
+  }
+  const date = new Date(tsMs);
+  if (Number.isNaN(date.getTime())) {
+    return "";
+  }
+  const hours = String(date.getHours()).padStart(2, "0");
+  const minutes = String(date.getMinutes()).padStart(2, "0");
+  if (spanMs <= DAY_MS) {
+    return `${hours}:${minutes}`;
+  }
+  return `${SHORT_MONTHS[date.getMonth()]} ${date.getDate()}, ${hours}:${minutes}`;
+}
+
+/** Format a chart value: `valueFormat` wins; otherwise compact number with an
+ * optional unit suffix. */
+export function formatTickValue(
+  value: number,
+  unit?: string,
+  valueFormat?: (n: number) => string,
+): string {
+  if (valueFormat !== undefined) {
+    return valueFormat(value);
+  }
+  const formatted = compact(value);
+  return unit !== undefined && unit !== "" ? `${formatted} ${unit}` : formatted;
+}
+
+/** Y-axis tick values for a zero-based chart max. */
+export function yTicks(max: number): readonly number[] {
+  return [0, max / 2, max];
+}
+
 const TONE_COLOR: Record<ChartTone, string> = {
   chart1: colors.chart1,
   chart2: colors.chart2,
@@ -452,7 +528,62 @@ const chartStyles = stylex.create({
     color: colors.mutedForeground,
     fontVariantNumeric: "tabular-nums",
   },
+  chartRow: {
+    display: "flex",
+    alignItems: "stretch",
+    gap: "0.5rem",
+    width: "100%",
+    minWidth: 0,
+  },
+  yAxis: {
+    position: "relative",
+    flexShrink: 0,
+    minWidth: "2.25rem",
+    fontSize: "0.6875rem",
+    lineHeight: 1,
+    color: colors.mutedForeground,
+    fontVariantNumeric: "tabular-nums",
+  },
+  yTick: {
+    position: "absolute",
+    right: 0,
+    transform: "translateY(-50%)",
+    whiteSpace: "nowrap",
+  },
+  plot: {
+    position: "relative",
+    flex: 1,
+    minWidth: 0,
+  },
+  tooltipName: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: "0.375rem",
+  },
+  tooltipExtra: {
+    color: colors.mutedForeground,
+    lineHeight: 1.25,
+  },
 });
+
+const PAD_Y = 4;
+
+function toneSeriesNumber(tone: ChartTone): 1 | 2 | 3 | 4 | 5 {
+  switch (tone) {
+    case "chart1":
+      return 1;
+    case "chart2":
+      return 2;
+    case "chart3":
+      return 3;
+    case "chart4":
+      return 4;
+    case "chart5":
+      return 5;
+    case "destructive":
+      return 5;
+  }
+}
 
 /** Inline SVG area/line chart. Stacked series share the total scale; unstacked
  * series overlay on the shared max. */
@@ -465,6 +596,11 @@ export function AreaChart({
   legend = true,
   xStart,
   xEnd,
+  timestamps,
+  labels,
+  unit,
+  valueFormat,
+  tooltipExtra,
 }: {
   series: readonly ChartSeries[];
   label: string;
@@ -474,43 +610,255 @@ export function AreaChart({
   legend?: boolean;
   xStart?: string;
   xEnd?: string;
+  timestamps?: readonly number[];
+  labels?: readonly string[];
+  unit?: string;
+  valueFormat?: (n: number) => string;
+  tooltipExtra?: (index: number) => string | null;
 }) {
+  const hoveredIndex = atom<number | null>(null);
   const geometry = areaGeometry(series, { height, stacked, width });
   const hasData = series.some((item) => item.values.length > 0);
+  const count = series.reduce((max, item) => Math.max(max, item.values.length), 0);
+  const hovered = hoveredIndex();
+  const activeIndex = hovered !== null && hovered >= 0 && hovered < count ? hovered : null;
+  const ticks = yTicks(geometry.max);
+  const topY = PAD_Y;
+  const bottomY = Math.max(PAD_Y, height - PAD_Y);
+  const plotSpan = bottomY - topY;
+  const yAt = (value: number): number => bottomY - (value / geometry.max) * plotSpan;
+  const xAt = (index: number): number => (count <= 1 ? width / 2 : (index / (count - 1)) * width);
+
+  const firstTimestamp = timestamps?.[0];
+  const lastTimestamp = timestamps?.[timestamps.length - 1];
+  const spanMs =
+    firstTimestamp !== undefined && lastTimestamp !== undefined
+      ? lastTimestamp - firstTimestamp
+      : 0;
+  const labelAt = (index: number, fallbackToIndex: boolean): string => {
+    const custom = labels?.[index];
+    if (custom !== undefined) {
+      return custom;
+    }
+    const timestamp = timestamps?.[index];
+    if (timestamp !== undefined) {
+      const formatted = formatBucketTime(timestamp, spanMs);
+      if (formatted !== "") {
+        return formatted;
+      }
+    }
+    return fallbackToIndex ? `#${index + 1}` : "";
+  };
+
+  const hasBucketAxis = labels !== undefined || timestamps !== undefined;
+  const axisIndices: number[] = [];
+  if (count === 1) {
+    axisIndices.push(0);
+  } else if (count === 2) {
+    axisIndices.push(0, 1);
+  } else if (count > 2) {
+    axisIndices.push(0, Math.floor((count - 1) / 2), count - 1);
+  }
+
+  const activeX = activeIndex === null ? 0 : xAt(activeIndex);
+  const activeFraction = width > 0 ? activeX / width : 0;
+  const activeTops: number[] = [];
+  if (activeIndex !== null) {
+    let cumulative = 0;
+    for (const item of series) {
+      const value = finiteNonNegative(item.values[activeIndex]);
+      const top = stacked ? cumulative + value : value;
+      if (stacked) {
+        cumulative = top;
+      }
+      activeTops.push(top);
+    }
+  }
+  const activeLabel = activeIndex === null ? "" : labelAt(activeIndex, true);
+  const extra =
+    activeIndex !== null && tooltipExtra !== undefined ? tooltipExtra(activeIndex) : null;
+  const tooltipRows =
+    activeIndex === null
+      ? []
+      : series.map((item, index) => ({
+          color: TONE_COLOR[item.tone],
+          key: `${item.name}:${index}`,
+          name: item.name,
+          seriesNumber: toneSeriesNumber(item.tone),
+          value: formatTickValue(finiteNonNegative(item.values[activeIndex]), unit, valueFormat),
+        }));
+
   return (
     <div class={stylex.attrs(chartStyles.wrap).class}>
-      <svg
-        role="img"
-        aria-label={label}
-        viewBox={`0 0 ${width} ${height}`}
-        {...{ preserveAspectRatio: "none" }}
-        width="100%"
-        height={String(height)}
-        class={stylex.attrs(chartStyles.svg).class}
-      >
-        {hasData
-          ? geometry.layers.map((layer, index) => {
-              const item = series[index];
-              if (item === undefined || layer.area === "") {
-                return null;
-              }
-              const color = TONE_COLOR[item.tone];
-              const opacity = stacked ? 0.2 : 0.1;
-              return (
-                <g key={`${item.name}:${index}`}>
-                  <polygon points={layer.area} style={`fill:${color};fill-opacity:${opacity}`} />
-                  <polyline
-                    points={layer.line}
-                    fill="none"
-                    style={`stroke:${color}`}
+      <div class={stylex.attrs(chartStyles.chartRow).class}>
+        {hasData ? (
+          <div class={stylex.attrs(chartStyles.yAxis).class} aria-hidden="true">
+            {ticks.map((tick, tickIndex) => (
+              <span
+                key={`ytick:${tickIndex}`}
+                class={stylex.attrs(chartStyles.yTick).class}
+                style={{
+                  top: height > 0 ? `${((yAt(tick) / height) * 100).toFixed(2)}%` : "0%",
+                }}
+              >
+                {formatTickValue(tick, unit, valueFormat)}
+              </span>
+            ))}
+          </div>
+        ) : null}
+        <div
+          role="group"
+          tabindex={0}
+          aria-label={`${label}. Use arrow keys to inspect values, Escape to clear.`}
+          class={stylex.attrs(chartStyles.plot).class}
+          onpointermove={(event) => {
+            if (count <= 0) {
+              hoveredIndex.set(null);
+              return;
+            }
+            const rect = event.currentTarget.getBoundingClientRect();
+            hoveredIndex.set(bucketIndexForPointer(event.clientX, rect.left, rect.width, count));
+          }}
+          onpointerleave={() => hoveredIndex.set(null)}
+          onkeydown={(event) => {
+            if (count <= 0) {
+              return;
+            }
+            const current = hoveredIndex();
+            if (event.key === "ArrowRight") {
+              event.preventDefault();
+              hoveredIndex.set(current === null ? 0 : Math.min(count - 1, current + 1));
+            } else if (event.key === "ArrowLeft") {
+              event.preventDefault();
+              hoveredIndex.set(current === null ? count - 1 : Math.max(0, current - 1));
+            } else if (event.key === "Home") {
+              event.preventDefault();
+              hoveredIndex.set(0);
+            } else if (event.key === "End") {
+              event.preventDefault();
+              hoveredIndex.set(count - 1);
+            } else if (event.key === "Escape") {
+              event.preventDefault();
+              hoveredIndex.set(null);
+            }
+          }}
+        >
+          <svg
+            role="img"
+            aria-label={label}
+            viewBox={`0 0 ${width} ${height}`}
+            {...{ preserveAspectRatio: "none" }}
+            width="100%"
+            height={String(height)}
+            class={stylex.attrs(chartStyles.svg).class}
+          >
+            {hasData
+              ? ticks.map((tick, tickIndex) => {
+                  const y = yAt(tick).toFixed(2);
+                  return (
+                    <line
+                      key={`grid:${tickIndex}`}
+                      x1="0"
+                      x2={String(width)}
+                      y1={y}
+                      y2={y}
+                      style={`stroke:${colors.border}`}
+                      stroke-width="1"
+                      stroke-dasharray="3 3"
+                      vector-effect="non-scaling-stroke"
+                    />
+                  );
+                })
+              : null}
+            {hasData
+              ? geometry.layers.map((layer, index) => {
+                  const item = series[index];
+                  if (item === undefined || layer.area === "") {
+                    return null;
+                  }
+                  const color = TONE_COLOR[item.tone];
+                  const opacity = stacked ? 0.2 : 0.1;
+                  return (
+                    <g key={`${item.name}:${index}`}>
+                      <polygon
+                        points={layer.area}
+                        style={`fill:${color};fill-opacity:${opacity}`}
+                      />
+                      <polyline
+                        points={layer.line}
+                        fill="none"
+                        style={`stroke:${color}`}
+                        stroke-width="1.5"
+                        vector-effect="non-scaling-stroke"
+                      />
+                    </g>
+                  );
+                })
+              : null}
+            {activeIndex !== null ? (
+              <line
+                x1={activeX.toFixed(2)}
+                x2={activeX.toFixed(2)}
+                y1={String(topY)}
+                y2={String(bottomY)}
+                style={`stroke:${colors.mutedForeground}`}
+                stroke-width="1"
+                stroke-opacity="0.6"
+                stroke-dasharray="3 3"
+                vector-effect="non-scaling-stroke"
+              />
+            ) : null}
+            {activeIndex !== null
+              ? series.map((item, index) => (
+                  <circle
+                    key={`dot:${item.name}:${index}`}
+                    cx={activeX.toFixed(2)}
+                    cy={yAt(activeTops[index] ?? 0).toFixed(2)}
+                    r="3"
+                    style={`fill:${TONE_COLOR[item.tone]};stroke:${colors.background}`}
                     stroke-width="1.5"
                     vector-effect="non-scaling-stroke"
                   />
-                </g>
-              );
-            })
-          : null}
-      </svg>
+                ))
+              : null}
+          </svg>
+          {activeIndex !== null ? (
+            <div
+              role="tooltip"
+              class={chartTooltip()}
+              style={{
+                position: "absolute",
+                top: "0.25rem",
+                left: `${(activeFraction * 100).toFixed(2)}%`,
+                transform: activeFraction > 0.6 ? "translateX(-100%)" : "translateX(0)",
+                pointerEvents: "none",
+                zIndex: 10,
+              }}
+            >
+              <div class={chartTooltipLabel()}>{activeLabel}</div>
+              {tooltipRows.map((row) => (
+                <div key={row.key} class={chartTooltipItem()}>
+                  <span class={stylex.attrs(chartStyles.tooltipName).class}>
+                    <span
+                      aria-hidden="true"
+                      class={chartTooltipIndicator({
+                        indicator: "dot",
+                        series: row.seriesNumber,
+                      })}
+                      style={`background-color:${row.color}`}
+                    />
+                    {row.name}
+                  </span>
+                  <span>{row.value}</span>
+                </div>
+              ))}
+              {extra === null ? null : (
+                <div class={stylex.attrs(chartStyles.tooltipExtra).class}>{extra}</div>
+              )}
+            </div>
+          ) : null}
+        </div>
+      </div>
       {legend && series.length > 0 ? (
         <div class={stylex.attrs(chartStyles.legend).class}>
           {series.map((item, index) => (
@@ -525,7 +873,15 @@ export function AreaChart({
           ))}
         </div>
       ) : null}
-      {xStart !== undefined || xEnd !== undefined ? (
+      {hasBucketAxis ? (
+        count > 0 ? (
+          <div class={stylex.attrs(chartStyles.axis).class}>
+            {axisIndices.map((index) => (
+              <span key={`xaxis:${index}`}>{labelAt(index, false)}</span>
+            ))}
+          </div>
+        ) : null
+      ) : xStart !== undefined || xEnd !== undefined ? (
         <div class={stylex.attrs(chartStyles.axis).class}>
           <span>{xStart ?? ""}</span>
           <span>{xEnd ?? ""}</span>
