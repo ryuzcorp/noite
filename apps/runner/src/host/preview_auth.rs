@@ -26,7 +26,8 @@
 //! follows the code to the preview host's [`PREVIEW_HAND_BACK_PATH`],
 //! which Caddy rewrites to [`PREVIEW_EXCHANGE_PATH`]: the exchange consumes
 //! the code exactly once, re-checks the principal and its entitlement, and
-//! sets the host-only `__noite_preview` cookie. Without a session the
+//! sets the host-only preview cookie (`__Host-noite_preview` on TLS hosts,
+//! `__noite_preview` on the plain-http localhost dev base). Without a session the
 //! visitor gets the passkey sign-in page first (with a same-origin `next`
 //! hop back here). Bearer `Authorization` access for programmatic clients
 //! never touches this flow: the gate admits live `project:preview` grants

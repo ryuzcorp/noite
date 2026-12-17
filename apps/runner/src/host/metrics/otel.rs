@@ -202,6 +202,7 @@ async fn read_logs(
 ) -> anyhow::Result<Vec<errors::LogRow>> {
     let mut newest: BinaryHeap<std::cmp::Reverse<(i64, u64, LogLine)>> = BinaryHeap::new();
     let mut seq = 0_u64;
+    let cap = parquet_io::max_object_bytes(crate::host::memory::total_bytes());
     for (_, keys) in chunk_hours(cfg, slug, "logs", from_us, until_us).await? {
         for key in keys {
             let body = match parquet_io::fetch(cfg, &key).await? {
@@ -211,7 +212,7 @@ async fn read_logs(
                     tracing::warn!(
                         file = %key,
                         bytes = size,
-                        cap = parquet_io::MAX_OBJECT_BYTES,
+                        cap,
                         "telemetry log object skipped: over the decode cap"
                     );
                     continue;
@@ -643,6 +644,7 @@ async fn read_errors(
 ) -> anyhow::Result<Vec<errors::SpanErrorRow>> {
     let mut open: HashMap<String, HourGroups> = HashMap::new();
     let mut top = TopGroups::new(TOP_ERROR_GROUPS);
+    let cap = parquet_io::max_object_bytes(crate::host::memory::total_bytes());
     for (dir_hour, keys) in chunk_hours(cfg, slug, "traces", from_us, until_us).await? {
         for key in keys {
             let body = match parquet_io::fetch(cfg, &key).await? {
@@ -652,7 +654,7 @@ async fn read_errors(
                     tracing::warn!(
                         file = %key,
                         bytes = size,
-                        cap = parquet_io::MAX_OBJECT_BYTES,
+                        cap,
                         "telemetry trace object skipped: over the decode cap"
                     );
                     continue;
@@ -921,7 +923,9 @@ mod tests {
         assert!(traces.text.is_empty());
         // The bounded set is ~16 bytes per id plus hashbrown overhead, i.e.
         // tens of megabytes — not the gigabytes a String set reached.
-        assert!(traces.len() * std::mem::size_of::<[u8; 16]>() < parquet_io::MAX_OBJECT_BYTES);
+        assert!(
+            traces.len() * std::mem::size_of::<[u8; 16]>() < parquet_io::max_object_bytes(None)
+        );
     }
 
     #[test]

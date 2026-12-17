@@ -37,15 +37,90 @@
 //! them by construction — including `PATH`, `HOME` and `RUST_LOG`, which
 //! previously kept a tenant-supplied value.
 
+use std::path::{Path, PathBuf};
+
 use crate::config::Config;
 
 /// `PATH` for fleet processes: the toolchain lookups (`esbuild`,
 /// `docker`, `hostname`) resolve from the image, never from the runner.
 pub const FLEET_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
-/// `TMPDIR` for fleet processes: today's effective value (the runner sets
-/// none), kept so `temp_dir()` users behave exactly as before.
-pub const FLEET_TMPDIR: &str = "/tmp";
+/// Name of the fleet's private scratch directory under its state dir.
+pub const FLEET_TMP_SUBDIR: &str = "tmp";
+
+/// `TMPDIR` for a fleet: its own `{state_dir}/tmp`, never the shared container
+/// `/tmp` where one tenant's files (or symlinks) would be visible to every
+/// other fleet.
+pub fn tmp_dir(home: &str) -> PathBuf {
+    Path::new(home).join(FLEET_TMP_SUBDIR)
+}
+
+/// Create the fleet's private scratch dir (`{home}/tmp`, mode `0700`, owned by
+/// the fleet uid/gid) before Cello spawns. A non-directory at that path (a
+/// symlink planted in a pre-existing state dir) is refused rather than
+/// followed.
+pub async fn prepare_tmp_dir(
+    home: &Path,
+    uid: Option<u32>,
+    gid: Option<u32>,
+) -> std::io::Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        let tmp = home.join(FLEET_TMP_SUBDIR);
+        match std::fs::DirBuilder::new().mode(0o700).create(&tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        if !std::fs::symlink_metadata(&tmp)?.file_type().is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("fleet tmp path {} is not a directory", tmp.display()),
+            ));
+        }
+        tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700)).await?;
+        if uid.is_some() || gid.is_some() {
+            std::os::unix::fs::lchown(&tmp, uid, gid)?;
+        }
+        Ok(tmp)
+    }
+    #[cfg(not(unix))]
+    {
+        let tmp = home.join(FLEET_TMP_SUBDIR);
+        tokio::fs::create_dir_all(&tmp).await?;
+        Ok(tmp)
+    }
+}
+
+/// Best-effort version for spawn paths outside `host::supervisor` (replay
+/// sides, D1 verification) that only build this env: when the state dir
+/// exists, create `{state_dir}/tmp` 0700 owned like its parent. The
+/// supervised tenant spawn calls [`prepare_tmp_dir`] and fails on a bad dir;
+/// this keeps the other Cello spawns on the same private TMPDIR.
+fn ensure_tmp_dir_best_effort(home: &str) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+        let parent = Path::new(home);
+        let Ok(meta) = std::fs::metadata(parent) else {
+            return;
+        };
+        if !meta.is_dir() {
+            return;
+        }
+        let tmp = parent.join(FLEET_TMP_SUBDIR);
+        if std::fs::DirBuilder::new().mode(0o700).create(&tmp).is_err()
+            && !std::fs::symlink_metadata(&tmp).is_ok_and(|m| m.file_type().is_dir())
+        {
+            return;
+        }
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700));
+        let _ = std::os::unix::fs::lchown(&tmp, Some(meta.uid()), Some(meta.gid()));
+    }
+}
 
 /// `DOCKER_HOST` for a fleet with no engine socket: a `unix://` value that
 /// answers nothing, so Cello never falls back to probing well-known daemon
@@ -94,14 +169,19 @@ pub fn runner_inherited() -> Vec<(String, String)> {
     inherited(|key| std::env::var(key).ok())
 }
 
-/// Base every fleet needs: `PATH`, a writable `HOME`, `TMPDIR`, and the
-/// [`INHERITED`] values. Tenant fleets pass their state dir as `HOME`
-/// (owned by the fleet uid).
+/// Base every fleet needs: `PATH`, a writable `HOME`, a private `TMPDIR`
+/// (`{home}/tmp`), and the [`INHERITED`] values. Tenant fleets pass their
+/// state dir as `HOME` (owned by the fleet uid) and the supervisor creates the
+/// scratch dir owned by the fleet; other Cello spawns get it best-effort.
 pub fn base_env(home: &str, inherited: &[(String, String)]) -> Vec<(String, String)> {
+    ensure_tmp_dir_best_effort(home);
     let mut env = vec![
         ("PATH".to_string(), FLEET_PATH.to_string()),
         ("HOME".to_string(), home.to_string()),
-        ("TMPDIR".to_string(), FLEET_TMPDIR.to_string()),
+        (
+            "TMPDIR".to_string(),
+            tmp_dir(home).to_string_lossy().into_owned(),
+        ),
     ];
     env.extend(inherited.iter().cloned());
     env
@@ -338,6 +418,11 @@ pub fn tenant_fleet_env(input: &TenantFleetEnv<'_>) -> Vec<(String, String)> {
 pub fn apply(cmd: &mut tokio::process::Command, env: &[(String, String)]) {
     cmd.env_clear();
     for (key, value) in env {
+        if key == "HOME" {
+            // A replay side creates its state dir after building the env;
+            // by the time `apply` runs it exists and is owned by the fleet.
+            ensure_tmp_dir_best_effort(value);
+        }
         cmd.env(key, value);
     }
 }
@@ -585,7 +670,7 @@ mod tests {
         assert!(!flat.contains_key("RUNNER_TOKEN"));
         assert_eq!(flat["PATH"], FLEET_PATH, "platform PATH wins");
         assert_eq!(flat["HOME"], "/data/fleets/app", "platform HOME wins");
-        assert_eq!(flat["TMPDIR"], FLEET_TMPDIR);
+        assert_eq!(flat["TMPDIR"], "/data/fleets/app/tmp");
         assert_eq!(flat["RUST_LOG"], "error,cello=warn", "platform filter wins");
         assert_eq!(flat["AWS_ACCESS_KEY_ID"], "scoped-access");
         assert_eq!(flat["AWS_SECRET_ACCESS_KEY"], "scoped-secret");
@@ -835,5 +920,39 @@ mod tests {
             flat["CELLO_EGRESS"], "public",
             "hosted sets the public-egress policy"
         );
+    }
+
+    #[tokio::test]
+    async fn fleet_tmp_dir_is_private_and_refuses_non_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root =
+            std::env::temp_dir().join(format!("noite-fleet-tmp-{}", crate::models::new_id()));
+        std::fs::create_dir_all(&root).expect("test root");
+        let tmp = prepare_tmp_dir(&root, None, None)
+            .await
+            .expect("scratch dir");
+        assert_eq!(tmp, root.join(FLEET_TMP_SUBDIR));
+        let mode = std::fs::metadata(&tmp)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "private scratch dir");
+        // Idempotent on an existing private dir.
+        assert_eq!(
+            prepare_tmp_dir(&root, None, None).await.expect("existing"),
+            tmp
+        );
+
+        // A symlink at the tmp path is refused, not chmodded/chowned through.
+        let link_root = root.join("linked");
+        std::fs::create_dir_all(&link_root).expect("link root");
+        std::os::unix::fs::symlink("/tmp", link_root.join(FLEET_TMP_SUBDIR)).expect("symlink");
+        let err = prepare_tmp_dir(&link_root, None, None)
+            .await
+            .expect_err("symlink refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        std::fs::remove_dir_all(&root).ok();
     }
 }

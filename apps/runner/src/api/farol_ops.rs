@@ -1736,6 +1736,8 @@ async fn get_settings_inner(
         serving_sha: app.last_deploy_sha,
         url: String::new(),
         domains: Vec::new(),
+        git_url: None,
+        source_mode: "unlinked".into(),
         last_deployment: None,
         created_at: app.created_at,
         updated_at: app.updated_at,

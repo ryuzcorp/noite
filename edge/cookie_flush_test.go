@@ -229,3 +229,154 @@ func getUncompressed(t *testing.T, url string) *http.Response {
 	}
 	return res
 }
+
+// cookieTestSink records what the cookie writer commits to the underlying
+// ResponseWriter, so tests can assert streaming happens before finish().
+type cookieTestSink struct {
+	header   http.Header
+	status   int
+	body     bytes.Buffer
+	writes   int
+	flushes  int
+	maxWrite int
+}
+
+func newCookieTestSink() *cookieTestSink {
+	return &cookieTestSink{header: make(http.Header)}
+}
+
+func (s *cookieTestSink) Header() http.Header    { return s.header }
+func (s *cookieTestSink) WriteHeader(status int) { s.status = status }
+func (s *cookieTestSink) Write(p []byte) (int, error) {
+	s.writes++
+	if len(p) > s.maxWrite {
+		s.maxWrite = len(p)
+	}
+	return s.body.Write(p)
+}
+func (s *cookieTestSink) Flush() { s.flushes++ }
+
+// A <head> found in the first chunk commits the injected prefix immediately:
+// the page does not wait for finish() and the rest passes straight through.
+func TestCookieShimInjectsAtHeadBeforeFinish(t *testing.T) {
+	sink := newCookieTestSink()
+	w := &cookieWriter{ResponseWriter: sink, prefix: "__Host-n."}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+
+	head := []byte("<!doctype html><html><head><title>early</title></head><body>")
+	if _, err := w.Write(head); err != nil {
+		t.Fatalf("writing head chunk: %v", err)
+	}
+	wantPrefix := injectCookieShim(head, "__Host-n.")
+	if sink.status != http.StatusOK {
+		t.Fatalf("underlying status = %d, want 200 before finish", sink.status)
+	}
+	if sink.writes != 1 {
+		t.Fatalf("underlying writes = %d, want the injected prefix committed before finish", sink.writes)
+	}
+	if got := sink.body.Bytes(); !bytes.Equal(got, wantPrefix) {
+		t.Fatalf("committed prefix = %d bytes, want %d bytes with shim at head", len(got), len(wantPrefix))
+	}
+	if w.body.Len() != 0 || !w.streamed {
+		t.Fatalf("writer still buffering after head: body=%d streamed=%v", w.body.Len(), w.streamed)
+	}
+	if sink.flushes == 0 {
+		t.Fatal("early head prefix was not flushed")
+	}
+
+	tail := []byte("tail</body></html>")
+	if _, err := w.Write(tail); err != nil {
+		t.Fatalf("writing tail: %v", err)
+	}
+	w.finish()
+	want := append(append([]byte(nil), wantPrefix...), tail...)
+	if got := sink.body.Bytes(); !bytes.Equal(got, want) {
+		t.Fatalf("served page = %d bytes, want %d bytes", len(got), len(want))
+	}
+	if n := bytes.Count(sink.body.Bytes(), []byte(cookieShimJS("__Host-n."))); n != 1 {
+		t.Fatalf("shim injected %d times, want 1", n)
+	}
+}
+
+// A large HTML body without <head> must not be buffered whole: once the
+// prefix cap is crossed the shim is prepended, the prefix is flushed and
+// every later byte streams directly.
+func TestCookieShimHeadlessLargeBodyStreamsBounded(t *testing.T) {
+	const chunkSize = 16 * 1024
+	chunk := bytes.Repeat([]byte("a"), chunkSize)
+	chunks := 20 // 320 KiB > maxCookieShimBuffer
+	full := bytes.Repeat(chunk, chunks)
+	shimLen := len(cookieShimSnippet("__Host-n."))
+
+	t.Run("chunked", func(t *testing.T) {
+		sink := newCookieTestSink()
+		w := &cookieWriter{ResponseWriter: sink, prefix: "__Host-n."}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+
+		crossedAt := -1
+		for i := range chunks {
+			if _, err := w.Write(chunk); err != nil {
+				t.Fatalf("chunk %d: %v", i, err)
+			}
+			if crossedAt < 0 && sink.writes > 0 {
+				crossedAt = i
+				if (i+1)*chunkSize <= maxCookieShimBuffer {
+					t.Fatalf("flushed at %d bytes, before crossing cap %d", (i+1)*chunkSize, maxCookieShimBuffer)
+				}
+				if sink.body.Len() > maxCookieShimBuffer+chunkSize+shimLen {
+					t.Fatalf("flushed %d bytes, want bounded near cap", sink.body.Len())
+				}
+				if w.body.Len() != 0 {
+					t.Fatalf("writer still holds %d bytes after crossing cap", w.body.Len())
+				}
+				if sink.flushes == 0 {
+					t.Fatal("headless prefix was not flushed")
+				}
+			}
+		}
+		if crossedAt < 0 {
+			t.Fatal("large headless body was never streamed before finish")
+		}
+		if w.body.Len() != 0 || !w.streamed {
+			t.Fatalf("writer still buffering after streaming: body=%d streamed=%v", w.body.Len(), w.streamed)
+		}
+		w.finish()
+		want := injectCookieShim(full, "__Host-n.")
+		if got := sink.body.Bytes(); !bytes.Equal(got, want) {
+			t.Fatalf("served body = %d bytes, want %d bytes (shim prepended once)", len(got), len(want))
+		}
+		if sink.header.Get("Content-Length") != "" {
+			t.Fatalf("streamed response declared Content-Length %q", sink.header.Get("Content-Length"))
+		}
+	})
+
+	t.Run("single large write", func(t *testing.T) {
+		sink := newCookieTestSink()
+		w := &cookieWriter{ResponseWriter: sink, prefix: "__Host-n."}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+
+		if _, err := w.Write(full); err != nil {
+			t.Fatalf("writing body: %v", err)
+		}
+		if sink.writes == 0 {
+			t.Fatal("large headless body was not streamed before finish")
+		}
+		if sink.maxWrite > maxCookieShimBuffer+1+shimLen {
+			t.Fatalf("single buffered write = %d bytes, want bounded near cap", sink.maxWrite)
+		}
+		if w.body.Len() != 0 {
+			t.Fatalf("writer still holds %d bytes after crossing cap", w.body.Len())
+		}
+		w.finish()
+		want := injectCookieShim(full, "__Host-n.")
+		if got := sink.body.Bytes(); !bytes.Equal(got, want) {
+			t.Fatalf("served body = %d bytes, want %d bytes (shim prepended once)", len(got), len(want))
+		}
+		if sink.header.Get("Content-Length") != "" {
+			t.Fatalf("streamed response declared Content-Length %q", sink.header.Get("Content-Length"))
+		}
+	})
+}

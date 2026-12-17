@@ -40,14 +40,24 @@ import (
 // cookie carrying it passes the response rewrite unchanged.
 const hostPrefix = "__Host-"
 
-// platformCookie is the one runner cookie that may appear on tenant hosts.
-// An app response that sets it is dropped; an app request carrying it
+// platformCookie is the runner's session cookie, which may appear on tenant
+// hosts. An app response that sets it is dropped; an app request carrying it
 // never reaches the app.
 const platformCookie = "__Host-noite_session"
 
+// Preview-gate cookie names: `__Host-noite_preview` on every TLS host and the
+// unprefixed dev name on the plain-http localhost base. A sibling app must
+// never be able to set, receive, or shadow either one.
+const (
+	hostPreviewCookie   = "__Host-noite_preview"
+	legacyPreviewCookie = "__noite_preview"
+)
+
 // isPlatformCookie reports a platform-cookie collision (any casing).
 func isPlatformCookie(name string) bool {
-	return strings.EqualFold(name, platformCookie)
+	return strings.EqualFold(name, platformCookie) ||
+		strings.EqualFold(name, hostPreviewCookie) ||
+		strings.EqualFold(name, legacyPreviewCookie)
 }
 
 // trimWS trims the only whitespace a cookie pair can carry.

@@ -22,6 +22,11 @@ func monthlyAllowed(route Route, c *Counter) bool {
 	return c.MonthTotal(route.AppZone, route.MonthWindow) < route.MonthlyCap
 }
 
+// maxCookieShimBuffer bounds the HTML prefix the cookie writer holds while
+// looking for <head>. Pages without a head (or a head beyond the cap) stream
+// everything after the cap instead of buffering the whole response.
+const maxCookieShimBuffer = 256 * 1024
+
 // cookieWriter rewrites Set-Cookie into host-locked names, enforces the
 // route's noindex over whatever the app sent, and injects the cookie shim
 // into plain HTML pages. Compressed responses (any Content-Encoding)
@@ -39,8 +44,10 @@ type cookieWriter struct {
 	// the app's Content-Length removed. Everything after that point passes
 	// straight through: re-buffering would drop it, and injecting again would
 	// duplicate the shim.
-	streamed bool
-	body     bytes.Buffer
+	streamed    bool
+	body        bytes.Buffer
+	declared    int
+	hasDeclared bool
 }
 
 // noindexWriter enforces the route's noindex on a non-isolated route,
@@ -103,8 +110,14 @@ func (w *cookieWriter) WriteHeader(status int) {
 	w.buffer = wrapCookies(h) && h.Get("Content-Encoding") == ""
 	if w.buffer {
 		// The shim changes the body length, so the app's Content-Length is
-		// never the served length. Drop it before any flush can commit it;
-		// finish() sets the injected length when it writes the whole page.
+		// never the served length. Remember it so a whole page that exactly
+		// satisfies it can still be committed with one exact length, then
+		// drop it before any flush can commit it; finish() sets the injected
+		// length when it writes the whole page.
+		if declared, ok := declaredLength(h); ok {
+			w.declared = declared
+			w.hasDeclared = true
+		}
 		h.Del("Content-Length")
 		appendShimCSPHash(h, shimCSPHash(w.prefix))
 	}
@@ -123,7 +136,64 @@ func (w *cookieWriter) Write(p []byte) (int, error) {
 	if !w.buffer || w.streamed {
 		return w.ResponseWriter.Write(p)
 	}
-	return w.body.Write(p)
+	room := maxCookieShimBuffer + 1 - w.body.Len()
+	if len(p) <= room {
+		_, _ = w.body.Write(p)
+		buf := w.body.Bytes()
+		if findHeadInsert(buf) >= 0 {
+			// A declared length already satisfied means the whole page is
+			// buffered: hold for finish() so it commits with one exact
+			// Content-Length. Any other case streams from here.
+			if w.hasDeclared && w.body.Len() == w.declared {
+				return len(p), nil
+			}
+			if err := w.flushInjected(buf); err != nil {
+				return 0, err
+			}
+			w.flushUnderlying()
+			return len(p), nil
+		}
+		if w.body.Len() > maxCookieShimBuffer {
+			if err := w.flushInjected(buf); err != nil {
+				return 0, err
+			}
+			w.flushUnderlying()
+		}
+		return len(p), nil
+	}
+	// This write crosses the cap: buffer only the scanned prefix and stream
+	// the injected prefix plus the rest without copying the whole body.
+	headPart, rest := p[:room], p[room:]
+	_, _ = w.body.Write(headPart)
+	if err := w.flushInjected(w.body.Bytes()); err != nil {
+		return 0, err
+	}
+	w.flushUnderlying()
+	n, err := w.ResponseWriter.Write(rest)
+	if err != nil {
+		return len(headPart) + n, err
+	}
+	return len(p), nil
+}
+
+// flushInjected injects the shim into the buffered prefix, commits headers
+// and writes the injected prefix once, leaving the writer in stream mode.
+func (w *cookieWriter) flushInjected(buf []byte) error {
+	page := injectCookieShim(buf, w.prefix)
+	w.body.Reset()
+	h := w.ResponseWriter.Header()
+	h.Del("Content-Length")
+	w.ResponseWriter.WriteHeader(w.status)
+	w.status = 0
+	w.streamed = true
+	_, err := w.ResponseWriter.Write(page)
+	return err
+}
+
+func (w *cookieWriter) flushUnderlying() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
 }
 
 // Unwrap exposes the underlying writer to http.ResponseController (protocol
@@ -137,21 +207,12 @@ func (w *cookieWriter) Flush() {
 		w.WriteHeader(http.StatusOK)
 	}
 	if !w.buffer || w.streamed {
-		if f, ok := w.ResponseWriter.(http.Flusher); ok {
-			f.Flush()
-		}
+		w.flushUnderlying()
 		return
 	}
 	if w.body.Len() > 0 {
-		chunk := append([]byte(nil), w.body.Bytes()...)
-		w.body.Reset()
-		w.ResponseWriter.WriteHeader(w.status)
-		w.status = 0
-		w.streamed = true
-		_, _ = w.ResponseWriter.Write(injectCookieShim(chunk, w.prefix))
-		if f, ok := w.ResponseWriter.(http.Flusher); ok {
-			f.Flush()
-		}
+		_ = w.flushInjected(w.body.Bytes())
+		w.flushUnderlying()
 	}
 }
 

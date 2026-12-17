@@ -6,13 +6,19 @@
 //!
 //! 1. Caddy holds the request and calls `GET /v1/edge/env-gate`
 //!    (`forward_auth` on every members-only environment site). No valid
-//!    `__noite_preview` cookie → 302 to
+//!    preview cookie → 302 to
 //!    `<control>/api/env-auth?env=&app=&return=<absolute env url>`.
 //! 2. The control UI checks its session and the app's `view` role, mints a
 //!    token with the environment grant and redirects the browser to
 //!    `<env host>/__noite/auth?token=&return=<path>`.
-//! 3. `/v1/edge/env-auth` verifies the token, sets the host-only
-//!    `__noite_preview` cookie and 302s to the return path.
+//! 3. `/v1/edge/env-auth` verifies the token, sets the host-only preview
+//!    cookie and 302s to the return path.
+//!
+//! The cookie is `__Host-noite_preview` on every TLS host: `__Host-` keeps it
+//! host-locked (no `Domain=`), so a sibling app on the shared base can neither
+//! toss nor shadow it. The plain-http `*.localhost` dev base keeps the
+//! unprefixed `__noite_preview` because browsers reject `__Host-` without
+//! `Secure` there; both names are accepted on read.
 //!
 //! Both token and cookie are HMAC-SHA256 over the runner token (domain
 //! separated), so the gate adds no secret to configure or leak: the runner
@@ -44,9 +50,16 @@ use crate::AppState;
 
 use super::edge::{home_url, page};
 
-/// The gate's cookie: host-only on the environment host, so it never travels
-/// to the control UI, to production, or to another environment.
+/// The gate's cookie on the plain-http localhost dev base, where browsers
+/// reject the `__Host-` prefix without `Secure`. Kept as the public constant
+/// because the beacon intake and tests refer to this name.
 pub const COOKIE_NAME: &str = "__noite_preview";
+
+/// The gate's cookie on every TLS host: host-only on the environment host
+/// (no `Domain=`), so it never travels to the control UI, to production, or
+/// to another environment, and a sibling app on the shared base cannot
+/// shadow it with a domain cookie.
+pub const HOST_COOKIE_NAME: &str = "__Host-noite_preview";
 
 /// How long a hand-back token stays valid (`environments.grant` → the control
 /// UI's 302 → `/__noite/auth`): one browser redirect, so seconds.
@@ -182,19 +195,30 @@ pub fn verify_cookie(cfg: &Config, value: &str) -> Option<String> {
     verify(cfg, "cookie", value, "")
 }
 
-/// The one cookie of ours in a request, if any.
+/// The one cookie of ours in a request, if any. A request may carry both the
+/// `__Host-` cookie and a legacy/tossed `__noite_preview`; the host-locked one
+/// always wins, so a sibling's domain cookie can never shadow a live session.
 fn cookie_value(headers: &HeaderMap) -> Option<&str> {
     let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    let mut legacy = None;
     for pair in raw.split(';') {
         let pair = pair.trim();
         if let Some(value) = pair
-            .strip_prefix(COOKIE_NAME)
+            .strip_prefix(HOST_COOKIE_NAME)
             .and_then(|rest| rest.strip_prefix('='))
         {
             return Some(value.trim());
         }
+        if legacy.is_none() {
+            if let Some(value) = pair
+                .strip_prefix(COOKIE_NAME)
+                .and_then(|rest| rest.strip_prefix('='))
+            {
+                legacy = Some(value.trim());
+            }
+        }
     }
-    None
+    legacy
 }
 
 /// The return path a token was minted for, or `/`. An attacker-controlled
@@ -231,16 +255,20 @@ fn percent_encode(value: &str) -> String {
 
 /// `Set-Cookie` for the gate cookie: host-only on the environment (no
 /// `Domain`), unreadable by scripts, `Lax` so the hand-back redirect carries it
-/// while cross-site subresource requests do not. Shared with the
-/// session-bound preview cookies ([`super::preview_auth`]): same name, TTL
-/// and flags, only the value domain differs (HMAC vs. digest-keyed row).
+/// while cross-site subresource requests do not. On TLS hosts the name is
+/// `__Host-noite_preview` and `Secure` is set, so only this exact host can hold
+/// it; the plain-http localhost dev base keeps `__noite_preview` without
+/// `Secure` because browsers reject `__Host-` on an insecure cookie. Shared
+/// with the session-bound preview cookies ([`super::preview_auth`]): same
+/// name rule, TTL and flags, only the value domain differs (HMAC vs.
+/// digest-keyed row).
 pub(crate) fn cookie_header(cfg: &Config, value: &str) -> String {
-    let secure = if is_localhost_domain(&cfg.base_domain) {
-        ""
+    let (name, secure) = if is_localhost_domain(&cfg.base_domain) {
+        (COOKIE_NAME, "")
     } else {
-        "; Secure"
+        (HOST_COOKIE_NAME, "; Secure")
     };
-    format!("{COOKIE_NAME}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={COOKIE_TTL_S}{secure}")
+    format!("{name}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={COOKIE_TTL_S}{secure}")
 }
 
 /// A 302 with header values that came from request headers: an unrepresentable
@@ -577,7 +605,29 @@ mod tests {
         );
         assert_eq!(cookie_value(&headers), Some("env-1.5.mac"));
         let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            "other=1; __Host-noite_preview=env-2.5.mac".parse().unwrap(),
+        );
+        assert_eq!(cookie_value(&headers), Some("env-2.5.mac"));
+        // A sibling's tossed legacy cookie cannot shadow the host-locked one,
+        // regardless of header order.
+        for raw in [
+            "__Host-noite_preview=good; __noite_preview=evil",
+            "__noite_preview=evil; __Host-noite_preview=good",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::COOKIE, raw.parse().unwrap());
+            assert_eq!(cookie_value(&headers), Some("good"), "{raw}");
+        }
+        let mut headers = HeaderMap::new();
         headers.insert(header::COOKIE, "__noite_preview_extra=1".parse().unwrap());
+        assert_eq!(cookie_value(&headers), None);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            "__Host-noite_preview_extra=1".parse().unwrap(),
+        );
         assert_eq!(cookie_value(&headers), None);
         assert_eq!(cookie_value(&HeaderMap::new()), None);
     }
@@ -623,18 +673,27 @@ mod tests {
         let mut cfg = cfg();
         let value = mint_cookie(&cfg, "env-1");
         let line = cookie_header(&cfg, &value);
-        assert!(line.starts_with("__noite_preview=env-1."), "{line}");
+        assert!(
+            line.starts_with("__Host-noite_preview=env-1."),
+            "TLS hosts use the __Host- prefix: {line}"
+        );
         assert!(line.contains("; Path=/"), "{line}");
         assert!(line.contains("; HttpOnly"), "{line}");
         assert!(line.contains("; SameSite=Lax"), "{line}");
         assert!(line.contains("; Secure"), "{line}");
         assert!(!line.contains("Domain="), "host-only: {line}");
-        cfg.base_domain = "localhost".into();
-        let line = cookie_header(&cfg, &value);
-        assert!(
-            !line.contains("; Secure"),
-            "plain-http dev base must not set Secure: {line}"
-        );
+        for local in ["localhost", "noite.localhost"] {
+            cfg.base_domain = local.into();
+            let line = cookie_header(&cfg, &value);
+            assert!(
+                line.starts_with("__noite_preview=env-1."),
+                "plain-http dev base keeps the unambiguous legacy name: {line}"
+            );
+            assert!(
+                !line.contains("; Secure"),
+                "plain-http dev base must not set Secure: {line}"
+            );
+        }
     }
 
     #[test]

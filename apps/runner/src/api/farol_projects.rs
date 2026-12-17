@@ -108,6 +108,16 @@ pub struct Project {
     pub url: String,
     /// Verified custom-domain hostnames.
     pub domains: Vec<String>,
+    /// Public clone remote for the project's Git smart-HTTP repository
+    /// (`git.<base>/<slug>`). Absent on the wire when Git HTTP is not
+    /// publicly reachable: hosted tenancy, external ingress, a
+    /// tailscale-only tunnel, or a disabled/blank Git public base.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_url: Option<String>,
+    /// Where the project's source comes from: `git` (imported from GitHub or
+    /// deployed from Git), `void` (created or deployed through the Void upload
+    /// contract), or `unlinked` (neither yet).
+    pub source_mode: String,
     /// Newest deployment attempt for the project, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_deployment: Option<LastDeployment>,
@@ -1275,7 +1285,7 @@ async fn create_project_inner(
             return Ok((*project, false));
         }
         ReceiptOutcome::Mismatch(first_id) => {
-            return Err(refuse_mismatch(state, access, &first_id).await)
+            return Err(refuse_mismatch(state, access, &first_id).await);
         }
         ReceiptOutcome::Absent => {}
     }
@@ -1297,7 +1307,7 @@ async fn create_project_inner(
             .await;
         }
         PendingOutcome::Mismatch(first_id) => {
-            return Err(refuse_mismatch(state, access, &first_id).await)
+            return Err(refuse_mismatch(state, access, &first_id).await);
         }
         PendingOutcome::Absent => {}
     }
@@ -1334,7 +1344,7 @@ async fn create_project_inner(
                     return Ok((*project, false));
                 }
                 ReceiptOutcome::Mismatch(first_id) => {
-                    return Err(refuse_mismatch(state, access, &first_id).await)
+                    return Err(refuse_mismatch(state, access, &first_id).await);
                 }
                 ReceiptOutcome::Absent => {}
             }
@@ -1353,7 +1363,7 @@ async fn create_project_inner(
                     .await;
                 }
                 PendingOutcome::Mismatch(first_id) => {
-                    return Err(refuse_mismatch(state, access, &first_id).await)
+                    return Err(refuse_mismatch(state, access, &first_id).await);
                 }
                 PendingOutcome::Absent => {}
             }
@@ -2074,60 +2084,61 @@ pub async fn trigger_deployment(
     let outcome = advance_desired(&state.pool, &target.id, &sha, intent)
         .await
         .map_err(internal)?;
-    let (row, outcome_word) =
-        match outcome {
-            AdvanceOutcome::Advanced {
-                deployment_id,
-                generation: _,
-            } => (
-                get_deployment(&state.pool, &deployment_id)
-                    .await
-                    .map_err(internal)?
-                    .ok_or_else(|| ApiError::internal("queued attempt vanished"))?,
-                "ok",
-            ),
-            AdvanceOutcome::CoalescedSameSha { generation } => (
-                open_deployment(&state.pool, &target.id, generation)
-                    .await
-                    .map_err(internal)?
-                    .ok_or_else(|| ApiError::internal("coalesced attempt vanished"))?,
-                "coalesced",
-            ),
-            AdvanceOutcome::RefusedPinned { pinned_sha } => {
-                audit_mutation(
-                    &state.pool,
-                    access,
-                    "deploy.trigger",
-                    &app.id,
-                    Some(&target.id),
-                    Some(&sha),
-                    "refused",
-                )
-                .await;
-                return Err(ApiError::conflict(format!(
+    let (row, outcome_word) = match outcome {
+        AdvanceOutcome::Advanced {
+            deployment_id,
+            generation: _,
+        } => (
+            get_deployment(&state.pool, &deployment_id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| ApiError::internal("queued attempt vanished"))?,
+            "ok",
+        ),
+        AdvanceOutcome::CoalescedSameSha { generation } => (
+            open_deployment(&state.pool, &target.id, generation)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| ApiError::internal("coalesced attempt vanished"))?,
+            "coalesced",
+        ),
+        AdvanceOutcome::RefusedPinned { pinned_sha } => {
+            audit_mutation(
+                &state.pool,
+                access,
+                "deploy.trigger",
+                &app.id,
+                Some(&target.id),
+                Some(&sha),
+                "refused",
+            )
+            .await;
+            return Err(ApiError::conflict(format!(
                 "target is pinned by an operator stop/rollback{}; resume it or push a newer sha",
-                pinned_sha.map(|s| format!(" (pinned: {s})")).unwrap_or_default(),
+                pinned_sha
+                    .map(|s| format!(" (pinned: {s})"))
+                    .unwrap_or_default(),
             )));
-            }
-            // Unreachable through the superseding entry point (only the
-            // upload path refuses in-flight); a conflict is the truthful
-            // shape if it ever fires.
-            AdvanceOutcome::RefusedInFlight { .. } => {
-                audit_mutation(
-                    &state.pool,
-                    access,
-                    "deploy.trigger",
-                    &app.id,
-                    Some(&target.id),
-                    Some(&sha),
-                    "refused",
-                )
-                .await;
-                return Err(ApiError::conflict(
-                    "another deployment is already driving this target; wait for it to settle",
-                ));
-            }
-        };
+        }
+        // Unreachable through the superseding entry point (only the
+        // upload path refuses in-flight); a conflict is the truthful
+        // shape if it ever fires.
+        AdvanceOutcome::RefusedInFlight { .. } => {
+            audit_mutation(
+                &state.pool,
+                access,
+                "deploy.trigger",
+                &app.id,
+                Some(&target.id),
+                Some(&sha),
+                "refused",
+            )
+            .await;
+            return Err(ApiError::conflict(
+                "another deployment is already driving this target; wait for it to settle",
+            ));
+        }
+    };
     if let Some(key) = body
         .idempotency_key
         .as_deref()
@@ -2213,57 +2224,58 @@ pub async fn rollback_target(
     let outcome = advance_desired(&state.pool, &target.id, &sha, TargetIntent::Rollback)
         .await
         .map_err(internal)?;
-    let (row, outcome_word) =
-        match outcome {
-            AdvanceOutcome::Advanced { deployment_id, .. } => (
-                get_deployment(&state.pool, &deployment_id)
-                    .await
-                    .map_err(internal)?
-                    .ok_or_else(|| ApiError::internal("queued attempt vanished"))?,
-                "ok",
-            ),
-            AdvanceOutcome::CoalescedSameSha { generation } => (
-                open_deployment(&state.pool, &target.id, generation)
-                    .await
-                    .map_err(internal)?
-                    .ok_or_else(|| ApiError::internal("coalesced attempt vanished"))?,
-                "coalesced",
-            ),
-            AdvanceOutcome::RefusedPinned { pinned_sha } => {
-                audit_mutation(
-                    &state.pool,
-                    access,
-                    "deploy.rollback",
-                    &app.id,
-                    Some(&target.id),
-                    Some(&sha),
-                    "refused",
-                )
-                .await;
-                return Err(ApiError::conflict(format!(
+    let (row, outcome_word) = match outcome {
+        AdvanceOutcome::Advanced { deployment_id, .. } => (
+            get_deployment(&state.pool, &deployment_id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| ApiError::internal("queued attempt vanished"))?,
+            "ok",
+        ),
+        AdvanceOutcome::CoalescedSameSha { generation } => (
+            open_deployment(&state.pool, &target.id, generation)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| ApiError::internal("coalesced attempt vanished"))?,
+            "coalesced",
+        ),
+        AdvanceOutcome::RefusedPinned { pinned_sha } => {
+            audit_mutation(
+                &state.pool,
+                access,
+                "deploy.rollback",
+                &app.id,
+                Some(&target.id),
+                Some(&sha),
+                "refused",
+            )
+            .await;
+            return Err(ApiError::conflict(format!(
                 "target is pinned by an operator stop/rollback{}; resume it or push a newer sha",
-                pinned_sha.map(|s| format!(" (pinned: {s})")).unwrap_or_default(),
+                pinned_sha
+                    .map(|s| format!(" (pinned: {s})"))
+                    .unwrap_or_default(),
             )));
-            }
-            // Unreachable through the superseding entry point (only the
-            // upload path refuses in-flight); a conflict is the truthful
-            // shape if it ever fires.
-            AdvanceOutcome::RefusedInFlight { .. } => {
-                audit_mutation(
-                    &state.pool,
-                    access,
-                    "deploy.rollback",
-                    &app.id,
-                    Some(&target.id),
-                    Some(&sha),
-                    "refused",
-                )
-                .await;
-                return Err(ApiError::conflict(
-                    "another deployment is already driving this target; wait for it to settle",
-                ));
-            }
-        };
+        }
+        // Unreachable through the superseding entry point (only the
+        // upload path refuses in-flight); a conflict is the truthful
+        // shape if it ever fires.
+        AdvanceOutcome::RefusedInFlight { .. } => {
+            audit_mutation(
+                &state.pool,
+                access,
+                "deploy.rollback",
+                &app.id,
+                Some(&target.id),
+                Some(&sha),
+                "refused",
+            )
+            .await;
+            return Err(ApiError::conflict(
+                "another deployment is already driving this target; wait for it to settle",
+            ));
+        }
+    };
     audit_mutation(
         &state.pool,
         access,
@@ -2708,7 +2720,19 @@ pub(crate) async fn attach_project_extras(
         return Ok(());
     }
     let base = state.config.base_domain.trim().trim_end_matches('.');
+    let git_base = public_git_base(&state.config);
+    let modes = project_source_modes(&state.pool, projects)
+        .await
+        .map_err(internal)?;
     for project in projects.iter_mut() {
+        project.git_url = git_base
+            .as_ref()
+            .map(|origin| format!("{origin}/{}", project.slug));
+        project.source_mode = modes
+            .get(&project.id)
+            .copied()
+            .map(str::to_string)
+            .unwrap_or_else(|| "unlinked".to_string());
         let mut domains: Vec<String> = crate::db::list_domains_for(&state.pool, &project.id)
             .await
             .map_err(internal)?
@@ -2754,6 +2778,95 @@ pub(crate) async fn attach_project_extras(
         };
     }
     Ok(())
+}
+
+/// The public Git smart-HTTP origin for this install: `git.<base>` on the
+/// same scheme/port the runner advertises its public API and app URLs with
+/// (plain http only on a localhost base, matching `public_api_origin`).
+fn public_git_origin(config: &crate::config::Config) -> String {
+    let base = config
+        .tenant_bases()
+        .into_iter()
+        .next()
+        .filter(|host| !host.is_empty())
+        .unwrap_or_else(|| config.base_domain.clone());
+    let host = format!("git.{base}").to_lowercase();
+    if crate::config::is_localhost_domain(&config.base_domain) {
+        if config.http_port == 80 {
+            format!("http://{host}")
+        } else {
+            format!("http://{host}:{}", config.http_port)
+        }
+    } else if config.https_port == 443 {
+        format!("https://{host}")
+    } else {
+        format!("https://{host}:{}", config.https_port)
+    }
+}
+
+/// The public Git smart-HTTP base, or `None` when Git HTTP is not publicly
+/// reachable: hosted tenancy keeps Git off public surfaces, external ingress
+/// and a tailscale-only tunnel answer 404 for the `git.` edge route, and a
+/// blank `GIT_PUBLIC_BASE` disables the remote.
+fn public_git_base(config: &crate::config::Config) -> Option<String> {
+    if config.tenancy.is_hosted()
+        || config.external_ingress
+        || (config.tunnel_ingress
+            && config.tunnel_public_api == crate::host::tunnel::PublicApiMode::TailscaleOnly)
+        || config.git_public_base.trim().is_empty()
+    {
+        return None;
+    }
+    Some(public_git_origin(config))
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct ProjectSourceRow {
+    app_id: String,
+    is_void: i64,
+    imported: i64,
+    has_upload_deploy: i64,
+    has_git_deploy: i64,
+}
+
+/// Classify each project's source mode from the existing Void marker, import
+/// source and production/preview attempt intents (`upload` = Void, any other
+/// intent = Git). A project with none of them is `unlinked`.
+async fn project_source_modes(
+    pool: &sqlx::SqlitePool,
+    projects: &[Project],
+) -> Result<std::collections::HashMap<String, &'static str>, sqlx::Error> {
+    let mut out = std::collections::HashMap::with_capacity(projects.len());
+    if projects.is_empty() {
+        return Ok(out);
+    }
+    let ids: Vec<&str> = projects.iter().map(|project| project.id.as_str()).collect();
+    let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let sql = format!(
+        "SELECT a.id AS app_id, \
+         EXISTS(SELECT 1 FROM void_project v WHERE v.app_id = a.id) AS is_void, \
+         (a.import_source IS NOT NULL) AS imported, \
+         EXISTS(SELECT 1 FROM target_deployment d JOIN deployment_target t ON t.id = d.target_id \
+                WHERE t.app_id = a.id AND d.intent = 'upload') AS has_upload_deploy, \
+         EXISTS(SELECT 1 FROM target_deployment d JOIN deployment_target t ON t.id = d.target_id \
+                WHERE t.app_id = a.id AND d.intent <> 'upload') AS has_git_deploy \
+         FROM app a WHERE a.id IN ({placeholders})"
+    );
+    let mut query = sqlx::query_as::<_, ProjectSourceRow>(sqlx::AssertSqlSafe(sql));
+    for id in ids {
+        query = query.bind(id);
+    }
+    for row in query.fetch_all(pool).await? {
+        let mode = if row.is_void != 0 || row.has_upload_deploy != 0 {
+            "void"
+        } else if row.imported != 0 || row.has_git_deploy != 0 {
+            "git"
+        } else {
+            "unlinked"
+        };
+        out.insert(row.app_id, mode);
+    }
+    Ok(out)
 }
 
 fn require_instance_read(access: &Access) -> Result<(), ApiError> {
@@ -2826,6 +2939,8 @@ fn project_from_row(row: &ProjectRow, labels: BTreeMap<String, String>) -> Proje
         },
         url: String::new(),
         domains: Vec::new(),
+        git_url: None,
+        source_mode: "unlinked".into(),
         last_deployment: None,
         created_at: row.created_at.clone(),
         updated_at: row.updated_at.clone(),
@@ -3173,6 +3288,8 @@ mod tests {
                 serving_sha: None,
                 url: String::new(),
                 domains: Vec::new(),
+                git_url: None,
+                source_mode: "unlinked".into(),
                 last_deployment: None,
                 created_at: String::new(),
                 updated_at: String::new(),
@@ -3406,6 +3523,7 @@ mod tests {
             "status",
             "desiredState",
             "servingSha",
+            "sourceMode",
             "createdAt",
             "updatedAt",
         ] {
@@ -3484,6 +3602,76 @@ mod tests {
             attempt_value.get("status").and_then(|v| v.as_str()),
             Some("building")
         );
+    }
+
+    /// `sourceMode` follows the persisted Void marker, import source and
+    /// attempt intents; `gitUrl` follows the install's public Git origin and
+    /// stays absent on hosted installs.
+    #[tokio::test]
+    async fn project_source_mode_and_git_url_follow_metadata_and_install_publicness() {
+        use crate::deployment_target::{advance_desired, ensure_production_target, TargetIntent};
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let access = grant_access(pool, &[Scope::ProjectRead], Resource::Instance).await;
+        let blank = seed_app(pool, "blank", 30064).await;
+        let imported = seed_app(pool, "imported", 30066).await;
+        db::set_app_import_source(pool, &imported.id, Some(r#"{"kind":"blank"}"#))
+            .await
+            .expect("import source");
+        let void_marked = seed_app(pool, "voidmarked", 30068).await;
+        sqlx::query("INSERT INTO void_project (app_id, created_at) VALUES (?, ?)")
+            .bind(&void_marked.id)
+            .bind(crate::models::now_iso())
+            .execute(pool)
+            .await
+            .expect("void marker");
+        let upload_deploy = seed_app(pool, "uploaddeploy", 30070).await;
+        let target = ensure_production_target(pool, &upload_deploy.id)
+            .await
+            .expect("upload target");
+        advance_desired(pool, &target.id, SHA_A, TargetIntent::Upload)
+            .await
+            .expect("upload attempt");
+        let git_deploy = seed_app(pool, "gitdeploy", 30072).await;
+        let target = ensure_production_target(pool, &git_deploy.id)
+            .await
+            .expect("git target");
+        advance_desired(pool, &target.id, SHA_A, TargetIntent::Deploy)
+            .await
+            .expect("git attempt");
+        for (app, mode) in [
+            (&blank, "unlinked"),
+            (&imported, "git"),
+            (&void_marked, "void"),
+            (&upload_deploy, "void"),
+            (&git_deploy, "git"),
+        ] {
+            let project = get_project(&harness.state, &access, &app.id)
+                .await
+                .expect("project reads");
+            assert_eq!(project.source_mode, mode, "slug {}", project.slug);
+            assert_eq!(
+                project.git_url,
+                Some(format!("http://git.localhost:9080/{}", project.slug)),
+                "dev public Git origin on {}",
+                project.slug
+            );
+        }
+        let hosted = Harness::with_config(|cfg| cfg.tenancy = crate::config::Tenancy::Hosted).await;
+        let hosted_access = grant_access(
+            &hosted.state.pool,
+            &[Scope::ProjectRead],
+            Resource::Instance,
+        )
+        .await;
+        let app = seed_app(&hosted.state.pool, "hosted", 30074).await;
+        let project = get_project(&hosted.state, &hosted_access, &app.id)
+            .await
+            .expect("hosted project reads");
+        assert_eq!(project.source_mode, "unlinked");
+        assert_eq!(project.git_url, None, "hosted Git HTTP is non-public");
+        hosted.finish().await;
+        harness.finish().await;
     }
 
     #[tokio::test]

@@ -142,6 +142,9 @@ pub async fn teardown(
         // must not linger because a credential write failed.
         db::delete_environment_row(pool, env.id).await?;
     }
+    // The dead environment id never sleeps or wakes again: drop its
+    // transition lock so the map does not grow with every teardown.
+    crate::host::sleep::evict_lock(env.id);
     // Its operator token goes too (row and process cache), so a reused
     // label mints fresh.
     if let Err(e) =

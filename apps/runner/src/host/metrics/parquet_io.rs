@@ -24,7 +24,26 @@ use crate::host::s3;
 /// logged, never silent. Compaction never publishes a folded file above this
 /// cap ([`super::compact`] checks the real output size), so a compacted object
 /// is always readable.
-pub(super) const MAX_OBJECT_BYTES: usize = 256 * 1024 * 1024;
+///
+/// The cap scales with the box: 64 MiB at or below 4 GiB, 128 MiB at or below
+/// 8 GiB, else 256 MiB. Decoding holds the whole object in memory, so a small
+/// install must not buffer a 256 MiB file per concurrent tick.
+const MIB: usize = 1024 * 1024;
+const SMALL_OBJECT_BYTES: usize = 64 * MIB;
+const MEDIUM_OBJECT_BYTES: usize = 128 * MIB;
+const LARGE_OBJECT_BYTES: usize = 256 * MIB;
+const SMALL_BOX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MEDIUM_BOX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+/// The largest telemetry object [`fetch`] will decode on a box with
+/// `total_bytes` of memory (unreadable memory keeps the 256 MiB default).
+pub(super) fn max_object_bytes(total_bytes: Option<u64>) -> usize {
+    match total_bytes {
+        Some(total) if total <= SMALL_BOX_BYTES => SMALL_OBJECT_BYTES,
+        Some(total) if total <= MEDIUM_BOX_BYTES => MEDIUM_OBJECT_BYTES,
+        _ => LARGE_OBJECT_BYTES,
+    }
+}
 
 /// One fetched object: a body, a key that vanished between the listing and
 /// the read, or one too large to decode.
@@ -39,12 +58,13 @@ pub(super) enum Fetched {
 /// the streaming cap inside [`s3::s3_get_object`] covers a store that reports
 /// the wrong length.
 pub(super) async fn fetch(cfg: &Config, key: &str) -> anyhow::Result<Fetched> {
+    let cap = max_object_bytes(crate::host::memory::total_bytes());
     if let Some(head) = s3::s3_head_object(cfg, &cfg.s3_bucket, key).await {
-        if head.size > MAX_OBJECT_BYTES as i64 {
+        if head.size > cap as i64 {
             return Ok(Fetched::TooLarge(head.size as u64));
         }
     }
-    match s3::s3_get_object(cfg, key, MAX_OBJECT_BYTES).await? {
+    match s3::s3_get_object(cfg, key, cap).await? {
         Some(body) => Ok(Fetched::Body(body)),
         None => Ok(Fetched::Missing),
     }
@@ -116,5 +136,21 @@ pub(super) fn boolean(field: &Field) -> Option<bool> {
     match field {
         Field::Bool(value) => Some(*value),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn object_cap_scales_with_total_memory() {
+        let gib = 1024 * 1024 * 1024;
+        assert_eq!(max_object_bytes(Some(2 * gib)), SMALL_OBJECT_BYTES);
+        assert_eq!(max_object_bytes(Some(4 * gib)), SMALL_OBJECT_BYTES);
+        assert_eq!(max_object_bytes(Some(4 * gib + 1)), MEDIUM_OBJECT_BYTES);
+        assert_eq!(max_object_bytes(Some(8 * gib)), MEDIUM_OBJECT_BYTES);
+        assert_eq!(max_object_bytes(Some(8 * gib + 1)), LARGE_OBJECT_BYTES);
+        assert_eq!(max_object_bytes(None), LARGE_OBJECT_BYTES);
     }
 }

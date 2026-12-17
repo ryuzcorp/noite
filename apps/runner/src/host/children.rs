@@ -22,6 +22,23 @@ const BACKOFF_MIN: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
 const HEALTHY_RUN: Duration = Duration::from_secs(60);
 
+/// Caddy's Go heap soft limit on a small install (<= 2 GiB) and a larger one.
+/// Go returns unused heap to the OS at this target instead of ratcheting
+/// toward the system allocator's high-water mark; an operator-set
+/// `GOMEMLIMIT` always wins.
+const SMALL_BOX_MB: u64 = 2048;
+const CADDY_GOMEMLIMIT_SMALL: &str = "128MiB";
+const CADDY_GOMEMLIMIT_LARGE: &str = "256MiB";
+
+/// The `GOMEMLIMIT` to hand Caddy: `128MiB` on a box at or below 2 GiB, else
+/// `256MiB`. `None` (memory unreadable) keeps the larger default.
+fn caddy_gomemlimit(total_bytes: Option<u64>) -> &'static str {
+    match total_bytes {
+        Some(total) if total <= SMALL_BOX_MB * 1024 * 1024 => CADDY_GOMEMLIMIT_SMALL,
+        _ => CADDY_GOMEMLIMIT_LARGE,
+    }
+}
+
 /// Where the supervised platform child (Caddy) is. The
 /// supervision task is the only writer; `pid = 0` used to mean both "between
 /// spawns" and "stopped for good", so a restart's backoff and a shutdown were
@@ -354,6 +371,9 @@ pub async fn ensure_bootstrap_caddyfile(path: &str) -> anyhow::Result<()> {
 /// reports a different generation (a restart lost the live table).
 pub fn supervise_caddy(config: &Config) -> Supervised {
     let caddyfile = config.caddyfile_path.clone();
+    let gomemlimit = std::env::var_os("GOMEMLIMIT")
+        .is_none()
+        .then(|| caddy_gomemlimit(crate::host::memory::total_bytes()));
     Supervised::start("caddy", move || {
         let mut cmd = tokio::process::Command::new("caddy");
         cmd.args(["run", "--config", &caddyfile, "--adapter", "caddyfile"])
@@ -362,6 +382,9 @@ pub fn supervise_caddy(config: &Config) -> Supervised {
             // (CA rate limits) or lose the on-demand ones.
             .env("XDG_DATA_HOME", "/data/caddy/data")
             .env("XDG_CONFIG_HOME", "/data/caddy/config");
+        if let Some(limit) = gomemlimit {
+            cmd.env("GOMEMLIMIT", limit);
+        }
         cmd
     })
 }
@@ -503,5 +526,13 @@ mod tests {
         assert_eq!(backoff_for(1), Duration::from_secs(1));
         assert_eq!(backoff_for(3), Duration::from_secs(4));
         assert_eq!(backoff_for(99), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn caddy_gomemlimit_follows_container_memory() {
+        let mib = 1024 * 1024;
+        assert_eq!(caddy_gomemlimit(Some(2048 * mib)), CADDY_GOMEMLIMIT_SMALL);
+        assert_eq!(caddy_gomemlimit(Some(2049 * mib)), CADDY_GOMEMLIMIT_LARGE);
+        assert_eq!(caddy_gomemlimit(None), CADDY_GOMEMLIMIT_LARGE);
     }
 }

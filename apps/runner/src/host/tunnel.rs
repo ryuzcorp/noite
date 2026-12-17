@@ -156,6 +156,11 @@ pub fn parse_edge_bind(raw: Option<&str>) -> Result<EdgeBind, String> {
 
 const TUNNEL_BIN_DEFAULT: &str = "cloudflared";
 
+/// Go heap soft limit for `cloudflared` when the operator has not set
+/// `GOMEMLIMIT`: the tunnel client's steady heap sits well below this; capping
+/// it keeps a small install's edge within its container budget.
+const TUNNEL_GOMEMLIMIT: &str = "128MiB";
+
 /// How much of the runner API the public tunnel may carry. Fail closed: an
 /// unknown value is an error, and the default (unset) is the least
 /// exposure, not the most.
@@ -558,6 +563,11 @@ fn plan(cfg: &TunnelConfig, ingress_path: Option<&Path>) -> anyhow::Result<Spawn
 fn command_of(plan: &SpawnPlan) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(&plan.bin);
     cmd.args(["tunnel", "--no-autoupdate"]);
+    // Unless the operator set one, cap the Go heap so the tunnel client
+    // stays inside the edge's memory budget on small boxes.
+    if std::env::var_os("GOMEMLIMIT").is_none() {
+        cmd.env("GOMEMLIMIT", TUNNEL_GOMEMLIMIT);
+    }
     // Always explicit (default `127.0.0.1:0`): without the flag cloudflared
     // picks a fixed `localhost:20241`–`20245` port inside the fleet range.
     cmd.args(["--metrics", &plan.metrics_bind]);
@@ -866,6 +876,12 @@ mod tests {
             })
             .collect();
         assert_eq!(envs.get("TUNNEL_TOKEN").map(String::as_str), Some(secret));
+        if std::env::var_os("GOMEMLIMIT").is_none() {
+            assert_eq!(
+                envs.get("GOMEMLIMIT").map(String::as_str),
+                Some(TUNNEL_GOMEMLIMIT)
+            );
+        }
 
         let debug = format!("{cfg:?}");
         let describe = cfg.describe();

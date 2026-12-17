@@ -153,29 +153,29 @@ pub(super) async fn compact_fleet(
 /// to read.
 const FOLD_BATCH_ROWS: usize = 8192;
 
-/// Largest input set one fresh fold accepts. The output is a re-compression of
-/// the same rows, so it lands within a few percent of the input bytes; keeping
-/// the inputs well below the reader's [`parquet_io::MAX_OBJECT_BYTES`] means
-/// the published file stays readable. At the 30 s flush default an hour is
-/// ~120 objects of a few MB, so this bound is only reached by a firehose node —
-/// exactly the hour the old compaction could fold into a file the new
-/// reader would refuse.
-const MAX_FOLD_INPUT_BYTES: u64 = 160 * 1024 * 1024;
-
-/// Input budget for a refold, which also carries the hour's existing
-/// compacted file. That file was published below the reader's cap, and a late
-/// flush must still fold into it — otherwise the canonical rule (a directory
-/// with `compacted.parquet` is read from that file alone) would hide the late
-/// rows. The output check below still guarantees the promoted file is
-/// readable.
-const MAX_REFOLD_INPUT_BYTES: u64 = parquet_io::MAX_OBJECT_BYTES as u64;
+/// Input budget for one fold, derived from the reader's scaled object cap.
+/// A fresh fold accepts five eighths of the cap (160 MiB on a 256 MiB box):
+/// the output is a re-compression of the same rows, so keeping inputs below
+/// the cap means the published file stays readable. A refold also carries the
+/// hour's existing compacted file — which was published below the cap, and a
+/// late flush must still fold into it, otherwise the canonical rule (a
+/// directory with `compacted.parquet` is read from that file alone) would
+/// hide the late rows — so it may use the whole cap for its inputs; the
+/// output check still guarantees the promoted file is readable.
+fn fold_input_budget(object_cap: u64, refold: bool) -> u64 {
+    if refold {
+        object_cap
+    } else {
+        object_cap * 5 / 8
+    }
+}
 
 /// Why one hour directory cannot be folded into a file the reader accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FoldRefusal {
-    /// The inputs alone are past [`MAX_FOLD_INPUT_BYTES`].
+    /// The inputs alone are past the fold input budget.
     InputsTooLarge(u64),
-    /// The folded file is past [`parquet_io::MAX_OBJECT_BYTES`].
+    /// The folded file is past the reader's object cap.
     OutputTooLarge(u64),
 }
 
@@ -187,12 +187,13 @@ fn fold_refusal(
     input_bytes: u64,
     output_bytes: Option<u64>,
     input_budget: u64,
+    object_cap: u64,
 ) -> Option<FoldRefusal> {
     if input_bytes > input_budget {
         return Some(FoldRefusal::InputsTooLarge(input_bytes));
     }
     output_bytes
-        .filter(|bytes| *bytes > parquet_io::MAX_OBJECT_BYTES as u64)
+        .filter(|bytes| *bytes > object_cap)
         .map(FoldRefusal::OutputTooLarge)
 }
 
@@ -279,8 +280,8 @@ impl Drop for FoldWork {
 /// sources.
 ///
 /// A refused refold is the one residual: the existing `compacted.parquet` plus
-/// more than ~96 MiB of late flushes would exceed [`MAX_REFOLD_INPUT_BYTES`],
-/// so the hour is kept raw and the canonical rule (a directory with
+/// the rest of the object cap in late flushes would exceed the refold's input
+/// budget, so the hour is kept raw and the canonical rule (a directory with
 /// `compacted.parquet` is read from that file alone) still shadows those late
 /// sources. Reaching it needs a firehose hour plus a lost compaction pass, and
 /// the alternative — publishing an object over the reader's cap — is worse;
@@ -292,11 +293,8 @@ async fn copy_union(
     inputs: &[String],
 ) -> anyhow::Result<FoldOutcome> {
     let refold = inputs.iter().any(|k| k == target);
-    let input_budget = if refold {
-        MAX_REFOLD_INPUT_BYTES
-    } else {
-        MAX_FOLD_INPUT_BYTES
-    };
+    let object_cap = parquet_io::max_object_bytes(crate::host::memory::total_bytes()) as u64;
+    let input_budget = fold_input_budget(object_cap, refold);
     let dest = if refold {
         format!("{dir}compacted.staging-{}", uuid::Uuid::new_v4())
     } else {
@@ -305,7 +303,7 @@ async fn copy_union(
     let work = crate::host::exec::work_root(cfg).join("telemetry-compact");
     tokio::fs::create_dir_all(&work).await?;
     let mut guard = FoldWork::new(&work);
-    let input_bytes = match spool_inputs(cfg, inputs, &mut guard, input_budget).await? {
+    let input_bytes = match spool_inputs(cfg, inputs, &mut guard, input_budget, object_cap).await? {
         Spool::Ready { bytes } => bytes,
         Spool::TooLarge(bytes) => {
             tracing::warn!(
@@ -327,14 +325,14 @@ async fn copy_union(
     };
     guard.clear_spools();
     folded?;
-    // The reader refuses an object over `MAX_OBJECT_BYTES`; never publish one.
+    // The reader refuses an object over its scaled cap; never publish one.
     // The check is on the real file, not the input sum: the union's nullable
     // levels and row-group layout can move the size either way.
     let output_bytes = tokio::fs::metadata(&guard.out)
         .await
         .map_err(|e| anyhow::anyhow!("folded object {}: {e}", guard.out.display()))?
         .len();
-    if let Some(refusal) = fold_refusal(input_bytes, Some(output_bytes), input_budget) {
+    if let Some(refusal) = fold_refusal(input_bytes, Some(output_bytes), input_budget, object_cap) {
         tracing::warn!(
             dir = %dir,
             bytes = output_bytes,
@@ -381,6 +379,7 @@ async fn spool_inputs(
     inputs: &[String],
     guard: &mut FoldWork,
     input_budget: u64,
+    object_cap: u64,
 ) -> anyhow::Result<Spool> {
     let mut bytes = 0_u64;
     for (index, key) in inputs.iter().enumerate() {
@@ -392,7 +391,7 @@ async fn spool_inputs(
                 tracing::warn!(
                     file = %key,
                     bytes = size,
-                    cap = parquet_io::MAX_OBJECT_BYTES,
+                    cap = object_cap,
                     "compaction input over the decode cap; the hour stays raw"
                 );
                 return Ok(Spool::TooLarge(size));
@@ -402,7 +401,7 @@ async fn spool_inputs(
         tokio::fs::write(&path, &body)
             .await
             .map_err(|e| anyhow::anyhow!("spool {key}: {e}"))?;
-        if fold_refusal(bytes, None, input_budget).is_some() {
+        if fold_refusal(bytes, None, input_budget, object_cap).is_some() {
             return Ok(Spool::TooLarge(bytes));
         }
     }
@@ -1370,46 +1369,36 @@ mod tests {
     /// past it.
     #[test]
     fn a_fold_that_would_produce_an_unreadable_object_is_refused() {
+        // Pin the largest cap so the test is independent of the machine's
+        // memory; the scaling table itself is tested in parquet_io.
+        let object_cap = parquet_io::max_object_bytes(None) as u64;
+        let fresh = fold_input_budget(object_cap, false);
+        let refold = fold_input_budget(object_cap, true);
+        assert_eq!(fresh, 160 * 1024 * 1024);
+        assert_eq!(fold_refusal(fresh, None, fresh, object_cap), None);
         assert_eq!(
-            fold_refusal(MAX_FOLD_INPUT_BYTES, None, MAX_FOLD_INPUT_BYTES),
-            None
-        );
-        assert_eq!(
-            fold_refusal(MAX_FOLD_INPUT_BYTES + 1, None, MAX_FOLD_INPUT_BYTES),
-            Some(FoldRefusal::InputsTooLarge(MAX_FOLD_INPUT_BYTES + 1))
+            fold_refusal(fresh + 1, None, fresh, object_cap),
+            Some(FoldRefusal::InputsTooLarge(fresh + 1))
         );
         // An output over the reader's cap is refused even when the inputs fit,
         // so compaction can never publish an object the ingest skips.
         assert_eq!(
-            fold_refusal(
-                1024,
-                Some(parquet_io::MAX_OBJECT_BYTES as u64 + 1),
-                MAX_FOLD_INPUT_BYTES
-            ),
-            Some(FoldRefusal::OutputTooLarge(
-                parquet_io::MAX_OBJECT_BYTES as u64 + 1
-            ))
+            fold_refusal(1024, Some(object_cap + 1), fresh, object_cap),
+            Some(FoldRefusal::OutputTooLarge(object_cap + 1))
         );
         assert_eq!(
-            fold_refusal(
-                1024,
-                Some(parquet_io::MAX_OBJECT_BYTES as u64),
-                MAX_FOLD_INPUT_BYTES
-            ),
+            fold_refusal(1024, Some(object_cap), fresh, object_cap),
             None
         );
         // The fresh-fold budget leaves headroom under the reader cap, while a
         // refold may use the whole cap for its inputs (the existing compacted
         // file plus a late flush) and still has to pass the output check.
-        assert!(MAX_FOLD_INPUT_BYTES < parquet_io::MAX_OBJECT_BYTES as u64);
-        assert_eq!(MAX_REFOLD_INPUT_BYTES, parquet_io::MAX_OBJECT_BYTES as u64);
+        assert!(fresh < object_cap);
+        assert_eq!(refold, object_cap);
+        assert_eq!(fold_refusal(refold, None, refold, object_cap), None);
         assert_eq!(
-            fold_refusal(MAX_REFOLD_INPUT_BYTES, None, MAX_REFOLD_INPUT_BYTES),
-            None
-        );
-        assert_eq!(
-            fold_refusal(MAX_REFOLD_INPUT_BYTES + 1, None, MAX_REFOLD_INPUT_BYTES),
-            Some(FoldRefusal::InputsTooLarge(MAX_REFOLD_INPUT_BYTES + 1))
+            fold_refusal(refold + 1, None, refold, object_cap),
+            Some(FoldRefusal::InputsTooLarge(refold + 1))
         );
     }
 

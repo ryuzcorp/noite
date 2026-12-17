@@ -71,6 +71,17 @@ fn lock_for(app_id: &str) -> Arc<Mutex<()>> {
         .clone()
 }
 
+/// Drop an app's or environment's transition lock once its row is gone:
+/// ids are never reused, so the map would otherwise grow with every delete.
+/// A transition already holding the old lock keeps it; a new lock is minted
+/// only if something names the dead id (nothing does after teardown).
+pub fn evict_lock(id: &str) {
+    let mut map = LOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.remove(id);
+}
+
 /// The idle decision, pure so it is testable: an app sleeps when its newest
 /// activity (last request, last wake, last deploy, creation) is older than
 /// `after_s` seconds. `after_s == 0` disables sleeping.
@@ -176,7 +187,7 @@ fn sleep_candidate_env(env: &Environment) -> bool {
 /// use their owning app's override. Apps running scheduled work (crons,
 /// queue consumers) skip auto-sleep unless overridden. Returns how many
 /// fleets slept.
-pub async fn sweep(pool: &SqlitePool, cfg: &Config, procs: &ProcMap) -> usize {
+pub async fn sweep(pool: &SqlitePool, cfg: &Config, procs: &ProcMap, logs: &LogState) -> usize {
     // The platform `0` is a master off: no app override re-enables a
     // feature the operator disabled outright.
     if cfg.sleep_after_s == 0 {
@@ -212,7 +223,7 @@ pub async fn sweep(pool: &SqlitePool, cfg: &Config, procs: &ProcMap) -> usize {
         if !should_sleep_s(now, &activity(pool, app).await, after_s) {
             continue;
         }
-        match sleep_app(pool, cfg, procs, &app.id, false).await {
+        match sleep_app(pool, cfg, procs, logs, &app.id, false).await {
             Ok(true) => parked += 1,
             Ok(false) => {}
             Err(e) => tracing::warn!(slug = %app.slug, error = %e, "sleep app"),
@@ -233,7 +244,7 @@ pub async fn sweep(pool: &SqlitePool, cfg: &Config, procs: &ProcMap) -> usize {
         if !should_sleep_s(now, &environment_activity(pool, env).await, after_s) {
             continue;
         }
-        match sleep_environment(pool, cfg, procs, &env.id, false).await {
+        match sleep_environment(pool, cfg, procs, logs, &env.id, false).await {
             Ok(true) => parked += 1,
             Ok(false) => {}
             Err(e) => {
@@ -272,6 +283,7 @@ pub async fn sleep_app(
     pool: &SqlitePool,
     cfg: &Config,
     procs: &ProcMap,
+    logs: &LogState,
     app_id: &str,
     force: bool,
 ) -> anyhow::Result<bool> {
@@ -329,6 +341,9 @@ pub async fn sleep_app(
         )
         .await;
     }
+    // A parked fleet keeps no in-memory ring: the lines live in the journal,
+    // and holding ~500 ring lines per sleeping app does not buy anything.
+    crate::host::logs::clear(logs, &app.slug).await;
     crate::host::stats::record_sleep();
     tracing::info!(slug = %app.slug, force, after_s = after_s.unwrap_or(0), "app asleep");
     Ok(true)
@@ -345,6 +360,7 @@ pub async fn sweep_under_pressure(
     pool: &SqlitePool,
     cfg: &Config,
     procs: &ProcMap,
+    logs: &LogState,
     deploying: &crate::host::deploy::Deploying,
 ) -> usize {
     if cfg.pressure_pct == 0 {
@@ -380,7 +396,7 @@ pub async fn sweep_under_pressure(
     idle.sort_by_key(|(newest, _)| *newest);
     let mut parked = 0;
     for (_, id) in idle {
-        match sleep_app(pool, cfg, procs, &id, true).await {
+        match sleep_app(pool, cfg, procs, logs, &id, true).await {
             Ok(true) => {
                 parked += 1;
                 tracing::info!(
@@ -424,7 +440,7 @@ pub async fn sweep_under_pressure(
     }
     idle_envs.sort_by_key(|(newest, _, _)| *newest);
     for (_, id, app_id) in idle_envs {
-        match sleep_environment(pool, cfg, procs, &id, true).await {
+        match sleep_environment(pool, cfg, procs, logs, &id, true).await {
             Ok(true) => {
                 parked += 1;
                 tracing::info!(
@@ -750,6 +766,7 @@ pub async fn sleep_environment(
     pool: &SqlitePool,
     cfg: &Config,
     procs: &ProcMap,
+    logs: &LogState,
     env_id: &str,
     force: bool,
 ) -> anyhow::Result<bool> {
@@ -807,6 +824,7 @@ pub async fn sleep_environment(
         )
         .await;
     }
+    crate::host::logs::clear(logs, &fleet).await;
     crate::host::stats::record_sleep();
     tracing::info!(
         fleet = %format!("{}.{}", env.app_slug, env.label),
@@ -1228,8 +1246,9 @@ mod tests {
             "the burst did not advance the absent app"
         );
         let procs = supervisor::new_procs();
+        let logs = crate::host::logs::new_state();
         assert_eq!(
-            sweep(&pool, &cfg, &procs).await,
+            sweep(&pool, &cfg, &procs, &logs).await,
             1,
             "only the absent app parks"
         );
@@ -1261,9 +1280,10 @@ mod tests {
         cfg.pressure_pct = 1;
         cfg.pressure_idle_s = 3600;
         let procs = supervisor::new_procs();
+        let logs = crate::host::logs::new_state();
         let deploying = crate::host::deploy::new_deploying();
         assert_eq!(
-            sweep_under_pressure(&pool, &cfg, &procs, &deploying).await,
+            sweep_under_pressure(&pool, &cfg, &procs, &logs, &deploying).await,
             1,
             "only the untouched app parks under pressure"
         );
@@ -2057,6 +2077,43 @@ mod tests {
             .expect("get")
             .expect("row");
         assert_eq!(fresh.status, AppStatus::Building);
+    }
+
+    /// Parking clears the fleet's in-memory log ring: a sleeping app must not
+    /// hold the ~500-line ring, and a wake starts from a clean buffer.
+    #[tokio::test]
+    async fn sleep_clears_the_fleet_log_ring() {
+        let mut cfg = crate::config::config_for_tests();
+        cfg.sleep_after_s = 3600;
+        let (pool, dir) = file_pool("sleeplogs").await;
+        let app = seed_idle_app(&pool, &cfg, "sleeplogs").await;
+        let procs = supervisor::new_procs();
+        let logs = crate::host::logs::new_state();
+        crate::host::logs::append(&logs, &app.slug, "before sleep".to_string()).await;
+        assert_eq!(crate::host::logs::tail(&logs, &app.slug, 10).await.len(), 1);
+
+        assert!(sleep_app(&pool, &cfg, &procs, &logs, &app.id, true)
+            .await
+            .expect("sleep"));
+        assert!(
+            crate::host::logs::tail(&logs, &app.slug, 10)
+                .await
+                .is_empty(),
+            "a parked fleet holds no in-memory log ring"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn evict_lock_drops_the_entry_for_a_deleted_id() {
+        let first = lock_for("evict-me");
+        evict_lock("evict-me");
+        let second = lock_for("evict-me");
+        assert!(
+            !Arc::ptr_eq(&first, &second),
+            "an evicted id gets a fresh lock if ever named again"
+        );
+        evict_lock("evict-me");
     }
 }
 

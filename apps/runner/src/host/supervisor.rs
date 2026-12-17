@@ -2268,6 +2268,17 @@ async fn spawn_fleet_inner(
             tracing::warn!(fleet = %key, "could not hand the fleet state dir to the fleet user");
         }
     }
+    // Private scratch dir (`{state_dir}/tmp`, 0700, owned by the fleet uid/
+    // gid) before Cello spawns: `TMPDIR` points here instead of the shared
+    // container `/tmp`, so one tenant's temp files or symlinks are never
+    // visible to another fleet. Fail the spawn rather than hand it a missing
+    // or foreign-owned scratch dir.
+    crate::host::fleet_env::prepare_tmp_dir(
+        std::path::Path::new(&state_dir),
+        spec.uid,
+        spec.gid.or(spec.uid),
+    )
+    .await?;
     // The fleet holds its scope's key — the app's own prefix, or the
     // environment's own for a preview — minted lazily on first spawn so
     // upgrades need no manual step (SPEC, Scoped credentials).

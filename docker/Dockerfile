@@ -327,6 +327,11 @@ CMD ["/bin/sh", "/opt/noite/dev.sh"]
 
 # --- the published image (default target: last stage) ----------------------
 FROM base AS noite
+# glibc creates one malloc arena per thread by default (8 x cores on x86_64);
+# multi-threaded spawn/stop churn then holds many 64 MiB arenas in virtual and
+# resident memory. Two arenas keep small boxes bounded without serializing
+# allocation.
+ENV MALLOC_ARENA_MAX=2
 COPY --from=runner-build /out/noite-runner /usr/local/bin/noite-runner
 # Fixed Void sandbox controller bundle + meta (SPEC, Void sandbox
 # controller), deployed by the runner as `noite-void-sandbox`.

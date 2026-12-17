@@ -116,14 +116,15 @@ pub async fn run_forever(
             && !sleep_sweeping.swap(true, Ordering::SeqCst)
         {
             last_sleep_sweep = Instant::now();
-            let (pool2, cfg2, procs2, flag) = (
+            let (pool2, cfg2, procs2, logs2, flag) = (
                 pool.clone(),
                 cfg.clone(),
                 procs.clone(),
+                logs.clone(),
                 sleep_sweeping.clone(),
             );
             tokio::spawn(async move {
-                let parked = crate::host::sleep::sweep(&pool2, &cfg2, &procs2).await;
+                let parked = crate::host::sleep::sweep(&pool2, &cfg2, &procs2, &logs2).await;
                 if parked > 0 {
                     tracing::info!(parked, "sleep sweep");
                 }
@@ -167,17 +168,23 @@ pub async fn run_forever(
             && !pressure_sweeping.swap(true, Ordering::SeqCst)
         {
             last_pressure_sweep = Instant::now();
-            let (pool2, cfg2, procs2, deploying2, flag) = (
+            let (pool2, cfg2, procs2, logs2, deploying2, flag) = (
                 pool.clone(),
                 cfg.clone(),
                 procs.clone(),
+                logs.clone(),
                 deploying.clone(),
                 pressure_sweeping.clone(),
             );
             tokio::spawn(async move {
-                let parked =
-                    crate::host::sleep::sweep_under_pressure(&pool2, &cfg2, &procs2, &deploying2)
-                        .await;
+                let parked = crate::host::sleep::sweep_under_pressure(
+                    &pool2,
+                    &cfg2,
+                    &procs2,
+                    &logs2,
+                    &deploying2,
+                )
+                .await;
                 if parked > 0 {
                     tracing::info!(parked, "pressure sweep");
                 }

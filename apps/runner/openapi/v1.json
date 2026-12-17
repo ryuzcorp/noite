@@ -3818,6 +3818,13 @@
             },
             "type": "array"
           },
+          "gitUrl": {
+            "description": "Public clone remote for the project's Git smart-HTTP repository\n(`git.<base>/<slug>`). Absent on the wire when Git HTTP is not\npublicly reachable: hosted tenancy, external ingress, a\ntailscale-only tunnel, or a disabled/blank Git public base.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "id": {
             "description": "Stable project id (`app.id`).",
             "type": "string"
@@ -3865,6 +3872,10 @@
             "description": "DNS-safe handle (`app.slug`); the keyset pagination cursor.",
             "type": "string"
           },
+          "sourceMode": {
+            "description": "Where the project's source comes from: `git` (imported from GitHub or\ndeployed from Git), `void` (created or deployed through the Void upload\ncontract), or `unlinked` (neither yet).",
+            "type": "string"
+          },
           "status": {
             "description": "Observed lifecycle (`AppStatus`: `pending`, `provisioned`,\n`importing`, `error`, `building`, `deploying`, `running`,\n`sleeping`, `stopped`, `failed`).",
             "type": "string"
@@ -3886,6 +3897,7 @@
           "desiredState",
           "url",
           "domains",
+          "sourceMode",
           "createdAt",
           "updatedAt"
         ],

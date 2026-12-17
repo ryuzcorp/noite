@@ -42,6 +42,10 @@ services:
     # the container cgroup as before, and `single` keeps serving.
     environment:
       RUST_LOG: ${RUST_LOG:-noite_runner=info,tower_http=info}
+      # Bound glibc malloc arenas: the image defaults this to 2 so spawn/stop
+      # churn across worker threads cannot hold many 64 MiB arenas on a small
+      # box. An operator override wins.
+      MALLOC_ARENA_MAX: ${MALLOC_ARENA_MAX:-2}
       BASE_DOMAIN: ${BASE_DOMAIN:-noite.localhost}
       NOITE_DASHBOARD_ORIGINS: ${NOITE_DASHBOARD_ORIGINS:-}
       # Cloudflare Tunnel ingress (NOITE_INGRESS=tunnel): the runner spawns

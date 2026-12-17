@@ -1034,6 +1034,12 @@ async fn delete_inner(state: &AppState, id: &str) -> Result<(), ApiError> {
     // unaffected. Best-effort: the purge resume pass retries whatever a crash
     // leaves behind.
     crate::host::logs::tombstone_app(&app.id).await;
+    // The dead ids never sleep or wake again; evict their transition locks
+    // so the map does not grow with every delete.
+    sleep::evict_lock(&app.id);
+    for env_id in &env_ids {
+        sleep::evict_lock(env_id);
+    }
     if let Err(e) = db::delete_app_telemetry(&state.pool, &app.id).await {
         tracing::warn!(app_id = %app.id, error = %e, "app deleted but its metrics rows remain; the purge resume pass retries");
     }
@@ -1296,9 +1302,16 @@ async fn delete_inner(state: &AppState, id: &str) -> Result<(), ApiError> {
 
 /// Park an app now, skipping the idle check. `false` = it does not qualify.
 pub async fn sleep(state: &AppState, id: &str) -> Result<bool, ApiError> {
-    sleep::sleep_app(&state.pool, &state.config, &state.procs, id, true)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))
+    sleep::sleep_app(
+        &state.pool,
+        &state.config,
+        &state.procs,
+        &state.logs,
+        id,
+        true,
+    )
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))
 }
 
 #[cfg(test)]

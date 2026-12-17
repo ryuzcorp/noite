@@ -309,14 +309,20 @@ pub fn harden_data_dir(cfg: &Config) {
     for dir in &traverse {
         set(dir, 0o755);
     }
-    // Per-slug build/fleet/cache/environment parents: builds/<slug>/,
-    // fleets/<slug>/, cache/<slug>/ and envs/<slug>/ too. The bun cache
-    // leaf itself stays owner-only (build uid after the deploy hands it
-    // over), so the fleet uid can traverse but never read.
-    for top in ["builds", "fleets", "cache", "envs"] {
+    // Per-slug parents: builds/<slug>/ and envs/<slug>/ are
+    // traversal-only because app leaves live deeper (builds/<slug>/<ts>
+    // and envs/<slug>/<label>). fleets/<slug>/ and cache/<slug>/ are
+    // leaf dirs themselves (fleet state and the bun cache the fleet uid
+    // reads), so they stay owner-only across restarts.
+    for top in ["builds", "envs", "fleets", "cache"] {
+        let mode = if matches!(top, "builds" | "envs") {
+            0o755
+        } else {
+            0o700
+        };
         if let Ok(entries) = std::fs::read_dir(work.join(top)) {
             for entry in entries.flatten() {
-                set(&entry.path(), 0o755);
+                set(&entry.path(), mode);
             }
         }
     }
@@ -350,7 +356,7 @@ pub fn harden_data_dir(_cfg: &Config) {}
 
 #[cfg(test)]
 mod tests {
-    use super::{sandbox_unattributed, IsolationStatus, Tenancy};
+    use super::{harden_data_dir, sandbox_unattributed, IsolationStatus, Tenancy};
 
     #[test]
     fn degraded_attribution_is_single_or_hosted_without_cgroups_only() {
@@ -429,7 +435,7 @@ mod tests {
         .expect("seed stray mode");
         let mut cfg = crate::config::config_for_tests();
         cfg.work_dir = work.to_string_lossy().into_owned();
-        super::harden_data_dir(&cfg);
+        harden_data_dir(&cfg);
         let mode = |path: &std::path::Path| {
             std::fs::symlink_metadata(path)
                 .unwrap_or_else(|_| panic!("{} exists", path.display()))
@@ -441,9 +447,14 @@ mod tests {
         for top in ["builds", "fleets", "envs", "cache"] {
             assert_eq!(mode(&work.join(top)), 0o755, "{top} traverses only");
             for slug in ["hostile", "sibling"] {
+                let expected = if matches!(top, "builds" | "envs") {
+                    0o755
+                } else {
+                    0o700
+                };
                 assert_eq!(
                     mode(&work.join(top).join(slug)),
-                    0o755,
+                    expected,
                     "{top}/{slug} tightened from its hostile leftover"
                 );
             }
@@ -451,6 +462,58 @@ mod tests {
         // Deeper leaves keep their owner-only mode; strays go private.
         assert_eq!(mode(&leaf), 0o700, "app leaf stays private");
         assert_eq!(mode(&work.join("stray.txt")), 0o600, "stray file private");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A restart re-runs `harden_data_dir` over the live volume: leaf
+    /// fleet and cache dirs must stay owner-only while build/env
+    /// parents remain traversable.
+    #[cfg(unix)]
+    #[test]
+    fn harden_data_dir_is_idempotent_across_restart() {
+        let _restore = RestoreUmask(unsafe { libc::umask(0o077) });
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "noite-harden-restart-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let work = root.join("work");
+        for top in ["builds", "fleets", "envs", "cache"] {
+            let dir = work.join(top).join("app");
+            std::fs::create_dir_all(&dir).expect("seed slug dir");
+        }
+        let mut cfg = crate::config::config_for_tests();
+        cfg.work_dir = work.to_string_lossy().into_owned();
+        harden_data_dir(&cfg);
+        harden_data_dir(&cfg);
+        let mode = |path: &std::path::Path| {
+            std::fs::symlink_metadata(path)
+                .unwrap_or_else(|_| panic!("{} exists", path.display()))
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        assert_eq!(
+            mode(&work.join("fleets").join("app")),
+            0o700,
+            "fleet leaf stays owner-only"
+        );
+        assert_eq!(
+            mode(&work.join("cache").join("app")),
+            0o700,
+            "cache leaf stays owner-only"
+        );
+        for top in ["builds", "envs"] {
+            assert_eq!(
+                mode(&work.join(top).join("app")),
+                0o755,
+                "{top}/app stays traversable"
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
