@@ -392,6 +392,7 @@ fn single_mailbox_addr_spec(value: &str) -> Option<String> {
     let mut escaped = false;
     let mut lt = None;
     let mut gt = None;
+    let mut first_at = None;
     for (i, ch) in trimmed.char_indices() {
         if in_quotes {
             if escaped {
@@ -422,6 +423,11 @@ fn single_mailbox_addr_spec(value: &str) -> Option<String> {
                 }
                 gt = Some(i);
             }
+            '@' => {
+                if first_at.is_none() {
+                    first_at = Some(i);
+                }
+            }
             ',' | ';' | ':' | '(' | ')' | '[' | ']' | '\\' => return None,
             _ => {}
         }
@@ -432,6 +438,12 @@ fn single_mailbox_addr_spec(value: &str) -> Option<String> {
     let spec = match (lt, gt) {
         (Some(lt), Some(gt)) => {
             if gt < lt || !trimmed[gt + 1..].trim().is_empty() {
+                return None;
+            }
+            // A phrase that itself reads as an address is ambiguous: reject
+            // `<envelope>` preceded by `someone@else`, matching Void's
+            // single-mailbox check.
+            if first_at.is_some_and(|at| at < lt) {
                 return None;
             }
             &trimmed[lt + 1..gt]
@@ -1174,6 +1186,73 @@ mod tests {
         assert!(mismatch.contains("does not match"), "{mismatch}");
         let missing = mime_from_mismatch(b"To: a@example.com\r\n\r\nbody\r\n", "a@example.com");
         assert!(missing.unwrap().contains("no From header"));
+    }
+
+    /// The MIME From pin must refuse an ambiguous phrase that itself reads as
+    /// an address, plus the smuggling shapes Void's proxy refuses: duplicate
+    /// From headers (including `From :`), a bare CR and header control
+    /// bytes. A From inside a MIME part is body, never the message sender.
+    #[test]
+    fn mime_from_refuses_ambiguous_phrase_and_smuggling_shapes() {
+        let envelope = "acme@mail.example.test";
+        let ambiguous =
+            b"From: victim@example.com <acme@mail.example.test>\r\nSubject: x\r\n\r\nbody\r\n";
+        let detail = mime_from_mismatch(ambiguous, envelope).expect("ambiguous phrase refused");
+        assert!(detail.contains("single mailbox"), "{detail}");
+
+        let quoted_ok =
+            b"From: \"victim@example.com\" <acme@mail.example.test>\r\nSubject: x\r\n\r\nbody\r\n";
+        assert!(
+            mime_from_mismatch(quoted_ok, envelope).is_none(),
+            "a quoted display naming another address is only a phrase"
+        );
+
+        for raw in [
+            b"From: acme@mail.example.test\r\nFrom: victim@example.com\r\n\r\nbody\r\n".as_slice(),
+            b"From: acme@mail.example.test\r\nFrom : victim@example.com\r\n\r\nbody\r\n".as_slice(),
+            b"From: acme@mail.example.test\rFrom: victim@example.com\r\n\r\nbody\r\n".as_slice(),
+            b"From: acme@mail.example.test\r\nX-Bad: a\x01b\r\n\r\nbody\r\n".as_slice(),
+        ] {
+            assert!(
+                mime_from_mismatch(raw, envelope).is_some(),
+                "must refuse {:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+        assert!(mime_from_mismatch(
+            b"From: acme@mail.example.test\r\nFrom: victim@example.com\r\n\r\nbody\r\n",
+            envelope
+        )
+        .unwrap()
+        .contains("more than one From header"));
+        // The scan stops at the first empty line: a MIME part's own From is
+        // body, never the message sender.
+        let part_only = b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nFrom: victim@example.com\r\n\r\nbody\r\n";
+        assert!(mime_from_mismatch(part_only, envelope)
+            .expect("no top-level From")
+            .contains("no From header"));
+        let with_part =
+            b"From: acme@mail.example.test\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nFrom: victim@example.com\r\n\r\nbody\r\n";
+        assert!(mime_from_mismatch(with_part, envelope).is_none());
+    }
+
+    /// Custom headers share one 16 KiB cap, folded continuations included;
+    /// built-in headers are outside that cap.
+    #[test]
+    fn custom_mime_headers_are_bounded_by_bytes() {
+        let mut ok = b"From: a@example.com\r\nSubject: ".to_vec();
+        ok.extend(std::iter::repeat_n(b'x', 32 * 1024));
+        ok.extend_from_slice(b"\r\n\r\nbody\r\n");
+        assert!(validate_mime_safety(&ok).is_ok());
+        assert!(custom_headers_within_limit(&ok));
+        let mut raw = b"From: a@example.com\r\nX-Custom: ".to_vec();
+        raw.extend(std::iter::repeat_n(b'a', 16 * 1024 + 1));
+        raw.extend_from_slice(b"\r\n\r\nbody\r\n");
+        assert!(!custom_headers_within_limit(&raw));
+        let mut folded = b"From: a@example.com\r\nX-Fold: a\r\n ".to_vec();
+        folded.extend(std::iter::repeat_n(b'b', 16 * 1024));
+        folded.extend_from_slice(b"\r\n\r\nbody\r\n");
+        assert!(!custom_headers_within_limit(&folded));
     }
 
     #[test]

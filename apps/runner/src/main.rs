@@ -503,6 +503,11 @@ async fn main() -> anyhow::Result<()> {
     if !orphaned.is_empty() {
         tracing::info!(swept = orphaned.len(), "swept orphaned attempts on boot");
     }
+    // Finish the interrupted deploys' records: close their linked legacy
+    // deploy rows, mark the target failed, and give a Void deployment's
+    // event stream its terminal error event. The attempt rows are already
+    // failed by the sweep, so the deploy ends failed-and-retryable.
+    crate::host::deploy::recover_orphaned_deployments(&pool, &orphaned).await;
 
     // Install identity for the instance heartbeat: created on first boot and
     // snapshotted with the database, so a container recreation keeps the same

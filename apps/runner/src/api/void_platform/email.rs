@@ -2473,9 +2473,9 @@ async fn handle_send(state: &AppState, app: &App, body: &Map<String, Value>) -> 
     // matching Void's proxy precedence.
     let caller_key = as_str_option(body.get("idempotencyKey"));
     if let Some(key) = caller_key {
-        if key.is_empty() || key.len() > 128 || !key.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        if key.is_empty() || key.len() > 128 || !key.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
             return body_error(
-                "MIME_ERROR",
+                "INVALID_TO",
                 "invalid idempotency key",
                 StatusCode::BAD_REQUEST,
             );
@@ -4391,6 +4391,39 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(blocked["error"]["code"], "QUOTA_EXCEEDED");
+        assert_eq!(sink.data.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn idempotency_key_matches_void_character_set_and_error_code() {
+        let sink = start_sink().await;
+        let (state, _) = test_state(Some(sink.port), EmailRecipientsPolicy::Any).await;
+        insert_app(&state, "app_1", "app-one").await;
+        let app = db::get_app(&state.pool, "app_1").await.unwrap().unwrap();
+        let from = "app-one@mail.example.test";
+        // Void accepts printable ASCII including space in the idempotency key.
+        let body = send_body(from, "a@example.org", Some("key with space"), "Space");
+        let (status, first) = body_json(handle_send(&state, &app, &body).await).await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        assert_eq!(first["ok"], true, "{first}");
+        let (_, replay) = body_json(handle_send(&state, &app, &body).await).await;
+        assert_eq!(replay["operationId"], first["operationId"]);
+        assert_eq!(sink.data.lock().unwrap().len(), 1);
+
+        // Outside printable ASCII: refused with Void's INVALID_TO code.
+        for key in ["has\nnewline", "has\x7fdel"] {
+            let (status, refused) = body_json(
+                handle_send(
+                    &state,
+                    &app,
+                    &send_body(from, "a@example.org", Some(key), "Bad"),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+            assert_eq!(refused["error"]["code"], "INVALID_TO", "{refused}");
+        }
         assert_eq!(sink.data.lock().unwrap().len(), 1);
     }
 

@@ -861,6 +861,50 @@ async fn observe_attempt(state: AppState, app: crate::models::App, deployment_id
     }
 }
 
+/// Boot recovery for a Void deployment whose observer task died with the
+/// runner: its event stream has a start (and maybe progress) but no terminal
+/// event, so the CLI would wait forever. Append the terminal error event the
+/// orphan sweep's detail names, unless one already landed.
+pub(crate) async fn append_orphaned_error_event(
+    pool: &sqlx::SqlitePool,
+    deployment_id: &str,
+    detail: &str,
+) {
+    let rows: Vec<(String,)> = match sqlx::query_as(
+        "SELECT event_json FROM void_deploy_event WHERE deployment_id = ? ORDER BY seq ASC",
+    )
+    .bind(deployment_id)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(_) => return,
+    };
+    if rows.is_empty() {
+        return;
+    }
+    let terminal = rows.iter().any(|(raw,)| {
+        serde_json::from_str::<Value>(raw)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("event")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .is_some_and(|event| event == "done" || event == "error")
+    });
+    if terminal {
+        return;
+    }
+    let _ = append(
+        pool,
+        deployment_id,
+        &json!({ "event": "error", "message": detail, "step": "deploy" }),
+    )
+    .await;
+}
+
 /// Migration names the pipeline applied, parsed from the v1 deploy log's
 /// outcome line (`migrate: applied N, skipped M (applied: "a.sql", …)`).
 async fn applied_migration_names(

@@ -4772,6 +4772,30 @@ async fn drive_migration_protocol(
     Ok(())
 }
 
+/// Whether app migrations already completed for this deploy tree: a retry
+/// after a runner restart re-advances the same SHA, and skipping the
+/// migration endpoints guarantees the app's migrations are never run twice
+/// for one deploy. Logs the skip under the `migrate` step.
+async fn migrations_already_applied(
+    app_id: &str,
+    environment_id: Option<&str>,
+    sha: &str,
+    progress: &mut Progress<'_>,
+) -> anyhow::Result<bool> {
+    if !crate::deployment_target::migration_done(progress.pool, app_id, environment_id, sha).await?
+    {
+        return Ok(false);
+    }
+    progress
+        .step(
+            "migrate",
+            DeployStatus::Deploying,
+            "D1 migrations already applied for this deployment tree; skipping",
+        )
+        .await?;
+    Ok(true)
+}
+
 /// Run a Void app's D1 migrations through the staged generation's in-worker
 /// endpoints, before the activate serves them: the same protocol as
 /// [`migrate_void_app`], delivered by `cello invoke` (operator token and
@@ -4786,6 +4810,13 @@ async fn migrate_void_app_staged(
     staged: &void_cohost::StagedFleet,
 ) -> anyhow::Result<()> {
     let mut inputs = inputs;
+    let app_id = inputs.app.id.clone();
+    let environment_id = inputs.target.environment_id().map(str::to_string);
+    let sha = inputs.commit_sha.to_string();
+    if migrations_already_applied(&app_id, environment_id.as_deref(), &sha, inputs.progress).await?
+    {
+        return Ok(());
+    }
     let setup = begin_migrate(&mut inputs, "D1 migrations via the staged worker").await?;
     let client = void_migrate::MigrationClient::staged(
         staged_invoke_target(cello, staged),
@@ -4821,7 +4852,16 @@ async fn migrate_void_app_staged(
         &deployment_id,
         Some(&recover),
     )
-    .await
+    .await?;
+    crate::deployment_target::record_migration_done(
+        inputs.pool,
+        &app_id,
+        environment_id.as_deref(),
+        &sha,
+        &deployment_id,
+    )
+    .await?;
+    Ok(())
 }
 
 /// The staged-generation invoke target the staged migrations and the
@@ -4963,6 +5003,13 @@ async fn activate_after_staged_migrate(
 /// same protocol staged, through [`migrate_void_app_staged`].
 async fn migrate_void_app(inputs: MigrateInputs<'_, '_, '_>) -> anyhow::Result<()> {
     let mut inputs = inputs;
+    let app_id = inputs.app.id.clone();
+    let environment_id = inputs.target.environment_id().map(str::to_string);
+    let sha = inputs.commit_sha.to_string();
+    if migrations_already_applied(&app_id, environment_id.as_deref(), &sha, inputs.progress).await?
+    {
+        return Ok(());
+    }
     // The health gate above was the readiness probe, so a fleet that answers
     // it answers this too.
     let setup = begin_migrate(&mut inputs, "D1 migrations via the new worker").await?;
@@ -5018,7 +5065,16 @@ async fn migrate_void_app(inputs: MigrateInputs<'_, '_, '_>) -> anyhow::Result<(
         &deployment_id,
         Some(&recover),
     )
-    .await
+    .await?;
+    crate::deployment_target::record_migration_done(
+        inputs.pool,
+        &app_id,
+        environment_id.as_deref(),
+        &sha,
+        &deployment_id,
+    )
+    .await?;
+    Ok(())
 }
 /// Run a non-Void app's D1 `migrations_dir` through Cello's own migrator
 /// (`cello d1 migrations apply`, wrangler semantics: ordered `NNNN_name.sql`
@@ -5043,6 +5099,14 @@ async fn migrate_tenant_d1(
     deploy_root: &Path,
     progress: &mut Progress<'_>,
 ) -> anyhow::Result<()> {
+    let app_id = progress.app_id.to_string();
+    let environment_id = progress.environment_id.clone();
+    let marker_sha = progress.sha.clone().filter(|sha| !sha.is_empty());
+    if let Some(sha) = marker_sha.as_deref() {
+        if migrations_already_applied(&app_id, environment_id.as_deref(), sha, progress).await? {
+            return Ok(());
+        }
+    }
     // Fresh store env at migration time, not the deploy's pre-stage one: the
     // fleet's operator token is minted while the fleet starts (after the
     // stage), and `cello d1` authenticates to the node with it — a pre-stage
@@ -5134,6 +5198,17 @@ async fn migrate_tenant_d1(
         progress
             .log(DeployStatus::Deploying, "migrate: no migrations to run\n")
             .await?;
+    }
+    if let Some(sha) = marker_sha.as_deref() {
+        let done_id = progress.id.clone().unwrap_or_else(|| sha.to_string());
+        crate::deployment_target::record_migration_done(
+            progress.pool,
+            &app_id,
+            environment_id.as_deref(),
+            sha,
+            &done_id,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -5955,6 +6030,59 @@ async fn clear_divert_hold_row(pool: &SqlitePool, app: &App, target: &DeployTarg
         tracing::warn!(error = %format!("{e:#}"), "diverted-deploy hold row clear failed");
     }
 }
+
+/// Close the legacy deploy rows and Void event streams of target attempts the
+/// boot orphan sweep just failed. Without this a restart after the staged
+/// migrations (before activation) leaves the linked `deploy` row `deploying`
+/// for a full stall budget and the Void CLI's event stream with no terminal
+/// event; the attempt is already `failed` and retryable, so the cleanup makes
+/// the whole deploy end failed-and-retryable consistently.
+pub async fn recover_orphaned_deployments(
+    pool: &SqlitePool,
+    orphaned: &[crate::deployment_target::OrphanSweep],
+) {
+    let mut candidates: Vec<crate::deployment_target::OrphanSweep> = orphaned.to_vec();
+    // A crash after sweep_orphaned_attempts committed and before this
+    // cleanup finished leaves rows the sweep now skips (they are already
+    // failed). Reselect them by the sweep's error prefix so the next boot
+    // finishes the same guarded, repeat-safe cleanup.
+    match crate::deployment_target::failed_orphan_attempts(pool).await {
+        Ok(rows) => candidates.extend(rows),
+        Err(e) => tracing::warn!(
+            error = %e,
+            "orphan recovery: failed-attempt rescan failed"
+        ),
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut closed = Vec::new();
+    for orphan in &candidates {
+        if !seen.insert(orphan.deployment_id.as_str()) {
+            continue;
+        }
+        if let Some(deploy_id) = orphan.deploy_id.as_deref() {
+            match db::close_orphaned_deploy(pool, deploy_id, &orphan.error).await {
+                Ok(Some(target)) => closed.push(target),
+                Ok(None) => {}
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    deployment = %orphan.deployment_id,
+                    deploy = %deploy_id,
+                    "orphan recovery: legacy deploy row close failed"
+                ),
+            }
+        }
+        crate::api::void_platform::drive::append_orphaned_error_event(
+            pool,
+            &orphan.deployment_id,
+            &orphan.error,
+        )
+        .await;
+    }
+    if !closed.is_empty() {
+        crate::host::auto_deploy::note_stalled(pool, &closed).await;
+    }
+}
+
 /// Boot recovery for diverted flips: every persisted hold names the last
 /// good pins (the pointer may already be on a never-migrated generation),
 /// so reactivate them before the first tick rebuilds the edge table. A
@@ -12421,5 +12549,476 @@ mod tests {
             "no seed file, no stamp"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A runner restart after staged migrations completed (target row in
+    /// `Migrating`) is recovered on boot as a failed, retryable deploy: the
+    /// target attempt and its linked legacy deploy row close immediately,
+    /// the app chip says failed, the Void event stream gets its terminal
+    /// error event, and the same SHA can advance a fresh attempt whose
+    /// migration step is skipped because this tree already migrated.
+    #[tokio::test]
+    async fn restart_after_migrations_before_activation_recovers_failed_and_retryable() {
+        use crate::deployment_target::{
+            advance_desired, ensure_production_target, get_deployment, record_attempt_deploy_id,
+            record_migration_done, transition, AdvanceOutcome, TargetDeployStatus, TargetIntent,
+            TransitionOutcome,
+        };
+        let harness = crate::api::tests::Harness::new().await;
+        let pool = &harness.state.pool;
+        crate::deployment_target::store::apply_schema(pool)
+            .await
+            .expect("targets schema");
+        let app = harness.seed_app("restartrec").await;
+        let target = ensure_production_target(pool, &app.id)
+            .await
+            .expect("target");
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let AdvanceOutcome::Advanced {
+            generation,
+            deployment_id,
+        } = advance_desired(pool, &target.id, sha, TargetIntent::Deploy)
+            .await
+            .expect("advance")
+        else {
+            panic!("first advance must allocate");
+        };
+        // The pipeline created its legacy deploy row, linked it, and walked
+        // the target through the staged migrate to `Migrating`.
+        let deploy = crate::db::upsert_deploy(
+            pool,
+            None,
+            &app.id,
+            None,
+            crate::models::DeployStatus::Deploying,
+            Some(sha),
+            "▸ migrate: D1 migrations via the staged worker\n",
+        )
+        .await
+        .expect("deploy row");
+        assert!(
+            record_attempt_deploy_id(pool, &target.id, &deployment_id, generation, &deploy.id)
+                .await
+                .expect("link")
+        );
+        for next in [
+            TargetDeployStatus::Building,
+            TargetDeployStatus::Checking,
+            TargetDeployStatus::Staging,
+            TargetDeployStatus::Migrating,
+        ] {
+            assert_eq!(
+                transition(pool, &target.id, &deployment_id, generation, next, None)
+                    .await
+                    .expect("stage"),
+                TransitionOutcome::Applied,
+                "{next:?}"
+            );
+        }
+        // The staged migration completed, the deploy is a Void upload stream.
+        record_migration_done(pool, &app.id, None, sha, &deploy.id)
+            .await
+            .expect("record migration");
+        sqlx::query(
+            "INSERT INTO void_deploy_event (deployment_id, seq, event_json) VALUES (?, 1, ?)",
+        )
+        .bind(&deployment_id)
+        .bind(r#"{"event":"start"}"#)
+        .execute(pool)
+        .await
+        .expect("event");
+        // A restart: the in-memory run is gone (no cancel token) and the row
+        // is older than the boot sweep's zero budget.
+        sqlx::query("UPDATE target_deployment SET updated_at = ? WHERE id = ?")
+            .bind("2020-01-01T00:00:00.000Z")
+            .bind(&deployment_id)
+            .execute(pool)
+            .await
+            .expect("backdate");
+        let closed = crate::deployment_target::sweep_orphaned_attempts(pool, 0, None, &|_| false)
+            .await
+            .expect("sweep");
+        assert_eq!(closed.len(), 1);
+        super::recover_orphaned_deployments(pool, &closed).await;
+
+        let attempt = get_deployment(pool, &deployment_id)
+            .await
+            .expect("read")
+            .expect("attempt");
+        assert_eq!(attempt.status, TargetDeployStatus::Failed);
+        let detail = attempt.error.clone().expect("orphan detail");
+        assert!(detail.contains("orphaned attempt"), "{detail}");
+
+        let v1 = crate::db::get_deploy(pool, &app.id, &deploy.id)
+            .await
+            .expect("read v1")
+            .expect("v1 row");
+        assert_eq!(v1.status, crate::models::DeployStatus::Failed);
+        assert!(v1
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("orphaned attempt"));
+        assert!(v1.log.contains("ERROR: orphaned attempt"), "{}", v1.log);
+        assert_eq!(
+            crate::db::get_app(pool, &app.id)
+                .await
+                .expect("read app")
+                .expect("app")
+                .status,
+            crate::models::AppStatus::Failed
+        );
+
+        let events: Vec<(String,)> = sqlx::query_as(
+            "SELECT event_json FROM void_deploy_event WHERE deployment_id = ? ORDER BY seq",
+        )
+        .bind(&deployment_id)
+        .fetch_all(pool)
+        .await
+        .expect("events");
+        let last: serde_json::Value =
+            serde_json::from_str(&events.last().expect("terminal event").0).expect("json");
+        assert_eq!(last["event"], "error", "{last}");
+        assert_eq!(last["message"], detail.as_str(), "{last}");
+
+        // The migration marker survives the restart; a retry of the same SHA
+        // allocates a fresh queued attempt.
+        assert!(
+            crate::deployment_target::migration_done(pool, &app.id, None, sha)
+                .await
+                .expect("marker")
+        );
+        let AdvanceOutcome::Advanced {
+            generation: retry_generation,
+            deployment_id: retry_id,
+        } = advance_desired(pool, &target.id, sha, TargetIntent::Deploy)
+            .await
+            .expect("retry advance")
+        else {
+            panic!("a failed attempt must be retryable for the same SHA");
+        };
+        assert!(retry_generation > generation);
+        assert_ne!(retry_id, deployment_id);
+        assert_eq!(
+            get_deployment(pool, &retry_id)
+                .await
+                .expect("read")
+                .expect("retry")
+                .status,
+            TargetDeployStatus::Queued
+        );
+    }
+
+    /// A crash after sweep_orphaned_attempts committed but before the
+    /// follow-up cleanup ran must not strand the deploy: the next boot
+    /// reselects the sweep-failed attempt and finishes the same guarded
+    /// cleanup, and repeating recovery changes nothing.
+    #[tokio::test]
+    async fn boot_recovery_resumes_after_crash_between_sweep_and_cleanup() {
+        use crate::deployment_target::{
+            advance_desired, ensure_production_target, get_deployment, record_attempt_deploy_id,
+            transition, AdvanceOutcome, TargetDeployStatus, TargetIntent, TransitionOutcome,
+        };
+        let harness = crate::api::tests::Harness::new().await;
+        let pool = &harness.state.pool;
+        crate::deployment_target::store::apply_schema(pool)
+            .await
+            .expect("targets schema");
+        let app = harness.seed_app("restartcrash").await;
+        let target = ensure_production_target(pool, &app.id)
+            .await
+            .expect("target");
+        let sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let AdvanceOutcome::Advanced {
+            generation,
+            deployment_id,
+        } = advance_desired(pool, &target.id, sha, TargetIntent::Deploy)
+            .await
+            .expect("advance")
+        else {
+            panic!("first advance must allocate");
+        };
+        let deploy = crate::db::upsert_deploy(
+            pool,
+            None,
+            &app.id,
+            None,
+            crate::models::DeployStatus::Deploying,
+            Some(sha),
+            "▸ migrate: D1 migrations via the staged worker\n",
+        )
+        .await
+        .expect("deploy row");
+        assert!(
+            record_attempt_deploy_id(pool, &target.id, &deployment_id, generation, &deploy.id)
+                .await
+                .expect("link")
+        );
+        for next in [
+            TargetDeployStatus::Building,
+            TargetDeployStatus::Checking,
+            TargetDeployStatus::Staging,
+            TargetDeployStatus::Migrating,
+        ] {
+            assert_eq!(
+                transition(pool, &target.id, &deployment_id, generation, next, None)
+                    .await
+                    .expect("stage"),
+                TransitionOutcome::Applied,
+                "{next:?}"
+            );
+        }
+        sqlx::query(
+            "INSERT INTO void_deploy_event (deployment_id, seq, event_json) VALUES (?, 1, ?)",
+        )
+        .bind(&deployment_id)
+        .bind(r#"{"event":"start"}"#)
+        .execute(pool)
+        .await
+        .expect("event");
+        sqlx::query("UPDATE target_deployment SET updated_at = ? WHERE id = ?")
+            .bind("2020-01-01T00:00:00.000Z")
+            .bind(&deployment_id)
+            .execute(pool)
+            .await
+            .expect("backdate");
+
+        // Boot 1: the sweep commits the failed attempt, then the runner
+        // crashes before the linked-row/event cleanup runs.
+        let closed = crate::deployment_target::sweep_orphaned_attempts(pool, 0, None, &|_| false)
+            .await
+            .expect("sweep");
+        assert_eq!(closed.len(), 1);
+        assert_eq!(
+            get_deployment(pool, &deployment_id)
+                .await
+                .expect("read")
+                .expect("attempt")
+                .status,
+            TargetDeployStatus::Failed
+        );
+        let still_open = crate::db::get_deploy(pool, &app.id, &deploy.id)
+            .await
+            .expect("read v1")
+            .expect("v1 row");
+        assert_eq!(
+            still_open.status,
+            crate::models::DeployStatus::Deploying,
+            "the crash left the linked row in flight"
+        );
+        let events: Vec<(String,)> = sqlx::query_as(
+            "SELECT event_json FROM void_deploy_event WHERE deployment_id = ? ORDER BY seq",
+        )
+        .bind(&deployment_id)
+        .fetch_all(pool)
+        .await
+        .expect("events");
+        assert_eq!(events.len(), 1, "no terminal event yet");
+
+        // Boot 2: the sweep skips the already-failed row; recovery reselects
+        // it by the orphan prefix and finishes the cleanup.
+        let next_sweep =
+            crate::deployment_target::sweep_orphaned_attempts(pool, 0, None, &|_| false)
+                .await
+                .expect("second sweep");
+        assert!(next_sweep.is_empty());
+        super::recover_orphaned_deployments(pool, &next_sweep).await;
+
+        let attempt = get_deployment(pool, &deployment_id)
+            .await
+            .expect("read")
+            .expect("attempt");
+        let detail = attempt.error.clone().expect("orphan detail");
+        let v1 = crate::db::get_deploy(pool, &app.id, &deploy.id)
+            .await
+            .expect("read v1")
+            .expect("v1 row");
+        assert_eq!(v1.status, crate::models::DeployStatus::Failed);
+        assert!(v1.log.contains("ERROR: orphaned attempt"), "{}", v1.log);
+        assert_eq!(
+            crate::db::get_app(pool, &app.id)
+                .await
+                .expect("read app")
+                .expect("app")
+                .status,
+            crate::models::AppStatus::Failed
+        );
+        let events: Vec<(String,)> = sqlx::query_as(
+            "SELECT event_json FROM void_deploy_event WHERE deployment_id = ? ORDER BY seq",
+        )
+        .bind(&deployment_id)
+        .fetch_all(pool)
+        .await
+        .expect("events");
+        assert_eq!(events.len(), 2, "{events:?}");
+        let last: serde_json::Value =
+            serde_json::from_str(&events[1].0).expect("terminal event json");
+        assert_eq!(last["event"], "error", "{last}");
+        assert_eq!(last["message"], detail.as_str(), "{last}");
+
+        // Repeating recovery on the next boot is a no-op: no duplicate log
+        // line or terminal event.
+        let empty = crate::deployment_target::sweep_orphaned_attempts(pool, 0, None, &|_| false)
+            .await
+            .expect("third sweep");
+        super::recover_orphaned_deployments(pool, &empty).await;
+        let v1_again = crate::db::get_deploy(pool, &app.id, &deploy.id)
+            .await
+            .expect("read v1")
+            .expect("v1 row");
+        assert_eq!(
+            v1_again.log.matches("ERROR: orphaned attempt").count(),
+            1,
+            "{}",
+            v1_again.log
+        );
+        let event_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM void_deploy_event WHERE deployment_id = ?")
+                .bind(&deployment_id)
+                .fetch_one(pool)
+                .await
+                .expect("event count");
+        assert_eq!(event_count, 2, "no duplicate terminal event");
+    }
+
+    /// The migration guard skips re-invoking the migration endpoints when a
+    /// retry re-advances the same deploy tree, while a different SHA still
+    /// runs the protocol.
+    #[tokio::test]
+    async fn staged_migrate_skips_when_the_tree_already_migrated() {
+        let seam = StagedSeam::spawn("migskip").await;
+        crate::deployment_target::store::apply_schema(&seam.pool)
+            .await
+            .expect("targets schema");
+        seam.write_capabilities();
+        seam.write_invoke(
+            "invoke-app",
+            200,
+            r#"{"ok":true,"migrations":[{"name":"0001.sql","applied":true}]}"#,
+        );
+        seam.write_invoke("invoke-auth", 200, r#"{"ok":true}"#);
+        let (log, dir) = seam.fake_env();
+        let env = vec![
+            ("FAKE_CELLO_LOG", log.as_str()),
+            ("FAKE_CELLO_DIR", dir.as_str()),
+        ];
+        let cello = seam.cello(&env);
+        let target = DeployTarget::Production;
+        let app_side = crate::host::void_cohost::FleetApp {
+            dir: seam.root.path(),
+            cwd: None,
+            timeout: std::time::Duration::from_secs(30),
+            sourcemap: None,
+            read_root: None,
+        };
+        let staged = crate::host::void_cohost::stage_fleet_in_order(
+            &seam.pool,
+            &seam.app.id,
+            None,
+            &cello,
+            &[],
+            &app_side,
+        )
+        .await
+        .expect("stage");
+        let app_calls = |calls: &[String]| {
+            calls
+                .iter()
+                .filter(|call| call.contains("--path /__void/migrate/app "))
+                .count()
+        };
+        let mut first = Progress {
+            pool: &seam.pool,
+            app_id: &seam.app.id,
+            cancel: None,
+            environment_id: None,
+            sha: Some("abc123".to_string()),
+            id: None,
+            step: "migrate",
+        };
+        migrate_void_app_staged(
+            MigrateInputs {
+                pool: &seam.pool,
+                cfg: &seam.cfg,
+                app: &seam.app,
+                target: &target,
+                src_dir: seam.src.path(),
+                deploy_root: seam.root.path(),
+                commit_sha: "abc123",
+                progress: &mut first,
+            },
+            &cello,
+            &staged,
+        )
+        .await
+        .expect("first migrate");
+        assert_eq!(app_calls(&seam.invocations()), 1);
+
+        // The runner restarted and a retry re-runs the same SHA: no
+        // migration endpoint is invoked again.
+        let mut retry = Progress {
+            pool: &seam.pool,
+            app_id: &seam.app.id,
+            cancel: None,
+            environment_id: None,
+            sha: Some("abc123".to_string()),
+            id: None,
+            step: "migrate",
+        };
+        migrate_void_app_staged(
+            MigrateInputs {
+                pool: &seam.pool,
+                cfg: &seam.cfg,
+                app: &seam.app,
+                target: &target,
+                src_dir: seam.src.path(),
+                deploy_root: seam.root.path(),
+                commit_sha: "abc123",
+                progress: &mut retry,
+            },
+            &cello,
+            &staged,
+        )
+        .await
+        .expect("retry migrate skips");
+        assert_eq!(
+            app_calls(&seam.invocations()),
+            1,
+            "the same tree never migrates twice"
+        );
+        let retry_log: String = sqlx::query_scalar("SELECT log FROM deploy WHERE id = ?")
+            .bind(retry.id.clone().expect("retry deploy row"))
+            .fetch_one(&seam.pool)
+            .await
+            .expect("log");
+        assert!(retry_log.contains("already applied"), "{retry_log}");
+
+        // A different SHA is a different deploy tree and runs migrations.
+        let mut other = Progress {
+            pool: &seam.pool,
+            app_id: &seam.app.id,
+            cancel: None,
+            environment_id: None,
+            sha: Some("def456".to_string()),
+            id: None,
+            step: "migrate",
+        };
+        migrate_void_app_staged(
+            MigrateInputs {
+                pool: &seam.pool,
+                cfg: &seam.cfg,
+                app: &seam.app,
+                target: &target,
+                src_dir: seam.src.path(),
+                deploy_root: seam.root.path(),
+                commit_sha: "def456",
+                progress: &mut other,
+            },
+            &cello,
+            &staged,
+        )
+        .await
+        .expect("different sha migrates");
+        assert_eq!(app_calls(&seam.invocations()), 2);
     }
 }

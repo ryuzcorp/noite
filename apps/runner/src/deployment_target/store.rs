@@ -816,12 +816,19 @@ async fn fail_if_queued_inner(
         FailQueuedOutcome::Ignored
     })
 }
+/// Prefix of the detail the orphan sweep writes on a failed attempt, so boot
+/// recovery can reselect sweep-failed attempts when a crash interrupted the
+/// follow-up cleanup.
+pub const ORPHANED_ATTEMPT_PREFIX: &str = "orphaned attempt:";
+
 /// One orphaned attempt the sweep closed: the deployment and the target it
 /// blocked, so the caller can log both.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrphanSweep {
     pub deployment_id: String,
     pub target_id: String,
+    pub deploy_id: Option<String>,
+    pub error: String,
 }
 
 /// A `queued` attempt waits for the app claim behind a running deploy, and
@@ -897,15 +904,17 @@ pub async fn sweep_orphaned_attempts(
         if has_token(&row.id) {
             continue;
         }
-        let detail = "orphaned attempt: no live run owns this deployment \
+        let detail = format!(
+            "{ORPHANED_ATTEMPT_PREFIX} no live run owns this deployment \
              (the runner restarted or the driving run died without closing it); \
-             redeploy to retry";
+             redeploy to retry"
+        );
         let written = sqlx::query(
             "UPDATE target_deployment SET status = 'failed', error = ?, updated_at = ? \
              WHERE id = ? AND status IN \
              ('queued','building','checking','staging','migrating','activating')",
         )
-        .bind(detail)
+        .bind(&detail)
         .bind(now_iso())
         .bind(&row.id)
         .execute(pool)
@@ -915,11 +924,38 @@ pub async fn sweep_orphaned_attempts(
             closed.push(OrphanSweep {
                 deployment_id: row.id,
                 target_id: row.target_id,
+                deploy_id: row.deploy_id,
+                error: detail.clone(),
             });
         }
     }
     Ok(closed)
 }
+
+/// Attempts a previous boot's orphan sweep already closed as failed. The
+/// sweep only selects in-flight rows, so a crash between its commit and the
+/// linked-row/event cleanup would otherwise never be retried; selecting them
+/// by the sweep's own error prefix lets the next boot finish idempotently.
+pub async fn failed_orphan_attempts(pool: &SqlitePool) -> sqlx::Result<Vec<OrphanSweep>> {
+    let rows: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT id, target_id, deploy_id, error FROM target_deployment \
+         WHERE status = 'failed' AND error LIKE ? \
+         ORDER BY updated_at DESC LIMIT 200",
+    )
+    .bind(format!("{ORPHANED_ATTEMPT_PREFIX}%"))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(deployment_id, target_id, deploy_id, error)| OrphanSweep {
+            deployment_id,
+            target_id,
+            deploy_id,
+            error: error.unwrap_or_else(|| format!("{ORPHANED_ATTEMPT_PREFIX} redeploy to retry")),
+        })
+        .collect())
+}
+
 /// A persisted diverted-deploy route hold: the boot sweep must re-hold the
 /// route and reactivate the pins, and a later divert inherits the pins
 /// instead of capturing the current (possibly failed) pointer. A row
@@ -1156,6 +1192,12 @@ pub async fn delete_app_attempt_rows_for(
     .bind(app_id)
     .execute(&mut **tx)
     .await?;
+    if side_table_exists(tx, "target_migration_done").await? {
+        sqlx::query("DELETE FROM target_migration_done WHERE app_id = ?")
+            .bind(app_id)
+            .execute(&mut **tx)
+            .await?;
+    }
     Ok(())
 }
 
@@ -1185,6 +1227,68 @@ pub async fn find_void_migration_attempt(
         Some(owner) if owner != app_id => Ok(None),
         _ => Ok(Some(mapping)),
     }
+}
+
+/// Whether app migrations for this target tree already completed. Scoped by
+/// app + environment (production is `None`) + SHA, so every retry or later
+/// generation of the same deploy tree can skip re-running them.
+pub async fn migration_done(
+    pool: &SqlitePool,
+    app_id: &str,
+    environment_id: Option<&str>,
+    sha: &str,
+) -> sqlx::Result<bool> {
+    let exists: Option<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'target_migration_done'",
+    )
+    .fetch_optional(pool)
+    .await?;
+    if exists.is_none() {
+        return Ok(false);
+    }
+    let found: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM target_migration_done \
+         WHERE app_id = ? AND environment_id = ? AND sha = ? LIMIT 1",
+    )
+    .bind(app_id)
+    .bind(environment_id.unwrap_or(""))
+    .bind(sha)
+    .fetch_optional(pool)
+    .await?;
+    Ok(found.is_some())
+}
+
+/// Persist that app migrations completed for one target tree. First writer
+/// wins: a retry of the same tree records the same fact harmlessly.
+pub async fn record_migration_done(
+    pool: &SqlitePool,
+    app_id: &str,
+    environment_id: Option<&str>,
+    sha: &str,
+    deployment_id: &str,
+) -> sqlx::Result<()> {
+    let exists: Option<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'target_migration_done'",
+    )
+    .fetch_optional(pool)
+    .await?;
+    if exists.is_none() {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO target_migration_done \
+         (app_id, environment_id, sha, deployment_id, completed_at) \
+         VALUES (?, ?, ?, ?, ?) \
+         ON CONFLICT(app_id, environment_id, sha) DO NOTHING",
+    )
+    .bind(app_id)
+    .bind(environment_id.unwrap_or(""))
+    .bind(sha)
+    .bind(deployment_id)
+    .bind(now_iso())
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Record the Wrangler config a diverted flip's migrated generation serves

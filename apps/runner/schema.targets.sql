@@ -140,3 +140,15 @@ CREATE TABLE IF NOT EXISTS void_migration_attempt (
   deployment_id TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
+-- One row per (app, environment, sha) whose app migrations completed
+-- successfully: a retry after a runner restart (or any later generation of
+-- the same SHA) skips re-invoking the migration endpoints, so migrations
+-- never run twice for one deploy. CREATE-only like the rest of this file.
+CREATE TABLE IF NOT EXISTS target_migration_done (
+  app_id TEXT NOT NULL,
+  environment_id TEXT NOT NULL DEFAULT '',
+  sha TEXT NOT NULL,
+  deployment_id TEXT NOT NULL,
+  completed_at TEXT NOT NULL,
+  PRIMARY KEY (app_id, environment_id, sha)
+);

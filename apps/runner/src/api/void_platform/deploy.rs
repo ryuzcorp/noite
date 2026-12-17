@@ -9,7 +9,6 @@
 //! this module translates attempt states into Void deploy events.
 
 use axum::{
-    body::Bytes,
     extract::{Extension, Path as AxPath, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
@@ -125,6 +124,7 @@ pub(super) async fn cas_read(cfg: &crate::config::Config, key: &str) -> anyhow::
     Ok(bytes)
 }
 
+#[cfg(test)]
 async fn cas_write(cfg: &crate::config::Config, key: &str, bytes: &[u8]) -> anyhow::Result<()> {
     // Unique scratch path: concurrent writers of the same digest must never
     // truncate or delete each other's transfer file.
@@ -134,9 +134,19 @@ async fn cas_write(cfg: &crate::config::Config, key: &str, bytes: &[u8]) -> anyh
         crate::models::new_id()
     ));
     tokio::fs::write(&dest, bytes).await?;
-    let result = s3::s3_cp_upload(cfg, &dest, key).await;
+    let result = cas_upload_file(cfg, key, &dest).await;
     let _ = tokio::fs::remove_file(&dest).await;
-    result.map_err(|e| anyhow::anyhow!("{e:#}"))
+    result
+}
+
+async fn cas_upload_file(
+    cfg: &crate::config::Config,
+    key: &str,
+    path: &std::path::Path,
+) -> anyhow::Result<()> {
+    s3::s3_cp_upload(cfg, path, key)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:#}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -886,23 +896,98 @@ async fn take_expectation(
 }
 
 /// Digest/size checks, CAS write, and the single-use mark for one uploaded
-/// body. The bound on the body comes from the looked-up expectation, so the
-/// caller enforces it while streaming.
+/// body. The body is streamed to a scratch file while it is hashed, so the
+/// runner never holds a whole upload in memory.
 #[allow(clippy::result_large_err)] // Response is the natural error type for these handlers.
-async fn receive_verified(
+async fn receive_streamed(
     state: &AppState,
     token: &str,
     kind: &str,
     exp: &UploadExpectation,
-    body: Bytes,
+    body: axum::body::Body,
 ) -> Result<(), axum::response::Response> {
-    if body.len() as i64 != exp.size {
+    let dest = std::env::temp_dir().join(format!(
+        "void-upload-{}-{}.bin",
+        digest(token),
+        crate::models::new_id()
+    ));
+    let result = stream_and_store(state, token, kind, exp, body, &dest).await;
+    let _ = tokio::fs::remove_file(&dest).await;
+    result
+}
+
+#[allow(clippy::result_large_err)] // Response is the natural error type for these handlers.
+async fn stream_and_store(
+    state: &AppState,
+    token: &str,
+    kind: &str,
+    exp: &UploadExpectation,
+    body: axum::body::Body,
+    dest: &std::path::Path,
+) -> Result<(), axum::response::Response> {
+    use futures::StreamExt as _;
+    use sha2::{Digest as _, Sha256};
+    use tokio::io::AsyncWriteExt as _;
+
+    let mut file = match tokio::fs::File::create(dest).await {
+        Ok(file) => file,
+        Err(e) => {
+            tracing::error!(error = %e, "void upload scratch create failed");
+            return Err(err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "store unavailable".into(),
+            ));
+        }
+    };
+    let limit = (exp.size.max(0) as u64 + 1024 * 1024).min(MAX_ASSET_BYTES + 1024 * 1024);
+    let mut md5 = md5::Context::new();
+    let mut sha256 = Sha256::new();
+    let mut total: u64 = 0;
+    let mut stream = body.into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(_) => {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "uploaded bytes could not be read".into(),
+                ));
+            }
+        };
+        total = total.saturating_add(chunk.len() as u64);
+        if total > limit {
+            return Err(err(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "invalid_request",
+                "uploaded bytes exceed the declared size".into(),
+            ));
+        }
+        md5.consume(&chunk);
+        sha256.update(&chunk);
+        if let Err(e) = file.write_all(&chunk).await {
+            tracing::error!(error = %e, "void upload scratch write failed");
+            return Err(err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "store unavailable".into(),
+            ));
+        }
+    }
+    if let Err(e) = file.flush().await {
+        tracing::error!(error = %e, "void upload scratch flush failed");
         return Err(err(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "uploaded bytes do not match the declared size or digest".into(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+            "store unavailable".into(),
         ));
     }
+    drop(file);
+
+    let received_md5 = format!("{:x}", md5.finalize());
+    let received_sha256 = super::hex(sha256.finalize().as_slice());
+    let size_ok = total as i64 == exp.size;
     let (key, received_digest) = if kind == "asset" {
         // Size + MD5 are raw-content digests, rechecked here; a mismatch
         // keeps the URL unspent so the CLI can retry the PUT. The `blake3`
@@ -910,8 +995,7 @@ async fn receive_verified(
         // `base64(content) + ext`), so it is checked at finalize in
         // `drive_upload`, where the asset path — and hence the ext — is
         // known. Keys stay project-scoped regardless.
-        let received_md5 = format!("{:x}", md5::compute(&body));
-        if Some(received_md5.as_str()) != exp.md5.as_deref() {
+        if !size_ok || Some(received_md5.as_str()) != exp.md5.as_deref() {
             return Err(err(
                 StatusCode::BAD_REQUEST,
                 "invalid_request",
@@ -923,11 +1007,15 @@ async fn receive_verified(
             received_md5,
         )
     } else {
-        use sha2::{Digest, Sha256};
-        let mut hasher = Sha256::new();
-        hasher.update(&body);
-        let received_sha = super::hex(hasher.finalize().as_slice());
-        if Some(received_sha.clone()) != exp.sha256 {
+        // Store uploads declare both SHA-256 and MD5; legacy uploads only
+        // SHA-256. Every declared digest must match, and the byte count must
+        // equal the declared size.
+        let md5_matches = exp
+            .md5
+            .as_deref()
+            .filter(|declared| !declared.is_empty())
+            .is_none_or(|declared| declared == received_md5);
+        if !size_ok || Some(received_sha256.clone()) != exp.sha256 || !md5_matches {
             return Err(err(
                 StatusCode::BAD_REQUEST,
                 "invalid_request",
@@ -940,14 +1028,14 @@ async fn receive_verified(
         } else {
             legacy_worker_key(sha256)
         };
-        (key, received_sha)
+        (key, received_sha256)
     };
     // Serialize the write and its received-mark with the GC's final
     // check-and-delete for this key: if the GC wins the lock first, this PUT
     // lands fresh bytes after the delete; if this PUT wins, its unexpired
     // upload row makes the GC skip the key.
     let _cas_guard = super::cas_gc::lock_cas_key(&key).await;
-    if let Err(e) = cas_write(&state.config, &key, &body).await {
+    if let Err(e) = cas_upload_file(&state.config, &key, dest).await {
         tracing::error!(error = %e, key = %key, "void CAS write failed");
         return Err(err(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -957,10 +1045,10 @@ async fn receive_verified(
     }
     let marked = if kind == "asset" {
         sqlx::query("UPDATE void_upload SET received = 1, received_size = ?, received_md5 = ? WHERE token_digest = ? AND received = 0")
-            .bind(body.len() as i64).bind(&received_digest).bind(digest(token))
+            .bind(total as i64).bind(&received_digest).bind(digest(token))
     } else {
         sqlx::query("UPDATE void_upload SET received = 1, received_size = ?, received_sha256 = ? WHERE token_digest = ? AND received = 0")
-            .bind(body.len() as i64).bind(&received_digest).bind(digest(token))
+            .bind(total as i64).bind(&received_digest).bind(digest(token))
     }
     .execute(&state.pool)
     .await;
@@ -975,11 +1063,11 @@ async fn receive_verified(
 }
 
 /// Token-first PUT: the upload token is looked up *before* a byte of the
-/// body is read, and the body is bounded by the declared size (1 MiB of
-/// framing slack, never more than the asset cap + slack even if the row
-/// predates the declared-size cap). Anonymous callers can no longer buffer
-/// 64 MiB per request before any check runs — and a deploy-scoped client
-/// cannot buffer more than the cap at all.
+/// body is read, and the body is streamed to a scratch file while bounded
+/// by the declared size (1 MiB of framing slack, never more than the asset
+/// cap + slack even if the row predates the declared-size cap). Anonymous
+/// callers can no longer buffer 64 MiB per request before any check runs,
+/// and an upload never allocates the whole body in memory.
 async fn put_bounded(
     state: &AppState,
     token: &str,
@@ -1007,18 +1095,7 @@ async fn put_bounded(
             );
         }
     };
-    let limit = (exp.size.max(0) as u64 + 1024 * 1024).min(MAX_ASSET_BYTES + 1024 * 1024);
-    let body = match axum::body::to_bytes(request.into_body(), limit as usize).await {
-        Ok(body) => body,
-        Err(_) => {
-            return err(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "invalid_request",
-                "uploaded bytes exceed the declared size".into(),
-            );
-        }
-    };
-    match receive_verified(state, token, kind, &exp, body).await {
+    match receive_streamed(state, token, kind, &exp, request.into_body()).await {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
         Err(res) => res,
     }
@@ -2632,6 +2709,208 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{json}");
         assert_eq!(json["error"], "worker_too_large", "{json}");
+    }
+
+    /// A large asset upload is streamed into the scratch file chunk by
+    /// chunk: by the time the handler asks for the second chunk, the first
+    /// is already on disk (so the whole body was never buffered), and the
+    /// scratch file is gone once the PUT answers.
+    #[tokio::test]
+    async fn asset_upload_streams_without_buffering_whole_body() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tower::ServiceExt;
+        let state = void_test_state_with_s3_objects().await.0;
+        let bearer = seed_void_app_with_grant(&state).await;
+        let app = router_app(&state);
+        let chunk = 256 * 1024usize;
+        let chunks: Vec<Vec<u8>> = (0..32)
+            .map(|i| (0..chunk).map(|j| ((i * 31 + j) % 251) as u8).collect())
+            .collect();
+        let total: usize = chunks.iter().map(Vec::len).sum();
+        assert_eq!(total, 8 * 1024 * 1024);
+        let bytes: Vec<u8> = chunks.iter().flatten().copied().collect();
+        let md5 = md5_hex(&bytes);
+        let blake3 = "ab".repeat(16);
+        let (status, json) = response_json(
+            app.clone()
+                .oneshot(json_post(
+                    "/projects/app_1/deploy/upload-urls",
+                    &bearer,
+                    serde_json::json!({
+                        "assets": [{
+                            "blake3": blake3,
+                            "md5": md5,
+                            "size": total,
+                            "contentType": "application/octet-stream",
+                        }],
+                    }),
+                ))
+                .await
+                .expect("upload urls"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let url = json["urls"][&blake3]["url"].as_str().expect("url");
+        let token = url.rsplit('/').next().expect("token").to_string();
+        let prefix = format!("void-upload-{}-", digest(&token));
+        let first_len = chunks[0].len() as u64;
+        let probe_ok = std::sync::Arc::new(AtomicBool::new(false));
+        let probe_flag = probe_ok.clone();
+        let probe_prefix = prefix.clone();
+        let probe_dir = std::env::temp_dir();
+        let mut index = 0usize;
+        let stream = futures::stream::iter(chunks.into_iter().map(move |chunk| {
+            if index == 1 {
+                let partial = std::fs::read_dir(&probe_dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .any(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with(&probe_prefix)
+                            && entry
+                                .metadata()
+                                .map(|m| m.len() == first_len)
+                                .unwrap_or(false)
+                    });
+                if partial {
+                    probe_flag.store(true, Ordering::SeqCst);
+                }
+            }
+            index += 1;
+            Ok::<axum::body::Bytes, axum::Error>(axum::body::Bytes::from(chunk))
+        }));
+        let request = axum::http::Request::builder()
+            .method("PUT")
+            .uri(upload_path(url))
+            .body(axum::body::Body::from_stream(stream))
+            .expect("request");
+        let res = app.oneshot(request).await.expect("put stream");
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(
+            probe_ok.load(Ordering::SeqCst),
+            "the first chunk must be on disk before the handler reads the second"
+        );
+        assert!(
+            !std::fs::read_dir(std::env::temp_dir())
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().starts_with(&prefix)),
+            "scratch upload file must be removed"
+        );
+        let key = asset_key("app_1", &blake3);
+        assert!(cas_has(&state.config, &key).await);
+        assert_eq!(
+            cas_read(&state.config, &key).await.expect("read").len(),
+            total
+        );
+    }
+
+    /// Hash and size mismatches are refused without spending the URL, and a
+    /// store module declaring a wrong MD5 is refused even when its SHA-256
+    /// matches. A correct retry then succeeds and spends the URL once.
+    #[tokio::test]
+    async fn upload_refuses_digest_and_size_mismatches() {
+        use tower::ServiceExt;
+        let state = void_test_state_with_s3_objects().await.0;
+        let bearer = seed_void_app_with_grant(&state).await;
+        let app = router_app(&state);
+        let bytes = b"hello void".to_vec();
+        let md5 = md5_hex(&bytes);
+        let blake3 = "cd".repeat(16);
+        let (status, json) = response_json(
+            app.clone()
+                .oneshot(json_post(
+                    "/projects/app_1/deploy/upload-urls",
+                    &bearer,
+                    serde_json::json!({
+                        "assets": [{
+                            "blake3": blake3,
+                            "md5": md5,
+                            "size": bytes.len(),
+                            "contentType": "text/plain",
+                        }],
+                    }),
+                ))
+                .await
+                .expect("upload urls"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let url = json["urls"][&blake3]["url"].as_str().expect("url");
+        let path = upload_path(url);
+        // Wrong MD5 (same size): refused, URL stays unspent.
+        let res = app
+            .clone()
+            .oneshot(put_bytes(&path, b"HELLO VOID".to_vec()))
+            .await
+            .expect("wrong md5");
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let token = url.rsplit('/').next().expect("token");
+        let unspent: (i64,) =
+            sqlx::query_as("SELECT received FROM void_upload WHERE token_digest = ?")
+                .bind(digest(token))
+                .fetch_one(&state.pool)
+                .await
+                .expect("row");
+        assert_eq!(unspent.0, 0);
+        // Wrong size (shorter than declared): also refused, still unspent.
+        let res = app
+            .clone()
+            .oneshot(put_bytes(&path, b"hello".to_vec()))
+            .await
+            .expect("wrong size");
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        // Correct bytes succeed once; the second PUT is refused as spent.
+        let res = app
+            .clone()
+            .oneshot(put_bytes(&path, bytes.clone()))
+            .await
+            .expect("correct");
+        assert_eq!(res.status(), StatusCode::OK);
+        let res = app
+            .clone()
+            .oneshot(put_bytes(&path, bytes.clone()))
+            .await
+            .expect("replay");
+        assert_eq!(res.status(), StatusCode::GONE);
+        assert!(cas_has(&state.config, &asset_key("app_1", &blake3)).await);
+
+        // Store module with a matching SHA-256 but a wrong declared MD5:
+        // the declared digest mismatch is refused (the URL stays unspent).
+        let module = b"export const answer = 42;".to_vec();
+        let sha = sha256_hex(&module);
+        let wrong_md5 = "00".repeat(16);
+        let (status, json) = response_json(
+            app.clone()
+                .oneshot(json_post(
+                    "/projects/app_1/deploy/worker-upload-urls",
+                    &bearer,
+                    serde_json::json!({
+                        "modules": [{
+                            "name": "index.js",
+                            "size": module.len(),
+                            "sha256": sha,
+                            "md5": wrong_md5,
+                        }],
+                        "store": true,
+                    }),
+                ))
+                .await
+                .expect("worker upload urls"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let module_url = json["uploads"][&sha]["url"].as_str().expect("module url");
+        let res = app
+            .oneshot(put_bytes(&upload_path(module_url), module.clone()))
+            .await
+            .expect("wrong module md5");
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert!(!cas_has(&state.config, &worker_key("app_1", &sha)).await);
     }
 
     #[tokio::test]
