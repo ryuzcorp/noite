@@ -81,6 +81,11 @@ jobs:
       # hand-edited file fails here instead of at boot.
       - name: cello engine manifest matches pin
         run: bun docker/vendor-cello-manifest.ts --check
+      # The edge dispatch wrapper embeds the pinned @void/edge modules and
+      # the ISR key vectors are the pinned @void/isr's own outputs: regenerate
+      # both and fail on drift instead of trusting hand-edited copies.
+      - name: void edge wrapper and ISR vectors match pin
+        run: bun docker/generate-void-edge.ts --check
       # Every other image and tarball pin, against the publisher: Node's
       # signed SHASUMS256.txt, npm's dist.integrity and the GitHub release
       # asset digest are immutable for a version, so a bump that changes a
