@@ -471,9 +471,21 @@ pub struct GithubApi {
 
 impl GithubApi {
     pub fn new(api_base: &str, app_id: i64, pem: Vec<u8>) -> anyhow::Result<Self> {
+        Self::with_timeout(api_base, app_id, pem, Duration::from_secs(20))
+    }
+
+    /// Client with an explicit request timeout: the check-run reporter uses
+    /// a shorter hop so a stuck GitHub API call never lingers in the
+    /// background past the build it reports on.
+    pub fn with_timeout(
+        api_base: &str,
+        app_id: i64,
+        pem: Vec<u8>,
+        timeout: Duration,
+    ) -> anyhow::Result<Self> {
         let client = reqwest::Client::builder()
             .user_agent("noite-runner reconcile (spec-v2-6.1)")
-            .timeout(Duration::from_secs(20))
+            .timeout(timeout)
             .build()?;
         Ok(Self {
             client,
@@ -481,6 +493,32 @@ impl GithubApi {
             app_id,
             pem,
         })
+    }
+
+    /// Mint a short-lived installation token and resolve the bound
+    /// repository's `owner/name`, the two steps every repository-scoped
+    /// write shares.
+    async fn token_and_repo(
+        &self,
+        installation_id: i64,
+        repository_id: i64,
+    ) -> anyhow::Result<(String, String)> {
+        let jwt = app_jwt(self.app_id, &self.pem)?;
+        let token = installation_token(&self.client, &self.api_base, &jwt, installation_id).await?;
+        let repo: RepoResponse = check_response(
+            api_get(
+                &self.client,
+                &format!("{}/repositories/{repository_id}", self.api_base),
+                &token,
+            )
+            .await?,
+            "repository lookup",
+        )
+        .await?
+        .json()
+        .await
+        .map_err(|e| anyhow::anyhow!("github repository lookup decoded nothing usable: {e:#}"))?;
+        Ok((token, repo.full_name))
     }
 
     async fn resolve_inner(
@@ -668,6 +706,76 @@ impl GithubApi {
             )
             .await?;
         }
+        Ok(())
+    }
+
+    /// Create one GitHub check run (POST `/repos/{repo}/check-runs`) and
+    /// return its id. The caller owns the payload and the best-effort
+    /// policy; this method only fails closed on transport, token and API
+    /// errors.
+    pub async fn create_check_run(
+        &self,
+        installation_id: i64,
+        repository_id: i64,
+        body: &serde_json::Value,
+    ) -> anyhow::Result<String> {
+        let (token, full_name) = self.token_and_repo(installation_id, repository_id).await?;
+        let resp = self
+            .client
+            .post(format!("{}/repos/{full_name}/check-runs", self.api_base))
+            .bearer_auth(&token)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| anyhow::anyhow!("github check-run create request failed: {e:#}"))?;
+        let parsed: serde_json::Value = check_response(resp, "check-run create")
+            .await?
+            .json()
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!("github check-run create decoded nothing usable: {e:#}")
+            })?;
+        match parsed.get("id") {
+            Some(serde_json::Value::Number(n)) if !n.to_string().is_empty() => Ok(n.to_string()),
+            Some(serde_json::Value::String(s)) if !s.is_empty() => Ok(s.clone()),
+            _ => anyhow::bail!("github check-run create returned no id"),
+        }
+    }
+
+    /// Complete a check run (PATCH `/repos/{repo}/check-runs/{id}`). The
+    /// payload carries `status: completed`, the conclusion and the output;
+    /// the caller owns the best-effort policy.
+    pub async fn complete_check_run(
+        &self,
+        installation_id: i64,
+        repository_id: i64,
+        check_run_id: &str,
+        body: &serde_json::Value,
+    ) -> anyhow::Result<()> {
+        if check_run_id.is_empty()
+            || check_run_id
+                .bytes()
+                .any(|b| !(b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+        {
+            anyhow::bail!("github check-run id is not a safe identifier");
+        }
+        let (token, full_name) = self.token_and_repo(installation_id, repository_id).await?;
+        let resp = self
+            .client
+            .patch(format!(
+                "{}/repos/{full_name}/check-runs/{check_run_id}",
+                self.api_base
+            ))
+            .bearer_auth(&token)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| anyhow::anyhow!("github check-run complete request failed: {e:#}"))?;
+        check_response(resp, "check-run complete").await?;
         Ok(())
     }
 }
@@ -1663,6 +1771,13 @@ async fn tick_and_log(pool: &SqlitePool, config: &Config) {
     }
 }
 
+/// Test-only RSA fixture shared with sibling modules (the check-run reporter
+/// tests sign the same App JWT path). Never a real credential.
+#[cfg(test)]
+pub(crate) fn test_app_pem() -> Vec<u8> {
+    tests::TEST_PKCS1_PEM.as_bytes().to_vec()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2453,5 +2568,5 @@ mod tests {
 
     /// Test-only RSA fixture (PKCS#1, generated for these tests — never a
     /// real credential).
-    const TEST_PKCS1_PEM: &str = "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAoxQaQQ/jP0bgtIb6X2huumiSvDwz6VPG7z0+pVqFbcFSXoIQ\nomBBTY8DonrpA4arrk1dGUdN0Lemgs3FBw0Zo+Afz/U+4gWZ4LPlvI5+cla+veyv\nKZwLPm/3arDdY43EVAyPzvNEZErZoVDzFkoP/tyZzKQ6iwcRv/juy1JPl0Am00qG\neJvYgQSRkX03mBFrf6Jvk/Yq9+As/MBkS357EjWN5z4RIpC+kWRmDSS8K1CKsODp\nkIA7BA6SZFZpNK2hBX8PNtEC8mrquT73kNCEmmD8g81RW9CNXCJyKozjXGMPgo6S\n7ep4wut4DrmeDjg2B1KUG33PSoHJXuqrxB4NawIDAQABAoIBABgG6wlWpb+Eb1tZ\nycN117PyRVr42cMmZe3eDaqqKB+Fd1/Xn6DKOBo3wywqGhu8DfPBOpbHXoEtFcTk\nPAPFG9fSZTgsD4bt6//jMYAy/xFUk4eDEERmqnIZaBAu8nzA/eyjlH/uxU8A3N4Q\n1wfxLeMkgyqCBeLG+LKv+BWP0TcyRG2RUSGZmRZI1SFenmXhwiKEBR+hGEKMkS3X\nsmNTFkqyQiGG4lowrHUcVJBl13DDdwpVEhoAIx2cWfhEBUsPnM0GMx4G2LlEG3C8\nQHbTYZNXixTPfVlA5wGjUmHZXuVaYhxGp6Y7UMd55Gkx5YRwA8rLBhFmBsPr+8mM\npzfl0G0CgYEA0IaNFgDErYCaQR38FlSxmtdQTG28/TkfyUizBpbzVzDwFT/cceCW\n2EhAtAN5hh2nFketF7NQzNn4uosrHLnFod3RBqPwP4kT1/xRdTkl1DBqEt17B0Kg\npxTQInq0d59c7XY5AFggenKuBMwXujGU4g5AC2HtIGR452Ehd+hbJCUCgYEAyDTF\nSUIljBEf7Cq1M8Fv2suxdq+nXzNIZ9iZONfwNiF2Djmnl3qP2sazBGowoE3BAMTY\nIM6y3yUnpghe1B7CniatP2Qfy2Sm40+1fwtELmdzlc/y1NzVaha05bmrnx0VoWjt\nLEJCDOjfSQzUlu1Ux1sbbaPYM16X86gYRNe+bk8CgYA6E8+Fuk8M981+p2hHm+0f\ncCqYLtQ9PsTAnfPmuPIrbaDgejneqau5r13+BR26odWgmfP2ruWpOGhTJGGsjX0i\n2RHXpJ9MQtR5CnhxiqojkBxrBq62VfNCtcRGZiCPVJ5gMNYtZ14cXIZlJabSH+8U\nit2BjhOqOvGFmALnT5ra1QKBgQC5xZ27GJHWop1Ie2igmcG8+H23b86S2/c3xRiI\nUncnA22UTZNhT+zkSLQcSJzOYtfQatdRufrobIWZ3vJ/Sfu03Jat165ZARCKpI/5\nTu75UC1EuizNsAyn4GIDOIIzpr1HhSFujBzV9dAa7LjnQ1oDklqlJf+byw6cnUHH\nv5mIqQKBgQCDTLYFTzDUWsGvjlyw4cNYoSPTbi8o11TtxbjGdfUypzE9Ul9YeCTC\n6NXcM3dn8ltnxbe3eUw3WOssl9/805EzgSQzpmARUaAf7x7sn8mL4bxZdNgr2OOC\nYNRU6Csw7sKyT7HbTUUxwBlmuhZTo531r/d886ud62A482J5B/1hUg==\n-----END RSA PRIVATE KEY-----\n";
+    pub(super) const TEST_PKCS1_PEM: &str = "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAoxQaQQ/jP0bgtIb6X2huumiSvDwz6VPG7z0+pVqFbcFSXoIQ\nomBBTY8DonrpA4arrk1dGUdN0Lemgs3FBw0Zo+Afz/U+4gWZ4LPlvI5+cla+veyv\nKZwLPm/3arDdY43EVAyPzvNEZErZoVDzFkoP/tyZzKQ6iwcRv/juy1JPl0Am00qG\neJvYgQSRkX03mBFrf6Jvk/Yq9+As/MBkS357EjWN5z4RIpC+kWRmDSS8K1CKsODp\nkIA7BA6SZFZpNK2hBX8PNtEC8mrquT73kNCEmmD8g81RW9CNXCJyKozjXGMPgo6S\n7ep4wut4DrmeDjg2B1KUG33PSoHJXuqrxB4NawIDAQABAoIBABgG6wlWpb+Eb1tZ\nycN117PyRVr42cMmZe3eDaqqKB+Fd1/Xn6DKOBo3wywqGhu8DfPBOpbHXoEtFcTk\nPAPFG9fSZTgsD4bt6//jMYAy/xFUk4eDEERmqnIZaBAu8nzA/eyjlH/uxU8A3N4Q\n1wfxLeMkgyqCBeLG+LKv+BWP0TcyRG2RUSGZmRZI1SFenmXhwiKEBR+hGEKMkS3X\nsmNTFkqyQiGG4lowrHUcVJBl13DDdwpVEhoAIx2cWfhEBUsPnM0GMx4G2LlEG3C8\nQHbTYZNXixTPfVlA5wGjUmHZXuVaYhxGp6Y7UMd55Gkx5YRwA8rLBhFmBsPr+8mM\npzfl0G0CgYEA0IaNFgDErYCaQR38FlSxmtdQTG28/TkfyUizBpbzVzDwFT/cceCW\n2EhAtAN5hh2nFketF7NQzNn4uosrHLnFod3RBqPwP4kT1/xRdTkl1DBqEt17B0Kg\npxTQInq0d59c7XY5AFggenKuBMwXujGU4g5AC2HtIGR452Ehd+hbJCUCgYEAyDTF\nSUIljBEf7Cq1M8Fv2suxdq+nXzNIZ9iZONfwNiF2Djmnl3qP2sazBGowoE3BAMTY\nIM6y3yUnpghe1B7CniatP2Qfy2Sm40+1fwtELmdzlc/y1NzVaha05bmrnx0VoWjt\nLEJCDOjfSQzUlu1Ux1sbbaPYM16X86gYRNe+bk8CgYA6E8+Fuk8M981+p2hHm+0f\ncCqYLtQ9PsTAnfPmuPIrbaDgejneqau5r13+BR26odWgmfP2ruWpOGhTJGGsjX0i\n2RHXpJ9MQtR5CnhxiqojkBxrBq62VfNCtcRGZiCPVJ5gMNYtZ14cXIZlJabSH+8U\nit2BjhOqOvGFmALnT5ra1QKBgQC5xZ27GJHWop1Ie2igmcG8+H23b86S2/c3xRiI\nUncnA22UTZNhT+zkSLQcSJzOYtfQatdRufrobIWZ3vJ/Sfu03Jat165ZARCKpI/5\nTu75UC1EuizNsAyn4GIDOIIzpr1HhSFujBzV9dAa7LjnQ1oDklqlJf+byw6cnUHH\nv5mIqQKBgQCDTLYFTzDUWsGvjlyw4cNYoSPTbi8o11TtxbjGdfUypzE9Ul9YeCTC\n6NXcM3dn8ltnxbe3eUw3WOssl9/805EzgSQzpmARUaAf7x7sn8mL4bxZdNgr2OOC\nYNRU6Csw7sKyT7HbTUUxwBlmuhZTo531r/d886ud62A482J5B/1hUg==\n-----END RSA PRIVATE KEY-----\n";
 }
