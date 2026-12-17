@@ -434,8 +434,23 @@ func (p *ISRPolicy) isIsrEligiblePath(pathname string) bool {
 
 // --- Request eligibility and bypass rules ---
 
+// hasHeaderFold reports whether the header is present, even if its first
+// value is empty (Void uses Headers.has for bypass checks; an empty first
+// Authorization line plus a real second one must still bypass).
 func hasHeaderFold(h map[string][]string, name string) bool {
-	return headerValue(h, name) != ""
+	lower := strings.ToLower(name)
+	for k := range h {
+		if strings.ToLower(k) == lower {
+			return true
+		}
+	}
+	return false
+}
+
+// hasHeaderPresent is hasHeaderFold for callers that think of presence as a
+// security boundary (Void-Access-Project identity headers).
+func hasHeaderPresent(h map[string][]string, name string) bool {
+	return hasHeaderFold(h, name)
 }
 
 func headerValue(h map[string][]string, name string) string {
@@ -660,14 +675,20 @@ var pageDataScriptRE = regexp.MustCompile(`(?is)<script\b[^>]*\bid=(["'])__VOID_
 
 // extractPageDataFromHtml extracts and validates the embedded Void Pages data.
 func extractPageDataFromHtml(html string) string {
-	m := pageDataScriptRE.FindStringSubmatch(html)
+	return extractPageDataFromBytes([]byte(html))
+}
+
+// extractPageDataFromBytes is extractPageDataFromHtml without copying the
+// whole HTML body to a string first.
+func extractPageDataFromBytes(html []byte) string {
+	m := pageDataScriptRE.FindSubmatch(html)
 	if m == nil {
 		return ""
 	}
-	if m[1] != m[2] {
+	if len(m[1]) != 1 || len(m[2]) != 1 || m[1][0] != m[2][0] {
 		return ""
 	}
-	return normalizePageDataForJsonCache(m[3])
+	return normalizePageDataForJsonCache(string(m[3]))
 }
 
 func pagesPayloadFitsBuild(cachedBuild, requestBuild string, hasRequest bool) bool {

@@ -44,13 +44,24 @@ dispatch (`platform/packages/dispatch/src/isr.ts`, the ISR sections of
   and `revalidateQueryAllowlist`. A new activation carries a new deployment id
   in the policy, so keys scoped by deployment id start cold. Protected,
   gated, look-admitted, and recorder requests never read or fill the edge
-  cache; protection changes already push the route table.
+  cache; protection changes purge the project's edge ISR entries and push the
+  route table, rolling the DB change back if either edge step fails.
 - **Store.** Process-wide, bounded by entry count and bytes, with LRU
-  eviction. Entries store status, filtered headers, body, creation time and
-  TTL. Cache keys follow `@void/isr` (`<project>/isr/v3/<deployment>/<host>/<normalized path>`,
+  eviction and fair-share per-project entry/byte quotas; 1 MiB per entry and
+  a capped number of query variants per path. Entries record status, filtered
+  headers, body, creation time, TTL, and the full variant URL compared on read.
+  Cache keys follow `@void/isr` (`<project>/isr/v3/<deployment>/<host>/<normalized path>`,
   optional `#rw=<fnv1a(originalUrl)>` variant token from the query allowlist),
-  separately for HTML and Pages-protocol JSON.
-- **Admission and bypass.** Only policy-marked entries (shared-cache policy
+  separately for HTML and Pages-protocol JSON; paths use the encoded
+  `EscapedPath`. Purges are per-project epochs, checked on refresh and on
+  miss-path storage.
+- **Admission and bypass.** Client `X-Forwarded-Host` and `Forwarded` are
+  stripped on app requests, and Host values that differ from the normalized
+  form (port, case, trailing dot) bypass ISR. A shared capture-byte budget
+  passes responses through when exhausted, and responses that already prove
+  uncacheable (Set-Cookie, private/no-store/no-cache, CSP nonce, identity or
+  mismatched policy marker, non-200) stream without buffering. Only
+  policy-marked entries (shared-cache policy
   version `4`, Pages JSON `4.1`) without a CSP nonce are served. Requests
   with credentials (`Cookie`, `Authorization`, `Cf-Access-Jwt-Assertion`,
   `Void-Access-*`), `Range`, live-only media negotiation, `/api` paths,
@@ -61,8 +72,12 @@ dispatch (`platform/packages/dispatch/src/isr.ts`, the ISR sections of
   stored and evicts an existing entry when the render is authoritative.
 - **Serve and revalidate.** Fresh entries serve `x-isr-cache: HIT`; expired
   entries serve `x-isr-cache: STALE` while one background refresh per key
-  wakes the app through the runner's `/v1/edge/wake` when the route is asleep
-  and fetches the key's own URL. Pages-protocol requests read JSON entries
+  re-reads the current route (aborting if protected/gated or moved), runs a
+  Void access route through `/v1/edge/void-access`, wakes the app through the
+  runner's `/v1/edge/wake` when asleep, and fetches the key's own URL with
+  allowlisted negotiation headers plus edge-set `X-Forwarded-Host`/`Proto`
+  and a fresh `traceparent`; 404/410 evicts only after 24 h of stale grace.
+  Pages-protocol requests read JSON entries
   (and fall back to page data embedded in cached HTML) only when the
   `X-VoidPages-Build` value fits the request; a stale-build reload answer is
   returned untouched and never evicts the entry.

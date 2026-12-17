@@ -2541,39 +2541,33 @@ pub(crate) async fn put_protection_handler(
     protection::apply_schema(&state.pool)
         .await
         .map_err(internal)?;
-    let mut current = protection::get(&state.pool, &app.id)
+    let previous = protection::get(&state.pool, &app.id)
         .await
         .map_err(internal)?;
+    let mut current = previous.clone();
     if let Some(protected) = body.protected {
         current.protected = protected;
     }
     if let Some(groups) = body.allowed_groups {
         current.allowed_groups = protection::normalize_groups(&groups).map_err(ApiError::bad)?;
     }
-    protection::set(&state.pool, &app.id, &current)
-        .await
-        .map_err(internal)?;
-    let pushed = crate::host::edge_table::push_routes(&state.pool, &state.config).await;
-    if !matches!(pushed, Ok(crate::host::edge_table::Pushed::Accepted)) {
-        match pushed {
-            Ok(other) => {
-                tracing::warn!(?other, project = %app.id, "edge route push after protection change failed");
-            }
-            Err(error) => {
-                tracing::warn!(error = %error, project = %app.id, "edge route push after protection change failed");
+    if let Err(error) = protection::set_with_edge(&state, &app.id, &previous, &current).await {
+        match error {
+            protection::SetProtectionError::Db(error) => return Err(internal(error)),
+            protection::SetProtectionError::Edge => {
+                audit_mutation(
+                    &state.pool,
+                    &access,
+                    "project.protection",
+                    &app.id,
+                    None,
+                    None,
+                    "edge_push_failed",
+                )
+                .await;
+                return Err(ApiError::internal_fixed("edge route update failed"));
             }
         }
-        audit_mutation(
-            &state.pool,
-            &access,
-            "project.protection",
-            &app.id,
-            None,
-            None,
-            "edge_push_failed",
-        )
-        .await;
-        return Err(ApiError::internal_fixed("edge route update failed"));
     }
     audit_mutation(
         &state.pool,
@@ -6861,11 +6855,16 @@ mod tests {
     /// the snake_case `allowed_groups` alias, preserves groups when only
     /// `protected` changes, and gates writes on the project deploy scope.
     async fn caddy_admin_stub() -> String {
-        let app = axum::Router::new().route(
-            "/edge/routes",
-            axum::routing::get(|| async { axum::Json(serde_json::json!({ "generation": 1 })) })
-                .post(|| async { axum::Json(serde_json::json!({ "accepted": true })) }),
-        );
+        let app = axum::Router::new()
+            .route(
+                "/edge/routes",
+                axum::routing::get(|| async { axum::Json(serde_json::json!({ "generation": 1 })) })
+                    .post(|| async { axum::Json(serde_json::json!({ "accepted": true })) }),
+            )
+            .route(
+                "/edge/isr/purge",
+                axum::routing::post(|| async { axum::Json(serde_json::json!({ "purged": 1 })) }),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind admin stub");
@@ -6960,14 +6959,156 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn project_protection_change_purges_edge_cache() {
+        use std::sync::{Arc, Mutex};
+        let purge_calls: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let routes_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let captured = Arc::clone(&purge_calls);
+        let routes = Arc::clone(&routes_calls);
+        let app = axum::Router::new()
+            .route(
+                "/edge/isr/purge",
+                axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let captured = Arc::clone(&captured);
+                    async move {
+                        captured.lock().expect("purge lock").push(body);
+                        axum::Json(serde_json::json!({ "purged": 1 }))
+                    }
+                }),
+            )
+            .route(
+                "/edge/routes",
+                axum::routing::post(move |axum::Json(_body): axum::Json<serde_json::Value>| {
+                    let routes = Arc::clone(&routes);
+                    async move {
+                        routes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        axum::Json(serde_json::json!({ "accepted": true }))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind admin stub");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let routes_file = std::env::temp_dir().join(format!(
+            "noite-protection-purge-routes-{}.json",
+            crate::models::new_id()
+        ));
+        let routes_path = routes_file.to_string_lossy().into_owned();
+        let harness = Harness::with_config(move |cfg| {
+            cfg.caddy_admin_url = url;
+            cfg.routes_path = routes_path;
+        })
+        .await;
+        let pool = &harness.state.pool;
+        let app = seed_app(pool, "protpurge", 30192).await;
+        let deployer = scope_bearer(pool, &[Scope::ProjectRead, Scope::ProjectDeploy]).await;
+        let (status, body) = http(
+            &harness,
+            "PUT",
+            &format!("/api/v1/projects/{}/protection", app.id),
+            Some(&deployer),
+            Some(serde_json::json!({ "protected": true })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(protection::get(pool, &app.id).await.unwrap().protected);
+        {
+            let calls = purge_calls.lock().expect("purge lock");
+            assert_eq!(
+                calls.len(),
+                1,
+                "protection change must purge the edge ISR cache"
+            );
+            assert_eq!(calls[0]["project_id"], serde_json::json!(app.id));
+            assert_eq!(calls[0]["all"], serde_json::json!(true));
+        }
+        assert_eq!(routes_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        harness.finish().await;
+        let _ = std::fs::remove_file(routes_file);
+    }
+
+    #[tokio::test]
+    async fn project_protection_purge_failure_rolls_back_db() {
+        let app = axum::Router::new()
+            .route(
+                "/edge/isr/purge",
+                axum::routing::post(|| async { (StatusCode::BAD_GATEWAY, "purge failed") }),
+            )
+            .route(
+                "/edge/routes",
+                axum::routing::post(|| async {
+                    axum::Json(serde_json::json!({ "accepted": true }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind admin stub");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let routes_file = std::env::temp_dir().join(format!(
+            "noite-protection-purge-fail-routes-{}.json",
+            crate::models::new_id()
+        ));
+        let routes_path = routes_file.to_string_lossy().into_owned();
+        let harness = Harness::with_config(move |cfg| {
+            cfg.caddy_admin_url = url;
+            cfg.routes_path = routes_path;
+        })
+        .await;
+        let pool = &harness.state.pool;
+        let app = seed_app(pool, "protpurgefail", 30193).await;
+        let deployer = scope_bearer(pool, &[Scope::ProjectRead, Scope::ProjectDeploy]).await;
+        let (status, body) = http(
+            &harness,
+            "PUT",
+            &format!("/api/v1/projects/{}/protection", app.id),
+            Some(&deployer),
+            Some(serde_json::json!({ "protected": true })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(!protection::get(pool, &app.id).await.unwrap().protected);
+        harness.finish().await;
+        let _ = std::fs::remove_file(routes_file);
+    }
+
+    #[tokio::test]
     async fn project_protection_reports_failed_route_push() {
+        let admin = axum::Router::new()
+            .route(
+                "/edge/isr/purge",
+                axum::routing::post(|| async { axum::Json(serde_json::json!({ "purged": 0 })) }),
+            )
+            .route(
+                "/edge/routes",
+                axum::routing::get(|| async { axum::Json(serde_json::json!({ "generation": 1 })) })
+                    .post(|| async {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            axum::Json(serde_json::json!({ "error": "refused" })),
+                        )
+                    }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind admin stub");
+        let admin_url = format!("http://{}", listener.local_addr().expect("addr"));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, admin).await;
+        });
         let routes = std::env::temp_dir().join(format!(
             "noite-protection-fail-routes-{}.json",
             crate::models::new_id()
         ));
         let routes_path = routes.to_string_lossy().into_owned();
         let harness = Harness::with_config(move |cfg| {
-            cfg.caddy_admin_url = "http://127.0.0.1:1".into();
+            cfg.caddy_admin_url = admin_url;
             cfg.routes_path = routes_path;
         })
         .await;
@@ -6983,8 +7124,9 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
-        // The row stays protected so the retry/reconcile path converges.
-        assert!(protection::get(pool, &app.id).await.unwrap().protected);
+        // Fail closed: a failed edge purge/push rolls the DB change back so
+        // the row and the edge never disagree.
+        assert!(!protection::get(pool, &app.id).await.unwrap().protected);
         harness.finish().await;
         let _ = std::fs::remove_file(routes);
     }

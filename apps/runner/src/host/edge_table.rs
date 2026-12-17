@@ -1134,6 +1134,46 @@ async fn push_live(cfg: &Config, table: &EdgeTable) -> Pushed {
     }
 }
 
+/// Purge one project's ISR edge entries through Caddy's loopback admin API
+/// (`POST /edge/isr/purge`). `all` clears every deployment/host entry for the
+/// project; otherwise only the normalized paths. Returns the edge-reported
+/// purged entry count.
+pub async fn purge_edge_isr(
+    cfg: &Config,
+    project_id: &str,
+    all: bool,
+    paths: &[String],
+) -> anyhow::Result<usize> {
+    #[derive(Deserialize)]
+    struct PurgeOut {
+        #[serde(default)]
+        purged: usize,
+    }
+    let url = format!(
+        "{}/edge/isr/purge",
+        cfg.caddy_admin_url.trim_end_matches('/')
+    );
+    let payload = serde_json::json!({
+        "project_id": project_id,
+        "all": all,
+        "paths": paths,
+    });
+    let resp = ADMIN_CLIENT
+        .post(&url)
+        .json(&payload)
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        let tail: String = body.chars().take(200).collect();
+        anyhow::bail!("caddy /edge/isr/purge {status}: {tail}");
+    }
+    let out: PurgeOut = resp.json().await.unwrap_or(PurgeOut { purged: 0 });
+    Ok(out.purged)
+}
+
 /// Build the table from the DB, write the file atomically when it changed,
 /// and push it live. Every app lifecycle event calls this immediately; the
 /// reconcile tick calls it too as the self-healing backstop.

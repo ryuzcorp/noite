@@ -543,6 +543,14 @@ func loadTable(path string) (*Table, error) {
 	return &t, nil
 }
 
+func headerDeleteFold(h http.Header, name string) {
+	for key := range h {
+		if strings.EqualFold(key, name) {
+			delete(h, key)
+		}
+	}
+}
+
 // ServeHTTP implements caddyhttp.MiddlewareHandler.
 func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
 	// The project input header is platform-owned. Delete any client copy
@@ -603,6 +611,11 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 	// app request, public or protected.
 	isrCredentialBypass := shouldBypassIsrHeaders(r.Header)
 	if mode.appShape() {
+		// The worker trusts the edge's forwarded host. X-Forwarded-For stays:
+		// Caddy's trusted-proxy client-IP handling uses it; Host/Forwarded are
+		// origin inputs the client must never choose.
+		headerDeleteFold(r.Header, "X-Forwarded-Host")
+		headerDeleteFold(r.Header, "Forwarded")
 		stripVoidAccessHeaders(r)
 	}
 	// The report path is carried to the product authority before any state

@@ -61,11 +61,13 @@ fn normalize_isr_path(pathname: &str) -> String {
     if pathname == "/" {
         return "__index__".to_string();
     }
-    let mut normalized = pathname.strip_prefix('/').unwrap_or(pathname);
-    if normalized.len() > 1 {
-        normalized = normalized.strip_suffix('/').unwrap_or(normalized);
-    }
-    normalized.to_string()
+    let normalized = pathname.strip_prefix('/').unwrap_or(pathname);
+    // Match Void @void/isr and the Go edge: strip one trailing slash even
+    // when only one character remains, so `//` normalizes to "".
+    normalized
+        .strip_suffix('/')
+        .unwrap_or(normalized)
+        .to_string()
 }
 
 /// Whether an ISR KV key names one of the wanted normalized paths: the
@@ -239,48 +241,6 @@ async fn audit_revalidate(
     .ok();
 }
 
-/// Purge the platform edge's ISR store for one project through Caddy's
-/// loopback admin API (`POST /edge/isr/purge`). `all` clears every
-/// deployment/host entry for the project; otherwise only the normalized
-/// paths. Returns the edge-reported purged entry count.
-async fn purge_edge_isr(
-    state: &AppState,
-    project_id: &str,
-    all: bool,
-    paths: &[String],
-) -> anyhow::Result<usize> {
-    #[derive(Deserialize)]
-    struct PurgeOut {
-        #[serde(default)]
-        purged: usize,
-    }
-    let url = format!(
-        "{}/edge/isr/purge",
-        state.config.caddy_admin_url.trim_end_matches('/')
-    );
-    let payload = serde_json::json!({
-        "project_id": project_id,
-        "all": all,
-        "paths": paths,
-    });
-    let resp = reqwest::Client::builder()
-        .no_proxy()
-        .build()?
-        .post(&url)
-        .json(&payload)
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        let tail: String = body.chars().take(200).collect();
-        anyhow::bail!("caddy /edge/isr/purge {status}: {tail}");
-    }
-    let out: PurgeOut = resp.json().await.unwrap_or(PurgeOut { purged: 0 });
-    Ok(out.purged)
-}
-
 /// The purge itself, after auth: `all` wins over paths, two phases, never
 /// partial.
 async fn purge(
@@ -373,7 +333,14 @@ async fn purge(
             "cache purge failed".to_string(),
         );
     }
-    match purge_edge_isr(state, &app.id, all_requested, &edge_paths).await {
+    match crate::host::edge_table::purge_edge_isr(
+        &state.config,
+        &app.id,
+        all_requested,
+        &edge_paths,
+    )
+    .await
+    {
         Ok(edge_purged) => {
             let purged = matched.len();
             tracing::info!(
@@ -427,10 +394,17 @@ mod tests {
 
     #[test]
     fn root_normalizes_to_index() {
-        assert_eq!(normalize_isr_path("/"), "__index__");
-        assert_eq!(normalize_isr_path("/about"), "about");
-        assert_eq!(normalize_isr_path("/about/"), "about");
-        assert_eq!(normalize_isr_path("about/"), "about");
+        // Shared vector with edge/isr_test.go: both normalize_isr_path
+        // implementations must agree on every input, including `//`.
+        for (input, want) in [
+            ("/", "__index__"),
+            ("/about", "about"),
+            ("/about/", "about"),
+            ("about/", "about"),
+            ("//", ""),
+        ] {
+            assert_eq!(normalize_isr_path(input), want, "normalize {input:?}");
+        }
     }
 
     #[test]
