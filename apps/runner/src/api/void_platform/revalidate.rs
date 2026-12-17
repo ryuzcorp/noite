@@ -359,6 +359,10 @@ pub async fn revalidate_handler(
 }
 
 #[cfg(test)]
+#[path = "revalidate_isr_vectors.rs"]
+mod isr_vectors;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

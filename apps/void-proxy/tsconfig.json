@@ -21,6 +21,7 @@
     "worker.test.ts",
     "email.test.ts",
     "ai.test.ts",
+    "isr-vectors.test.ts",
     "test-helpers.ts"
   ]
 }

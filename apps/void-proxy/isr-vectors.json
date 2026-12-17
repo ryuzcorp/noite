@@ -1,0 +1,304 @@
+{
+  "canonicalIsrPathname": [
+    {
+      "expected": "/",
+      "input": "/"
+    },
+    {
+      "expected": "/blog/hello",
+      "input": "/blog/hello"
+    },
+    {
+      "expected": "/blog/hello",
+      "input": "/blog/hello/"
+    },
+    {
+      "expected": "/docs",
+      "input": "docs/"
+    },
+    {
+      "expected": "/a//b",
+      "input": "/a//b/"
+    }
+  ],
+  "denormalizeIsrPath": [
+    {
+      "expected": "/",
+      "input": "__index__"
+    },
+    {
+      "expected": "/blog/hello",
+      "input": "blog/hello"
+    },
+    {
+      "expected": "/docs",
+      "input": "docs"
+    },
+    {
+      "expected": "/",
+      "input": ""
+    }
+  ],
+  "hashOriginalUrl": [
+    {
+      "expected": "6e6839223953d3ba",
+      "input": "https://example.com/en/docs?x=1"
+    },
+    {
+      "expected": "cbf29ce484222325",
+      "input": ""
+    },
+    {
+      "expected": "454d82c6be732bda",
+      "input": "https://example.com/café?q=ü"
+    },
+    {
+      "expected": "39bfb9340ba2f7fb",
+      "input": "https://example.com/docs"
+    },
+    {
+      "expected": "0e5c06547f9839fa",
+      "input": "https://example.com/docs?a=1&b=2"
+    }
+  ],
+  "isrCacheKey": [
+    {
+      "deploymentId": "dep1",
+      "host": "example.com",
+      "originalUrl": null,
+      "pathname": "/",
+      "projectId": "__void_direct__",
+      "expected": "__void_direct__/isr/v3/dep1/example.com/__index__"
+    },
+    {
+      "deploymentId": "dep1",
+      "host": "example.com",
+      "originalUrl": null,
+      "pathname": "/blog/hello",
+      "projectId": "__void_direct__",
+      "expected": "__void_direct__/isr/v3/dep1/example.com/blog/hello"
+    },
+    {
+      "deploymentId": "dep1",
+      "host": "example.com",
+      "originalUrl": null,
+      "pathname": "/blog/hello/",
+      "projectId": "__void_direct__",
+      "expected": "__void_direct__/isr/v3/dep1/example.com/blog/hello"
+    },
+    {
+      "deploymentId": "",
+      "host": "example.com",
+      "originalUrl": null,
+      "pathname": "/docs",
+      "projectId": "__void_direct__",
+      "expected": "__void_direct__/isr/v3//example.com/docs"
+    },
+    {
+      "deploymentId": "dep1",
+      "host": "example.com",
+      "originalUrl": "https://example.com/en/docs?x=1",
+      "pathname": "/docs",
+      "projectId": "__void_direct__",
+      "expected": "__void_direct__/isr/v3/dep1/example.com/docs#rw=6e6839223953d3ba"
+    },
+    {
+      "deploymentId": "dep1",
+      "host": "example.com",
+      "originalUrl": "",
+      "pathname": "/docs",
+      "projectId": "__void_direct__",
+      "expected": "__void_direct__/isr/v3/dep1/example.com/docs"
+    },
+    {
+      "deploymentId": "dep1",
+      "host": "example.com",
+      "originalUrl": "https://example.com/café?q=ü",
+      "pathname": "/docs",
+      "projectId": "__void_direct__",
+      "expected": "__void_direct__/isr/v3/dep1/example.com/docs#rw=454d82c6be732bda"
+    },
+    {
+      "deploymentId": "dep1",
+      "host": "example.com",
+      "originalUrl": "https://example.com/docs",
+      "pathname": "/docs",
+      "projectId": "__void_direct__",
+      "expected": "__void_direct__/isr/v3/dep1/example.com/docs#rw=39bfb9340ba2f7fb"
+    },
+    {
+      "deploymentId": "dep1",
+      "host": "example.com",
+      "originalUrl": "https://example.com/docs?a=1&b=2",
+      "pathname": "/docs",
+      "projectId": "__void_direct__",
+      "expected": "__void_direct__/isr/v3/dep1/example.com/docs#rw=0e5c06547f9839fa"
+    }
+  ],
+  "isrCachePrefix": [
+    {
+      "deploymentId": null,
+      "projectId": "__void_direct__",
+      "expected": "__void_direct__/isr/"
+    },
+    {
+      "deploymentId": "",
+      "projectId": "__void_direct__",
+      "expected": "__void_direct__/isr/v3//"
+    },
+    {
+      "deploymentId": "dep1",
+      "projectId": "__void_direct__",
+      "expected": "__void_direct__/isr/v3/dep1/"
+    },
+    {
+      "deploymentId": "dep2",
+      "projectId": "proj",
+      "expected": "proj/isr/v3/dep2/"
+    }
+  ],
+  "isrCacheVariantPrefix": [
+    {
+      "deploymentId": "dep1",
+      "expected": "__void_direct__/isr/v3/dep1/example.com/docs#rw=",
+      "host": "example.com",
+      "pathname": "/docs",
+      "projectId": "__void_direct__"
+    }
+  ],
+  "isrEdgeCacheUrlForToken": [
+    {
+      "deploymentId": "dep1",
+      "hostname": "example.com",
+      "pathname": "/",
+      "variant": "html",
+      "variantToken": null,
+      "expected": "https://example.com/?__void_isr=dep1"
+    },
+    {
+      "deploymentId": "dep1",
+      "hostname": "example.com",
+      "pathname": "/blog/hello",
+      "variant": "html",
+      "variantToken": null,
+      "expected": "https://example.com/blog/hello?__void_isr=dep1"
+    },
+    {
+      "deploymentId": "dep1",
+      "hostname": "example.com",
+      "pathname": "/blog/hello",
+      "variant": "json",
+      "variantToken": null,
+      "expected": "https://example.com/blog/hello?__void=json&__void_isr=dep1"
+    },
+    {
+      "deploymentId": "dep1",
+      "hostname": "example.com",
+      "pathname": "/blog/hello/",
+      "variant": "html",
+      "variantToken": null,
+      "expected": "https://example.com/blog/hello?__void_isr=dep1"
+    },
+    {
+      "deploymentId": "dep1",
+      "hostname": "example.com",
+      "pathname": "/docs",
+      "variant": "html",
+      "variantToken": "6e6839223953d3ba",
+      "expected": "https://example.com/docs?__void_isr=dep1&__void_orig=6e6839223953d3ba"
+    },
+    {
+      "deploymentId": "dep1",
+      "hostname": "example.com",
+      "pathname": "/docs",
+      "variant": "json",
+      "variantToken": "6e6839223953d3ba",
+      "expected": "https://example.com/docs?__void=json&__void_isr=dep1&__void_orig=6e6839223953d3ba"
+    },
+    {
+      "deploymentId": "",
+      "hostname": "example.com",
+      "pathname": "/",
+      "variant": "html",
+      "variantToken": null,
+      "expected": "https://example.com/?__void_isr="
+    },
+    {
+      "deploymentId": "dep1",
+      "hostname": "example.com",
+      "pathname": "/docs",
+      "variant": "html",
+      "variantToken": "",
+      "expected": "https://example.com/docs?__void_isr=dep1"
+    },
+    {
+      "deploymentId": "dep2",
+      "hostname": "www.example.com",
+      "pathname": "/café",
+      "variant": "json",
+      "variantToken": "0123456789abcdef",
+      "expected": "https://www.example.com/caf%C3%A9?__void=json&__void_isr=dep2&__void_orig=0123456789abcdef"
+    }
+  ],
+  "normalizeIsrPath": [
+    {
+      "expected": "__index__",
+      "input": "/"
+    },
+    {
+      "expected": "blog/hello",
+      "input": "/blog/hello"
+    },
+    {
+      "expected": "blog/hello",
+      "input": "/blog/hello/"
+    },
+    {
+      "expected": "blog",
+      "input": "blog"
+    },
+    {
+      "expected": "",
+      "input": ""
+    },
+    {
+      "expected": "a//b",
+      "input": "/a//b"
+    },
+    {
+      "expected": "docs",
+      "input": "/docs/"
+    },
+    {
+      "expected": "__index__",
+      "input": "__index__"
+    }
+  ],
+  "source": {
+    "integrity": "sha512-tuqTauD7Z9NYjVNE/AUHYzNQJhWEhh3VbREx012sBVQsGLT9k8ES0refnW0e31o4KF1RD+ly7XkilR/SXISfZA==",
+    "package": "@void/isr",
+    "version": "1.17.1"
+  },
+  "splitIsrCacheKey": [
+    {
+      "normalizedPath": "blog/hello",
+      "variantToken": null,
+      "input": "blog/hello"
+    },
+    {
+      "normalizedPath": "docs",
+      "variantToken": "6e6839223953d3ba",
+      "input": "docs#rw=6e6839223953d3ba"
+    },
+    {
+      "normalizedPath": "a/b/c",
+      "variantToken": "0123456789abcdef",
+      "input": "a/b/c#rw=0123456789abcdef"
+    },
+    {
+      "normalizedPath": "docs",
+      "variantToken": "",
+      "input": "docs#rw="
+    }
+  ]
+}

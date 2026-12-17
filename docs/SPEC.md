@@ -28,3 +28,7 @@ Noite (`v0.3`) is a single-container, self-hostable Workers-compatible PaaS and 
 - **Generation-fenced activation:** `target.desired_sha` and `target.serving_sha` are distinct; stale async completions cannot overwrite a newer generation.
 - **No silent credential or spool leaks:** Secrets are sealed with the instance KEK; orphaned transfer export spools are swept on boot and before each export.
 - **Pinned supply chain:** Base images, Cello version/digest, Go/Node/Bun/RustFS versions, and engine manifest are checked in CI (`docker/check-versions.ts`, `docker/vendor-cello-manifest.ts`).
+
+### Void compatibility
+
+Noite implements the Void 1.17.1 platform contract. The per-deploy edge dispatch wrapper embeds a selected slice of `@void/edge` 1.17.1 (`pages-protocol`, `https`, `pattern`, `headers`, `routing-rules`; MIT, voidzero-dev/void) generated into `apps/runner/src/api/void_platform/void_edge.gen.js` by `docker/generate-void-edge.ts`, with the Noite glue (config injection, `/__void/*` bypass, entry wrapping) kept in `edge_wrap.rs`. ISR cache keys are pinned to `@void/isr` 1.17.1 by generated vectors in `apps/void-proxy/isr-vectors.json`. CI regenerates both from the pinned npm tarballs and fails on drift.
