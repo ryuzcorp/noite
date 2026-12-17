@@ -34,12 +34,10 @@ use crate::host::reconcile::{self, GithubApi};
 /// Name of the check run both create and complete publish under.
 pub const CHECK_RUN_NAME: &str = "Noite build";
 
-/// How long one create or complete GitHub request may take. The build never
+/// How long one whole create or complete GitHub operation (token mint,
+/// repository lookup and the API call together) may take. The build never
 /// waits for it; this bounds a stuck background task.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Longest failure detail embedded in a check summary.
-const MAX_DETAIL_CHARS: usize = 500;
 
 /// Terminal conclusion of a build's check run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,7 +62,6 @@ impl CheckConclusion {
 /// What the build's finish signals to the background reporter.
 struct Outcome {
     conclusion: CheckConclusion,
-    detail: Option<String>,
 }
 
 /// One build's check-run reporter. `finish` only hands the outcome to the
@@ -88,12 +85,11 @@ impl BuildCheck {
     /// Hand the build's outcome to the background task. Non-blocking: the
     /// GitHub PATCH happens off the build path and its failure is only
     /// logged.
-    pub fn finish(&mut self, conclusion: CheckConclusion, detail: Option<&str>) {
+    pub fn finish(&mut self, conclusion: CheckConclusion) {
         let Some(tx) = self.tx.take() else {
             return;
         };
-        let detail = detail.map(|d| truncate_chars(d, MAX_DETAIL_CHARS));
-        let _ = tx.send(Outcome { conclusion, detail });
+        let _ = tx.send(Outcome { conclusion });
     }
 
     /// Wait for the detached task to finish its GitHub calls. Tests use it
@@ -123,14 +119,6 @@ pub fn conclusion_for_result(result: &anyhow::Result<()>) -> CheckConclusion {
                 CheckConclusion::Failure
             }
         }
-    }
-}
-
-/// The one-line failure detail for a failed build, if any.
-pub fn detail_for_result(result: &anyhow::Result<()>) -> Option<String> {
-    match result {
-        Ok(()) => None,
-        Err(e) => Some(truncate_chars(&format!("{e:#}"), MAX_DETAIL_CHARS)),
     }
 }
 
@@ -169,6 +157,11 @@ pub(crate) async fn start_with_timeout(
     timeout: Duration,
 ) -> BuildCheck {
     if !valid_sha(sha) || deployment_id.is_empty() {
+        tracing::warn!(
+            app_id = %app_id,
+            deployment_id = %deployment_id,
+            "github check-run skipped: missing or invalid head SHA or deployment id"
+        );
         return BuildCheck::disabled();
     }
     // The source gate: only a project bound to a GitHub repository (the
@@ -240,16 +233,25 @@ pub(crate) async fn start_with_timeout(
     let complete_sha = sha.to_string();
     let (tx, rx) = oneshot::channel::<Outcome>();
     let task = tokio::spawn(async move {
-        let check_run_id = match api
-            .create_check_run(installation_id, repository_id, &create_body)
-            .await
+        let check_run_id = match tokio::time::timeout(
+            timeout,
+            api.create_check_run(installation_id, repository_id, &create_body),
+        )
+        .await
         {
-            Ok(id) => id,
-            Err(e) => {
+            Ok(Ok(id)) => id,
+            Ok(Err(e)) => {
                 tracing::warn!(
                     app_id = %app_id,
                     error = %format!("{e:#}"),
                     "github check-run create failed (best effort)"
+                );
+                return;
+            }
+            Err(_) => {
+                tracing::warn!(
+                    app_id = %app_id,
+                    "github check-run create timed out (best effort)"
                 );
                 return;
             }
@@ -259,26 +261,36 @@ pub(crate) async fn start_with_timeout(
         // conclusion closes the run neutral rather than leaving it in flight.
         let outcome = rx.await.unwrap_or(Outcome {
             conclusion: CheckConclusion::Neutral,
-            detail: None,
         });
-        let (title, summary) =
-            completion_output(outcome.conclusion, outcome.detail.as_deref(), &complete_sha);
+        let (title, summary) = completion_output(outcome.conclusion, &complete_sha);
         let body = json!({
             "status": "completed",
             "conclusion": outcome.conclusion.as_str(),
             "details_url": complete_url,
             "output": { "title": title, "summary": summary },
         });
-        if let Err(e) = api
-            .complete_check_run(installation_id, repository_id, &check_run_id, &body)
-            .await
+        match tokio::time::timeout(
+            timeout,
+            api.complete_check_run(installation_id, repository_id, &check_run_id, &body),
+        )
+        .await
         {
-            tracing::warn!(
-                app_id = %app_id,
-                check_run_id = %check_run_id,
-                error = %format!("{e:#}"),
-                "github check-run complete failed (best effort)"
-            );
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(
+                    app_id = %app_id,
+                    check_run_id = %check_run_id,
+                    error = %format!("{e:#}"),
+                    "github check-run complete failed (best effort)"
+                );
+            }
+            Err(_) => {
+                tracing::warn!(
+                    app_id = %app_id,
+                    check_run_id = %check_run_id,
+                    "github check-run complete timed out (best effort)"
+                );
+            }
         }
     });
     #[cfg(not(test))]
@@ -290,26 +302,17 @@ pub(crate) async fn start_with_timeout(
     }
 }
 
-fn completion_output(
-    conclusion: CheckConclusion,
-    detail: Option<&str>,
-    sha: &str,
-) -> (&'static str, String) {
+fn completion_output(conclusion: CheckConclusion, sha: &str) -> (&'static str, String) {
     let short = short_sha(sha);
     match conclusion {
         CheckConclusion::Success => (
             "Noite build succeeded",
             format!("Build succeeded for `{short}`."),
         ),
-        CheckConclusion::Failure => {
-            let summary = match detail {
-                Some(detail) if !detail.is_empty() => {
-                    format!("Build failed for `{short}`: {detail}")
-                }
-                _ => format!("Build failed for `{short}`."),
-            };
-            ("Noite build failed", summary)
-        }
+        CheckConclusion::Failure => (
+            "Noite build failed",
+            format!("Build failed for `{short}`. Open the deployment attempt for details."),
+        ),
         CheckConclusion::Cancelled => (
             "Noite build cancelled",
             format!("Build cancelled for `{short}`."),
@@ -327,15 +330,6 @@ fn valid_sha(sha: &str) -> bool {
 
 fn short_sha(sha: &str) -> String {
     sha.chars().take(7).collect()
-}
-
-fn truncate_chars(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    let mut out: String = text.chars().take(max).collect();
-    out.push('…');
-    out
 }
 
 #[cfg(test)]
@@ -544,7 +538,7 @@ mod tests {
             Duration::from_secs(5),
         )
         .await;
-        check.finish(CheckConclusion::Success, None);
+        check.finish(CheckConclusion::Success);
         check.wait().await;
 
         let creates = h.mock.creates();
@@ -574,10 +568,11 @@ mod tests {
         h.pool.close().await;
     }
 
-    /// A failed build completes the same check run with `failure` and the
-    /// failure detail in the summary.
+    /// A failed build completes the same check run with `failure` and a
+    /// generic summary that never exposes raw build error detail to GitHub
+    /// repository readers.
     #[tokio::test]
-    async fn completes_failure_with_detail() {
+    async fn completes_failure_with_generic_summary() {
         let h = harness(true).await;
         let mut check = start_with_timeout(
             &h.pool,
@@ -589,7 +584,7 @@ mod tests {
             Duration::from_secs(5),
         )
         .await;
-        check.finish(CheckConclusion::Failure, Some("build failed: boom"));
+        check.finish(CheckConclusion::Failure);
         check.wait().await;
 
         let patches = h.mock.patches();
@@ -598,8 +593,14 @@ mod tests {
         assert_eq!(complete["status"], "completed");
         assert_eq!(complete["conclusion"], "failure");
         let summary = complete["output"]["summary"].as_str().expect("summary");
-        assert!(summary.contains("failed"), "got {summary}");
-        assert!(summary.contains("boom"), "got {summary}");
+        assert_eq!(
+            summary,
+            format!(
+                "Build failed for `{}`. Open the deployment attempt for details.",
+                &SHA[..7]
+            )
+        );
+        assert!(!summary.contains("boom"), "raw error detail must not leak");
         assert_eq!(complete["details_url"], DETAILS_URL);
         h.pool.close().await;
     }
@@ -619,7 +620,7 @@ mod tests {
             Duration::from_secs(5),
         )
         .await;
-        cancelled.finish(CheckConclusion::Cancelled, None);
+        cancelled.finish(CheckConclusion::Cancelled);
         cancelled.wait().await;
         let mut superseded = start_with_timeout(
             &h.pool,
@@ -631,7 +632,7 @@ mod tests {
             Duration::from_secs(5),
         )
         .await;
-        superseded.finish(CheckConclusion::Neutral, None);
+        superseded.finish(CheckConclusion::Neutral);
         superseded.wait().await;
 
         let patches = h.mock.patches();
@@ -662,11 +663,6 @@ mod tests {
         assert_eq!(conclusion_for_result(&superseded), CheckConclusion::Neutral);
         let failed: anyhow::Result<()> = Err(anyhow::anyhow!("build failed: nope"));
         assert_eq!(conclusion_for_result(&failed), CheckConclusion::Failure);
-        assert_eq!(
-            detail_for_result(&failed).as_deref(),
-            Some("build failed: nope")
-        );
-        assert_eq!(detail_for_result(&ok), None);
     }
 
     /// A GitHub 5xx on create or complete is logged and dropped: the build
@@ -685,7 +681,7 @@ mod tests {
             Duration::from_secs(5),
         )
         .await;
-        check.finish(CheckConclusion::Success, None);
+        check.finish(CheckConclusion::Success);
         check.wait().await;
         assert_eq!(h.mock.creates().len(), 1);
         assert!(
@@ -705,7 +701,7 @@ mod tests {
             Duration::from_secs(5),
         )
         .await;
-        check.finish(CheckConclusion::Failure, Some("build failed"));
+        check.finish(CheckConclusion::Failure);
         check.wait().await;
         assert_eq!(h.mock.creates().len(), 2);
         assert_eq!(
@@ -733,7 +729,7 @@ mod tests {
         )
         .await;
         // Both calls return at once while the mocked GitHub is still hanging.
-        check.finish(CheckConclusion::Success, None);
+        check.finish(CheckConclusion::Success);
         assert!(h.mock.patches().is_empty());
         check.wait().await;
         assert_eq!(h.mock.creates().len(), 1);
@@ -757,7 +753,7 @@ mod tests {
             Duration::from_secs(5),
         )
         .await;
-        check.finish(CheckConclusion::Success, None);
+        check.finish(CheckConclusion::Success);
         check.wait().await;
         assert!(
             h.mock.requests().is_empty(),

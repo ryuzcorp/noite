@@ -1932,8 +1932,7 @@ async fn run_entered(
     )
     .await;
     let conclusion = super::check_runs::conclusion_for_result(&result);
-    let detail = super::check_runs::detail_for_result(&result);
-    build_check.finish(conclusion, detail.as_deref());
+    build_check.finish(conclusion);
     if let Err(e) = &result {
         // Close the attempt row so it never wedges in-flight; a fence write
         // must never mask the pipeline error it reports.
