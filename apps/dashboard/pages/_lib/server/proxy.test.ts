@@ -189,6 +189,40 @@ test("forwards to /api/v1, injects the bearer, strips cookies/hop-by-hop, and st
   expect(calls[0]?.headers.get("x-runner-token")).toBeNull();
 });
 
+test("a coded runner response reaches the browser decoded, with no stale length", async () => {
+  await seed();
+  const json = JSON.stringify({
+    projects: Array.from({ length: 40 }, (_, i) => ({ id: `p${i}` })),
+  });
+  let upstreamEncoding: string | null = "unset";
+  // The runtime's view of a gzip response it decoded: identity bytes, while
+  // `content-encoding` and the compressed `content-length` stay (workerd/Cello).
+  const fetchImpl = (async (_input: string | URL | Request, init?: RequestInit) => {
+    upstreamEncoding = new Headers(init?.headers).get("accept-encoding");
+    return new Response(json, {
+      status: 200,
+      headers: {
+        "content-encoding": "gzip",
+        "content-length": "309",
+        "content-type": "application/json",
+      },
+    });
+  }) as typeof fetch;
+  const request = proxyRequest("/projects?limit=100", {
+    headers: { "accept-encoding": "gzip, deflate, br, zstd", "x-noite-console": "1" },
+  });
+  const response = await handleProxyRequest(runtimeWith(fetchImpl), {
+    userId: "user-1",
+    instanceId: INSTANCE_ID,
+    request,
+    suffix: "projects",
+    consoleOrigin: CONSOLE_ORIGIN,
+  });
+  expect(upstreamEncoding).toBeNull();
+  expect(response.headers.get("content-encoding")).toBeNull();
+  expect(response.headers.get("content-length")).toBeNull();
+  expect(await response.text()).toBe(json);
+});
 test("a 401 triggers one refresh and one retry with the rotated access token", async () => {
   await seed();
   const upstream: UpstreamCall[] = [];

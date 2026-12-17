@@ -35,10 +35,11 @@ export interface ProxyInput {
 }
 
 /** Request headers forwarded to the runner. Everything else (cookies,
- * authorization, origin, forwarded-*, x-noite-console, etc.) is dropped. */
+ * authorization, origin, forwarded-*, x-noite-console, etc.) is dropped.
+ * `accept-encoding` stays with the runtime: a Worker that names it gets the
+ * coded body raw, and the response below never carries `content-encoding`. */
 const REQUEST_HEADER_ALLOWLIST: Record<string, true> = {
   accept: true,
-  "accept-encoding": true,
   "content-type": true,
   "content-length": true,
   "if-none-match": true,
@@ -248,9 +249,13 @@ export function endOnAbort(body: ReadableStream<Uint8Array>): ReadableStream<Uin
 }
 
 function responseFromUpstream(upstream: Response): Response {
+  // The runtime decodes a coded body but keeps the coded `content-length`
+  // (as workerd does), so that length does not describe the bytes we stream.
+  const decoded = upstream.headers.has("content-encoding");
   const headers = new Headers();
   for (const [name, value] of upstream.headers) {
-    if (RESPONSE_HEADER_ALLOWLIST[name.toLowerCase()] !== true) {
+    const lower = name.toLowerCase();
+    if (RESPONSE_HEADER_ALLOWLIST[lower] !== true || (decoded && lower === "content-length")) {
       continue;
     }
     headers.append(name, value);
