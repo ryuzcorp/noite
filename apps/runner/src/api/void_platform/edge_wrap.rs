@@ -14,8 +14,13 @@
 //! (`pages-protocol`, `https`, `pattern`, `headers`, `routing-rules`; MIT,
 //! attribution in docs/SPEC.md and NOTICE), generated into
 //! `void_edge.gen.js` by `docker/generate-void-edge.ts` and checked in CI.
-//! No `RegExp` is ever built from pattern text, so a tenant pattern cannot
-//! backtrack or blow engine size limits, later `*` captures are
+//! The generator enforces the no-RegExp guarantee structurally: it rejects
+//! any `.regex` access or `toRegExp(` call outside the pinned module's own
+//! `toRegExp` definition and lazy `get regex()` getter (which dispatch never
+//! reads), rejects any RegExp construction outside `toRegExp`, and requires
+//! every artifact function the glue calls. Matching walks fixed steps
+//! instead of building a `RegExp` from pattern text, so a tenant pattern
+//! cannot backtrack or blow engine size limits; later `*` captures are
 //! non-capturing exactly like upstream, and malformed (duplicate or
 //! digit-leading) capture names skip the rule. `cookieIsolation` is
 //! `'origin'` exactly like the static runtime (each app owns its hostname).
@@ -577,5 +582,85 @@ mod tests {
         ] {
             assert!(!re.is_match(callable), "rejects {callable:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn pathological_pattern_is_bounded() {
+        use std::time::{Duration, Instant};
+
+        // Many `*` wildcards, a missing literal needle, `:aN` segment
+        // captures and a long slash path: exponential for a regex engine
+        // backtracking over the wildcards, linear for the step matcher.
+        let mut pattern_parts: Vec<String> = (0..60).map(|_| "*".to_string()).collect();
+        pattern_parts.push("needle".to_string());
+        for i in 0..20 {
+            pattern_parts.push(format!(":a{i}"));
+            pattern_parts.push("*".to_string());
+        }
+        let pattern = format!("/{}", pattern_parts.join("/"));
+        let manifest = json!({
+            "version": 7,
+            "redirectRules": [{"source": pattern, "destination": "/slow", "status": 302}],
+        });
+        let wrapper = wrapper_source("index.js", &manifest);
+        let dir = std::env::temp_dir().join(format!("noite-edge-wrap-{}", crate::models::new_id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(dir.join("package.json"), r#"{"type":"module"}"#).expect("package.json");
+        std::fs::write(
+            dir.join("index.js"),
+            r#"export default { fetch() { return new Response("ok", { status: 200 }); } };"#,
+        )
+        .expect("index.js");
+        std::fs::write(dir.join("wrapper.js"), wrapper).expect("wrapper.js");
+        std::fs::write(
+            dir.join("run.js"),
+            r#"import wrapper from "./wrapper.js";
+const path = "/" + Array.from({ length: 400 }, () => "a").join("/");
+const started = performance.now();
+const response = await wrapper.fetch(new Request("https://example.com" + path), {}, {});
+console.log(JSON.stringify({ elapsed: performance.now() - started, status: response.status }));
+"#,
+        )
+        .expect("run.js");
+
+        let runtime = ["node", "bun"]
+            .into_iter()
+            .find(|name| {
+                std::process::Command::new(name)
+                    .arg("--version")
+                    .output()
+                    .is_ok_and(|out| out.status.success())
+            })
+            .expect("edge wrapper pathological test needs node or bun on PATH");
+        let started = Instant::now();
+        let output = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::process::Command::new(runtime)
+                .arg("run.js")
+                .current_dir(&dir)
+                .output(),
+        )
+        .await
+        .expect("pathological pattern finishes within 5s")
+        .expect("run wrapper under JS runtime");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            output.status.success(),
+            "wrapper run failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("JSON report");
+        assert_eq!(report["status"], 200, "pattern must not match: {report}");
+        let elapsed = report["elapsed"].as_f64().expect("elapsed ms");
+        assert!(
+            elapsed < 500.0,
+            "pathological match took {elapsed:.1}ms (bound 500ms)"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "pathological wrapper run exceeded its bound"
+        );
     }
 }
