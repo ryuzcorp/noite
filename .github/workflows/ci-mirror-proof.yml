@@ -1,6 +1,8 @@
 name: ci-mirror-proof
 
 on:
+  push:
+    branches: [ci/no-docker-hub]
   workflow_dispatch:
 
 permissions:
