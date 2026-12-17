@@ -405,14 +405,15 @@ func (c *captureResponseWriter) Write(p []byte) (int, error) {
 }
 
 func (c *captureResponseWriter) Flush() {
-	if !c.wroteHeader {
-		c.WriteHeader(http.StatusOK)
-	}
-	if !c.passthrough {
-		c.startPassthrough()
-	}
-	if f, ok := c.downstream.(http.Flusher); ok {
-		f.Flush()
+	// Noite's Caddy reverse_proxy sets flush_interval -1, so Caddy flushes
+	// every proxied response including ordinary finite pages. A flush is not
+	// a streaming signal: keep buffering so admission can still decide on the
+	// whole body. Passthrough already committed (events, oversized bodies,
+	// bodyless statuses, upgrades) forwards the flush as usual.
+	if c.passthrough {
+		if f, ok := c.downstream.(http.Flusher); ok {
+			f.Flush()
+		}
 	}
 }
 

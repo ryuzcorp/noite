@@ -373,6 +373,34 @@ func TestISRMissThenHitAndOnlyPolicyMarkedEntries(t *testing.T) {
 	}
 }
 
+func TestISRFlushingOriginStillCaches(t *testing.T) {
+	// Caddy's reverse_proxy runs with flush_interval -1, which calls Flush on
+	// every response. A flush must not bypass ISR buffering for finite pages.
+	table := isrTable(t, nil)
+	h := testHandler(t, table)
+	var calls atomic.Int32
+	next := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_ = http.NewResponseController(w).Flush()
+		_, _ = w.Write([]byte(`<html>flushed</html>`))
+		_ = http.NewResponseController(w).Flush()
+		return nil
+	})
+	first := serveISRRequest(t, h, isrTestRequest("GET", "http://app.test/flushed", nil), next)
+	if first.Header().Get(isrCacheHeader) != "MISS" || first.Body.String() != `<html>flushed</html>` {
+		t.Fatalf("first = %q body=%q", first.Header().Get(isrCacheHeader), first.Body.String())
+	}
+	second := serveISRRequest(t, h, isrTestRequest("GET", "http://app.test/flushed", nil), next)
+	if second.Header().Get(isrCacheHeader) != "HIT" || second.Body.String() != `<html>flushed</html>` {
+		t.Fatalf("second = %q body=%q", second.Header().Get(isrCacheHeader), second.Body.String())
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("origin calls = %d, want 1", calls.Load())
+	}
+}
+
 func TestISRBypassRules(t *testing.T) {
 	table := isrTable(t, nil)
 	h := testHandler(t, table)
