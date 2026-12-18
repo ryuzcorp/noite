@@ -1,6 +1,6 @@
 # Changelog
 
-Noite installs follow releases, not `main`. Pick a channel with `NOITE_IMAGE` (or `NOITE_VERSION` for the installer): `alpha` gets every promoted release, `stable` only final ones, and a version tag (`0.2.0-beta.1`) holds an install in place. A release starts as a GitHub pre-release that only `run.sh | bash -s install --pre` installs; marking it as a full release moves the channels. `edge` and short-SHA tags are for CI and rollbacks.
+Noite installs follow releases, not `main`. Pick a channel with `NOITE_IMAGE` (or `NOITE_VERSION` for the installer): `alpha` gets every promoted release, `stable` only final ones, and a version tag (`0.2.0-beta.1`) holds an install in place. A release starts as a GitHub pre-release that only `noite up --pre` / `noite update --pre` installs; marking it as a full release moves the channels. `edge` and short-SHA tags are for CI and rollbacks.
 
 Every release has an **Operator action required** section, even when it is "None". Read it before moving versions: within a lineage, re-running the installer upgrades in place (`.env` and the volumes stay) and every tenant fleet cold-boots behind the edge. Across the 0.2.0 beta reset there is no upgrade: reinstall (see below).
 
@@ -9,6 +9,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 <!-- Pending release notes live in ## [Unreleased] directly; new notes go in changelog.d/<topic>.md and the release PR assembles both with `bun docker/changelog-release.ts`. -->
+
+## [0.3.0-beta.14] - 2026-12-18
+
+### Operator action required
+
+- None.
+
+### Changed
+
+- The Node `@noitenow/cli` is merged into the single Rust `noite` binary: host lifecycle commands plus `deploy`, `project`, `sandbox`, `replay`, `fixture`, `ci`, `doctor --project`, `init`, `admin` and `grant` ship in one static binary (Linux and macOS, amd64 and arm64).
+- `curl https://noite.now/run.sh | bash -s install` now installs only the `noite` binary; run `noite up` on the server to provision and start Noite.
+- Release tags publish the `noite` CLI tarballs for Linux and macOS instead of publishing `@noitenow/cli` to npm.
+- The homepage lighthouse scene now moves with the pointer, with slowly drifting stars, rippling water and birds in flight. It stays still when reduced motion is enabled.
+- The Noite website now walks through branch previews, Replay and production deploys. The quickstart covers signing in with Noite ID and shipping a first Worker with Void or Git.
 
 ## [0.3.0-beta.13] - 2026-12-18
 
