@@ -10,6 +10,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 <!-- Pending release notes live in ## [Unreleased] directly; new notes go in changelog.d/<topic>.md and the release PR assembles both with `bun docker/changelog-release.ts`. -->
 
+## [0.3.0-beta.15] - 2026-12-18
+
+### Operator action required
+
+- None.
+
+### Fixed
+
+- A localhost-family install now records `BASE_DOMAIN` in `.env` (and an existing `.env` without it keeps the dev default `noite.localhost`), so `noite update` and installer re-runs preserve the domain and dev ports instead of picking a public sslip.io domain.
+- `doctor.sh` (and `noite update`) follows the direct-TLS HTTP-to-HTTPS redirect and probes the HTTPS edge on loopback, so `edge refuses anonymous /api/v1` no longer fails on direct-TLS installs.
+
 ## [0.3.0-beta.14] - 2026-12-18
 
 ### Operator action required
