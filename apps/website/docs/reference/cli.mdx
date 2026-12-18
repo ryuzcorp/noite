@@ -109,20 +109,20 @@ noite grant create --principal <id> --instance --scope instance:projects,instanc
 
 The separate host CLI is a zero-dependency static Rust binary for Linux amd64 and arm64. It owns host/instance lifecycle only and refuses app workflows (`init`, `migrate`, `info`, `deploy`, `connect`, `db`, `project`, `projects`, `github`, `secrets`, `env`), telling you to use the stock Void CLI `void <command>` ([Void CLI](https://void.cloud/reference/cli)).
 
-Through `v0.3.0-beta.12`, build the host CLI from a checkout (see below). For [releases](https://github.com/ryuzcorp/noite/releases) that include Linux CLI tarballs and `SHA256SUMS`, you can install with [mise](https://mise.jdx.dev/):
+Since `v0.3.0-beta.13`, [releases](https://github.com/ryuzcorp/noite/releases) include Linux CLI tarballs and `SHA256SUMS`, so you can install with [mise](https://mise.jdx.dev/):
 
 ```bash
 mise use -g 'github:ryuzcorp/noite[prerelease=true]'
 ```
 
-While Noite releases are pre-releases the `prerelease=true` flag is required; drop it once a stable release exists. Pin it in `mise.toml` if you prefer:
+While Noite releases are pre-releases the `prerelease=true` flag is required; drop it once a stable release exists. mise's default `minimum_release_age` hides releases younger than 24 hours, so right after a tag pin the version (`'github:ryuzcorp/noite[prerelease=true]@0.3.0-beta.13'`) or set `MISE_MINIMUM_RELEASE_AGE=0`. Pin it in `mise.toml` if you prefer:
 
 ```toml
 [tools]
 "github:ryuzcorp/noite" = { version = "latest", prerelease = true }
 ```
 
-Without mise, build from the checkout:
+Without mise (or for releases before `v0.3.0-beta.13`), build from the checkout:
 
 ```bash
 cargo build --manifest-path apps/cli/Cargo.toml --release

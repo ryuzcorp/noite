@@ -6,7 +6,7 @@ import { theme, themeStyle } from "coatx/themes.stylex";
 import { renderToString } from "ilha";
 
 import logo from "../public/logo.svg?raw";
-import { FEATURES, GITHUB_URL, INSTALL_COMMAND, LINKS } from "./_home/content";
+import { FEATURES, GITHUB_URL, INSTALL_METHODS, LINKS } from "./_home/content";
 import { Workflow } from "./_home/workflow";
 import "./_home/home.css";
 
@@ -99,9 +99,25 @@ const night = themeStyle({
     <section class:list={[theme("dark"), "night", "install"]} style={night}>
       <div class="wrap">
         <h2>Start with <em>one server.</em></h2>
-        <p>Install the latest beta on a fresh Ubuntu or Debian VPS. Use the bundled object store to try it out, or bring your own S3 bucket.</p>
-        <div class="command">
-          <code id="install-command">{INSTALL_COMMAND}</code>
+        <p>Install the latest beta on a fresh Ubuntu or Debian VPS with curl, or install the host CLI with mise. Use the bundled object store to try it out, or bring your own S3 bucket.</p>
+        <div class="install-tabs" id="install-tabs" role="tablist" aria-label="Install method">
+          {INSTALL_METHODS.map((method, index) => (
+            <button
+              type="button"
+              role="tab"
+              id={`install-tab-${method.id}`}
+              aria-controls="install-panel"
+              aria-selected={index === 0 ? "true" : "false"}
+              tabindex={index === 0 ? 0 : -1}
+              data-install-tab={method.id}
+              data-install-command={method.command}
+            >
+              {method.label}
+            </button>
+          ))}
+        </div>
+        <div class="command" id="install-panel" role="tabpanel" aria-labelledby={`install-tab-${INSTALL_METHODS[0].id}`}>
+          <code id="install-command">{INSTALL_METHODS[0].command}</code>
           <button hidden class={button({ size: "sm", variant: "outline" })} type="button" id="copy-install" aria-live="polite">Copy</button>
         </div>
         <a class="text-link" href="/self-hosting/install">Installation options →</a>

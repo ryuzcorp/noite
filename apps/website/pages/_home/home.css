@@ -308,6 +308,45 @@
   font-size: 1.06rem;
 }
 
+.farol .install-tabs {
+  display: flex;
+  width: fit-content;
+  gap: 0.25rem;
+  margin: 0 auto 0.9rem;
+  padding: 0.25rem;
+  border: 1px solid #34495c;
+  border-radius: 0.65rem;
+  background: #0a1626;
+}
+
+.farol .install-tabs button {
+  appearance: none;
+  border: 1px solid transparent;
+  border-radius: 0.45rem;
+  background: transparent;
+  color: var(--dim);
+  cursor: pointer;
+  font: inherit;
+  font-size: 0.86rem;
+  font-weight: 560;
+  padding: 0.4rem 0.9rem;
+}
+
+.farol .install-tabs button:hover,
+.farol .install-tabs button[aria-selected="true"] {
+  color: var(--ink);
+}
+
+.farol .install-tabs button[aria-selected="true"] {
+  border-color: #3b566e;
+  background: #14283d;
+}
+
+.farol .install-tabs button:focus-visible {
+  outline: 2px solid var(--tint);
+  outline-offset: 2px;
+}
+
 .farol .command {
   border: 1px solid #34495c;
   background: #0a1626;

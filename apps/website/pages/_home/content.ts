@@ -3,6 +3,14 @@ export const GITHUB_URL = "https://github.com/ryuzcorp/noite";
 export const INSTALL_COMMAND =
   "curl -fsSL https://noite.now/run.sh | bash -s install --pre";
 
+export const CLI_INSTALL_COMMAND =
+  "mise use -g 'github:ryuzcorp/noite[prerelease=true]'";
+
+export const INSTALL_METHODS = [
+  { command: INSTALL_COMMAND, id: "curl", label: "curl" },
+  { command: CLI_INSTALL_COMMAND, id: "mise", label: "mise" },
+] as const;
+
 export const FEATURES = [
   {
     body: "Push to a Git remote, connect a GitHub repository or run void deploy from your project. Follow each build in the Console.",
