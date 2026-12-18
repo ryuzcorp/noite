@@ -25,6 +25,8 @@ Or pin it in `mise.toml`:
 "github:ryuzcorp/noite" = { version = "latest", prerelease = true }
 ```
 
+mise 2026.12.2+ ignores releases younger than 24 hours by default (`minimum_release_age`). Right after a tag, pin it: `mise use -g 'github:ryuzcorp/noite[prerelease=true]@<version>'` (or set `MISE_MINIMUM_RELEASE_AGE=0`); the unpinned command above works once the release is 24 hours old.
+
 mise selects `noite-<version>-linux-<arch>.tar.gz`, checks it against the release's `SHA256SUMS`, and on public GitHub checks its GitHub artifact attestation. To verify a downloaded tarball by hand:
 
 ```sh

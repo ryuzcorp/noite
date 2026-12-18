@@ -239,7 +239,7 @@ jobs:
         working-directory: edge
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: edge/go.mod
           cache-dependency-path: edge/go.sum
