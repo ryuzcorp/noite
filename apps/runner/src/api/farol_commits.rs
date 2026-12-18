@@ -2,7 +2,9 @@
 //! client, draft refs, and the reads Outer needs so it can stop running its
 //! own git server.
 //!
-//! Writes need `project:deploy` on the project, reads `project:read`:
+//! Writes need `project:deploy` on the project, reads `project:read`
+//! (archives are read-scoped too; legacy `project:deploy` is still accepted
+//! through rollout for older Outer pins):
 //!
 //! - `POST /api/v1/projects/{id}/commits` — file changes (put, delete, rename),
 //!   a message, an author, the expected parent (compare-and-swap) and a target
@@ -19,7 +21,8 @@
 //!   preview on it is torn down with the ref (the env teardown path).
 //! - Reads: `tree`, `files/{*path}`, `search`, `history`, `commits/{sha}`,
 //!   `diff`, and `archives` (zip bytes uploaded to the store, answered as a
-//!   presigned URL valid one hour).
+//!   presigned URL valid one hour; accepts `project:read`, with legacy
+//!   `project:deploy` also accepted).
 //!
 //! Size limits mirror the browser commit surface (100 files, 256 KB text,
 //! 10 MB per upload, 25 MB decoded per commit); search caps matches at 200
@@ -111,6 +114,19 @@ fn require_project_deploy(access: &Access, project_id: &str) -> Result<(), ApiEr
         Ok(())
     } else {
         Err(ApiError::forbidden("grant cannot change this project"))
+    }
+}
+
+/// Archives export source, so `project:read` authorizes them. Legacy
+/// `project:deploy` grants are also accepted through rollout for older Outer
+/// pins; this is an endpoint-level alternative, not scope implication.
+fn require_project_archive(access: &Access, project_id: &str) -> Result<(), ApiError> {
+    if access.allows(Scope::ProjectRead, Some(project_id), None)
+        || access.allows(Scope::ProjectDeploy, Some(project_id), None)
+    {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden("project not visible to this grant"))
     }
 }
 
@@ -1882,9 +1898,10 @@ async fn tree_bytes(bare: &std::path::Path, rev: &str) -> anyhow::Result<u64> {
 }
 
 /// MCP/HTTP shared mutation: zip one revision into the store and answer a
-/// one-hour presigned download. Needs `project:deploy` (it writes a
-/// content-addressed store object, even though no project state moves).
-/// Trees over 64 MiB are refused with 400.
+/// one-hour presigned download. Needs `project:read` (legacy `project:deploy`
+/// is also accepted through rollout) even though it writes a content-addressed
+/// store object, because no project state moves. Trees over 64 MiB are
+/// refused with 400.
 pub async fn create_archive(
     state: &AppState,
     access: &Access,
@@ -1904,7 +1921,7 @@ pub async fn create_archive(
         .await;
         return Err(limited);
     }
-    let (app, bare) = app_repo(state, access, project, require_project_deploy).await?;
+    let (app, bare) = app_repo(state, access, project, require_project_archive).await?;
     let sha = resolve_read_ref(&bare, body.r#ref.as_deref()).await?;
     if tree_bytes(&bare, &sha)
         .await
@@ -2392,8 +2409,9 @@ mod tests {
     }
 
     /// Every route's scope gate: writes need `project:deploy` on the project,
-    /// reads `project:read`, and a grant for one project cannot touch another
-    /// (scopes never imply each other, so `deploy` cannot read either).
+    /// reads `project:read` (archives accept either, see the archive tests),
+    /// and a grant for one project cannot touch another (scopes never imply
+    /// each other, so `deploy` cannot read either).
     #[tokio::test]
     async fn scope_gates_and_cross_project_refusal() {
         let h = Harness::new().await;
@@ -3256,35 +3274,33 @@ mod tests {
         h.finish().await;
     }
 
-    /// Archives need `project:deploy`, answer a one-hour presigned URL, and
-    /// the object key carries the project id and the archived sha.
+    /// Archives are read-scoped (`project:read`, with legacy `project:deploy`
+    /// still accepted for older Outer pins), answer a one-hour presigned URL,
+    /// and the object key carries the project id and the archived sha.
     #[tokio::test]
     async fn archive_presigned_scoped_expiring() {
         let h = Harness::new().await;
         let app = h.seed_app("arc-app").await;
+        let other = h.seed_app("arc-other").await;
         seed_main(&h, &app.slug).await;
         let read = grant_token(&h, r#"["project:read"]"#, &app.id).await;
         let deploy = grant_token(&h, r#"["project:deploy"]"#, &app.id).await;
+        let other_read = grant_token(&h, r#"["project:read"]"#, &other.id).await;
+        let url = format!("/api/v1/projects/{}/archives", app.id);
+        // No bearer: the grant middleware answers before any route runs.
         assert_eq!(
-            req(
-                &h,
-                "POST",
-                &format!("/api/v1/projects/{}/archives", app.id),
-                Some(&read),
-                Some(json!({})),
-            )
-            .await
-            .0,
+            req(&h, "POST", &url, None, Some(json!({}))).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        // A grant for another project cannot archive this one (no oracle: 403).
+        assert_eq!(
+            req(&h, "POST", &url, Some(&other_read), Some(json!({})))
+                .await
+                .0,
             StatusCode::FORBIDDEN
         );
-        let (status, archive) = req(
-            &h,
-            "POST",
-            &format!("/api/v1/projects/{}/archives", app.id),
-            Some(&deploy),
-            Some(json!({})),
-        )
-        .await;
+        // A read-only grant can archive: the export is a read, not a deploy.
+        let (status, archive) = req(&h, "POST", &url, Some(&read), Some(json!({}))).await;
         assert_eq!(status, StatusCode::OK);
         let sha = archive["sha"].as_str().expect("sha").to_string();
         assert_eq!(sha.len(), 40);
@@ -3302,6 +3318,10 @@ mod tests {
                 .with_timezone(&chrono::Utc);
         let ttl = (expires - chrono::Utc::now()).num_seconds();
         assert!((3500..3700).contains(&ttl), "ttl {ttl}");
+        // Legacy deploy-only grants still archive during rollout.
+        let (status, legacy) = req(&h, "POST", &url, Some(&deploy), Some(json!({}))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(legacy["sha"], archive["sha"]);
         h.finish().await;
     }
 
