@@ -1,8 +1,44 @@
 # `noite` — Host Operational CLI
 
-Zero-dependency Rust binary for operating a self-hosted **Noite** instance (installable via `mise use github:ryuzcorp/noite` once release tarballs are published, or `cargo build --manifest-path apps/cli/Cargo.toml --release`).
+Zero-dependency static Rust binary for operating a self-hosted **Noite** instance.
 
 Noite is [Void CLI](https://void.cloud/reference/cli) compatible: **`noite` owns host/instance operations only** (`start`, `stop`, `restart`, `update`, `status`, `doctor`, `backup`, `restore`, `logs`, `usage`, `uninstall`, `version`) and never duplicates app workflows (`void init`, `void connect`, `void deploy`, `void db`, `void project`, `void github`).
+
+## Install
+
+Each `v*` release attaches static Linux tarballs for amd64 and arm64, `SHA256SUMS`, and GitHub build-provenance attestations.
+
+```sh
+mise use -g 'github:ryuzcorp/noite[prerelease=true]'
+```
+
+While every tagged release is a pre-release, `prerelease = true` is required. After a stable `0.3.0`, omit it:
+
+```sh
+mise use -g github:ryuzcorp/noite
+```
+
+Or pin it in `mise.toml`:
+
+```toml
+[tools]
+"github:ryuzcorp/noite" = { version = "latest", prerelease = true }
+```
+
+mise selects `noite-<version>-linux-<arch>.tar.gz`, checks it against the release's `SHA256SUMS`, and on public GitHub checks its GitHub artifact attestation. To verify a downloaded tarball by hand:
+
+```sh
+sha256sum -c SHA256SUMS
+gh attestation verify noite-<version>-linux-amd64.tar.gz --repo ryuzcorp/noite
+```
+
+Without mise, build from the checkout:
+
+```sh
+cargo build --manifest-path apps/cli/Cargo.toml --release
+```
+
+## Usage
 
 ```sh
 noite start --domain app.example.com

@@ -10,8 +10,11 @@
 # Tags:
 #   main push        `edge` + short SHA (CI and rollbacks; not an install target)
 #   v* tag           the version (`0.1.0-alpha.1`) and short SHA, then a GitHub
-#                    PRE-release with that version's CHANGELOG notes, then
-#                    `@noitenow/cli` at that exact version to npm (dist-tag
+#                    PRE-release with that version's CHANGELOG notes and the
+#                    static Linux `noite` CLI release tarballs (amd64/arm64)
+#                    with SHA256SUMS and GitHub build-provenance attestations
+#                    (`mise use -g 'github:ryuzcorp/noite[prerelease=true]'`),
+#                    then `@noitenow/cli` at that exact version to npm (dist-tag
 #                    `alpha` for a prerelease, `latest` for a final). No channel
 #                    moves: try it with `run.sh | bash -s install --pre`.
 #
@@ -212,30 +215,162 @@ jobs:
           DOCKER_METADATA_OUTPUT_JSON: ${{ steps.meta.outputs.json }}
           IMAGE: ghcr.io/${{ github.repository_owner }}/noite
 
-  # After the image exists, so `install --pre` never finds a release whose
-  # image is missing. A release made with GITHUB_TOKEN triggers no workflow,
-  # so this never promotes anything by itself.
+  # Release tags only: static Linux `noite` host CLI tarballs (amd64 and arm64)
+  # with matching SHA256SUMS. Attached to the tag's pre-release below, so
+  # `mise use -g 'github:ryuzcorp/noite[prerelease=true]'` can verify the
+  # checksum and GitHub artifact attestation.
+  binaries:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runs-on: ubuntu-latest
+            suffix: amd64
+            target: x86_64-unknown-linux-musl
+          - runs-on: ubuntu-24.04-arm
+            suffix: arm64
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: apps/cli
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: apps/cli
+      - name: build static binary
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          NOITE_VERSION="$version" cargo build --release --locked --target "$TARGET"
+          bin="target/${TARGET}/release/noite"
+          test -x "$bin"
+          "$bin" --version | grep -Fq "noite ${version}"
+      - name: package tarball
+        working-directory: .
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          name="noite-${version}-linux-${{ matrix.suffix }}"
+          staging="${RUNNER_TEMP}/${name}"
+          rm -rf "$staging"
+          mkdir -p "$staging" dist
+          cp "apps/cli/target/${TARGET}/release/noite" "$staging/noite"
+          cp LICENSE NOTICE "$staging/"
+          chmod 0755 "$staging/noite"
+          tar -C "$staging" -czf "dist/${name}.tar.gz" noite LICENSE NOTICE
+          (cd dist && sha256sum "${name}.tar.gz" > "SHA256SUMS-${{ matrix.suffix }}")
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: noite-cli-${{ matrix.suffix }}
+          path: |
+            dist/noite-*.tar.gz
+            dist/SHA256SUMS-${{ matrix.suffix }}
+          if-no-files-found: error
+          retention-days: 7
+
+  # After the image and CLI binaries exist, so `install --pre` never finds a
+  # release whose image is missing and mise never sees a release without its
+  # tarballs. A release made with GITHUB_TOKEN triggers no workflow, so this
+  # never promotes anything by itself.
   prerelease:
-    needs: merge
-    if: ${{ !cancelled() && needs.merge.result == 'success' && startsWith(github.ref, 'refs/tags/v') }}
+    needs: [merge, binaries]
+    if: ${{ !cancelled() && needs.merge.result == 'success' && needs.binaries.result == 'success' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     # ~3x the 0.1 min p95 (50 runs, 2026-11-11), floor 10.
     timeout-minutes: 10
     permissions:
+      actions: read
+      attestations: write
       contents: write
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: GitHub pre-release with this version's CHANGELOG notes
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: noite-cli-*
+          merge-multiple: true
+          path: dist
+      - name: assemble combined SHA256SUMS
         run: |
+          cd dist
+          sha256sum noite-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+      # A retry must never attest or publish bytes that disagree with a release
+      # that already exists: compare every attached asset against this build
+      # before attesting, and record only the missing files for upload.
+      - name: check existing release assets
+        id: existing
+        run: |
+          set -euo pipefail
+          missing="${{ runner.temp }}/release-missing.txt"
+          : > "$missing"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "release $TAG already exists: leaving it as it is"
-            exit 0
+            echo "release $TAG already exists: verifying its assets match this build"
+            existing="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
+            dir="${{ runner.temp }}/release-existing"
+            rm -rf "$dir"
+            mkdir -p "$dir"
+            for file in dist/noite-*.tar.gz dist/SHA256SUMS; do
+              name="$(basename "$file")"
+              if grep -qxF "$name" <<<"$existing"; then
+                gh release download "$TAG" --pattern "$name" --dir "$dir"
+                if ! cmp -s "$file" "$dir/$name"; then
+                  echo "::error::release asset $name on $TAG differs from this build"
+                  exit 1
+                fi
+                echo "$name already attached with identical bytes: skipping"
+              else
+                echo "$file" >> "$missing"
+              fi
+            done
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
-          awk -v head="## [${TAG#v}]" 'index($0, head) == 1 { found = 1; next } found && /^## \[/ { exit } found' CHANGELOG.md > notes.md
-          gh release create "$TAG" --prerelease --verify-tag --title "$TAG" --notes-file notes.md
         env:
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+      - name: attest release files
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: |
+            dist/noite-*.tar.gz
+            dist/SHA256SUMS
+      - name: GitHub pre-release with this version's CHANGELOG notes
+        run: |
+          set -euo pipefail
+          if [ "$RELEASE_EXISTS" = "true" ]; then
+            missing="${{ runner.temp }}/release-missing.txt"
+            if [ ! -s "$missing" ]; then
+              echo "all release assets already present and identical"
+              exit 0
+            fi
+            while IFS= read -r file; do
+              [ -n "$file" ] || continue
+              gh release upload "$TAG" "$file"
+            done < "$missing"
+            exit 0
+          fi
+          awk -v head="## [${TAG#v}]" 'index($0, head) == 1 { found = 1; next } found && /^## \[/ { exit } found' CHANGELOG.md > notes.md
+          gh release create "$TAG" --prerelease --verify-tag --title "$TAG" --notes-file notes.md dist/noite-*.tar.gz dist/SHA256SUMS
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_EXISTS: ${{ steps.existing.outputs.exists }}
           TAG: ${{ github.ref_name }}
 
   # Release tags only, after everything above passed: `@noitenow/cli` to npm

@@ -109,13 +109,17 @@ jobs:
         working-directory: apps/runner
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          # The Rust workspace lives at apps/runner, not the repo root.
-          workspaces: apps/runner
+          # Two independent crates live outside the repo root: the runner and
+          # the host CLI.
+          workspaces: |
+            apps/runner
+            apps/cli
       - run: cargo fmt --check
       - run: cargo check --locked --all-targets
       - run: cargo clippy --locked --all-targets -- -D warnings
@@ -197,6 +201,17 @@ jobs:
             grep -qF "test ${test} ... ok" "$log"
             grep -q 'test result: ok. 1 passed; 0 failed' "$log"
           done
+      # The host CLI (`apps/cli`) is a zero-dependency crate outside the
+      # runner workspace: gate it here too, since the release job builds the
+      # same source into the tag's static `noite` binaries.
+      - run: cargo fmt --check
+        working-directory: apps/cli
+      - run: cargo check --locked --all-targets
+        working-directory: apps/cli
+      - run: cargo clippy --locked --all-targets -- -D warnings
+        working-directory: apps/cli
+      - run: cargo test --locked
+        working-directory: apps/cli
       # The storage contract the runner depends on: Cello fences cells with
       # conditional writes and restores from listings and ranges, so the
       # pinned store is re-qualified here on every PR — a RustFS bump that

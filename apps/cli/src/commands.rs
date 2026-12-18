@@ -9,7 +9,10 @@ use crate::compose::{
 };
 use crate::envfile::{read_env_file, upsert_env_file, validate_domain};
 
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const VERSION: &str = match option_env!("NOITE_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
 
 /// App-workflow commands owned by the Void CLI (`https://void.cloud/reference/cli`).
 pub const VOID_CLI_COMMANDS: &[&str] = &[
