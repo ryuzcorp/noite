@@ -18,7 +18,8 @@ import { Menu, MenuContent, MenuItem, MenuTrigger } from "@ilha/ui-sdk/menu";
 import * as stylex from "@stylexjs/stylex";
 import { button } from "coatx/button";
 import {
-  command,
+  commandDialogContent,
+  commandDialogRoot,
   commandEmpty,
   commandGroup,
   commandGroupHeading,
@@ -27,7 +28,7 @@ import {
   commandItem,
   commandList,
 } from "coatx/command";
-import { dialogBackdrop, dialogContent } from "coatx/dialog";
+import { dialogBackdrop } from "coatx/dialog";
 import { kbd } from "coatx/kbd";
 import { menuContent, menuItem, menuLabel, menuSeparator } from "coatx/menu";
 import {
@@ -59,11 +60,6 @@ import {
   type NavItem,
 } from "./_nav.ts";
 import { applyThemeMode, storedThemeMode, THEME_STORAGE_KEY, type AppThemeMode } from "./_theme.ts";
-
-const palettePop = stylex.keyframes({
-  from: { opacity: 0, transform: "translateX(-50%) translateY(-0.5rem) scale(0.98)" },
-  to: { opacity: 1, transform: "translateX(-50%) translateY(0) scale(1)" },
-});
 
 const styles = stylex.create({
   rail: {
@@ -321,24 +317,6 @@ const styles = stylex.create({
     display: { default: "none", "@media (min-width: 40rem)": "inline" },
     flexGrow: 1,
     textAlign: "start",
-  },
-  palette: {
-    width: "min(40rem, calc(100vw - 2rem))",
-    maxWidth: "min(40rem, calc(100vw - 2rem))",
-    padding: 0,
-    overflow: "hidden",
-    boxSizing: "border-box",
-    top: "14vh",
-    transform: "translateX(-50%)",
-    animationName: palettePop,
-    animationDuration: "160ms",
-    animationTimingFunction: "cubic-bezier(0.16, 1, 0.3, 1)",
-  },
-  paletteCommand: {
-    borderWidth: 0,
-    borderRadius: 0,
-    backgroundColor: "transparent",
-    height: "auto",
   },
   paletteInput: {
     boxSizing: "border-box",
@@ -959,10 +937,10 @@ export function CommandPalette({
       }}
     >
       <DialogBackdrop class={dialogBackdrop()} />
-      <DialogContent class={`${dialogContent()} ${stylex.attrs(styles.palette).class}`}>
+      <DialogContent class={commandDialogContent()}>
         <DialogTitle class={stylex.attrs(styles.srOnly).class}>Search or jump to</DialogTitle>
         <Command
-          class={`${command()} ${stylex.attrs(styles.paletteCommand).class}`}
+          class={commandDialogRoot()}
           query={query()}
           onQueryChange={(next: string) => query.set(next)}
           onAction={(value: string) => {
