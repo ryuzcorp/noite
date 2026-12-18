@@ -10,6 +10,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 <!-- Pending release notes live in ## [Unreleased] directly; new notes go in changelog.d/<topic>.md and the release PR assembles both with `bun docker/changelog-release.ts`. -->
 
+## [0.3.0-beta.16] - 2026-12-18
+
+### Operator action required
+
+- None.
+
+### Changed
+
+- `POST /api/v1/projects/{id}/archives` is now authorized by `project:read` so read-only grants can export source; legacy `project:deploy` grants remain accepted during rollout.
+- The v0.3 architecture specification now lives at `SPEC.md` in the repository root; legacy 0.2 spec/roadmap archives, generic `.claude/` boilerplate and the unused `examples/dashboard` sample were removed, and the README and agent guides now link to the current layout.
+
 ## [0.3.0-beta.15] - 2026-12-18
 
 ### Operator action required
