@@ -142,17 +142,16 @@ fn set_tmp_dir_mode_and_owner(
     if unsafe { libc::fchmod(tmp.as_raw_fd(), 0o700) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    if uid.is_some() || gid.is_some() {
-        if unsafe {
+    if (uid.is_some() || gid.is_some())
+        && unsafe {
             libc::fchown(
                 tmp.as_raw_fd(),
                 uid.unwrap_or(u32::MAX),
                 gid.unwrap_or(u32::MAX),
             )
         } != 0
-        {
-            return Err(std::io::Error::last_os_error());
-        }
+    {
+        return Err(std::io::Error::last_os_error());
     }
     Ok(())
 }

@@ -950,11 +950,11 @@ mod tests {
     /// through to the map input.
     fn strip_preview_cookie(raw: &str) -> String {
         let mut vars: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
-        let mut lines = COOKIE_STRIP_MAP.iter().peekable();
-        while let Some(line) = lines.next() {
+        let lines = COOKIE_STRIP_MAP;
+        for (position, line) in lines.iter().enumerate() {
             let line = line.trim();
             if let Some(rest) = line.strip_prefix("map ") {
-                let mut parts = rest.trim_end_matches('{').trim().split_whitespace();
+                let mut parts = rest.trim_end_matches('{').split_whitespace();
                 let input = parts.next().expect("input var");
                 let output = parts.next().expect("output var");
                 let input = if input == "{http.request.header.Cookie}" {
@@ -965,7 +965,7 @@ mod tests {
                         .unwrap_or_default()
                 };
                 let mut result = input.clone();
-                while let Some(rule) = lines.next() {
+                for rule in lines.iter().skip(position + 1) {
                     let trimmed = rule.trim();
                     if trimmed == "}" {
                         break;
