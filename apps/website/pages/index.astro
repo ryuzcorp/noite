@@ -1,117 +1,33 @@
 ---
-// Landing page at `/` (Blume custom page: it wins over any generated route
-// there). Copy lives in ./_home/content.ts. Buttons and FAQ disclosures are
-// coatx recipes called below; the rest is Tailwind on Blume tokens. Both are
-// configured in ../theme.css.
 import PageLayout from "blume/components/layout/PageLayout.astro";
 import data from "blume:data";
-
 import { button } from "coatx/button";
-import {
-  collapsible,
-  collapsibleContent,
-  collapsibleTrigger,
-} from "coatx/collapsible";
 import { theme, themeStyle } from "coatx/themes.stylex";
+import { renderToString } from "ilha";
 
-import {
-  FAQ,
-  FEATURES,
-  formatTime,
-  DISCORD_URL,
-  GITHUB_URL,
-  INSTALL_COMMAND,
-  INSTALL_TABS,
-  STEPS,
-  TERMINAL,
-  TOUR,
-} from "./_home/content";
-import logoSvg from "../public/logo.svg?raw";
+import logo from "../public/logo.svg?raw";
+import { FEATURES, GITHUB_URL, INSTALL_COMMAND, LINKS } from "./_home/content";
+import { Workflow } from "./_home/workflow";
+import "./_home/home.css";
 
 const { config } = data;
-const hasVideo = TOUR.src !== "";
 
-// coatx tokens follow Blume in day sections, so recipes match the docs in
-// both modes; night sections override them with static deep-ocean values.
-const coatxDay = theme("light");
-
-const coatxDayStyle = themeStyle({
+const night = themeStyle({
   colors: {
-    accent: "var(--blume-accent)",
-    accentForeground: "var(--blume-accent-foreground)",
-    background: "var(--blume-background)",
-    border: "var(--blume-border)",
-    card: "var(--blume-background)",
-    cardForeground: "var(--blume-foreground)",
-    foreground: "var(--blume-foreground)",
-    input: "var(--blume-border)",
-    muted: "var(--blume-muted)",
-    mutedForeground: "var(--blume-muted-foreground)",
-    popover: "var(--blume-background)",
-    popoverForeground: "var(--blume-foreground)",
-    primary: "var(--blume-accent)",
-    primaryForeground: "var(--blume-accent-foreground)",
-    ring: "var(--blume-accent)",
-    secondary: "var(--blume-muted)",
-    secondaryForeground: "var(--blume-foreground)",
+    background: "#060d19",
+    foreground: "#f6fbff",
+    muted: "#142438",
+    mutedForeground: "#acbdd0",
+    border: "#304257",
+    input: "#405167",
+    primary: "#84f4da",
+    primaryForeground: "#04252c",
+    ring: "#84f4da",
+    accent: "#1c344b",
+    accentForeground: "#ffffff",
   },
-  fonts: {
-    mono: "var(--blume-font-mono)",
-    sans: "var(--blume-font-body)",
-  },
+  fonts: { sans: "var(--blume-font-body)", mono: "var(--blume-font-mono)" },
 });
-
-const coatxNight = theme("dark");
-
-const coatxNightStyle = themeStyle({
-  colors: {
-    accent: "oklch(91% 0.096 180.426)",
-    accentForeground: "oklch(27% 0.046 192.524)",
-    background: "oklch(15% 0.018 205)",
-    border: "oklch(29% 0.035 195)",
-    card: "oklch(19% 0.024 200)",
-    cardForeground: "oklch(96% 0.012 190)",
-    destructive: "oklch(70% 0.19 22)",
-    destructiveForeground: "oklch(96% 0.015 12.422)",
-    foreground: "oklch(96% 0.012 190)",
-    input: "oklch(29% 0.035 195)",
-    muted: "oklch(19% 0.024 200)",
-    mutedForeground: "oklch(72% 0.03 195)",
-    popover: "oklch(19% 0.024 200)",
-    popoverForeground: "oklch(96% 0.012 190)",
-    primary: "oklch(91% 0.096 180.426)",
-    primaryForeground: "oklch(27% 0.046 192.524)",
-    ring: "oklch(91% 0.096 180.426)",
-    secondary: "oklch(69% 0.17 162.48)",
-    secondaryForeground: "oklch(20% 0.04 170)",
-  },
-  fonts: {
-    mono: "var(--blume-font-mono)",
-    sans: "var(--blume-font-body)",
-  },
-});
-
-const primaryCta = button();
-const outlineCta = button({ variant: "outline" });
-const copyButton = button({ size: "xs", variant: "outline" });
-
-// Shared class strings: the bordered frame every section sits in.
-const section = "border-t border-base-300";
-
-const frame =
-  "mx-auto max-w-[76rem] border-x border-base-300 px-4 py-16 sm:px-10 sm:py-24 max-sm:border-x-0";
-
-const eyebrow =
-  "mb-4 font-mono text-xs uppercase tracking-[0.08em] text-base-content/60";
-
-const display =
-  "font-noite text-balance font-normal leading-[1.02] tracking-[-0.015em]";
-
-const h2 = `${display} m-0 text-[clamp(2.1rem,4.4vw,3.6rem)] [&_em]:text-primary`;
-const body = "max-w-xl text-[1.0625rem] leading-relaxed text-base-content/70";
-
-const link =
-  "mt-6 inline-block font-mono text-sm text-primary no-underline hover:underline";
 ---
 
 <PageLayout
@@ -126,435 +42,81 @@ const link =
   searchEnabled={config.search.enabled}
   siteUrl={config.site}
   ogEnabled={config.og.enabled}
-  transparentHeader={true}
+  ogImage="/noite.png"
+  ogImageAlt="Noite — Deploy Workers on your own server"
+  ogImageSize={{ width: 1200, height: 630 }}
+  transparentHeader
   page={{
     description: config.description,
     route: "/",
-    title: "Noite: the app platform you own",
+    title: "Noite — Deploy Workers on your own server",
   }}
 >
-  <div data-landing class={`text-base-content ${coatxDay}`} style={coatxDayStyle}>
-    <!-- Hero: always night, under the transparent header. -->
-    <section
-      data-theme="noite"
-      style={coatxNightStyle}
-      class={`bg-night-sky relative -mt-16 overflow-hidden bg-base-100 pt-[calc(4rem+clamp(3.5rem,9vw,7rem))] pb-[clamp(3.5rem,8vw,6rem)] text-base-content ${coatxNight}`}
-    >
-      <div
-        class="mx-auto grid max-w-[76rem] items-center gap-10 px-4 sm:px-10 lg:grid-cols-[1.15fr_1fr] lg:gap-16"
-      >
-        <div>
-          <p class={`${eyebrow} text-primary`}>
-            Open source · Apache-2.0 · Powered by Cello
-          </p>
-          <h1
-            class={`${display} m-0 text-[clamp(2.75rem,6.4vw,5.5rem)] [&_em]:text-primary`}
-          >
-            The app platform <em>you</em> own.
-          </h1>
-          <p class={`${body} mt-6 mb-8`}>
-            Noite is a tiny, self-hostable platform for your apps, with
-            durable objects, SQL databases and object storage included. One command installs it, one
-            image runs it, and your data lives in a bucket you own.
-          </p>
-          <div
-            class="flex max-w-2xl items-center gap-3 rounded-xl border border-base-300 bg-base-200/60 py-2.5 pr-2.5 pl-4"
-          >
-            <code class="min-w-0 flex-1 overflow-x-auto whitespace-pre font-mono text-sm">
-              <span class="mr-2 select-none text-primary" aria-hidden="true">$</span>{INSTALL_COMMAND}
-            </code>
-            <button
-              type="button"
-              class={copyButton}
-              data-copy={INSTALL_COMMAND}
-              aria-label="Copy the install command"
-            >
-              <span data-copy-label>Copy</span>
-            </button>
-          </div>
-          <p class="mt-3 font-mono text-xs text-base-content/60">
-            Ubuntu or Debian · amd64 or arm64 · 2 GB of RAM · no domain needed
-            to try it
-          </p>
-          <div class="mt-8 flex flex-wrap gap-3">
-            <a class={primaryCta} href="/quickstart">
-              Read the quickstart →
+  <div class="farol">
+    <div class:list={[theme("dark"), "night"]} style={night}>
+      <section class="hero">
+        <img src="/farol.png" alt="" width="800" height="380" fetchpriority="high" />
+        <div class="wrap">
+          <a class="release" href={`${GITHUB_URL}/releases`}>
+            <span>Noite 0.3</span> Farol beta <span aria-hidden="true">↗</span>
+          </a>
+          <h1>Deploy Workers<br /><em>on your own server.</em></h1>
+          <p>Noite is an open-source platform for Workers on Cello. Deploy with Git or Void, preview branches in isolation and compare commits with Replay.</p>
+          <div class="actions">
+            <a class={button({ size: "lg" })} href="/quickstart">Get started <span aria-hidden="true">→</span></a>
+            <a class={button({ size: "lg", variant: "outline" })} href={GITHUB_URL}>
+              <svg aria-hidden="true" viewBox="0 0 24 24" fill="currentColor" width="18" height="18"><path d="M12 .7A11.55 11.55 0 0 0 8.35 23.2c.58.1.79-.25.79-.56v-2.16c-3.21.7-3.89-1.36-3.89-1.36-.52-1.34-1.28-1.7-1.28-1.7-1.05-.72.08-.71.08-.71 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.97.1-.75.4-1.26.73-1.55-2.56-.29-5.26-1.28-5.26-5.7 0-1.26.45-2.29 1.19-3.1-.12-.3-.52-1.47.11-3.06 0 0 .97-.31 3.18 1.18a11 11 0 0 1 5.79 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.06a4.49 4.49 0 0 1 1.19 3.1c0 4.43-2.7 5.41-5.27 5.7.42.36.79 1.07.79 2.16v3.16c0 .31.21.67.8.56A11.55 11.55 0 0 0 12 .7Z" /></svg>
+              GitHub
             </a>
-            <a
-              class={outlineCta}
-              href={GITHUB_URL}
-              target="_blank"
-              rel="noopener noreferrer">View on GitHub</a
-            >
           </div>
         </div>
+      </section>
+      <section class="wrap" id="workflow" aria-label="Example deployment">
+        <Fragment set:html={await renderToString(Workflow)} />
+      </section>
+    </div>
 
-        <div
-          class="noite-terminal border border-base-300 bg-base-200/85 text-base-content text-[0.78rem] shadow-[0_30px_80px_-20px_oklch(70%_0.14_182.503/0.28)]"
-          role="img"
-          aria-label="Terminal: installing Noite, then deploying an app with git push"
-        >
-          {
-            TERMINAL.map((line) => (
-              <pre
-                data-prefix={line.prefix}
-                class={`animate-line-in motion-reduce:animate-none ${line.delay} ${line.tone}`}
-              ><code>{line.text}</code></pre>
-            ))
-          }
-        </div>
+    <section class="wrap capabilities">
+      <h2>One runner, <em>your infrastructure.</em></h2>
+      <div class="features">
+        {FEATURES.map(({ body, href, icon, title }) => (
+          <a href={href}>
+            <svg aria-hidden="true" width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><path d={icon} /></svg>
+            <h3>{title} <span aria-hidden="true">↗</span></h3>
+            <p>{body}</p>
+          </a>
+        ))}
       </div>
     </section>
 
-    <!-- 01 · Product tour -->
-    <section class={section} aria-labelledby="tour-title">
-      <div class={frame}>
-        <p class={eyebrow}>01 · Product tour</p>
-        <h2 id="tour-title" class={`${h2} mb-10 sm:mb-12`}>
-          From empty VPS <em>to</em> live app
-        </h2>
-        <div class="grid gap-8 lg:grid-cols-[20rem_1fr] lg:gap-10">
-          <ul class="m-0 grid list-none gap-1 p-0 max-lg:order-last">
-            {
-              TOUR.chapters.map((chapter) => (
-                <li class="flex items-baseline gap-3 border-b border-base-300 px-0 py-2.5 last:border-b-0">
-                  <span class="w-11 font-mono text-sm text-base-content/60">
-                    {formatTime(chapter.at)}
-                  </span>
-                  {hasVideo ? (
-                    <button
-                      type="button"
-                      class="cursor-pointer text-left hover:text-primary"
-                      data-chapter={chapter.at}
-                    >
-                      {chapter.title}
-                    </button>
-                  ) : (
-                    <span>{chapter.title}</span>
-                  )}
-                </li>
-              ))
-            }
-          </ul>
-          <div
-            data-theme="noite"
-            class="relative aspect-video overflow-hidden rounded-xl border border-base-300 bg-base-100 text-base-content"
-          >
-            {
-              hasVideo ? (
-                <video
-                  data-tour-video
-                  class="block size-full object-cover"
-                  controls
-                  preload="metadata"
-                  playsinline
-                  poster={TOUR.poster || undefined}
-                >
-                  <source src={TOUR.src} />
-                </video>
-              ) : (
-                <div class="flex size-full flex-col items-center justify-center bg-[radial-gradient(40rem_20rem_at_70%_0%,oklch(70%_0.14_182.503/0.28),transparent_70%)] text-center">
-                  <span
-                    class="flex size-18 items-center justify-center rounded-full border border-base-content/30 pl-1"
-                    aria-hidden="true"
-                  >
-                    <svg viewBox="0 0 24 24" width="28" height="28">
-                      <path d="M8 5v14l11-7z" fill="currentColor" />
-                    </svg>
-                  </span>
-                  <p class="font-noite mt-5 mb-1 text-3xl">
-                    Product tour · {TOUR.duration}
-                  </p>
-                  <p class="m-0 font-mono text-xs text-base-content/60">
-                    Recording soon.
-                  </p>
-                </div>
-              )
-            }
-          </div>
+    <section class:list={[theme("dark"), "night", "install"]} style={night}>
+      <div class="wrap">
+        <h2>Start with <em>one server.</em></h2>
+        <p>Install the latest beta on a fresh Ubuntu or Debian VPS. Use the bundled object store to try it out, or bring your own S3 bucket.</p>
+        <div class="command">
+          <code id="install-command">{INSTALL_COMMAND}</code>
+          <button hidden class={button({ size: "sm", variant: "outline" })} type="button" id="copy-install" aria-live="polite">Copy</button>
         </div>
-      </div>
-    </section>
-
-    <!-- 02 · How it works -->
-    <section class={section} aria-labelledby="push-title">
-      <div class={frame}>
-        <p class={eyebrow}>02 · How it works</p>
-        <h2 id="push-title" class={`${h2} mb-10 sm:mb-12`}>
-          git push. <em>It's</em> live.
-        </h2>
-        <ol
-          class="m-0 grid list-none gap-px border border-base-300 bg-base-300 p-0 md:grid-cols-3"
-        >
-          {
-            STEPS.map((step, index) => (
-              <li class="bg-base-100 p-6 sm:p-8">
-                <p class="mb-6 font-mono text-xs text-primary">
-                  {String(index + 1).padStart(2, "0")}
-                </p>
-                <h3 class="mb-2 text-[1.0625rem] font-semibold tracking-tight">
-                  {step.title}
-                </h3>
-                <p class="m-0 text-[0.9375rem] leading-relaxed text-base-content/70">
-                  {step.body}
-                </p>
-              </li>
-            ))
-          }
-        </ol>
-        <div class="noite-terminal noite-terminal-bare rounded-t-none border border-t-0 border-base-300 bg-base-200 text-base-content text-[0.8125rem]">
-          <pre data-prefix="$"><code>git remote add origin https://git:$KEY@git.example.com/hello</code></pre>
-          <pre data-prefix="$"><code>git push -u origin main</code></pre>
-          <pre data-prefix="#" class="text-primary"><code>→ https://hello.example.com</code></pre>
-        </div>
-      </div>
-    </section>
-
-    <!-- 03 · Features -->
-    <section class={section} aria-labelledby="features-title">
-      <div class={frame}>
-        <p class={eyebrow}>03 · Features</p>
-        <h2 id="features-title" class={`${h2} mb-10 sm:mb-12`}>
-          Everything a small platform needs. <em>Nothing</em> it doesn't.
-        </h2>
-        <ul
-          class="m-0 grid list-none gap-px border border-base-300 bg-base-300 p-0 sm:grid-cols-2 lg:grid-cols-3"
-        >
-          {
-            FEATURES.map((feature) => (
-              <li class="bg-base-100 p-6 transition-colors hover:bg-base-200 sm:p-8">
-                <h3 class="mb-2 text-[1.0625rem] font-semibold tracking-tight">
-                  {feature.title}
-                </h3>
-                <p class="m-0 text-[0.9375rem] leading-relaxed text-base-content/70">
-                  {feature.body}
-                </p>
-              </li>
-            ))
-          }
-        </ul>
-      </div>
-    </section>
-
-    <!-- 04 · Ownership -->
-    <section class={section} aria-labelledby="own-title">
-      <div class={frame}>
-        <div class="grid gap-10 lg:grid-cols-2 lg:gap-20">
-          <div>
-            <p class={eyebrow}>04 · Ownership</p>
-            <h2 id="own-title" class={h2}>
-              Your server. Your bucket. <em>Your</em> bill.
-            </h2>
-            <p class={`${body} mt-6`}>
-              Noite keeps everything in one S3 bucket: your Git history, your
-              apps' storage and its own state. Use the bundled store to get
-              started, or point it at R2, S3 or Tigris. Lose the server and
-              nothing is lost: a fresh install restores itself from the bucket.
-            </p>
-          </div>
-          <div class="grid content-start gap-6 self-end">
-            <div class="border-t border-base-300 px-0 pt-6 first:border-t-0 first:pt-0">
-              <div class="font-noite text-6xl font-normal">1</div>
-              <div class="font-mono text-sm text-base-content/60">command to install</div>
-            </div>
-            <div class="border-t border-base-300 px-0 pt-6 first:border-t-0 first:pt-0">
-              <div class="font-noite text-6xl font-normal">1</div>
-              <div class="font-mono text-sm text-base-content/60">container to run</div>
-            </div>
-            <div class="border-t border-base-300 px-0 pt-6 first:border-t-0 first:pt-0">
-              <div class="font-noite text-6xl font-normal">1</div>
-              <div class="font-mono text-sm text-base-content/60">bucket to back up</div>
-            </div>
-          </div>
-        </div>
-        <p
-          class="mt-12 mb-0 border-t border-base-300 pt-5 font-mono text-xs text-base-content/60"
-        >
-          Powered by <a
-            class="underline underline-offset-4"
-            href="https://cello.ryuz.eu"
-            target="_blank"
-            rel="noopener noreferrer">Cello</a
-          >: ~4 ms to wake a sleeping cell, ~0.5 MB of memory per resident cell
-          (Cello's own benchmarks).
-        </p>
-      </div>
-    </section>
-
-    <!-- 05 · Security -->
-    <section class={section} aria-labelledby="security-title">
-      <div class={`${frame} grid gap-10 lg:grid-cols-2 lg:gap-20`}>
-        <div>
-          <p class={eyebrow}>05 · Security</p>
-          <h2 id="security-title" class={h2}>
-            Built to let <em>other people</em> push code.
-          </h2>
-        </div>
-        <div>
-          <p class={body}>
-            In multi-tenant mode, builds and release commands run as
-            unprivileged users with a cleared environment, and a firewall
-            blocks tenants from localhost, private networks and cloud metadata.
-            A dedicated hostile test app tries to read platform secrets and
-            reach every internal API, and the isolation test suite checks that
-            every attempt fails.
-          </p>
-          <a class={link} href="/self-hosting/tenancy">How tenant isolation works →</a>
-        </div>
-      </div>
-    </section>
-
-    <!-- 06 · Install: CSS-only radio tabs, no script needed. -->
-    <section class={section} aria-labelledby="install-title">
-      <div class={frame}>
-        <p class={eyebrow}>06 · Install</p>
-        <h2 id="install-title" class={`${h2} mb-10 sm:mb-12`}>
-          Install it <em>your</em> way.
-        </h2>
-        <div class="noite-install-tabs">
-          {
-            INSTALL_TABS.map((tab, index) => (
-              <>
-                <input
-                  type="radio"
-                  name="install-target"
-                  class="noite-install-tab"
-                  aria-label={tab.label}
-                  checked={index === 0}
-                />
-                <div class="noite-install-panel">
-                  <div class="flex items-start gap-3 rounded-xl border border-base-300 bg-base-200 py-2.5 pr-2.5 pl-4">
-                    <code class="min-w-0 flex-1 overflow-x-auto whitespace-pre py-1 font-mono text-sm">
-                      {tab.code}
-                    </code>
-                    <button
-                      type="button"
-                      class={copyButton}
-                      data-copy={tab.code}
-                      aria-label={`Copy the ${tab.label} instructions`}
-                    >
-                      <span data-copy-label>Copy</span>
-                    </button>
-                  </div>
-                  <p class="mt-3 font-mono text-xs text-base-content/60">
-                    {tab.note}
-                  </p>
-                </div>
-              </>
-            ))
-          }
-        </div>
-        <a class={link} href="/self-hosting/install">Full install guide →</a>
-      </div>
-    </section>
-
-    <!-- 07 · FAQ -->
-    <section class={section} aria-labelledby="faq-title">
-      <div class={`${frame} grid gap-10 lg:grid-cols-2 lg:gap-20`}>
-        <div>
-          <p class={eyebrow}>07 · FAQ</p>
-          <h2 id="faq-title" class={h2}>Questions, <em>answered</em>.</h2>
-        </div>
-        <div class="noite-faq grid w-full content-start gap-3">
-          {
-            FAQ.map((item) => (
-              <details class={`${collapsible()} rounded-xl border border-base-300 p-2`}>
-                <summary class={collapsibleTrigger()}>
-                  {item.question}
-                </summary>
-                <div class={`${collapsibleContent()} px-3 pt-1 pb-3`}>
-                  <p class="m-0 leading-relaxed text-base-content/70">{item.answer}</p>
-                </div>
-              </details>
-            ))
-          }
-        </div>
-      </div>
-    </section>
-
-    <!-- Final call to action: back to night. -->
-    <section
-      data-theme="noite"
-      style={coatxNightStyle}
-      class={`bg-night-sky relative overflow-hidden bg-base-100 py-[clamp(4.5rem,10vw,8rem)] text-base-content ${coatxNight}`}
-      aria-labelledby="final-title"
-    >
-      <div class="mx-auto flex max-w-[76rem] flex-col items-center px-4 text-center sm:px-10">
-        <h2 id="final-title" class={`${h2} mb-8`}>
-          Your next app is <em>one push</em> away.
-        </h2>
-        <div
-          class="flex w-full max-w-2xl items-center gap-3 rounded-xl border border-base-300 bg-base-200/60 py-2.5 pr-2.5 pl-4 text-left"
-        >
-          <code class="min-w-0 flex-1 overflow-x-auto whitespace-pre font-mono text-sm">
-            <span class="mr-2 select-none text-primary" aria-hidden="true">$</span>{INSTALL_COMMAND}
-          </code>
-          <button
-            type="button"
-            class={copyButton}
-            data-copy={INSTALL_COMMAND}
-            aria-label="Copy the install command"
-          >
-            <span data-copy-label>Copy</span>
-          </button>
-        </div>
-        <div class="mt-8 flex flex-wrap justify-center gap-3">
-          <a class={primaryCta} href="/quickstart">Quickstart →</a>
-          <a class={outlineCta} href="/introduction">Docs</a>
-          <a
-            class={outlineCta}
-            href={GITHUB_URL}
-            target="_blank"
-            rel="noopener noreferrer">GitHub</a
-          >
-        </div>
+        <a class="text-link" href="/self-hosting/install">Installation options →</a>
       </div>
     </section>
   </div>
-
-  <footer slot="footer" class="border-t border-base-300 text-base-content">
-    <div
-      class="mx-auto grid max-w-[76rem] gap-10 px-4 py-12 sm:grid-cols-[1.4fr_1fr_1fr_1fr] sm:px-10"
-    >
-      <aside>
-        <a href="/" class="flex items-center gap-3 text-base-content no-underline">
-          <span class="h-8 [&>svg]:h-full [&>svg]:w-auto" aria-hidden="true" set:html={logoSvg} />
-          <span class="font-noite text-3xl">Noite</span>
-        </a>
-        <p class="m-0 font-mono text-xs text-base-content/60">
-          Tiny, self-hosted, yours.
-        </p>
-      </aside>
-      <nav aria-label="Product" class="grid content-start gap-2">
-        <h2 class="m-0 mb-1 text-xs font-bold tracking-wider text-base-content/60 uppercase">Product</h2>
-        <a class="underline-offset-4 hover:underline" href="/quickstart">Quickstart</a>
-        <a class="underline-offset-4 hover:underline" href="/how-it-works">How it works</a>
-        <a class="underline-offset-4 hover:underline" href="/apps">Deploy apps</a>
-      </nav>
-      <nav aria-label="Self-hosting" class="grid content-start gap-2">
-        <h2 class="m-0 mb-1 text-xs font-bold tracking-wider text-base-content/60 uppercase">Self-hosting</h2>
-        <a class="underline-offset-4 hover:underline" href="/self-hosting/install">Install</a>
-        <a class="underline-offset-4 hover:underline" href="/self-hosting/operations">Operations</a>
-        <a class="underline-offset-4 hover:underline" href="/reference/environment-variables">Configuration</a>
-      </nav>
-      <nav aria-label="Resources" class="grid content-start gap-2">
-        <h2 class="m-0 mb-1 text-xs font-bold tracking-wider text-base-content/60 uppercase">Resources</h2>
-        <a class="underline-offset-4 hover:underline" href={GITHUB_URL} target="_blank" rel="noopener noreferrer">GitHub</a>
-        <a class="underline-offset-4 hover:underline" href={DISCORD_URL} target="_blank" rel="noopener noreferrer">Discord</a>
-        <a class="underline-offset-4 hover:underline" href="https://cello.ryuz.eu" target="_blank" rel="noopener noreferrer">Cello</a>
-        <a class="underline-offset-4 hover:underline" href="https://www.npmjs.com/package/@noitenow/cli" target="_blank" rel="noopener noreferrer">CLI on npm</a>
-      </nav>
-    </div>
-    <div class="mx-auto max-w-[76rem] px-4 pb-8 sm:px-10">
-      <p
-        class="m-0 border-t border-base-300 pt-5 font-mono text-xs text-base-content/60"
-      >
-        Apache-2.0 · Noite means “night” in Portuguese.
-      </p>
+  <footer class="farol" slot="footer">
+    <div class="wrap">
+      <div>
+        <a class="wordmark" href="/"><span aria-hidden="true" set:html={logo} />Noite</a>
+        <p>Open source · Apache-2.0</p>
+      </div>
+      {Object.entries(LINKS).map(([group, items]) => (
+        <nav aria-label={group}>
+          <h3>{group}</h3>
+          {items.map(([label, href]) => <a href={href}>{label}</a>)}
+        </nav>
+      ))}
     </div>
   </footer>
 </PageLayout>
 
 <script>
-  import "./_home/landing.ts";
+  import "./_home/landing";
 </script>

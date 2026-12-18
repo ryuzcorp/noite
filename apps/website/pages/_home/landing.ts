@@ -1,61 +1,41 @@
-// Landing page behaviour: copy buttons and tour chapters (the install tabs
-// are CSS-only radio tabs and need no script). Runs on
-// every Astro page load, since Blume navigates with the client router.
+import { mount } from "ilha";
 
-const COPIED_MS = 1600;
+import { Workflow } from "./workflow";
 
-const initCopyButtons = (): void => {
-  for (const button of document.querySelectorAll<HTMLButtonElement>(
-    "[data-copy]"
-  )) {
-    button.addEventListener("click", async () => {
-      const text = button.dataset.copy ?? "";
-      const label = button.querySelector("[data-copy-label]");
+const initCopy = (button: HTMLButtonElement, command: HTMLElement): void => {
+  let reset: number;
+  button.hidden = false;
+  button.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(command.textContent);
+      button.textContent = "Copied";
+    } catch {
+      window.getSelection()?.selectAllChildren(command);
+      button.textContent = "Copy manually";
+    }
 
-      try {
-        await navigator.clipboard.writeText(text);
-
-        if (label) {
-          label.textContent = "Copied";
-          setTimeout(() => {
-            label.textContent = "Copy";
-          }, COPIED_MS);
-        }
-      } catch {
-        // Clipboard blocked (insecure origin, permissions): the command stays
-        // selectable in the block next to the button.
-      }
-    });
-  }
+    window.clearTimeout(reset);
+    reset = window.setTimeout(() => {
+      button.textContent = "Copy";
+    }, 2000);
+  });
 };
 
-const initChapters = (): void => {
-  const video = document.querySelector<HTMLVideoElement>("[data-tour-video]");
-
-  if (!video) {
-    return;
-  }
-
-  for (const button of document.querySelectorAll<HTMLButtonElement>(
-    "[data-chapter]"
-  )) {
-    button.addEventListener("click", async () => {
-      video.currentTime = Number(button.dataset.chapter ?? 0);
-
-      try {
-        await video.play();
-      } catch {
-        // Autoplay refused: the seek still happened, the viewer presses play.
-      }
-    });
-  }
-};
-
+// Blume swaps pages without reloading the document.
 document.addEventListener("astro:page-load", () => {
-  if (!document.querySelector("[data-landing]")) {
+  const host = document.querySelector("#workflow [data-ilha]");
+
+  if (!host) {
     return;
   }
 
-  initCopyButtons();
-  initChapters();
+  const dispose = mount(host, Workflow, { hydrate: true });
+  document.addEventListener("astro:before-swap", dispose, { once: true });
+
+  const button = document.querySelector<HTMLButtonElement>("#copy-install");
+  const command = document.querySelector<HTMLElement>("#install-command");
+
+  if (button && command) {
+    initCopy(button, command);
+  }
 });

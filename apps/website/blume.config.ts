@@ -28,28 +28,26 @@ export default defineConfig({
     site: "https://noite.now",
   },
   description:
-    "The app platform you own. A tiny self-hostable PaaS: one command installs it, git push deploys.",
+    "Self-host Workers on Cello. Deploy with Git or Void, preview branches in isolation and compare two commits with Noite Replay.",
   // Header GitHub icon and "Edit on GitHub" page links.
   github: { dir: "apps/website", owner: "ryuzcorp", repo: "noite" },
   // currentColor mark (public/logo.svg): Blume inlines it, so it follows
   // the theme and the transparent header.
   logo: { image: "/logo.svg", text: "Noite" },
   navigation: {
-    // Discord renders as an icon button: see the header rule in theme.css.
     actions: [
       { href: "/introduction", label: "Docs" },
-      { href: "https://discord.gg/WnVTMCTz74", label: "Discord" },
+      { href: "/apps/replay", label: "Replay" },
+      { href: "/reference/mcp", label: "MCP" },
     ],
+    cta: { href: "https://app.noite.now", label: "Console" },
   },
   theme: {
-    // Brand teal: the dark primary as is; in light a deeper teal, since the
-    // light primary is too faint for text on white. The dark page is a
-    // deep-ocean near-black.
     accent: {
       dark: "oklch(91% 0.096 180.426)",
       light: "oklch(51% 0.096 186.391)",
     },
-    background: { dark: "oklch(15% 0.018 205)" },
+    background: { dark: "#060d19" },
     // Blume's defaults (Inter, IBM Plex Mono), but from Fontsource packages
     // instead of Google Fonts, so the build never fetches fonts over the
     // network (fonts.gstatic.com flakes in CI).
