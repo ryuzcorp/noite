@@ -10,6 +10,41 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 <!-- Pending release notes live in ## [Unreleased] directly; new notes go in changelog.d/<topic>.md and the release PR assembles both with `bun docker/changelog-release.ts`. -->
 
+## [0.3.0-beta.12] - 2026-12-18
+
+### Operator action required
+
+- None.
+
+### Added
+
+- Instances can be renamed from the Instances page, and sign-in can be enabled or disabled inline; the Connect dialog accepts bare domains and reports connection failures in plain language.
+- The instance overview adds a "Deploy your first app" quickstart with copy-ready Void CLI and Git Push tabs, and the sign-in page spells out the three sign-in steps.
+- The command palette (`Ctrl/⌘K`, with an OS-aware hint) covers navigation, project actions, Noite ID entries, Replay, and light/dark/system appearance; the sidebar groups entries under Overview, Projects, Noite ID, and Instance, and the instance switcher is a keyboard-accessible menu.
+- Area and KPI charts support hover, focus, and arrow-key tooltips; the Usage page adds a "Chart kind" selector with a time-series chart, and the error list shows a 24-hour occurrence sparkline.
+- Error detail links to "Reproduce in Replay", which pre-fills the replay scenario from the error and shows the error context on the Replay page.
+
+### Changed
+
+- The Caddy build stage follows Docker's re-push of `caddy:2.11.9-builder` (`sha256:409a9e515de42fb07fda78ac23b0c37f75d6a039858c399cad3de5c1c97eeeeb`). The linux/amd64 and linux/arm64 manifests Noite builds from are byte-identical; only the riscv64 and Windows legs moved. Caddy is still 2.11.9.
+- The bundled Cello runtime is now **0.5.1** (`ghcr.io/ryuzcorp/cello:0.5.1@sha256:b40d98e9917a900c7a9069a320e14b0e7849ccb1c658314cfea504fbfa8f0277`), the image published by `publish.yml` for tag `v0.5.1`.
+- Projects are organized into seven top-level tabs (Overview, Deployments, Observability, Data, Environment, Domains, Settings) with section sub-navigation inside Deployments, Observability, and Settings.
+- Git and Void CLI deploys are presented equally: a Deploy button on every project tab opens a dialog offering both, the project's repository origin and source mode appear on Overview and Settings, and Git push is shown as disabled when the instance turns it off.
+- App cookie isolation (`NOITE_COOKIE_ISOLATION`) is now on by default in every multi-tenant install (`NOITE_TENANCY=multi` as well as `hosted`); single-tenancy stays opt-in. An explicit `NOITE_COOKIE_ISOLATION=0` still opts out and reads on `/ready`.
+- Fleet processes get a private `TMPDIR` at `{state_dir}/tmp` (mode 0700, owned by the fleet user) instead of sharing the container's `/tmp`.
+- Memory use on small hosts is bounded: Caddy runs with `GOMEMLIMIT` 128MiB on hosts with 2 GiB of memory or less and 256MiB otherwise, `cloudflared` gets 128MiB unless the operator sets `GOMEMLIMIT`, the image and Compose default `MALLOC_ARENA_MAX=2` (an operator override wins), telemetry reads and compaction scale their Parquet object cap to host memory (64 MiB up to 4 GiB, 128 MiB up to 8 GiB, 256 MiB above), and a sleeping fleet releases its in-memory log ring.
+
+### Fixed
+
+- Console instance requests no longer show compressed bytes as the response: the console proxy leaves content negotiation with the runtime and drops the stale `Content-Length` of a decoded body. Responses over 512 bytes, which the runner compresses, were affected, so lists such as projects broke while small responses worked.
+- The edge cookie writer no longer buffers a whole HTML page to inject the cookie shim: once `<head>` is found or the 256 KiB prefix cap is crossed it flushes the injected prefix and streams the rest, so large or headless pages stay bounded in memory.
+
+### Security
+
+- Update the edge module's transitive Go dependencies to close Dependabot alerts: `github.com/klauspost/compress` to 1.20.2 (zstd two-block frame panic), the OpenTelemetry set to 1.47.0, and Smallstep's `certificates`/`crypto`/`cli-utils` to releases on `go-jose/v4`, removing the unpatched `github.com/go-jose/go-jose/v3` dependency. Caddy remains at 2.11.9.
+- `fleets/<slug>` and `cache/<slug>` directories are kept at mode 0700 (build and environment parents remain traversable); the runner opens fleet state/tmp dirs and hardened data paths with `O_NOFOLLOW` and applies mode/ownership on the descriptor, so a planted symlink is refused or skipped rather than followed.
+- The environment preview cookie is `__Host-noite_preview` on TLS hosts (`__noite_preview` remains on the plain-http localhost base for development); both names are reserved from apps, stripped before requests reach the app, and the `__Host-` cookie takes precedence if both are sent.
+
 ## [0.3.0-beta.11] - 2026-12-17
 
 ### Operator action required
