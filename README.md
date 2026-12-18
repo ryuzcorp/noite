@@ -22,7 +22,7 @@ A tiny, self-hostable PaaS for [Cello](https://cello.ryuz.eu) apps: `git push` d
 
 > [!IMPORTANT]
 >
-> Noite is in **alpha**. It runs real apps, but read the [known limits](https://noite.now/self-hosting/known-limits/) before you invite people you would not give shell access to a shared server. Upgrades are announced in the [changelog](CHANGELOG.md), each with an "Operator action required" section.
+> Noite is in **beta**. It runs real apps, but read the [known limits](https://noite.now/self-hosting/known-limits/) before you invite people you would not give shell access to a shared server. Upgrades are announced in the [changelog](CHANGELOG.md), each with an "Operator action required" section.
 
 ```bash
 curl -fsSL https://noite.now/run.sh | bash -s install
@@ -37,7 +37,7 @@ curl -fsSL https://noite.now/run.sh | bash -s install
 - **`git push` and it's live.** Every push to `main` installs, builds, runs your release command and deploys to `https://<slug>.<your-domain>`.
 - **Scale to zero.** Apps idle for a day go to sleep and free their memory. The next request waits a few seconds while the app wakes, then is served normally: no splash page, no dropped request.
 - **One bucket holds everything.** Git history, app storage and Noite's own state live in one S3 bucket. Lose the server and a fresh install restores itself from it.
-- **Built to share.** Invite-only sign-up with passkeys, per-app roles, and a sandbox for other people's code.
+- **Built to share.** Noite ID passkey sign-in, revocable scoped grants, and a sandbox for other people's code.
 
 ## Quickstart
 
@@ -59,11 +59,11 @@ curl -fsSLO https://raw.githubusercontent.com/ryuzcorp/noite/main/docker/compose
 docker compose up -d
 ```
 
-Open http://noite.localhost:9080. Apps are served at `http://<slug>.noite.localhost:9080`.
+The API is at `http://api.noite.localhost:9080` and apps are served at `http://<slug>.noite.localhost:9080`. Noite is headless: run `noite init` from the compose directory (or `noite-runner admin init` inside the container), then point a self-hosted console at that API origin with `CONSOLE_DEV=1` ([Console](https://noite.now/self-hosting/console/)).
 
 ### Deploy your first app
 
-Create an app (for example `hello`) and an API key in the UI, then:
+Create the project (for example `hello`) over the API with your operator grant ([Quickstart](https://noite.now/quickstart/)), then:
 
 ```bash
 mkdir hello && cd hello
@@ -73,10 +73,12 @@ EOF
 echo 'export default { fetch: () => new Response("Hello from Noite") };' > index.js
 
 git init -b main && git add -A && git commit -m "first deploy"
-git remote add origin "https://git:<api-key>@git.<domain>/hello"
+git remote add origin "https://git.<domain>/hello"
 git push -u origin main
 # → https://hello.<domain>
 ```
+
+Git prompts for username `git` and a deploy token (a grant bearer with `project:deploy` on the app).
 
 The full walkthrough is in the [Quickstart](https://noite.now/quickstart/).
 
@@ -89,7 +91,7 @@ The full walkthrough is in the [Quickstart](https://noite.now/quickstart/).
 | 📈 **Observability** | Live logs, metrics over 24 h, 7 d or 30 d (requests, errors, latency, CPU), slow-request spans and error tracking for every app, with no collector to run ([Observe](https://noite.now/apps/observe/)). |
 | 🗄️ **Data browser** | Browse each app's D1 tables, R2 objects and Durable Objects from the dashboard. |
 | 🌐 **Domains & TLS** | Automatic `<slug>.<domain>` subdomains and custom domains, with certificates issued on demand. No wildcard certificate or DNS API needed. |
-| 🔐 **Accounts** | Passkey sign-in, invite-only registration, and per-app `view`, `push` and `admin` roles for teammates. |
+| 🔐 **Accounts** | Noite ID passkey sign-in for operators, invitations, and revocable scoped grants for teammates and headless clients. |
 | 🛡️ **Tenant sandbox** | In multi-tenant mode, builds and apps run as unprivileged users behind an egress firewall, away from the platform's secrets and internal network ([Tenancy](https://noite.now/self-hosting/tenancy/)). |
 | 🧱 **Edge protection** | Per-client, Git and per-app rate limits, with your own overrides and Cloudflare in front if you want it ([Protection](https://noite.now/self-hosting/protection/)). |
 | 💾 **Operations** | Health checks (`/ready`, `make doctor`), backups and restore, release channels, and a Noite ID recovery link for a lost passkey ([Operations](https://noite.now/self-hosting/operations/)). |
@@ -103,7 +105,7 @@ The full walkthrough is in the [Quickstart](https://noite.now/quickstart/).
 | **Coolify** | A Docker Compose resource pointed at this repo ([Platforms](https://noite.now/self-hosting/platforms/)) |
 | **Railway** | One service from the image, a volume at `/data`, and a bucket ([Platforms](https://noite.now/self-hosting/platforms/)) |
 
-Installs follow a release channel: `ghcr.io/ryuzcorp/noite:alpha` by default. `stable` follows final releases only, and a version tag (`0.1.0-alpha.5`) pins one release. For real installs, bring your own S3-compatible bucket (R2, S3, Tigris, GCS or Azure Blob); the bundled RustFS store is for getting started ([Storage](https://noite.now/self-hosting/storage/)).
+Installs follow a release channel: `ghcr.io/ryuzcorp/noite:alpha` by default (the newest promoted release, including betas). `stable` follows final releases only, and a version tag (`0.3.0-beta.15`) pins one release. For real installs, bring your own S3-compatible bucket (R2, S3, Tigris, GCS or Azure Blob); the bundled RustFS store is for getting started ([Storage](https://noite.now/self-hosting/storage/)).
 
 Installs send one anonymous heartbeat a day — release, platform and counts, never domains, names, emails or IPs. It is opt-out: `NOITE_TELEMETRY=0` turns it off ([Telemetry](https://noite.now/self-hosting/telemetry/)).
 
@@ -161,12 +163,16 @@ The dev base is `noite.localhost`, never bare `localhost`: every app and every p
 | Path |  |
 | --- | --- |
 | [`apps/runner`](apps/runner) | Rust runner: deploys, fleets, edge config, telemetry, supervision |
-| [`e2e/test`](e2e/test) | sample apps and the hostile-tenant isolation probe |
+| [`apps/dashboard`](apps/dashboard) | browser-direct console (VICE), hosted at app.noite.now |
 | [`apps/website`](apps/website) | [noite.now](https://noite.now) and the docs |
 | [`apps/cli`](apps/cli) | `noite` CLI: host ops, CI deploys, projects, sandboxes, Replay and CI workflows |
+| [`apps/void-proxy`](apps/void-proxy) | Void platform proxy assets embedded in the runner |
+| [`apps/void-sandbox`](apps/void-sandbox) | Void sandbox controller bundle baked into the image |
+| [`edge/`](edge) | custom Caddy edge module: routing, TLS, edge cache |
+| [`e2e/test`](e2e/test) | sample apps and the hostile-tenant isolation probe |
 | [`docker/`](docker) | the Dockerfile, Compose files and the installer |
 
-[AGENTS.md](AGENTS.md) holds the conventions every change must follow and indexes the task-specific pages under [docs/agents/](docs/agents); [SPEC.md](SPEC.md) is the design record, and [ROADMAP.md](ROADMAP.md) the roadmap and design history. Run `bun x ultracite fix` before committing.
+[AGENTS.md](AGENTS.md) holds the conventions every change must follow and indexes the task-specific pages under [docs/agents/](docs/agents); [SPEC.md](SPEC.md) is the design record. Run `bun x ultracite fix` before committing.
 
 <details>
 <summary><strong>Passkeys on a phone over the LAN</strong></summary>

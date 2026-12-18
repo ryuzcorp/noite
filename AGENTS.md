@@ -1,8 +1,6 @@
 # AGENTS.md
 
-Ground truth for working on Noite. Read this before touching code — the rules below are the lessons learned the hard way, and the generic Ultracite standards ([`.claude/CLAUDE.md`](.claude/CLAUDE.md)) are not enough.
-
-For Noite v2 work, read [SPEC-V2.md](SPEC-V2.md) first. It is the locked Farol implementation target and supersedes pre-Farol product decisions in [SPEC.md](SPEC.md) where they disagree. The engineering and verification rules below still apply.
+Ground truth for working on Noite. Read this before touching code — the rules below are the lessons learned the hard way.
 
 This file holds only what every session needs. Everything else is a page, read on demand:
 
@@ -11,7 +9,7 @@ This file holds only what every session needs. Everything else is a page, read o
 | anything — what lives where, the pieces, URLs | [docs/agents/architecture.md](docs/agents/architecture.md) |
 | the local stack, `make` targets, probing the runner | [docs/agents/local-stack.md](docs/agents/local-stack.md) |
 | e2e lanes, suites, isolation coverage | [docs/agents/e2e.md](docs/agents/e2e.md) |
-| PRs, review, merge queue, stacks | [docs/agents/merging.md](docs/agents/merging.md) |
+| pushes, PRs, review, stacks | [docs/agents/merging.md](docs/agents/merging.md) |
 | a release, tags, CLI binaries | [docs/agents/release.md](docs/agents/release.md) |
 | image pins, baked tools | [docs/agents/pins.md](docs/agents/pins.md) |
 | runner Rust, REST shapes, schema | [docs/agents/runner.md](docs/agents/runner.md) |
@@ -41,9 +39,9 @@ This file holds only what every session needs. Everything else is a page, read o
 
 ## Integrating Farol
 
-- Land small, dependency-ordered commits directly on `main`. No pull requests are required for Farol.
+- Land small, dependency-ordered commits directly on `main`; pull requests are optional for outside contributions or larger changes (mechanics: [merging.md](docs/agents/merging.md)).
 - Keep the pre-commit gate enabled. Hosted `main` CI covers cross-architecture images, external provenance, and container integration lanes that the hook does not run.
-- Review changes to credentials, network fencing, and state transitions independently before pushing. The exact candidate must still pass the release gates in [SPEC-V2.md](SPEC-V2.md#12-launch-gates).
+- Review changes to credentials, network fencing, and state transitions independently before pushing. The exact candidate must still pass the pre-commit hook ([`.husky/pre-commit`](.husky/pre-commit)) and hosted `main` CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)); before tagging, follow [release.md](docs/agents/release.md) and [testing.md](docs/agents/testing.md).
 
 ## Subsystem invariants
 
@@ -61,10 +59,10 @@ Every lifecycle is one closed type with one transition point. Never compare stat
 
 - Tests must catch real, consumer-visible bugs: no retries, no wall-clock sleeps — flakes are bugs, fix them at the root. Every fix gets a fail-before test where a test can express it. Details: [testing.md](docs/agents/testing.md).
 - Prefer small, focused changes; split a large diff into reviewable steps.
-- Release notes go in `changelog.d/<unique-topic>.md`, one file per PR, never under `## [Unreleased]`; add an `### Operator action required` bullet when an operator must act. `bun docker/check-changelog.ts` enforces it.
+- Release notes go in `changelog.d/<unique-topic>.md` (one file per change; the release script also folds pending `## [Unreleased]` notes). Add an `### Operator action required` bullet when an operator must act; `bun docker/check-changelog.ts` validates fragments and pending notes.
 - Run `bun run check` and (for runner code) the cargo build before declaring done — automatic formatting/lint is not a substitute for the ryu build.
 - If an instruction would change a locked decision in `SPEC.md`, remove a deliberate ignore marker, or alter a baked-image pin, pause and ask for explicit confirmation first.
 
 ---
 
-See [`.claude/CLAUDE.md`](.claude/CLAUDE.md) for the Ultracite standards; `bun run check` checks, `bun x ultracite fix` fixes.
+`bun run check` runs the Ultracite lint/format gate; `bun x ultracite fix` fixes.

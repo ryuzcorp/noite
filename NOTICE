@@ -59,8 +59,7 @@ https://github.com/cloudflare/sandbox-sdk
 Bundled into the `noite-void-sandbox` controller bundle (`apps/void-sandbox`)
 at the pinned version; implements the sandbox file operations (its `zod` and
 `aws4fetch` dependencies ride along in the bundle). Its shim binary ships
-inside the sandbox container images (see SPEC.md "Void sandbox controller"),
-not in this image.
+inside the sandbox container images, not in this image.
 
 Licensed under the Apache License, Version 2.0 (the same license text as the
 one distributed with Noite in LICENSE), Copyright Cloudflare, Inc.

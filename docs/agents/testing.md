@@ -10,7 +10,7 @@ A fail-before test proves a fix: reproduce the bug first, then revert the fix an
 
 ## Changelog fragments
 
-Release notes go in `changelog.d/<unique-topic>.md` (one file per PR, the CHANGELOG's own `### <Section>` headings with `- ` bullets), never under `## [Unreleased]` — `bun docker/check-changelog.ts` fails otherwise. Add an `### Operator action required` bullet whenever an upgrading operator must know or do something.
+Release notes go in `changelog.d/<unique-topic>.md` (one file per change, the CHANGELOG's own `### <Section>` headings with `- ` bullets); the release script also folds pending `## [Unreleased]` notes. `bun docker/check-changelog.ts` validates fragments and pending notes. Add an `### Operator action required` bullet whenever an upgrading operator must know or do something.
 
 ## PR size
 

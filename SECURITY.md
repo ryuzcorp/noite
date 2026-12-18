@@ -1,6 +1,6 @@
 # Security policy
 
-Noite is alpha software that people run on their own servers. Please read [Known limits](https://noite.now/self-hosting/known-limits) first: the isolation gaps listed there (root bucket keys in fleets, unverified custom domains, no per-app memory cap) are known and tracked, and need no report.
+Noite is beta software that people run on their own servers. Please read [Known limits](https://noite.now/self-hosting/known-limits) first: the isolation gaps listed there (tenant isolation depth for semi-trusted tenants, root bucket keys in fleets on stores without scoped keys, and sandbox containers sharing the host kernel) are known and tracked, and need no report.
 
 ## Reporting a vulnerability
 
@@ -16,7 +16,7 @@ A useful report has the release (`docker compose images`, or the image tag), wha
 - A fix or a mitigation plan for confirmed issues, and a note in the [CHANGELOG](CHANGELOG.md) under "Operator action required" when an install must act (rotate a secret, change a setting).
 - Credit in the advisory, unless you prefer not to be named.
 
-Alpha releases are supported on the newest release of their channel only: fixes ship as a new release, not as a patch to an old one.
+Beta releases are supported on the newest release of their channel only: fixes ship as a new release, not as a patch to an old one.
 
 ## Scope
 

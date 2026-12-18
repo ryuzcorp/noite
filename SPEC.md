@@ -1,7 +1,5 @@
 # Noite v0.3 Architecture Specification (Farol + Hosted Profile)
 
-> Historical pre-Farol (`0.2.x`) specs and roadmaps live in [docs/archive/](archive/).
-
 ## Overview
 
 Noite (`v0.3`) is a single-container, self-hostable Workers-compatible PaaS and hosted execution platform powered by **Cello** (`ghcr.io/ryuzcorp/cello`), a headless Rust PID 1 daemon (**`apps/runner`**), custom Go-plugin **Caddy** (`edge/`), and S3-compatible object storage (bundled **RustFS** or external S3/R2).
