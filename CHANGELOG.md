@@ -10,6 +10,22 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 <!-- Pending release notes live in ## [Unreleased] directly; new notes go in changelog.d/<topic>.md and the release PR assembles both with `bun docker/changelog-release.ts`. -->
 
+## [0.3.0-beta.13] - 2026-12-18
+
+### Operator action required
+
+- None.
+
+### Added
+
+- Release tags publish static Linux `noite` host CLI tarballs (amd64 and arm64) with `SHA256SUMS` and GitHub build-provenance attestations, installable with `mise use -g 'github:ryuzcorp/noite[prerelease=true]'` (drop `prerelease` after a stable release).
+- `noite --version` reports the release tag version (for example `0.3.0-beta.N`) instead of the crate's base `0.3.0` version.
+
+### Changed
+
+- Bumped the VICE stack and Ilha dependencies: ilha ^0.17.4, @ilha/void ^0.1.10, @ilha/ui-sdk 0.1.0-beta.3, @ui-sdk/core 0.1.0-beta.25, effect ^4.2.1, lucide ^1.94.0, vite-plus ^1.11.0, typescript ^7.1.2, blume 2.3.1, and coatx ^0.1.0-beta.4.
+- Kept `void` pinned at 1.17.1 because void@1.18.1 requires platformVersion 1.18.1 while noite.now advertises 1.17.0.
+
 ## [0.3.0-beta.12] - 2026-12-18
 
 ### Operator action required
