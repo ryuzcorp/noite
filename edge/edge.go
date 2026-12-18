@@ -552,6 +552,34 @@ func headerDeleteFold(h http.Header, name string) {
 	}
 }
 
+// isPreviewHandback reports whether path is a runner-owned preview-auth
+// hand-back on a gated route. The static config's @auth and @preview_auth
+// routes own these paths on gated environments.
+func isPreviewHandback(path string, m Mode) bool {
+	return m.Gate() && (path == "/__noite/auth" || strings.HasPrefix(path, "/__noite/preview-auth"))
+}
+
+// publishRouteVars sets the http.vars the static config branches on for one
+// resolved route. The ordinary app path and the preview-auth hand-back path
+// must publish the same values.
+func publishRouteVars(r *http.Request, route Route, mode Mode) {
+	caddyhttp.SetVar(r.Context(), VarRoute, mode.Kind())
+	caddyhttp.SetVar(r.Context(), VarUpstream, route.Upstream)
+	caddyhttp.SetVar(r.Context(), VarProject, route.ProjectID)
+	if mode.Wake() {
+		caddyhttp.SetVar(r.Context(), VarWake, "1")
+	}
+	if mode.Gate() {
+		caddyhttp.SetVar(r.Context(), VarGate, "1")
+	}
+	if mode.Hold() {
+		caddyhttp.SetVar(r.Context(), VarHold, "1")
+	}
+	if route.VoidAccess {
+		caddyhttp.SetVar(r.Context(), VarVoidAccess, "1")
+	}
+}
+
 // ServeHTTP implements caddyhttp.MiddlewareHandler.
 func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
 	// Every trusted edge->runner or edge-internal header is platform-owned.
@@ -780,6 +808,19 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 	if !shared.admitLimits(w, r, route, snap) {
 		return nil
 	}
+	// Preview-auth hand-backs on gated routes are answered by the static
+	// config's @auth / @preview_auth routes after this module. Placing the
+	// bypass here keeps every edge check above intact (phase, host lookup,
+	// deny/report/state/challenge/reserved-prefix, look stripping and the
+	// rate budgets) while handing the request to the runner untouched: no
+	// hook authorize, no cookie isolation, no response writer chain, no ISR
+	// and no telemetry/recorder shaping. The runner both reads the preview
+	// gate cookies and sets its own __Host-noite_preview cookie, which the
+	// isolation writer would strip as a platform cookie.
+	if isPreviewHandback(r.URL.Path, mode) {
+		publishRouteVars(r, route, mode)
+		return next.ServeHTTP(w, r)
+	}
 	// The external hook authorizes every app request (tenant, custom,
 	// preview) before any wake or fleet forwarding. The signed payload
 	// carries look:true only for this request's consumed token (never
@@ -825,7 +866,12 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 	}
 	if route.Isolate {
 		if merged := r.Header.Get("Cookie"); merged != "" {
-			if iso := isolateRequestCookiesWithReserved(merged, cookiePrefix, authz.reservedSet()); iso != "" {
+			// A gated isolated route must keep the preview-gate cookies on
+			// the request so the static config's forward_auth @is_gated can
+			// read them; the config strips them before the tenant fleet. A
+			// non-gated isolated route keeps dropping them.
+			keepPreview := mode.Gate()
+			if iso := isolateRequestCookiesWithReserved(merged, cookiePrefix, authz.reservedSet(), keepPreview); iso != "" {
 				r.Header.Set("Cookie", iso)
 			} else {
 				r.Header.Del("Cookie")
@@ -861,21 +907,7 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 	// and non-isolated (custom-domain) routes alike. Hook-authorized app
 	// responses are forced private/no-store so no shared cache can serve
 	// one visitor's gated content to another.
-	caddyhttp.SetVar(r.Context(), VarRoute, mode.Kind())
-	caddyhttp.SetVar(r.Context(), VarUpstream, route.Upstream)
-	caddyhttp.SetVar(r.Context(), VarProject, route.ProjectID)
-	if mode.Wake() {
-		caddyhttp.SetVar(r.Context(), VarWake, "1")
-	}
-	if mode.Gate() {
-		caddyhttp.SetVar(r.Context(), VarGate, "1")
-	}
-	if mode.Hold() {
-		caddyhttp.SetVar(r.Context(), VarHold, "1")
-	}
-	if route.VoidAccess {
-		caddyhttp.SetVar(r.Context(), VarVoidAccess, "1")
-	}
+	publishRouteVars(r, route, mode)
 	chain := newEdgeResponseChain(w, r, route, cookiePrefix, authz, hookActive, recorder, telemetry)
 	if isr := prepareISR(r, route, snap.tab, hookActive, lookAdmitted, recorder, isrCredentialBypass); isr != nil {
 		if handled, err := handleISR(chain, next, r, isr); handled {

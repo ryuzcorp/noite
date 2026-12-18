@@ -53,11 +53,15 @@ const (
 	legacyPreviewCookie = "__noite_preview"
 )
 
+// isPreviewCookie reports one of the preview-gate cookie names (any casing).
+func isPreviewCookie(name string) bool {
+	return strings.EqualFold(name, hostPreviewCookie) ||
+		strings.EqualFold(name, legacyPreviewCookie)
+}
+
 // isPlatformCookie reports a platform-cookie collision (any casing).
 func isPlatformCookie(name string) bool {
-	return strings.EqualFold(name, platformCookie) ||
-		strings.EqualFold(name, hostPreviewCookie) ||
-		strings.EqualFold(name, legacyPreviewCookie)
+	return strings.EqualFold(name, platformCookie) || isPreviewCookie(name)
 }
 
 // trimWS trims the only whitespace a cookie pair can carry.
@@ -174,13 +178,10 @@ func rewriteSetCookieHeaders(h http.Header, prefix string, reserved map[string]b
 // app's own `__Host-x` as-is, everything else dropped. "" when nothing
 // survives (so no empty Cookie header is sent).
 func isolateRequestCookies(merged, prefix string) string {
-	return isolateRequestCookiesWithReserved(merged, prefix, nil)
+	return isolateRequestCookiesWithReserved(merged, prefix, nil, false)
 }
 
-// isolateRequestCookiesWithReserved maps request cookies for an isolated
-// route and drops the external hook's reserved auth names, which the app
-// never sees.
-func isolateRequestCookiesWithReserved(merged, prefix string, reserved map[string]bool) string {
+func isolateRequestCookiesWithReserved(merged, prefix string, reserved map[string]bool, keepPreview bool) string {
 	var kept []string
 	for _, pair := range strings.Split(merged, ";") {
 		trimmed := strings.Trim(pair, " \t")
@@ -192,7 +193,21 @@ func isolateRequestCookiesWithReserved(merged, prefix string, reserved map[strin
 			name = trimmed[:i]
 		}
 		name = strings.Trim(name, " \t")
-		if name == "" || isPlatformCookie(name) || reserved[name] {
+		if name == "" || reserved[name] {
+			continue
+		}
+		// A gated isolated route keeps the preview-gate cookies on the
+		// request so Caddy's forward_auth @is_gated can read them; the
+		// static config strips them before the tenant fleet. Every other
+		// platform cookie, and both preview cookies when not gated, stay
+		// barred like any other platform name.
+		if isPreviewCookie(name) {
+			if keepPreview {
+				kept = append(kept, trimmed)
+			}
+			continue
+		}
+		if isPlatformCookie(name) {
 			continue
 		}
 		if rest, ok := strings.CutPrefix(name, prefix); ok {
