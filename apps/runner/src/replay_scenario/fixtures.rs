@@ -1,5 +1,5 @@
 //! D1 fixture seeding, migration upgrade paths, and schema dumps
-//! (SPEC-V2 §7.1/§7.2, §6.1).
+//! (stack spec §7.1/§7.2, §6.1).
 //!
 //! Replay exercises *upgrade paths*, not just final schemas: each side
 //! seeds its disposable D1 from the same fixture SQL **first**, then applies

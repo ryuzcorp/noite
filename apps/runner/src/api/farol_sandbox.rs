@@ -1,4 +1,4 @@
-//! Typed v2 project-sandbox lifecycle (Farol SPEC-V2 §8.2, §10).
+//! Typed v2 project-sandbox lifecycle (Farol stack spec §8.2, §10).
 //!
 //! Thin adapters over [`crate::host::sandbox_mgr`], the same shared
 //! callbacks the MCP tools call, so HTTP and MCP cannot disagree. Every

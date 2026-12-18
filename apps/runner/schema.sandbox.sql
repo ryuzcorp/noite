@@ -1,4 +1,4 @@
--- Farol project sandboxes (SPEC-V2 §8.2): opt-in, commit-bound container
+-- Farol project sandboxes (stack spec §8.2): opt-in, commit-bound container
 -- workspaces. Separate from the Void in-fleet `getSandbox()` plane (which
 -- keeps its own tables) and from preview/production fleets: a sandbox is
 -- never a deploy check and can never promote a commit.

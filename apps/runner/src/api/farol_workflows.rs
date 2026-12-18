@@ -1,4 +1,4 @@
-//! Typed v2 CI reads and run lifecycle (SPEC-V2 §8.1, §10).
+//! Typed v2 CI reads and run lifecycle (stack spec §8.1, §10).
 //!
 //! Thin adapters over [`crate::workflows`], the same functions the (future)
 //! MCP tools will call, so HTTP and MCP cannot disagree. Queueing a run pins

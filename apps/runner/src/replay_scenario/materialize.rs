@@ -1,4 +1,4 @@
-//! Safe deterministic materialization (SPEC-V2 §7.1/§7.2).
+//! Safe deterministic materialization (stack spec §7.1/§7.2).
 //!
 //! Turns a validated [`Scenario`] into pinned inputs and per-step rendered
 //! requests:

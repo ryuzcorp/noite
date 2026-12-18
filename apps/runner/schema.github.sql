@@ -1,4 +1,4 @@
--- GitHub App webhook delivery log (SPEC-V2 §6.1): durable dedup + pending
+-- GitHub App webhook delivery log (stack spec §6.1): durable dedup + pending
 -- reconciliation signal. Applied alongside `schema.sql` at boot (parent owns
 -- the wiring); idempotent, CREATEs only, never ALTERs or DROPs.
 --

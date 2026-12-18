@@ -1,4 +1,4 @@
-//! Ephemeral Cello side fleets for Noite Replay (SPEC-V2 §7.2).
+//! Ephemeral Cello side fleets for Noite Replay (stack spec §7.2).
 //!
 //! [`CelloSideProvisioner`] is the delivery-wave [`SideProvisioner`][run]
 //! behind the replay queue worker: for each claimed run it provisions two

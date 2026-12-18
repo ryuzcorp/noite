@@ -387,7 +387,7 @@ pub(crate) async fn sync_with(
     if let Some(path) = &source.path {
         import::import_path(path).map_err(ApiError::bad)?;
     }
-    // Native branch rules are deleted (SPEC-V2 §2: GitHub owns review
+    // Native branch rules are deleted (stack spec §2: GitHub owns review
     // policy). A sync writes a commit to `main`, exactly like a browser
     // commit, so it keeps the admin gate unconditionally: default-deny.
     if body.role.as_deref() != Some("admin") {
@@ -567,7 +567,7 @@ async fn sync_into(
     }))
 }
 
-/// PR triggers (SPEC-V2 §6.1; Farol delivery slice).
+/// PR triggers (stack spec §6.1; Farol delivery slice).
 ///
 /// A pull request attaches to its branch's preview target — it never
 /// allocates a second environment. `pr_opened` advances the branch target

@@ -1,4 +1,4 @@
-//! Farol native telemetry ingress (SPEC-V2 §4.1): public Sentry envelope and
+//! Farol native telemetry ingress (stack spec §4.1): public Sentry envelope and
 //! custom-event intake, mounted by the parent as bearer-free transport.
 //!
 //! This module owns the wire: bounded body reads, the Sentry envelope parse

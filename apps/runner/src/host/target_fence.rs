@@ -1,5 +1,5 @@
 //! Generation-fenced Target/Deployment wiring for the live deploy pipeline
-//! (SPEC-V2 §3.2, §9.2).
+//! (stack spec §3.2, §9.2).
 //!
 //! The legacy deploy rows (`deploy` + `app.last_deploy_sha` /
 //! `environment.last_deploy_sha`) keep their shape; this module adds the

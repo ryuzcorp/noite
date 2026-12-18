@@ -182,7 +182,7 @@ CREATE TABLE IF NOT EXISTS environment (
   woke_at TEXT,
   last_deploy_sha TEXT,
   last_deployed_at TEXT,
-  -- When the preview auto-seed applied (`noite.seed.sql`, SPEC-V2 §6.1):
+  -- When the preview auto-seed applied (`noite.seed.sql`, stack spec §6.1):
   -- redeploys skip the seed while this stamp stands, and only a fresh
   -- environment row (new storage) seeds again. Production never seeds.
   seeded_at TEXT,
@@ -268,7 +268,7 @@ CREATE TABLE IF NOT EXISTS app_env (
   PRIMARY KEY (app_id, name)
 );
 
--- Per-environment variables (SPEC-V2 §4.2): a preview never inherits
+-- Per-environment variables (stack spec §4.2): a preview never inherits
 -- the app's variables, so its rows are the whole environment for the fleet,
 -- the build and the release command. Same reserved-name filtering as
 -- `app_env` at inject time.
@@ -574,7 +574,7 @@ CREATE TABLE IF NOT EXISTS instance_setting (
   value TEXT NOT NULL
 );
 
--- Runner-native identity, grants & audit (SPEC-V2 §4.1–4.2). Owned by
+-- Runner-native identity, grants & audit (stack spec §4.1–4.2). Owned by
 -- `authority`: opaque bearer grants authenticated synchronously against
 -- this database on every request, including offline. Only the SHA-256
 -- digest of a bearer is stored — the bearer itself is shown once at mint
@@ -623,7 +623,7 @@ CREATE TABLE IF NOT EXISTS project_token (
   created_at TEXT NOT NULL
 );
 
--- Entitlements (SPEC-V2 §4.4 review): what a principal *holds*, with no
+-- Entitlements (stack spec §4.4 review): what a principal *holds*, with no
 -- bearer attached. Bearer rows in `grant` are capabilities (whoever holds
 -- the token may call); entitlement rows are the principal's standing
 -- (minted at `admin init`, invite redeem, OAuth consent) and never
@@ -643,7 +643,7 @@ CREATE TABLE IF NOT EXISTS entitlement (
 );
 
 CREATE INDEX IF NOT EXISTS idx_entitlement_principal ON entitlement(principal_id);
--- OAuth 2.1 authorization server (SPEC-V2 §4.4): dynamically registered
+-- OAuth 2.1 authorization server (stack spec §4.4): dynamically registered
 -- public clients (RFC 7591). Pre-known (app.noite.now) and CIMD clients
 -- need no row — the client_id URL itself is the identity. `redirect_uris`
 -- is the exact-match set enforced at authorize time; `allow_refresh`
@@ -717,7 +717,7 @@ CREATE TABLE IF NOT EXISTS oauth_consent (
   PRIMARY KEY (principal_id, client_id)
 );
 
--- CIMD fetch cache (SPEC-V2 §4.4): the fetched document per client_id URL
+-- CIMD fetch cache (stack spec §4.4): the fetched document per client_id URL
 -- (`document` NULL = negative cache). SSRF-checked before every fetch;
 -- entries expire after 1 h (negative: 5 min).
 CREATE TABLE IF NOT EXISTS oauth_cimd_cache (
@@ -726,7 +726,7 @@ CREATE TABLE IF NOT EXISTS oauth_cimd_cache (
   fetched_at TEXT NOT NULL
 );
 
--- GitHub Actions OIDC trust (SPEC-V2 §4.4 Machines): which repositories may
+-- GitHub Actions OIDC trust (stack spec §4.4 Machines): which repositories may
 -- exchange a GitHub ID token for a short-lived bearer. `repository` is an
 -- exact `owner/repo` match (never a pattern — forks must not match);
 -- `repository_id` pins the numeric repo id against renames. `ref_pattern`,
@@ -787,7 +787,7 @@ CREATE TABLE IF NOT EXISTS audit_log (
 CREATE INDEX IF NOT EXISTS idx_audit_log_ts ON audit_log(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_log_actor ON audit_log(actor_id, ts DESC);
 
--- One-use local approval challenges for browser-direct pairing (SPEC-V2
+-- One-use local approval challenges for browser-direct pairing (stack spec
 -- §4.3): the operator approves over the mode-0600 Unix admin socket, the
 -- browser redeems the code with its PKCE verifier, and redemption mints a
 -- user-scoped grant. Only the SHA-256 digest of a code is stored
@@ -806,7 +806,7 @@ CREATE TABLE IF NOT EXISTS approval (
   consumed_at TEXT,
   created_at TEXT NOT NULL
 );
--- The grant lifetime an approval code mints on redemption (SPEC-V2 §4.4):
+-- The grant lifetime an approval code mints on redemption (stack spec §4.4):
 -- a companion row, never an ALTER of `approval`, so installs that predate
 -- it keep working (a missing row reads as the 24 h default). Deleted when
 -- its code is redeemed; orphan rows from crashed redemptions expire with
@@ -817,7 +817,7 @@ CREATE TABLE IF NOT EXISTS approval_grant_ttl (
   created_at TEXT NOT NULL
 );
 
--- Void platform spike tables (SPEC-V2 §13): browser-login requests, upload
+-- Void platform spike tables (stack spec §13): browser-login requests, upload
 -- staging rows, the deploy event stream, Void-created project markers, and
 -- uploaded-deployment metadata. Complete shape, like every table here: no
 -- ALTERs, no migrations (0.3 is unreleased; fresh installs build this file).
@@ -992,7 +992,7 @@ CREATE TABLE IF NOT EXISTS deployment_idempotency (
   PRIMARY KEY (project_id, idem_key)
 );
 
--- Void operator API core (`/operator/v1`, SPEC-V2 §13): elevated operator
+-- Void operator API core (`/operator/v1`, stack spec §13): elevated operator
 -- sessions are short-lived instance-admin grants tracked here so logout and
 -- role changes revoke them synchronously; `void_operator_event` keeps the
 -- CLI's `/system/events` intent/outcome audit shape; `void_operator_user`
@@ -1025,7 +1025,7 @@ CREATE TABLE IF NOT EXISTS void_operator_user (
   updated_at TEXT NOT NULL
 );
 
--- Human authentication (SPEC-V2 §4.4): runner-hosted passkeys, runner
+-- Human authentication (stack spec §4.4): runner-hosted passkeys, runner
 -- sessions, and enrollment/recovery/invite tokens. Owned by
 -- `authority::{passkey,session,webauthn}`. Like every table here: complete
 -- shape, idempotent CREATEs only, no ALTERs or DROPs.
@@ -1076,7 +1076,7 @@ CREATE TABLE IF NOT EXISTS webauthn_challenge (
   expires_at TEXT NOT NULL,
   consumed_at TEXT
 );
--- One row per live runner session (SPEC-V2 §4.4): the cookie
+-- One row per live runner session (stack spec §4.4): the cookie
 -- `__Host-noite_session` carries the bearer, only its SHA-256 digest is
 -- stored. A session authorizes the runner's own `/auth` (and later
 -- `/oauth`) endpoints only — never `/api/v1` API calls. `last_seen_at` drives
@@ -1093,7 +1093,7 @@ CREATE TABLE IF NOT EXISTS auth_session (
 );
 CREATE INDEX IF NOT EXISTS idx_auth_session_principal ON auth_session(principal_id);
 CREATE INDEX IF NOT EXISTS idx_auth_session_digest ON auth_session(token_digest);
--- Private preview browser sign-in (SPEC-V2 §5.3): one-time codes plus
+-- Private preview browser sign-in (stack spec §5.3): one-time codes plus
 -- host-bound preview sessions. A code is minted by
 -- `GET /api/v1/preview-auth` for one session-authenticated principal and
 -- exchanged once on the preview host for a `preview_session` row; the
@@ -1129,7 +1129,7 @@ CREATE TABLE IF NOT EXISTS preview_session (
   revoked_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_preview_session_digest ON preview_session(token_digest);
--- Fragment-borne one-time tokens (SPEC-V2 §4.4): enrollment (30 min),
+-- Fragment-borne one-time tokens (stack spec §4.4): enrollment (30 min),
 -- recovery (30 min), and operator invites (7 d). The token travels in the
 -- URL fragment, so it never reaches the server in a Referer or log; only
 -- its SHA-256 digest is stored. `consumed_at` makes redemption atomic and

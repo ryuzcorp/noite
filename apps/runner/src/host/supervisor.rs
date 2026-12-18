@@ -1626,7 +1626,7 @@ async fn fleet_spawn_env(
 }
 
 /// What one environment-fleet spawn inherits: the environment's own
-/// overrides plus its sealed values unsealed (SPEC-V2 §4.2: previews never
+/// overrides plus its sealed values unsealed (stack spec §4.2: previews never
 /// inherit the app's rows). Unseal failure fails the spawn, like the app
 /// fleet above.
 async fn env_fleet_spawn_env(
@@ -4844,7 +4844,7 @@ mod tests {
     }
 
     /// Preview fleets resolve only the environment's own overrides plus
-    /// its sealed values — never the app's rows (SPEC-V2 §4.2).
+    /// its sealed values — never the app's rows (stack spec §4.2).
     #[tokio::test]
     async fn env_fleet_spawn_env_unseals_only_its_own_overrides() {
         let pool = db::connect("sqlite::memory:").await.expect("memory db");

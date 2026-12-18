@@ -1,4 +1,4 @@
-//! Noite Workflows v2.1 (SPEC-V2 §8.1): standalone `noite.ci.yaml` runs,
+//! Noite Workflows v2.1 (stack spec §8.1): standalone `noite.ci.yaml` runs,
 //! runner-enforced required checks, and strict GHA migration.
 //!
 //! ```mermaid

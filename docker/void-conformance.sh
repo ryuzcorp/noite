@@ -1,5 +1,5 @@
 #!/bin/sh
-# Void platform conformance replay (SPEC-V2 §13): drives the STOCK `void`
+# Void platform conformance replay (stack spec §13): drives the STOCK `void`
 # CLI against a runner and checks the whole contract end to end.
 #
 #   RUNNER=http://localhost:9273 APP=vc APPROVE_TOKEN=<operator grant> RUNNER_TOKEN=<dev runner token>
@@ -255,7 +255,7 @@ assert d['authenticationProviders'] == ['noite'], d
 assert d['directWorkerUpload'] is True, d
 assert d['workerModuleStore'] is True, d
 # customDomains is backed by the domain service, sandbox follows the install's
-# sandbox flag (SPEC-V2 §14 slice 2), ai and workersAi both follow the
+# sandbox flag (stack spec §14 slice 2), ai and workersAi both follow the
 # operator AI upstream (NOITE_AI_BASE_URL) and email follows SMTP; every other
 # capability stays off.
 caps = d['capabilities']
@@ -1252,7 +1252,7 @@ printf '%s\n' "$WS_HEAD" | head -1 | grep -q " 101 " \
   && echo "ws upgrades 101 through wrapper: ok" || { echo "FAIL: ws upgrade: $WS_HEAD"; exit 1; }
 
 if [ -n "$SBX_PLANE" ]; then
-log "12c. sandbox (SPEC-V2 §14 slice 2: stock void deploy of a getSandbox app)"
+log "12c. sandbox (stack spec §14 slice 2: stock void deploy of a getSandbox app)"
 # A second project carrying `void/sandbox`: the CLI sends
 # manifest.sandbox, the runner validates it (F2), synthesizes the
 # controller entry the CLI strips from the staged config (F3), builds the

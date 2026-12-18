@@ -2,7 +2,7 @@
 //! structured N/A refusal for legacy asset migration).
 //!
 //! Noite's deployment history is the unified target ledger
-//! (`deployment_target` + `target_deployment`, SPEC-V2 §3.2), joined with
+//! (`deployment_target` + `target_deployment`, stack spec §3.2), joined with
 //! `void_deployment_meta` for uploads. Status words are translated to the
 //! Void CLI's vocabulary (`queued` → `pending`, `building|checking|staging`
 //! → `uploading`, `activating` → `prerendering`, `serving|superseded` →

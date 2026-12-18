@@ -1,4 +1,4 @@
-//! Mandatory egress fence for Replay fleets (SPEC-V2 §7.2).
+//! Mandatory egress fence for Replay fleets (stack spec §7.2).
 //!
 //! Replay runs user code at two revisions against synthetic fixtures. If
 //! the host cannot block non-loopback outbound traffic from a side fleet,

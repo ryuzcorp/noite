@@ -1,4 +1,4 @@
-//! Typed v2 Replay reads and run lifecycle (Farol SPEC-V2 §7, §10).
+//! Typed v2 Replay reads and run lifecycle (Farol stack spec §7, §10).
 //!
 //! Thin adapters over [`crate::replay_scenario::service`], the same shared
 //! callbacks the MCP tools call, so HTTP and MCP cannot disagree. Payloads
@@ -224,7 +224,7 @@ async fn link_diff_handler(
     service::diff_by_token(&state, &token).await.map(Json)
 }
 
-// v2.1 display arms (SPEC-V2 §7.2): stubs, banners, and side-effect diffs.
+// v2.1 display arms (stack spec §7.2): stubs, banners, and side-effect diffs.
 //
 // Display only: every function here reads immutable run/report rows and
 // returns owned DTOs. Nothing in this section writes to any store, starts a

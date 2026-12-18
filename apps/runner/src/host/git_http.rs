@@ -1288,7 +1288,7 @@ pub async fn receive_pack(
     } else {
         "push"
     };
-    // v2.1 outage mode (SPEC-V2 §6.2): while GitHub is unreachable, mirrored
+    // v2.1 outage mode (stack spec §6.2): while GitHub is unreachable, mirrored
     // upstream refs are read-only and authorized pushes land on
     // `refs/heads/local/*` only. Admins keep the full policy; everyone else
     // moves through the outage gate, which directs them at `local/<name>`.
@@ -1416,7 +1416,7 @@ pub async fn receive_pack(
                 )
                 .await;
             }
-            // Outage resume set (SPEC-V2 §6.2, v2.1): every local-only tip is
+            // Outage resume set (stack spec §6.2, v2.1): every local-only tip is
             // tracked in the mirror queue, so the reconnect pass reconciles
             // exactly what moved while GitHub was unreachable. Best-effort:
             // a dropped enqueue never fails the push it records.
@@ -1463,7 +1463,7 @@ pub async fn receive_pack(
                 .into_response();
         }
     }
-    // Native forge PRs are deleted in Farol (SPEC-V2 §2): GitHub owns pull
+    // Native forge PRs are deleted in Farol (stack spec §2): GitHub owns pull
     // requests, so a push moves branch tips and nothing else follows them.
     // The push that created `main` was the first one to this app — print the
     // app URL as a `remote:` line, where the client already looks for push

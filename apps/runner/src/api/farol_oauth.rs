@@ -1,4 +1,4 @@
-//! OAuth 2.1 authorization server (SPEC-V2 §4.4).
+//! OAuth 2.1 authorization server (stack spec §4.4).
 //!
 //! First-party dashboard clients (the fixed `app.noite.now` pair and localhost
 //! dev) are pre-known: no registration row, no client secret, loopback or
@@ -52,7 +52,7 @@ use crate::AppState;
 /// Re-exported store vocabulary: the pre-known dashboard id, the localhost
 /// dev id, the `offline_access` scope word (never a [`Scope`]: it dies at
 /// the token endpoint instead of ever reaching a grant row), and the
-/// 15-minute access-bearer lifetime (SPEC-V2 §4.4).
+/// 15-minute access-bearer lifetime (stack spec §4.4).
 static DCR_LIMITER: LazyLock<AuthLimits> =
     LazyLock::new(|| Arc::new(KeyRateLimiter::with_budget(10, Duration::from_secs(3600))));
 static TOKEN_LIMITER: LazyLock<AuthLimits> =
@@ -77,7 +77,7 @@ pub fn public_oauth_router(_state: AppState) -> Router<AppState> {
 /// Session-gated OAuth endpoints: authorize + consent. The session check
 /// lives inside the handlers (not a shared layer): `prompt=none` without a
 /// session must return a `login_required` redirect to the client's
-/// `redirect_uri` (SPEC-V2 §4.4), and an interactive request without one
+/// `redirect_uri` (stack spec §4.4), and an interactive request without one
 /// bounces to the login page — a bare 401 would strand a top-level
 /// navigation with no recovery path.
 pub fn oauth_session_router(state: AppState) -> Router<AppState> {
@@ -744,7 +744,7 @@ async fn authorize_page(
     Query(q): Query<AuthorizeQuery>,
 ) -> Response {
     // No live session: `prompt=none` returns `login_required` to the
-    // client's redirect (SPEC-V2 §4.4); an interactive request bounces to
+    // client's redirect (stack spec §4.4); an interactive request bounces to
     // the login page with the full authorize URL as `?next=`.
     let issuer = state.config.public_api_origin();
     let path_and_query = uri
@@ -1332,7 +1332,7 @@ struct TokenForm {
     code_verifier: Option<String>,
     refresh_token: Option<String>,
     scope: Option<String>,
-    // RFC 8693 token exchange (GitHub Actions OIDC, SPEC-V2 §4.4): the
+    // RFC 8693 token exchange (GitHub Actions OIDC, stack spec §4.4): the
     // GitHub ID token and its type URI. Ignored by the other grants.
     subject_token: Option<String>,
     subject_token_type: Option<String>,
@@ -1961,7 +1961,7 @@ async fn revoke_endpoint(
 }
 
 // ---------------------------------------------------------------------------
-// GitHub Actions OIDC token exchange (SPEC-V2 §4.4 Machines)
+// GitHub Actions OIDC token exchange (stack spec §4.4 Machines)
 // ---------------------------------------------------------------------------
 
 /// Every exchange failure — malformed token, unknown kid, bad signature,
@@ -3945,7 +3945,7 @@ mod tests {
     }
 
     /// No session: `prompt=none` returns `login_required` to the client
-    /// (SPEC-V2 §4.4), an interactive request bounces to the login page
+    /// (stack spec §4.4), an interactive request bounces to the login page
     /// with `?next=`, and a consent POST is refused outright — never a
     /// bare 401 on a top-level navigation.
     #[tokio::test]

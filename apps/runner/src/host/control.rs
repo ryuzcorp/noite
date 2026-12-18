@@ -1,4 +1,4 @@
-//! REMAINDER (Farol, SPEC-V2 §2): the local control UI is gone.
+//! REMAINDER (Farol, stack spec §2): the local control UI is gone.
 //!
 //! `0.2.x` supervised the control UI as Cello fleet #0: the bundle baked
 //! into the image (`/opt/noite/control/dist`), deployed and migrated at

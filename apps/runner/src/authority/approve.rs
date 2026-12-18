@@ -1,5 +1,5 @@
 //! One-use local approval challenges for browser-direct pairing
-//! (SPEC-V2 §4.3).
+//! (stack spec §4.3).
 //!
 //! The operator approves over the mode-0600 Unix admin socket, which reserves
 //! an approval; the browser redeems the code with its PKCE verifier, and
@@ -25,7 +25,7 @@ use crate::models::now_iso;
 /// redemption. Browser approvals are operator-scoped by construction: the
 /// principal must be an `operator` (CI/agent keys can never sponsor a
 /// browser grant). `ttl_secs` bounds the code's lifetime (capped at 10 min);
-/// `grant_ttl_secs` bounds the minted grant's lifetime (SPEC-V2 §4.4: 24 h
+/// `grant_ttl_secs` bounds the minted grant's lifetime (stack spec §4.4: 24 h
 /// by default — the grant itself expires, not just the code).
 pub struct NewApproval {
     pub principal_id: String,
@@ -35,7 +35,7 @@ pub struct NewApproval {
     pub grant_ttl_secs: i64,
 }
 
-/// Default lifetime of a grant minted from a host approval (SPEC-V2 §4.4):
+/// Default lifetime of a grant minted from a host approval (stack spec §4.4):
 /// 24 h. Pre-existing grants without an expiry keep working.
 pub const DEFAULT_PAIRING_GRANT_TTL_SECS: i64 = 86_400;
 
@@ -370,7 +370,7 @@ pub async fn consume_approval(
     Ok((meta, bearer))
 }
 
-/// Redeem an approval for a Void browser login (SPEC-V2 §13). The operator
+/// Redeem an approval for a Void browser login (stack spec §13). The operator
 /// pastes the `ap_…` code minted by `noite-runner admin approve create …
 /// --challenge <the login page's challenge>`; matching is on challenge
 /// equality, never a verifier (the operator never held one — the CLI does,

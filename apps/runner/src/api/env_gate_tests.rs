@@ -325,7 +325,7 @@ async fn the_gate_redirects_unauthenticated_visitors() {
 
     // No cookie and no bearer: the visitor is sent to the runner-owned
     // authorize endpoint with the preview host and the exact path they
-    // asked for (SPEC-V2 §5.3).
+    // asked for (stack spec §5.3).
     let resp = gate(state, caddy_headers(ENV_HOST, "/dash?tab=1")).await;
     assert_eq!(resp.status(), StatusCode::FOUND);
     assert_eq!(
@@ -558,7 +558,7 @@ async fn grant_stays_on_its_app() {
     harness.finish().await;
 }
 
-/// Flat preview hostnames (`<slug-prefix>-p-<hash8>.<base>`, SPEC-V2 §5.3)
+/// Flat preview hostnames (`<slug-prefix>-p-<hash8>.<base>`, stack spec §5.3)
 /// resolve through the same edge the legacy two-level hosts do: the TLS ask
 /// gate admits them, the access gate challenges instead of 404ing, the
 /// hand-back sets the cookie on the flat host, and the runner-owned
@@ -833,7 +833,7 @@ async fn mint_preview_bearer_for(
     (meta.id, bearer)
 }
 
-/// The full browser flow (SPEC-V2 §5.3): issue a code with the session,
+/// The full browser flow (stack spec §5.3): issue a code with the session,
 /// exchange it on the preview host for a host-only cookie, pass the gate,
 /// then prove the code is single-use, host-bound, and open-redirect-proof.
 #[tokio::test]

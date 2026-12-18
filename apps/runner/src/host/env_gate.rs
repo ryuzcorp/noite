@@ -342,7 +342,7 @@ pub async fn env_gate(State(state): State<AppState>, headers: HeaderMap) -> Resp
         }
     }
     if !admitted {
-        // SPEC-V2 §5.3: the runner owns the challenge. Only the requested
+        // stack spec §5.3: the runner owns the challenge. Only the requested
         // path travels here (sanitized again at mint); the authorize
         // endpoint rebuilds the preview origin it redirects back to.
         let return_path = headers

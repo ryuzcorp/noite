@@ -281,7 +281,7 @@ pub fn router_with_github(
         // with a 25 MiB-decoded body budget instead of the `/api/v1` 64 KiB one.
         .merge(api::farol_commits::commit_router(&state))
         .merge(api::farol_ingest::router().layer(CorsLayer::permissive()))
-        // Stock-`void`-CLI compatibility (SPEC-V2 §13, spike): Void platform
+        // Stock-`void`-CLI compatibility (stack spec §13, spike): Void platform
         // paths live where the CLI expects them, outside the v1 bearer and
         // the v2 grant middleware — the module enforces runner grants itself.
         .merge(api::void_platform::public_router())
@@ -295,7 +295,7 @@ pub fn router_with_github(
             ),
         )
         .merge(crate::host::preview_auth::router(&state))
-        // Human authentication (SPEC-V2 §4.4): runner-rendered pages plus
+        // Human authentication (stack spec §4.4): runner-rendered pages plus
         // the passkey ceremony endpoints. Same-origin by construction (the
         // pages and their `fetch` calls share the API origin), so they mount
         // outside the bearer/grant middlewares — the module enforces
@@ -321,7 +321,7 @@ pub fn router_with_github(
                     api::farol_hosted::loopback_only,
                 )),
         )
-        // OAuth 2.1 fetch surface (SPEC-V2 §4.4): metadata, registration,
+        // OAuth 2.1 fetch surface (stack spec §4.4): metadata, registration,
         // token, and revocation are `fetch`ed cross-origin by the browser
         // dashboard, so they ride the same dashboard-origins CORS +
         // `check_origin` posture as `/api/v1`. (The invites API already rides

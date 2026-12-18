@@ -1,4 +1,4 @@
-//! Runner-native identity, grants & audit (SPEC-V2 §§4.1–4.2).
+//! Runner-native identity, grants & audit (stack spec §§4.1–4.2).
 //!
 //! The runner is the sole authority for identity: a bearer presented on the
 //! public API authenticates here, synchronously against runner.sqlite, on
@@ -53,7 +53,7 @@ use sqlx::SqlitePool;
 
 use crate::models::now_iso;
 
-/// The closed least-privilege scope vocabulary (SPEC-V2 §4.2, stack spec
+/// The closed least-privilege scope vocabulary (stack spec §4.2, stack spec
 /// §4.3). Scopes never imply each other: holding `project:deploy` does not
 /// grant `project:read`. The one wildcard is [`Scope::InstanceAdmin`] on an
 /// instance-scoped grant (see [`Access::allows`]): it still implies every
@@ -73,7 +73,7 @@ pub enum Scope {
     ProjectDeploy,
     ProjectDataRead,
     ProjectDataWrite,
-    /// Opt-in interactive workspace access (SPEC-V2 §8.2). Never implied by
+    /// Opt-in interactive workspace access (stack spec §8.2). Never implied by
     /// `preview`, `replay`, `deploy`, or any other scope: `allows` matches
     /// exactly, so a grant carries this only when minted with it. Never
     /// mintable for or held by a `service` principal.

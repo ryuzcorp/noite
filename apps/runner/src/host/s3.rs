@@ -62,7 +62,7 @@ pub fn aws_env(cfg: &Config) -> Vec<(&'static str, String)> {
 /// the token from their own env; bucket-only subcommands ignore it.
 ///
 /// Target-addressed version below ([`cello_cli_env_scoped`]) issues scoped
-/// store credentials limited to the addressed prefix instead (SPEC-V2
+/// store credentials limited to the addressed prefix instead (stack spec
 /// §4.2, real least privilege — the same issuance the release command
 /// uses): on installs with scoped credential providers (the bundled RustFS
 /// or MinIO) a preview call carries keys that cannot name the production

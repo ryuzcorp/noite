@@ -1,4 +1,4 @@
-//! Stock-`void`-CLI compatibility (SPEC-V2 §13, spike).
+//! Stock-`void`-CLI compatibility (stack spec §13, spike).
 //!
 //! The runner serves the open Void platform contract so the stock `void` CLI
 //! can `void connect <runner>` and `void deploy --platform void`. A Void

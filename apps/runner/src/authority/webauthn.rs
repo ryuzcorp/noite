@@ -1,4 +1,4 @@
-//! Runner-side WebAuthn (passkey) verification, pure Rust (SPEC-V2 §4.4).
+//! Runner-side WebAuthn (passkey) verification, pure Rust (stack spec §4.4).
 //!
 //! ## Crypto choices
 //!

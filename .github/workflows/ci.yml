@@ -466,7 +466,7 @@ jobs:
     with:
       image_artifact: noite-ci-image
 
-  # Stock-`void`-CLI compatibility (SPEC-V2 §13): the conformance replay
+  # Stock-`void`-CLI compatibility (stack spec §13): the conformance replay
   # (`docker/void-conformance.sh`) against a dev stack from this run. Runs
   # on the release suite (`e2e` label, hand dispatch, the merge queue), on
   # the nightly schedule, and on fast PR/main pushes that touch the

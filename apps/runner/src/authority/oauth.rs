@@ -1,4 +1,4 @@
-//! OAuth 2.1 authorization-server stores (SPEC-V2 §4.4): clients, codes,
+//! OAuth 2.1 authorization-server stores (stack spec §4.4): clients, codes,
 //! refresh families, consents, CIMD cache — plus the pure validation
 //! primitives (PKCE, redirect matching, SSRF host guard).
 //!

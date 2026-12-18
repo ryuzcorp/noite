@@ -170,7 +170,7 @@ pub async fn commit(
 ) -> Result<String, ApiError> {
     let app = app_or_404(state, id).await?;
     crate::service::fence::require_writable(&state.pool, &app.id).await?;
-    // Native branch rules are deleted (SPEC-V2 §2: GitHub owns review
+    // Native branch rules are deleted (stack spec §2: GitHub owns review
     // policy). A browser edit to `main` outside that flow needs an admin:
     // default-deny; anything else goes to a new branch (the UI offers that).
     let target = body.branch.as_deref().unwrap_or(forge::DEFAULT_BRANCH);

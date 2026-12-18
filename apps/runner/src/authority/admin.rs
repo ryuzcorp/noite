@@ -1,4 +1,4 @@
-//! Local Unix admin channel (SPEC-V2 §4.2).
+//! Local Unix admin channel (stack spec §4.2).
 //!
 //! The runner serves setup and break-glass recovery on a mode-0600 Unix
 //! socket (`<work_dir>/admin.sock`): whoever can speak to it already owns
@@ -57,7 +57,7 @@ const USAGE: &str = "usage:
   admin reissue
   admin approve create --principal <id> --scope <scope> [--scope …] (--instance | --project <id> [--target <id>]) [--ttl-secs <n>] --challenge <pkce-s256>";
 
-/// `<work_dir>/admin.sock` (SPEC-V2 §4.2 names `/data/run/admin.sock`,
+/// `<work_dir>/admin.sock` (stack spec §4.2 names `/data/run/admin.sock`,
 /// which is `work_dir = /data/run` on a standard install).
 pub fn admin_socket_path(work_dir: &Path) -> PathBuf {
     work_dir.join("admin.sock")
@@ -657,7 +657,7 @@ fn parse_op(args: &[String]) -> anyhow::Result<Op> {
                         &["scope"],
                         false,
                     )?;
-                    // `--ttl-secs` bounds the minted grant (SPEC-V2 §4.4:
+                    // `--ttl-secs` bounds the minted grant (stack spec §4.4:
                     // 24 h by default); the code itself never outlives 10 min.
                     let grant_ttl_secs = parse_ttl(&parsed, Some(DEFAULT_PAIRING_GRANT_TTL_SECS))?
                         .unwrap_or(DEFAULT_PAIRING_GRANT_TTL_SECS);

@@ -660,7 +660,7 @@ pub(crate) async fn drive_one(
             .await?;
             continue;
         };
-        // The global heavy-job pool (SPEC-V2 §9.2) bounds *every* build in
+        // The global heavy-job pool (stack spec §9.2) bounds *every* build in
         // this process: take a permit before claiming the app/row, so a check
         // can never run beside a deploy, CI run or Replay. Non-serving checks
         // yield to production deploys (preview priority).

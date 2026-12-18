@@ -156,7 +156,7 @@ install_docker() {
   info "$(docker --version)"
 }
 
-# Rootful Podman as the container engine (SPEC-V2 §14): socket-activated
+# Rootful Podman as the container engine (stack spec §14): socket-activated
 # (zero idle daemon), composed against through the `docker` CLI — the
 # installer's compose helper, the upgrade checks and every printed operator
 # command keep saying `docker compose`. A `noite-podman` CLI context points

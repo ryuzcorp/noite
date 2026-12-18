@@ -1,4 +1,4 @@
--- Unified Target/Deployment shape (SPEC-V2 §3.1–§3.2, §9.2): the Farol
+-- Unified Target/Deployment shape (stack spec §3.1–§3.2, §9.2): the Farol
 -- replacement for the `deploy` + `app.last_deploy_sha` / `environment.*`
 -- split. Applied after `schema.sql` (the `app` row it references must
 -- exist first); idempotent, CREATE-only, no ALTERs/DROPs.

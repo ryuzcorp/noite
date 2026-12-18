@@ -143,7 +143,7 @@ pub fn mint_auth_secret() -> String {
 /// Ensure this fleet's `BETTER_AUTH_SECRET`: the app-level row for
 /// production, the environment's own override row for a preview (per-fleet,
 /// like the proxy token — never inherited from the app row, and a preview
-/// deploy never writes the app row; SPEC-V2 §4.2). Minted once, reused
+/// deploy never writes the app row; stack spec §4.2). Minted once, reused
 /// on later deploys; any existing value wins and is never overwritten.
 /// Returns whether this call inserted
 /// the row: a raced loser reuses the winner's row through the settings load
@@ -177,7 +177,7 @@ pub async fn ensure_auth_secret(
             {
                 return Ok(false);
             }
-            // Previews never inherit the app row (SPEC-V2 §4.2), so the
+            // Previews never inherit the app row (stack spec §4.2), so the
             // preview always mints its own override when none exists —
             // even when the app carries a user-written value.
             let inserted = db::insert_env_override_provisioned(
@@ -1202,7 +1202,7 @@ mod tests {
     }
 
     /// User-written values always win and are never overwritten: a user app
-    /// row wins for production, while a preview (SPEC-V2 §4.2: no
+    /// row wins for production, while a preview (stack spec §4.2: no
     /// inheritance) mints its own override; a user override wins for its
     /// preview without touching the app.
     #[tokio::test]
@@ -1248,7 +1248,7 @@ mod tests {
             .is_none());
     }
 
-    /// No app row is ever inherited (SPEC-V2 §4.2): the auto-provisioned app
+    /// No app row is ever inherited (stack spec §4.2): the auto-provisioned app
     /// row stays out of the preview's Worker-vars input, the preview mints
     /// its own instead — and a user-written app value stays out too.
     #[tokio::test]

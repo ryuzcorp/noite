@@ -1,4 +1,4 @@
-//! Typed v2 KV browse/write routes (Farol SPEC-V2 §4.2–4.3).
+//! Typed v2 KV browse/write routes (Farol stack spec §4.2–4.3).
 //!
 //! The dashboard's KV surface talks to the namespace cells through the same
 //! `cello kv` CLI the Void revalidate path uses: bindings come from the

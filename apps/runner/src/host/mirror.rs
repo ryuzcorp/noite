@@ -1,4 +1,4 @@
-//! Pack-backed bare-mirror state and GitHub outage mode (SPEC-V2 §6.2).
+//! Pack-backed bare-mirror state and GitHub outage mode (stack spec §6.2).
 //!
 //! While GitHub is reachable, mirrored upstream branches are served
 //! read-only under their normal names and pushes to them are refused with a

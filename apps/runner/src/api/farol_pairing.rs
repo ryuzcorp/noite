@@ -1,4 +1,4 @@
-//! Browser-direct OAuth 2.0 pairing (SPEC-V2 §4.3).
+//! Browser-direct OAuth 2.0 pairing (stack spec §4.3).
 //!
 //! The optional hosted dashboard (`app.noite.now`) never proxies runner
 //! traffic: its browser talks straight to the runner's public API. Pairing
@@ -122,7 +122,7 @@ struct TokenRequest {
     #[serde(default)]
     code_verifier: Option<String>,
     /// Always refused when non-empty: this flow is redirectless by design
-    /// (SPEC-V2 §4.3 has no authorization redirect to bind to).
+    /// (stack spec §4.3 has no authorization redirect to bind to).
     #[serde(default)]
     redirect_uri: Option<String>,
 }

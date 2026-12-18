@@ -1,4 +1,4 @@
-//! Typed v2 project-data routes (Farol SPEC-V2 §§4.2–4.3, §10).
+//! Typed v2 project-data routes (Farol stack spec §§4.2–4.3, §10).
 //!
 //! The dashboard parity list needs D1 browsing/editing, read-only Durable
 //! Object inspection, and R2 browsing/upload/delete directly against the
@@ -6,7 +6,7 @@
 //! `d1_query`. The REST handlers below are thin adapters over the shared
 //! callbacks, so HTTP and MCP cannot disagree.
 //!
-//! Authorization (SPEC-V2 §4.2):
+//! Authorization (stack spec §4.2):
 //!
 //! - Reads need `project:data:read`; every mutation — curated D1 writes,
 //!   every raw `d1/query` statement (Cello has no per-statement engine
@@ -18,7 +18,7 @@
 //!   project) reads as 404.
 //! - Every route takes an optional `?target=` naming a `deployment_target`
 //!   row of the project (absent = the production default). Each target
-//!   addresses its own isolated storage (SPEC-V2 §4.2): production serves
+//!   addresses its own isolated storage (stack spec §4.2): production serves
 //!   the production fleet's bucket, a preview row serves its environment's
 //!   own `envs/<slug>/<label>` bucket. A target-scoped grant may address
 //!   only its own target; a project- or instance-scoped data grant may
@@ -676,7 +676,7 @@ pub(super) struct DataApi;
 /// the production default), plus the preview environment row when a preview
 /// target is addressed (None = production). Every handler resolves this
 /// first — scope (403) before existence (404) — then addresses that
-/// target's own storage (SPEC-V2 §4.2: preview grants never touch
+/// target's own storage (stack spec §4.2: preview grants never touch
 /// production bytes, and production grants addressing a preview never
 /// touch production bytes either).
 pub(crate) struct ResolvedScope {
@@ -733,7 +733,7 @@ fn humansize(bytes: usize) -> String {
 /// address learns nothing about which rows exist. A target id that is
 /// missing or owned by another project reads as 404. A preview target
 /// pins its environment row too, so the call addresses the preview's own
-/// storage (SPEC-V2 §4.2); a preview target with no deployed environment
+/// storage (stack spec §4.2); a preview target with no deployed environment
 /// yet reads as 404. Every denial writes its `denied` audit row
 /// (best-effort, never masking the denial): denials name the attempted
 /// `action`, never secrets or app data.
@@ -4107,7 +4107,7 @@ mod tests {
         .expect("explicit production row resolves");
         assert_eq!(resolved.target_id.as_deref(), Some(production.as_str()));
         // A preview row resolves pinned to the preview's own storage
-        // (SPEC-V2 §4.2): never the production bucket.
+        // (stack spec §4.2): never the production bucket.
         let resolved = resolve_scope(
             state,
             &access,
@@ -4175,7 +4175,7 @@ mod tests {
         .await;
         let state = &harness.state;
         // Its own preview target resolves to the preview's own storage —
-        // for reads and writes alike (SPEC-V2 §4.2).
+        // for reads and writes alike (stack spec §4.2).
         for (scope, action) in [
             (Scope::ProjectDataRead, "data.d1.read"),
             (Scope::ProjectDataWrite, "data.d1.query"),

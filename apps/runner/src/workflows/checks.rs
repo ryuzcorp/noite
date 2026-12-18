@@ -1,4 +1,4 @@
-//! Runner-enforced required checks (SPEC-V2 §8.1): branch protection that a
+//! Runner-enforced required checks (stack spec §8.1): branch protection that a
 //! branch cannot edit away.
 //!
 //! The policy lives on the runner (one row per `(project_id, check)` in

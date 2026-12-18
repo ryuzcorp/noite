@@ -1,4 +1,4 @@
--- GitHub reconcile state (SPEC-V2 §6.1): project bindings plus per-project
+-- GitHub reconcile state (stack spec §6.1): project bindings plus per-project
 -- sync observations. Applied after `schema.sql` (bindings reference the
 -- `app` row) alongside `schema.targets.sql` and `schema.github.sql`;
 -- idempotent, CREATEs only, never ALTERs or DROPs.

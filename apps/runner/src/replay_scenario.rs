@@ -1,4 +1,4 @@
-//! Noite Replay v1 (SPEC-V2 §7): strict scenario contract, disposable
+//! Noite Replay v1 (stack spec §7): strict scenario contract, disposable
 //! dual-fleet execution, and semantic comparison.
 //!
 //! The contract half parses `noite.replay.yaml` (or the inline JSON twin

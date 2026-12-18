@@ -1,4 +1,4 @@
-//! Flat preview hostnames + runner-owned preview auth (SPEC-V2 §5.3).
+//! Flat preview hostnames + runner-owned preview auth (stack spec §5.3).
 //!
 //! Cloudflare Universal SSL covers `*.<base>` (one DNS label), never
 //! `*.*.<base>`, so every v2 preview serves on a single flat label:
@@ -51,7 +51,7 @@ use crate::{db, AppState};
 use super::edge::page;
 use super::env_gate;
 
-/// Runner-owned auth bounce for private previews (SPEC-V2 §5.3): reached at
+/// Runner-owned auth bounce for private previews (stack spec §5.3): reached at
 /// [`crate::config::Config::public_api_origin`] + [`PREVIEW_AUTH_PATH`]
 /// (`https://api.<base>` under every tenant base), public (it authenticates
 /// with the visitor's passkey session cookie, never a runner bearer; a

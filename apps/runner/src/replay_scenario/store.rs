@@ -1,4 +1,4 @@
-//! Immutable Replay run and report store (SPEC-V2 §3.3, §7.2).
+//! Immutable Replay run and report store (stack spec §3.3, §7.2).
 //!
 //! Runs live in runner SQLite next to grants and audit rows, created by the
 //! same idempotent idiom as `schema.sql` (`CREATE TABLE IF NOT EXISTS` in

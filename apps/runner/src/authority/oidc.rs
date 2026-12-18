@@ -1,4 +1,4 @@
-//! GitHub Actions OIDC trust (SPEC-V2 §4.4 Machines).
+//! GitHub Actions OIDC trust (stack spec §4.4 Machines).
 //!
 //! An `instance:admin` registers which repositories may exchange a GitHub
 //! ID token for a short-lived bearer (`POST /oauth/token` with the RFC 8693
@@ -43,7 +43,7 @@ pub const EXCHANGE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:token-ex
 /// Subject token types accepted: a GitHub ID token (or a plain JWT).
 pub const ID_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:id_token";
 pub const JWT_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:jwt";
-/// Exchanged grants live exactly this long (SPEC-V2 §4.4: at most 1 hour).
+/// Exchanged grants live exactly this long (stack spec §4.4: at most 1 hour).
 pub const EXCHANGE_TTL_SECS: i64 = 3600;
 /// Clock skew tolerated on `exp`/`nbf`/`iat`.
 pub const CLOCK_SKEW_SECS: i64 = 60;

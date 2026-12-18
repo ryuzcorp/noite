@@ -1,4 +1,4 @@
-//! Standalone workflow runs (SPEC-V2 §8.1): one immutable attempt per
+//! Standalone workflow runs (stack spec §8.1): one immutable attempt per
 //! `(project_id, sha, trigger)` queued against the repo's `noite.ci.yaml`
 //! at that exact SHA.
 //!

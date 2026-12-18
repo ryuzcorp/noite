@@ -1,4 +1,4 @@
-//! GitHub App webhook receiver (SPEC-V2 §6.1): verify, dedupe, persist, wake.
+//! GitHub App webhook receiver (stack spec §6.1): verify, dedupe, persist, wake.
 //!
 //! This module owns the wire and the durable delivery log. It mints no
 //! installation tokens and performs no remote credential exchange — that
@@ -630,7 +630,7 @@ async fn handle(
                             repository_id,
                         ));
                     } else if let Some(tip) = crate::host::mirror::parse_fork_tip(&json) {
-                        // Fork watch (SPEC-V2 §6.2, v2.1): fork PRs never
+                        // Fork watch (stack spec §6.2, v2.1): fork PRs never
                         // execute, but their tips are watched so the
                         // reconnect pass reconciles them. Fire-and-forget —
                         // the delivery is already durable.

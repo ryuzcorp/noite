@@ -1,4 +1,4 @@
-//! Commit statuses (SPEC-V2 §8.1): mirror runner check results to the GitHub
+//! Commit statuses (stack spec §8.1): mirror runner check results to the GitHub
 //! commit that triggered the run.
 //!
 //! Payloads always name the run's pinned `commit_sha` — the PR head the run

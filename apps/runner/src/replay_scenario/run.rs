@@ -1,4 +1,4 @@
-//! Disposable dual-fleet Replay runner (SPEC-V2 §7.2).
+//! Disposable dual-fleet Replay runner (stack spec §7.2).
 //!
 //! The contract modules ([`super::scenario`], [`super::materialize`],
 //! [`super::normalize`], [`super::diff`]) decide *what* a scenario means.
@@ -101,7 +101,7 @@ impl Side {
     pub const ALL: [Side; 2] = [Side::Base, Side::Head];
 }
 
-/// The closed ReplayRun lifecycle (SPEC-V2 §3.3). Terminal states are
+/// The closed ReplayRun lifecycle (stack spec §3.3). Terminal states are
 /// written once; [`ReplayStore`] refuses to overwrite them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplayStatus {

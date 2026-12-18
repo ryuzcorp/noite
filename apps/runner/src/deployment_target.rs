@@ -1,4 +1,4 @@
-//! Unified Target/Deployment state writer (SPEC-V2 §3.1–§3.2, §9.2).
+//! Unified Target/Deployment state writer (stack spec §3.1–§3.2, §9.2).
 //!
 //! The Farol replacement for the `deploy` + `app.last_deploy_sha` split:
 //! one `deployment_target` row per production target or preview ref, and one

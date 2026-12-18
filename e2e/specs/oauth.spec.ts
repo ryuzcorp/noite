@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 
 import { expect, test } from "@playwright/test";
 
-// OAuth 2.1 authorization server (SPEC-V2 §4.4) end to end in a real
+// OAuth 2.1 authorization server (stack spec §4.4) end to end in a real
 // browser against the lane runner: DCR-register a public client, enroll a
 // passkey on a CDP virtual authenticator, run authorize → consent → code →
 // token, prove the bearer authorizes `/api/v1/mcp`, then prove `prompt=none`

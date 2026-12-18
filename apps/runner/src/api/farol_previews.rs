@@ -1,4 +1,4 @@
-//! Native-git preview lifecycle (SPEC-V2 §10): `POST
+//! Native-git preview lifecycle (stack spec §10): `POST
 //! /api/v1/projects/{project_id}/previews` creates (idempotently) the unified
 //! preview target for one `(project_id, source_ref)` and queues a deploy of
 //! the ref's current tip; `DELETE .../previews/{target_id}` tears the target

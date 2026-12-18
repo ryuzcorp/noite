@@ -1,4 +1,4 @@
-//! Strict GHA migration (SPEC-V2 §8.1, `noite ci migrate`): translate the
+//! Strict GHA migration (stack spec §8.1, `noite ci migrate`): translate the
 //! supported GitHub Actions trigger/job lint/test/build/artifact subset to
 //! `noite.ci.yaml`, with a diagnostic report for everything else.
 //!

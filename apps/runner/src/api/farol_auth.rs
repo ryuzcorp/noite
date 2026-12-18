@@ -1,5 +1,5 @@
 //! Human operator authentication: Noite ID sign-in hand-off, runner
-//! sessions, and operator invitations (SPEC-V2 §4.4).
+//! sessions, and operator invitations (stack spec §4.4).
 //!
 //! Humans do not hold passkeys or credentials on the runner. Any flow on
 //! `api.<base>` that needs a signed-in human redirects to

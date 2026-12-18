@@ -1,4 +1,4 @@
-//! Closed deployment-attempt lifecycle for unified targets (SPEC-V2 §3.2).
+//! Closed deployment-attempt lifecycle for unified targets (stack spec §3.2).
 //!
 //! One persisted enum, one transition table. Every writer lives in
 //! [`super::store`] and reports `Applied` / `Refused`; nothing sets a status
@@ -171,7 +171,7 @@ pub enum TargetIntent {
     Deploy,
     Rollback,
     Resume,
-    /// A prebuilt upload from the Void platform surface (SPEC-V2 §13): the
+    /// A prebuilt upload from the Void platform surface (stack spec §13): the
     /// row's SHA is the synthetic mirror commit, not a pushed source SHA.
     /// Drives exactly like a deploy; recorded distinctly for Replay
     /// eligibility (only a pushed client SHA replays).

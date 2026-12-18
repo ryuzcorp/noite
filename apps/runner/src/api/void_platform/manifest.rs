@@ -133,7 +133,7 @@ impl Refusal {
     }
 }
 
-/// A validated `manifest.sandbox` (SPEC-V2 §14 slice 2): the stock CLI's
+/// A validated `manifest.sandbox` (stack spec §14 slice 2): the stock CLI's
 /// managed-sandbox declaration, normalized for the stock pipeline. `image`
 /// is either a digest-pinned registry ref (the existing
 /// `check_registry_pin` vetting applies at staging) or the runner default
@@ -698,7 +698,7 @@ pub fn validate_manifest_with_capabilities(
             message: "This Void platform does not enable feature flags.".into(),
         });
     }
-    // Managed sandboxes (SPEC-V2 §14 slice 2): the stock CLI sends
+    // Managed sandboxes (stack spec §14 slice 2): the stock CLI sends
     // `manifest.sandbox` (`controllerProtocol`, `bindingName`, `className`,
     // `containerName`, `image`). Accepted exactly when this install runs
     // the sandbox plane; otherwise the deploy fails instead of shipping
@@ -1035,7 +1035,7 @@ pub fn validate_manifest_with_capabilities(
     })
 }
 
-/// Validate `manifest.sandbox` (SPEC-V2 §14 slice 2). `None` when the
+/// Validate `manifest.sandbox` (stack spec §14 slice 2). `None` when the
 /// manifest declares no sandbox. A present declaration is accepted exactly
 /// when the sandbox plane is enabled; otherwise the deploy fails with the
 /// platform-capability 501 instead of shipping the app without its
@@ -1844,7 +1844,7 @@ pub fn cello_config_with_version(
     }
 
     // A validated sandbox declaration synthesizes the app side of the
-    // managed sandbox (SPEC-V2 §14 slice 2): the app's own Durable Object
+    // managed sandbox (stack spec §14 slice 2): the app's own Durable Object
     // binding plus its class in the migration set — the same entries a
     // git-built config carries, so `take_sandbox_entry` and the controller
     // staging below see one shape from both paths. Collisions were refused

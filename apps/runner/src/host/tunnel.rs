@@ -1,4 +1,4 @@
-//! Cloudflare Tunnel ingress (SPEC-V2 §5.1).
+//! Cloudflare Tunnel ingress (stack spec §5.1).
 //!
 //! Outbound `cloudflared` supervised alongside the runner through the
 //! existing platform-child supervisor (`host::children::Supervised`, the

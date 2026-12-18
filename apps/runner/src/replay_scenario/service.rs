@@ -1,4 +1,4 @@
-//! Auth-checked Replay operations shared by REST and MCP (SPEC-V2 §7, §10).
+//! Auth-checked Replay operations shared by REST and MCP (stack spec §7, §10).
 //!
 //! Every operation here enforces the same policy whether it arrives over
 //! `POST /api/v1/replays` or the `replay_run` MCP tool: `project:replay` on
@@ -39,7 +39,7 @@ use super::run::{
 };
 use super::store::{ReplayReportRow, ReplayRunRow, ReplayStore};
 
-/// Largest scenario document accepted, in bytes (SPEC-V2 §7.1).
+/// Largest scenario document accepted, in bytes (stack spec §7.1).
 pub const MAX_SCENARIO_BYTES: usize = 64 * 1024;
 
 /// Largest schema text served in one dump/diff view, in chars. DDL past

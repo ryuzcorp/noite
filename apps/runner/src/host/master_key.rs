@@ -1,4 +1,4 @@
-//! Runner master key: persistence and KEK primitives (SPEC-V2 §2, §4.2).
+//! Runner master key: persistence and KEK primitives (stack spec §2, §4.2).
 //!
 //! The instance master key is **not** a bearer token. It is the key-encryption
 //! key (KEK) root for service credentials (GitHub App PEM, webhook secrets,

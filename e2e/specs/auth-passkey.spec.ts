@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-// Human auth (SPEC-V2 §4.4): operator invites link a principal to a Noite
+// Human auth (stack spec §4.4): operator invites link a principal to a Noite
 // ID account. The lane grant carries `instance:admin`, so the spec mints its
 // own throwaway invite, creates a passkey on a CDP virtual authenticator at
 // `id.<base>`, hands the browser back to `api.<base>` signed in, and proves

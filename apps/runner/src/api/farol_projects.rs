@@ -1,4 +1,4 @@
-//! Typed v2 project and deployment reads (Farol SPEC-V2 §4, §10).
+//! Typed v2 project and deployment reads (Farol stack spec §4, §10).
 //!
 //! Four read-only routes over the projects already stored in runner SQLite:
 //! `GET /api/v1/projects`, `GET /api/v1/projects/{project_id}`,

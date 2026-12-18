@@ -6215,7 +6215,7 @@
             ]
           },
           "redirect_uri": {
-            "description": "Always refused when non-empty: this flow is redirectless by design\n(SPEC-V2 §4.3 has no authorization redirect to bind to).",
+            "description": "Always refused when non-empty: this flow is redirectless by design\n(stack spec §4.3 has no authorization redirect to bind to).",
             "type": [
               "string",
               "null"

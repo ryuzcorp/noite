@@ -1,4 +1,4 @@
-//! GitHub reconcile loop (SPEC-V2 §6.1): delivery hints → API-resolved tips →
+//! GitHub reconcile loop (stack spec §6.1): delivery hints → API-resolved tips →
 //! unified targets.
 //!
 //! ```mermaid
@@ -102,7 +102,7 @@ pub async fn ensure_schema(pool: &SqlitePool) -> sqlx::Result<()> {
     Ok(())
 }
 
-/// The customer-owned GitHub App this install reconciles through (SPEC-V2
+/// The customer-owned GitHub App this install reconciles through (stack spec
 /// §6.1): numeric App id, PEM bytes, webhook secret bytes. Opened per tick
 /// from the sealed row — never logged, never in an API response or error.
 #[derive(Clone, PartialEq, Eq)]
@@ -282,7 +282,7 @@ async fn bound_app_ids(pool: &SqlitePool) -> sqlx::Result<Vec<String>> {
         .await
 }
 
-/// One project's reconcile status: the read path for SPEC-V2 §6.1's
+/// One project's reconcile status: the read path for stack spec §6.1's
 /// `last_observed_at` / `mirror_lag` / blocking-error exposure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectSyncStatus {
@@ -668,7 +668,7 @@ impl GithubApi {
     }
 
     /// Mirror one workflow run's check results to the commit that triggered
-    /// it (SPEC-V2 §8.1, v2.1): one status per job, all pinned to `sha`
+    /// it (stack spec §8.1, v2.1): one status per job, all pinned to `sha`
     /// (the PR head the run observed, never the moving branch tip). The
     /// repository resolves by id, like the sticky comment above; contexts
     /// come from `workflows::status` (`noite/<check>`). Best-effort from the
@@ -1253,7 +1253,7 @@ async fn preview_targets(pool: &SqlitePool, app_id: &str) -> sqlx::Result<Vec<Pr
     .await
 }
 
-// PR triggers and the sticky status comment (SPEC-V2 §6.1).
+// PR triggers and the sticky status comment (stack spec §6.1).
 //
 // A pull request attaches to its branch's preview target — it never
 // allocates a second environment. `ensure_branch_target` creates that
@@ -1413,7 +1413,7 @@ pub struct ReplaySummary {
     pub url: String,
 }
 
-/// The sticky PR comment body (SPEC-V2 §6.1): preview URL, exact serving
+/// The sticky PR comment body (stack spec §6.1): preview URL, exact serving
 /// SHA, D1 migration status, and the Replay summary with its link. Pure so
 /// tests pin the shape without the network.
 pub fn sticky_comment_body(
@@ -1548,7 +1548,7 @@ pub struct PostedComment {
     pub updated: bool,
 }
 
-/// Preview auto-seed discovery (SPEC-V2 §6.1): the repo-level synthetic seed
+/// Preview auto-seed discovery (stack spec §6.1): the repo-level synthetic seed
 /// applied on preview creation after migrations, so reviewers never land on
 /// an empty database. `configured` is the project's `seed_sql` path when
 /// set, resolved under the source root like every other repo-relative

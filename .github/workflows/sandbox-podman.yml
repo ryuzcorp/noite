@@ -1,4 +1,4 @@
-# Sandbox conformance on rootful Podman (SPEC-V2 §14 slice 1): the same
+# Sandbox conformance on rootful Podman (stack spec §14 slice 1): the same
 # `e2e/specs/sandbox.spec.ts` block the Docker lanes run, against the
 # Podman socket instead of dockerd. Every case must pass on both legs:
 # ubuntu-24.04 ships Podman 4.9, ubuntu-latest Podman 5.7 (netavark

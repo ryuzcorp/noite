@@ -1,4 +1,4 @@
-//! v2 ops reads and settings (Farol SPEC-V2 §4.3 dashboard parity).
+//! v2 ops reads and settings (Farol stack spec §4.3 dashboard parity).
 //!
 //! Thin typed adapters over the same services the `/v1` routes use
 //! (`service::observe`, `service::errors`, `service::env`,
@@ -18,7 +18,7 @@
 //!   `.dev.vars` pull stays out of v2 entirely. Every env route takes an
 //!   optional `?target=`: absent (or the production target) addresses the
 //!   project-level rows; naming a preview target addresses that preview's
-//!   own overrides only (SPEC-V2 §4.2 — previews never inherit production
+//!   own overrides only (stack spec §4.2 — previews never inherit production
 //!   values, so their rows start empty). A grant scoped to the named target
 //!   may read/manage its own preview's overrides with the same scopes; a
 //!   preview grant without read scope still sees nothing.
@@ -1113,7 +1113,7 @@ struct EnvTargetQuery {
 
 /// Which rows one env-route call addresses: the project-level `app_env`
 /// rows, or one preview environment's own `environment_env` overrides
-/// (SPEC-V2 §4.2 — previews never inherit production values).
+/// (stack spec §4.2 — previews never inherit production values).
 enum EnvAddress {
     Project { target_id: Option<String> },
     Preview { target_id: String, env_id: String },
@@ -3287,7 +3287,7 @@ mod tests {
         harness.finish().await;
     }
 
-    /// SPEC-V2 §4.2: `?target=` addresses one preview's own overrides —
+    /// stack spec §4.2: `?target=` addresses one preview's own overrides —
     /// production values never flow down, preview values never flow up, and
     /// a target-scoped grant reaches only its own target.
     #[tokio::test]

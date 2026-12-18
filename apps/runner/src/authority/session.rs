@@ -1,4 +1,4 @@
-//! Runner sessions for human operator principals (SPEC-V2 §4.4).
+//! Runner sessions for human operator principals (stack spec §4.4).
 //!
 //! Humans authenticate through Noite ID; after the hand-off the runner
 //! issues the existing `__Host-noite_session` cookie. A session authorizes

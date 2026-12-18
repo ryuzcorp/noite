@@ -63,7 +63,7 @@ pub fn slug_ok(cfg: &Config, slug: &str) -> bool {
     if crate::host::edge::retired_pod_label(slug) {
         return false;
     }
-    // Flat preview hostnames (`<prefix>-p-<hash8>`, SPEC-V2 §5.3) resolve by
+    // Flat preview hostnames (`<prefix>-p-<hash8>`, stack spec §5.3) resolve by
     // exact lookup in the edge table: a tenant slug of that shape would let
     // its app take over another project's preview host whenever the 32-bit
     // hash collides (brute-forced offline). The shape stays claimable by

@@ -1,4 +1,4 @@
-//! Semantic comparison (SPEC-V2 §7.2).
+//! Semantic comparison (stack spec §7.2).
 //!
 //! Compares normalized base/head outcomes and records an immutable,
 //! redacted report:

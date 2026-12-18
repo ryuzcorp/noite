@@ -289,7 +289,7 @@ pub(super) async fn drive_upload(
         Some(&version_metadata),
     );
     // The default sandbox recipe, staged beside the generated config when
-    // the validated manifest asks for the runner default (SPEC-V2 §14
+    // the validated manifest asks for the runner default (stack spec §14
     // slice 2): the CLI-stripped `containers[]` entry never reaches the
     // runner, so the default image builds from this vendored recipe, never
     // the CLI package's Dockerfile path.

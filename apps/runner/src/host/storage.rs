@@ -23,7 +23,7 @@ pub use durable::do_instances;
 pub use r2::{r2_delete_many, r2_get, r2_get_stream, r2_list, r2_put, r2_raw, R2Stream};
 /// Where one storage call reads or writes: production (the app's own fleet
 /// bucket) or one preview environment (its own `envs/<slug>/<label>` bucket
-/// prefix, SPEC-V2 §4.2). [`TargetStore::scope`] names the credential scope
+/// prefix, stack spec §4.2). [`TargetStore::scope`] names the credential scope
 /// for the call; the CLI env is built scoped to that prefix by
 /// [`crate::host::s3::cello_cli_env_scoped`] (same issuance as the release
 /// command), so a preview call carries keys that cannot name the

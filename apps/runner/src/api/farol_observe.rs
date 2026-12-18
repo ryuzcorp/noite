@@ -1,4 +1,4 @@
-//! Typed v2 project observation routes (Farol SPEC-V2 §4.3 dashboard parity).
+//! Typed v2 project observation routes (Farol stack spec §4.3 dashboard parity).
 //!
 //! - Analytics (`GET .../analytics`, `PUT .../analytics/settings`) reuse the
 //!   Void-layer visit-analytics report (same bounded queries, host scope,

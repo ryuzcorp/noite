@@ -222,7 +222,7 @@ pub async fn worker_settings_resolved_parts(
 }
 
 /// One preview environment's own overrides as process env, with its sealed
-/// values unsealed (SPEC-V2 §4.2: previews never inherit production, so
+/// values unsealed (stack spec §4.2: previews never inherit production, so
 /// the app's rows never enter — only the environment's own overrides).
 pub async fn environment_tenant_env_resolved(
     pool: &sqlx::SqlitePool,
@@ -260,7 +260,7 @@ pub async fn environment_tenant_env_resolved(
 }
 
 /// One preview environment's own overrides as Worker `vars`, with its
-/// sealed values unsealed. The app's rows never enter (SPEC-V2 §4.2).
+/// sealed values unsealed. The app's rows never enter (stack spec §4.2).
 pub async fn environment_worker_settings_resolved(
     pool: &sqlx::SqlitePool,
     master: Option<&crate::host::master_key::MasterKey>,

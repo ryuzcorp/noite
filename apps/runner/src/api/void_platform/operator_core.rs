@@ -1,4 +1,4 @@
-//! Void operator API core (`/operator/v1`, SPEC-V2 §13).
+//! Void operator API core (`/operator/v1`, stack spec §13).
 //!
 //! The stock `void` CLI's `void platform ...` commands talk to
 //! `/operator/v1/*` with an **operator session token** obtained from

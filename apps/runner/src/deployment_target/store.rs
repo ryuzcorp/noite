@@ -1,4 +1,4 @@
-//! Guarded SQLite writers for unified targets (SPEC-V2 §3.1–§3.2, §9.2).
+//! Guarded SQLite writers for unified targets (stack spec §3.1–§3.2, §9.2).
 //!
 //! Every mutation reports `Applied` / `Refused` (or `Coalesced` for a
 //! same-SHA no-op); nothing here sets a status unconditionally. Two fences

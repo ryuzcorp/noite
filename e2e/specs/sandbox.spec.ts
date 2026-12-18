@@ -13,7 +13,7 @@ import {
 
 const SANDBOX_SLUG = "e2e-sandbox";
 
-// Sandbox conformance block (SPEC-V2 §14 slice 1): a Void app using
+// Sandbox conformance block (stack spec §14 slice 1): a Void app using
 // `getSandbox` deployed via git push (the controller stages from the built
 // `dist/ssr/wrangler.json`'s `containers[]` entry), asserting run/exec
 // output, file write/read, startProcess + port fetch, PTY + resize, kill and

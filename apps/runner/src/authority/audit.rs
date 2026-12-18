@@ -1,4 +1,4 @@
-//! Secret-free audit writes (SPEC-V2 §4.2).
+//! Secret-free audit writes (stack spec §4.2).
 //!
 //! Every mutation writes who (`actor_id` / `grant_id`), what (`action`),
 //! where (`project_id` / `target_id`), which commit (`sha`, when the

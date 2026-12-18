@@ -13,7 +13,7 @@
 //!      the approver credential differs.
 //!    - Headless/break-glass path: `POST /auth/cli/approve` with the
 //!      runner bearer or an already-paired instance grant — exactly the
-//!      pairing trust shape (SPEC-V2 §4.3): no credential crosses the wire,
+//!      pairing trust shape (stack spec §4.3): no credential crosses the wire,
 //!      the approval is explicit and audited.
 //! 3. The page sends the browser to `redirect + &code=<one-time>`; the CLI
 //!    `POST`s `/auth/cli/token {code, state, code_verifier}` and receives a
@@ -760,7 +760,7 @@ pub(crate) struct ApproveBody {
 /// bearer, or an admin-socket approval code bound to this request's
 /// challenge. The login grant belongs to that principal, scopes capped to
 /// the approver's own; the audit shows the real actor. The legacy v1
-/// runner token is never an approval credential (SPEC-V2 §2).
+/// runner token is never an approval credential (stack spec §2).
 pub async fn login_approve_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -812,7 +812,7 @@ pub async fn login_approve_handler(
     // replacements; approve with the grant that paired the install, or with
     // an approval code) — or an admin-socket approval code bound to this
     // challenge. The legacy v1 runner token is never an approval credential
-    // (SPEC-V2 §2).
+    // (stack spec §2).
     let bearer = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())

@@ -258,7 +258,7 @@ pub async fn prepare_rollback(
         Some(env) => deploy::DeployTarget::Environment(Box::new(env)),
         None => deploy::DeployTarget::Production,
     };
-    // Operator authority (SPEC-V2 §3.2): pin the rejected tip on the target
+    // Operator authority (stack spec §3.2): pin the rejected tip on the target
     // so GitHub reconciliation cannot redeploy it while the rollback runs.
     // A rollback to the already-live SHA pins nothing (there is no rejected
     // tip — and a self-pin would refuse the rollback's own advance).
@@ -358,7 +358,7 @@ pub async fn prepare_branch_deploy(
     super::environments::require_push(role)?;
     let app = app_or_404(state, id).await?;
     crate::service::fence::require_writable(&state.pool, &app.id).await?;
-    // Native branch rules are deleted (SPEC-V2 §2: GitHub owns pull requests
+    // Native branch rules are deleted (stack spec §2: GitHub owns pull requests
     // and review policy). A branch deploy outside that flow needs an admin:
     // default-deny, never the old permissive default.
     if role != Some("admin") {

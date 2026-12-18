@@ -135,7 +135,7 @@ fn deploying_remove(deploying: &Deploying, app_id: &str) {
         .remove(app_id);
 }
 
-/// Heavy-job priority (SPEC-V2 §9.2): production deploys preempt previews
+/// Heavy-job priority (stack spec §9.2): production deploys preempt previews
 /// under load, operator control outranks automation, and background work
 /// yields to everything. Lower wins; FIFO within one level.
 // REMAINDER (Replay): the queued worker claims `Replay` (and control flows
@@ -186,7 +186,7 @@ struct HeavyState {
     queue: std::collections::VecDeque<HeavyWaiter>,
 }
 
-/// Priority semaphore for heavy jobs (SPEC-V2 §9.2): builds, CI jobs and
+/// Priority semaphore for heavy jobs (stack spec §9.2): builds, CI jobs and
 /// dual-fleet Replay runs share one bounded pool so they cannot stack and
 /// OOM production. Unlike a plain semaphore, a queued production deploy
 /// jumps ahead of queued previews: under pressure the pool drains previews
@@ -288,7 +288,7 @@ impl Drop for HeavyPermit<'_> {
 }
 
 /// One global pool per process (`RUNNER_BUILD_CONCURRENCY`, default 1 per
-/// SPEC-V2 §9.2). Sized once from the boot config; the permit covers the
+/// stack spec §9.2). Sized once from the boot config; the permit covers the
 /// whole deploy, so S3 upload and migrations never overlap with another
 /// app's build either.
 fn heavy_gate(cfg: &Config) -> &'static HeavyGate {
@@ -296,7 +296,7 @@ fn heavy_gate(cfg: &Config) -> &'static HeavyGate {
     GATE.get_or_init(|| HeavyGate::new(cfg.build_concurrency.max(1) as usize))
 }
 
-/// The process's one heavy-job pool (SPEC-V2 §9.2) for non-deploy lanes:
+/// The process's one heavy-job pool (stack spec §9.2) for non-deploy lanes:
 /// standalone CI claims it at preview priority so production deploys always
 /// preempt queued checks. Same static as the deploy lane — never a second
 /// semaphore.
@@ -352,7 +352,7 @@ pub struct DriveReport {
     pub driven: usize,
 }
 
-/// The v2 target-deployment driver (SPEC-V2 §3.2): queued `target_deployment`
+/// The v2 target-deployment driver (stack spec §3.2): queued `target_deployment`
 /// rows the trigger/reconcile paths advance are driven to activation here,
 /// reusing the legacy pipeline (`run_pipeline` under an adopted fence) —
 /// never a second pipeline. Exits with the process (shutdown flag), like
@@ -630,7 +630,7 @@ async fn prepare_attempt(
     // that already moved the row to `Building` owns the attempt and is
     // never overwritten. A push mirror too cold to judge still never
     // fails a rollback — it stays queued.
-    // Upload artifacts (SPEC-V2 §13): Void-created projects drive
+    // Upload artifacts (stack spec §13): Void-created projects drive
     // content-addressed bundles outside every watched ref prefix. The
     // store listing is authoritative — no mirror, no pushed history, and
     // no git ref is ever rewritten. Intent-agnostic, so rollback and
@@ -2480,7 +2480,7 @@ async fn deploy_inner_stages(
     trigger: DeployTrigger,
     fence: &super::target_fence::TargetFence,
 ) -> anyhow::Result<()> {
-    // Heavy jobs share one bounded pool (SPEC-V2 §9.2: builds, CI and Replay
+    // Heavy jobs share one bounded pool (stack spec §9.2: builds, CI and Replay
     // cannot stack and OOM production). The permit covers the whole deploy,
     // so S3 upload and migrations never overlap with another app's build
     // either — and a queued production deploy jumps ahead of queued
@@ -2617,7 +2617,7 @@ async fn deploy_inner_stages(
     // Tenant env (`.dev.vars` model): build + release see the same vars the
     // fleet gets at spawn. Reserved platform names filtered in db (now
     // including RUNNER_*/NOITE_*/BETTER_AUTH_*/CADDY_*/LD_*/NODE_OPTIONS/BUN_*).
-    // A preview never inherits the app's variables (SPEC-V2 §4.2): the
+    // A preview never inherits the app's variables (stack spec §4.2): the
     // fleet, the build and the release command see only its own overrides.
     // Sealed values unseal here (stack spec §4.8): the resolved path fails
     // the deploy on any unseal or list failure, never ships a missing or
@@ -2821,7 +2821,7 @@ async fn deploy_inner_stages(
     // Artifact built and checks passed: the candidate stages next. A newer
     // generation that won the target while the build ran stops this run
     // before it stages anything, instead of burning the heavy slot further.
-    // Required-checks gate (SPEC-V2 §8.1, branch protection on the runner):
+    // Required-checks gate (stack spec §8.1, branch protection on the runner):
     // only the runner's recorded pass for this exact SHA under the current
     // policy promotes the candidate. A failed or stale check fails the
     // deploy here — before staging, migrating, or activating — so the live
@@ -5360,7 +5360,7 @@ async fn tenant_d1_applied_names(
 /// fixture fails loudly instead of being silently truncated by argv limits.
 const PREVIEW_SEED_MAX_BYTES: usize = 1024 * 1024;
 
-/// Preview auto-seed (SPEC-V2 §6.1): after a preview target's migrations
+/// Preview auto-seed (stack spec §6.1): after a preview target's migrations
 /// apply, run the repo-level synthetic seed file (`noite.seed.sql`, or the
 /// configured `seed_sql`) against each of the target's own D1 databases,
 /// so reviewers never land on an empty database. Seeds once per fresh preview

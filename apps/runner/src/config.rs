@@ -767,7 +767,7 @@ pub fn parse_sandbox_disabled(raw: Option<&str>) -> bool {
     parse_update_check_disabled(raw)
 }
 
-/// The container engine behind the sandbox plane (SPEC-V2 §14): Docker or
+/// The container engine behind the sandbox plane (stack spec §14): Docker or
 /// rootful Podman. Selected by `NOITE_ENGINE` (`docker`/`podman`,
 /// case-insensitive); unset or blank stays Docker. Anything else records a
 /// boot problem naming the var instead of guessing — the socket path and
@@ -2055,7 +2055,7 @@ fn parse_r2_temp_config(
     }
 }
 
-/// Instance policy for Farol project sandboxes (SPEC-V2 §8.2): quotas and
+/// Instance policy for Farol project sandboxes (stack spec §8.2): quotas and
 /// reclamation for the opt-in container workspaces in `host::sandbox_mgr`.
 /// Disabled by default (`NOITE_FAROL_SANDBOX_ENABLE`): opening a workspace
 /// additionally needs the project's opt-in row and an explicit
@@ -2272,12 +2272,12 @@ pub struct Config {
     pub bind: String,
     pub runner_token: String,
     pub(crate) dashboard_origins: crate::api::farol::DashboardOrigins,
-    /// Instance KEK root for sealed rows (SPEC-V2 §2, §4.2). `None` until
+    /// Instance KEK root for sealed rows (stack spec §2, §4.2). `None` until
     /// boot loads it (`master_key::load_or_init`, then set here before any
     /// bucket mutation). [`MasterKey`]'s `Debug` redacts, so this field never
     /// leaks key material through the derived `Debug`.
     pub master_key: Option<MasterKey>,
-    /// GitHub REST API base for the reconcile loop (SPEC-V2 §6.1). Tests
+    /// GitHub REST API base for the reconcile loop (stack spec §6.1). Tests
     /// point it at a fake; production is `https://api.github.com`.
     pub github_api_base: String,
     pub database_url: String,
@@ -2687,7 +2687,7 @@ pub struct Config {
     /// default): which socket the installer mounted and what `/ready`
     /// reports. See `ContainerEngine::parse`.
     pub sandbox_engine: ContainerEngine,
-    /// Farol project sandboxes (SPEC-V2 §8.2): instance policy for the
+    /// Farol project sandboxes (stack spec §8.2): instance policy for the
     /// opt-in container workspaces in `host::sandbox_mgr`. Disabled by
     /// default; opening one additionally needs the project's opt-in row and
     /// an explicit `project:sandbox` grant. This is unrelated to the Void
@@ -3547,7 +3547,7 @@ impl Config {
         if self.auth_rate_per_min == 0 {
             problems.push("NOITE_AUTH_RATE_PER_MIN must be >= 1".into());
         }
-        // Farol project sandboxes (SPEC-V2 §8.2): the bounds are checked
+        // Farol project sandboxes (stack spec §8.2): the bounds are checked
         // even when disabled (a typo'd ceiling must fail loudly, never arm
         // a wider policy on a later enable), and enabling without an image
         // allowlist or with zero quotas refuses: an empty allowlist opens

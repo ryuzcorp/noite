@@ -845,7 +845,7 @@ pub fn build_table_with(
                 continue;
             };
             let host = format!("{}.{}.{base}", env.label, app.slug).to_lowercase();
-            // Flat single-label preview hostname (SPEC-V2 §5.3), canonical
+            // Flat single-label preview hostname (stack spec §5.3), canonical
             // for previews: resolved by exact lookup, so a hyphenated slug
             // can never collide with another target's hash. It is published
             // beside the legacy two-level host for *every* environment — a
@@ -2702,7 +2702,7 @@ mod tests {
     }
 
     /// The flat canonical preview host (`<slug-prefix>-p-<hash8>.<base>`,
-    /// SPEC-V2 §5.3) is published beside the legacy two-level host for every
+    /// stack spec §5.3) is published beside the legacy two-level host for every
     /// environment, and both carry the same route: a live row forwards to its
     /// own fleet port under its own project id, a non-live row answers the
     /// runner's page. A hostname computed for a ref no environment owns is

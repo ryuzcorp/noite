@@ -638,7 +638,7 @@ pub async fn delete_env_override(
 /// Test-only: production reads go through the sealed-aware
 /// `service::env::environment_worker_settings_resolved`.
 ///
-/// The environment's own overrides — the Worker-vars merge input (SPEC-V2
+/// The environment's own overrides — the Worker-vars merge input (stack spec
 /// §4.2: previews never inherit production credentials). Unfiltered, like
 /// `db::env::worker_settings`: reserved names are refused loudly by the
 /// merge, never dropped here. The app's rows never enter: a preview sees
@@ -668,7 +668,7 @@ pub async fn environment_worker_settings(
 /// sealed-aware `environment_tenant_env_resolved` in `service::env`.
 #[cfg(test)]
 /// The environment's own overrides — what the fleet, the build and the
-/// release command see (SPEC-V2 §4.2: previews never inherit production
+/// release command see (stack spec §4.2: previews never inherit production
 /// credentials or data). The app's rows never enter: a preview sees only
 /// what an operator set explicitly on it. Reserved names are filtered
 /// exactly as `db::tenant_env` does, overrides included, and provisioned
@@ -937,7 +937,7 @@ mod tests {
         pool.close().await;
     }
 
-    /// SPEC-V2 §4.2: a preview never inherits production credentials or
+    /// stack spec §4.2: a preview never inherits production credentials or
     /// config — the fleet, the build and the release command see only the
     /// preview's own overrides. The app rows below exist to prove they stay
     /// out.
@@ -986,7 +986,7 @@ mod tests {
         assert!(list_env_override(&pool, &env.id).await.unwrap().is_empty());
     }
 
-    /// SPEC-V2 §4.2: Worker vars come only from the preview's own overrides —
+    /// stack spec §4.2: Worker vars come only from the preview's own overrides —
     /// the app's rows (production secrets included) never enter the merge.
     #[tokio::test]
     async fn worker_settings_see_only_preview_overrides() {

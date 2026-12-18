@@ -15,7 +15,7 @@ import {
   waitForDeploy,
 } from "./helpers";
 
-// Private preview browser sign-in (SPEC-V2 §5.3): an unauthenticated hit to
+// Private preview browser sign-in (stack spec §5.3): an unauthenticated hit to
 // a private preview challenges to the runner-owned
 // `GET /api/v1/preview-auth?host=&return=`; a session whose principal holds
 // `project:preview` mints a one-time host-bound code; the preview host

@@ -1,4 +1,4 @@
-//! Strict typed Replay scenario v1 (SPEC-V2 §7.1).
+//! Strict typed Replay scenario v1 (stack spec §7.1).
 //!
 //! Accepts the YAML document from `noite.replay.yaml` and the inline JSON
 //! twin from MCP/API through one typed model (`deny_unknown_fields`,
@@ -1120,7 +1120,7 @@ fn check_single_statement(sql: &str) -> Result<(), &'static str> {
     let _ = statements;
     Ok(())
 }
-/// The SPEC-V2 §7.1 example as JSON, shared with sibling modules' tests.
+/// The stack spec §7.1 example as JSON, shared with sibling modules' tests.
 /// `#[cfg(test)]` only: never compiled into the runner image.
 #[cfg(test)]
 pub(crate) fn example_json() -> String {

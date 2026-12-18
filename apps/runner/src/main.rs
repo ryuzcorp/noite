@@ -204,7 +204,7 @@ async fn main() -> anyhow::Result<()> {
     if argv.first().map(String::as_str) == Some("sandbox-relay") {
         return host::sandbox::relay::run_standalone(&argv[1..]).await;
     }
-    // GitHub outage cutover gate (SPEC-V2 §6.2, v2.1): drain the mirror
+    // GitHub outage cutover gate (stack spec §6.2, v2.1): drain the mirror
     // queue exactly once, run one reconcile tick, and exit with the pass
     // report (0 clean, 1 blocked/parked, 2 internal error). Needs only the
     // runner env (database + master key via Config), never the daemon.
@@ -274,7 +274,7 @@ async fn main() -> anyhow::Result<()> {
     // Before anything writes to /data: private by default (SPEC, Data directory).
     host::isolation::harden_data_dir(&config);
 
-    // Instance KEK root (SPEC-V2 §2, §4.2): `NOITE_MASTER_KEY` or a generated
+    // Instance KEK root (stack spec §2, §4.2): `NOITE_MASTER_KEY` or a generated
     // `<db-dir>/master.key` (0600). A populated database with no key (or a
     // mismatched env key) refuses the boot instead of stranding sealed rows;
     // a fresh layout generates once. Runs before any bucket mutation, next
@@ -363,13 +363,13 @@ async fn main() -> anyhow::Result<()> {
     // ownership of its state just because a Farol runner attempted to boot.
     host::state::restore_if_missing(&config).await?;
     let pool = db::connect(&config.database_url).await?;
-    // Farol v2 tables (SPEC-V2 §3.1, §6.1), FK order: `schema.sql` (above, in
+    // Farol v2 tables (stack spec §3.1, §6.1), FK order: `schema.sql` (above, in
     // `db::connect`) owns `app`; targets reference it, the delivery log is
     // standalone. Idempotent CREATEs on every boot, like the metrics schema.
     crate::deployment_target::store::apply_schema(&pool).await?;
     crate::api::github_webhook::ensure_schema(&pool).await?;
     host::reconcile::ensure_schema(&pool).await?;
-    // Farol project sandboxes (SPEC-V2 §8.2): the two tables `sandbox_mgr`
+    // Farol project sandboxes (stack spec §8.2): the two tables `sandbox_mgr`
     // owns. Idempotent CREATEs, like the schemas above; entry points also
     // re-apply it so no request depends on boot order.
     host::sandbox_mgr::ensure_schema(&pool).await?;
@@ -697,7 +697,7 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!(error = %format!("{e:#}"), "edge routes rebuild before Caddy boot");
     }
     let caddy_child = host::children::supervise_caddy(&config);
-    // Outbound Cloudflare Tunnel (SPEC-V2 §5.1): dumb pipe to the loopback
+    // Outbound Cloudflare Tunnel (stack spec §5.1): dumb pipe to the loopback
     // edge Caddy just started; every routing/TLS/grant decision stays in
     // Caddy and the runner. Off unless `NOITE_INGRESS=tunnel`; a bad tunnel
     // config fails the boot closed rather than serving half an edge.
@@ -901,7 +901,7 @@ async fn main() -> anyhow::Result<()> {
         tip_rx,
         log_tx_loop,
     ));
-    // GitHub reconcile loop (SPEC-V2 §6.1): 60 s tick plus the delivery
+    // GitHub reconcile loop (stack spec §6.1): 60 s tick plus the delivery
     // waker (built here so both the router and the loop share it). Boot
     // requeues claims orphaned by a crash before the first drain; a missing
     // GitHub App config parks the loop with a blocking-sync error instead
@@ -917,7 +917,7 @@ async fn main() -> anyhow::Result<()> {
             host::reconcile::run_forever(pool, cfg, reconcile_rx, shutdown).await;
         });
     }
-    // v2 target-deployment driver (SPEC-V2 §3.2): queued `target_deployment`
+    // v2 target-deployment driver (stack spec §3.2): queued `target_deployment`
     // rows the trigger/reconcile paths advance are driven to activation here,
     // reusing the legacy pipeline under an adopted fence. Own cadence (5 s);
     // exits with the process like the replay/CI workers.
@@ -957,7 +957,7 @@ async fn main() -> anyhow::Result<()> {
         let _sandbox_sweep =
             host::sandbox_mgr::spawn_maintenance(sandbox_mgr, std::time::Duration::from_secs(60));
     }
-    // Noite Replay queue worker (SPEC-V2 §7.2): claims queued runs through
+    // Noite Replay queue worker (stack spec §7.2): claims queued runs through
     // the store's atomic Queued -> Preparing transition (a second worker
     // could never execute the same replay), pins the recorded fixture pack
     // digests before any fleet work, executes both sides on ephemeral
@@ -981,7 +981,7 @@ async fn main() -> anyhow::Result<()> {
             shutdown,
         ));
     }
-    // Standalone CI worker (SPEC-V2 §8.1, v2.1): claims queued workflow runs
+    // Standalone CI worker (stack spec §8.1, v2.1): claims queued workflow runs
     // against the shared heavy-job pool at preview priority. Exits with the
     // process (shutdown flag), like the replay worker above.
     {

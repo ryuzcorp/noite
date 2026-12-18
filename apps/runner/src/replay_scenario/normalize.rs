@@ -1,4 +1,4 @@
-//! Volatility normalization (SPEC-V2 §7.1).
+//! Volatility normalization (stack spec §7.1).
 //!
 //! Before comparison, the executor normalizes both sides identically:
 //! - [`mask_json_paths`]: replace declared volatile JSON fields

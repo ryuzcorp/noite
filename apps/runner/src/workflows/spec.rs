@@ -1,4 +1,4 @@
-//! Standalone-run spec parsing (SPEC-V2 §8.1): one validated view over the
+//! Standalone-run spec parsing (stack spec §8.1): one validated view over the
 //! repo's `noite.ci.yaml`, parsed by the same [`ryuz_workflow`] crate the
 //! deploy pipeline runs, so a standalone run and a deploy-time workflow can
 //! never disagree about what the file means.

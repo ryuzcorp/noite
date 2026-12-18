@@ -1,5 +1,5 @@
 #!/bin/sh
-# Encrypted off-host backup of a Noite install (SPEC-V2 §9.3, gate 4).
+# Encrypted off-host backup of a Noite install (stack spec §9.3, gate 4).
 #
 #   make backup                 # → backups/<UTC stamp>/
 #   make backup DEST=/srv/noite-backups/latest
