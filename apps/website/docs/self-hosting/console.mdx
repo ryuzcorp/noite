@@ -15,25 +15,25 @@ The browser never holds a runner token. The console server keeps each instance's
 
 The console has no accounts of its own. You sign in with the Noite instance you run:
 
-1. Open the console's `/login` page and enter the instance's API origin (`noite.now` and `https://api.noite.now` both work; a bare hostname is retried at `https://api.<host>`).
-2. The instance runs its OAuth flow. If you are not signed in there yet, Noite ID (`https://id.<instance>`) asks for your passkey and hands the session back to the API. Approve the consent page.
+1. Open the console's `/login` page and enter the instance domain (`<domain>` or `https://api.<domain>`; a bare hostname that does not answer discovery is retried at `https://api.<host>`).
+2. The instance runs its OAuth flow. If you are not signed in there yet, Noite ID (`https://id.<base>`) asks for your passkey and hands the session back to the API. Approve the consent page.
 3. The console reads `GET /api/v1/me` from the instance, creates a console identity from that operator principal, and connects the instance. That first instance becomes your sign-in instance. Next time you sign in from the same instance and principal, you land on the same console identity.
 
-There is no separate console passkey, setup page or invitation system. Your passkey on the instance is all you need. Signing in with an instance whose operator principal is already connected to another console identity is refused. A newly connected instance cannot sign in until you enable its Sign-in toggle on the Account page; the last sign-in instance cannot be disabled.
+There is no separate console passkey, setup page or invitation system. Your passkey on the instance is all you need. Signing in with an instance whose operator principal is already connected to another console identity is refused. A newly connected instance cannot sign in until you enable its Sign-in toggle on the Account or Instances page; the last sign-in instance cannot be disabled.
 
 ## Sessions
 
 - A session is a host-only `__Host-noite_console` cookie (`HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`); only its SHA-256 hash is stored.
 - It slides: 7 days of inactivity signs you out, and it can never live longer than 30 days, after which you sign in again.
 - Sensitive actions (deleting a project, minting tokens, removing members, restoring a snapshot, disconnecting an instance) require a passkey assertion from the last five minutes, bound to the instance the action targets. The console runs that instance's authorize flow with `prompt=login&max_age=0`, then returns you to try the action again.
-- Changing an instance's Sign-in toggle on the Account page requires fresh auth from an instance that already allows sign-in.
+- Changing an instance's Sign-in toggle requires fresh auth from an instance that already allows sign-in.
 - Signing out deletes the console session; the browser also never caches responses that resolved one.
 
 ## Connecting an instance
 
 1. Signing in with an instance connects it at the same time.
-2. To add another instance, open Instances and enter its API origin (`https://api.example.com`). You will pass through its Noite ID sign-in and consent page once.
-3. The console stores a refresh token and stays connected. It reconnects silently from then on, and you can disconnect or revoke it from either side (the instance's grant list, or the console's instance settings).
+2. To add another instance, open Instances and enter its instance domain or API origin (`https://api.example.com`). You will pass through its Noite ID sign-in and consent page once.
+3. The console server stores a refresh token and stays connected. It reconnects silently from then on, and you can disconnect or revoke it from either side (the instance's grant list, or the console's instance settings).
 
 If an instance revokes the grant, the console marks it "Reconnect required" instead of failing silently. Reconnecting verifies the same operator principal.
 
@@ -49,5 +49,5 @@ The console is a Void app: it needs a D1 database, an HTTPS origin, and these se
 | `CONSOLE_VAULT_KEY` | yes | 32-byte key (base64) encrypting stored instance tokens; rotating it forces reconnecting every instance |
 | `CONSOLE_DEV` | no | Set to `1` locally to allow loopback instance origins |
 
-Keep `CONSOLE_VAULT_KEY` out of version control, and back up the D1 database: it holds the console users, sessions and the encrypted instance connections.
+Keep `CONSOLE_VAULT_KEY` out of version control, and back up the D1 database: it holds the console users, sessions and the encrypted instance connections. Older console deployments used `NOITE_ADMIN_EMAIL`, `CONSOLE_SETUP_TOKEN` and `BETTER_AUTH_SECRET`; this console does not read them, so remove those secrets.
 

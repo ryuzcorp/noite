@@ -12,6 +12,7 @@ export default defineMeta({
     "source",
     "environments",
     "pull-requests",
+    "replay",
     "observe",
   ],
   title: "Apps",

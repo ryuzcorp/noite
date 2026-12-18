@@ -9,7 +9,7 @@ description: NOITE_TENANCY decides whether other people may push code — multi 
 - **`single`**: only you push code. No egress policy, and release commands run with the root bucket keys.
 - **`hosted`**: like `multi`, but tenants are mutually hostile strangers: every project gets its own uid from a reserved range (`RUNNER_APP_UID_BASE`/`RUNNER_APP_UID_RANGE`) for fleets *and* builds — fleets never share a uid — plus per-project CPU ceilings (`RUNNER_FLEET_CPU_MAX`) and R2 temporary credentials per project where the store has no prefix-scoped keys. The boot **refuses** unless the credential provider resolves scoped: there is no root fallback here (explicit `root`, a missing `NOITE_R2_*` on R2, or an `auto` probe that would keep the root keys stop the install with the fix named). `/ready` fails while any isolation self-check fails. Sandboxes stay off on hosted installs.
 
-## `hosted` (mutually hostile tenants)
+## `hosted` (mutually hostile tenants) [#hosted-mutually-hostile-tenants]
 
 `hosted` must be at least as strong as Outer is today. The guarantees, and where they are pinned:
 
@@ -34,20 +34,19 @@ Prove it: `E2E_TENANCY=hosted make e2e` boots the hosted lane and runs the hosti
 The hosted instance serves strangers through one service principal, so the human and developer surfaces stay off — mechanically, at the router, with no `NOITE_HOSTED_ALLOW_*` escape hatch:
 
 - **Sandboxes off:** the sandbox routes, the sandbox MCP tools, and the `project:sandbox` scope refuse; the engine plane (relay/proxy) never starts. `NOITE_SANDBOX` / `NOITE_FAROL_SANDBOX_ENABLE` are ignored in hosted mode (warned at boot).
-- **No Noite MCP** (`/api/v1/mcp` 404s; the refused tools also drop out of `tools/list`), **no Replay** (routes and MCP tools), **no browser-direct pairing**, **no GitHub App** (webhook deliveries refuse and the reconcile loop never starts), and **no OIDC trust** (creation/listing/deletion plus the GitHub token exchange refuse).
-- **Human sign-in is operator-only over loopback:** the operator sign-in pages and Noite ID hand-off, the OAuth authorization server, and invites are refused off-loopback — and a loopback peer carrying a remote `X-Noite-Client-Ip` is treated as forged (Caddy overwrites that header on every proxied request, so only Caddy itself may assert it). Reach the pages over an SSH tunnel; the admin CLI over the Unix socket is the other operator path.
-- **No dashboard to pair:** pairing refusal is what closes the browser-direct dashboard flow; `/ready` reports the refused list under `hosted` (`sandbox`, `mcp`, `replay`, `pairing`, `github`, `oidc-trust`) plus `human_auth: loopback-only`.
+- **No Noite MCP** (`/api/v1/mcp` 404s; the refused tools also drop out of `tools/list`), **no Replay** (routes and MCP tools), **no GitHub App** (webhook deliveries refuse and the reconcile loop never starts), and **no OIDC trust** (creation/listing/deletion plus the GitHub token exchange refuse).
+- **No remote human sign-in or console connection:** the operator sign-in pages and Noite ID hand-off, the OAuth authorization server (the console's sign-in path), and invites are operator-only over loopback — a hosted instance cannot be connected from `https://app.noite.now` over the internet, and the legacy `/api/v1/pairing/*` routes answer 404. A loopback peer carrying a remote `X-Noite-Client-Ip` is treated as forged (Caddy overwrites that header on every proxied request, so only Caddy itself may assert it). Reach the pages over an SSH tunnel; the admin CLI over the Unix socket is the other operator path. `/ready` reports the refused list under `hosted` (`sandbox`, `mcp`, `replay`, `pairing`, `github`, `oidc-trust`) plus `human_auth: loopback-only`.
 
-## What `multi` does and does not promise (alpha)
+## What `multi` does and does not promise [#what-multi-does-and-does-not-promise-alpha]
 
-`multi` is for **semi-trusted tenants**: people you would invite to your server, running code you do not review, who are not trying to break out. It stops accidents and casual snooping. It is not a boundary you can hand to strangers.
+`multi` is for **semi-trusted tenants**: people you would invite to your server, running code you do not review, who are not trying to break out. It stops accidents and casual snooping. It is not a boundary you can hand to strangers; use `hosted` for mutually hostile tenants ([above](#hosted-mutually-hostile-tenants)).
 
 - Fleets and release commands hold **scoped bucket keys** for their own prefix only — an app reaches `fleets/{slug}/`, a preview environment reaches `envs/{slug}/{label}/` (never production's), and no key lists the bucket root. The one exception is a store with no prefix-scoped keys (R2) or without the extra configuration (AWS S3 needs `NOITE_CREDENTIAL_PROVIDER=aws` and an IAM-capable key): there fleets keep the **root** keys as an explicit `root` mode the boot log, `/ready` and `make doctor` all name. Worker code holds no keys either way.
 - Worker code and builds can reach the object store's unauthenticated surface (it answers 401/403; builds hold no keys).
 - Each tenant fleet runs in its own cgroup with its own `memory.max`, so one app's growth hits its own limit instead of pushing every app toward the same shed threshold. Swap is disabled per leaf, so a capped fleet is OOM-killed rather than swapped out. An OOM kill restarts the fleet and records a tenant-visible `fleet` event and fleet log line. Without the multi-only cgroup grant (`docker/compose.multi.yaml`) fleets share the container cgroup and `multi` stays at 503.
 - Release commands (for example D1 migrations) are skipped in `multi` where no scoped provider exists, because they would need the root keys.
 
-Run `multi` only for people you trust the way you would trust a colleague with shell access to a shared box, and use `single` when you are the only one pushing. The full list is in [Known limits](/self-hosting/known-limits).
+Run `multi` only for people you trust the way you would trust a colleague with shell access to a shared box, use `single` when you are the only one pushing, and use `hosted` for mutually hostile tenants ([above](#hosted-mutually-hostile-tenants)). The full list is in [Known limits](/self-hosting/known-limits).
 
 The repository's isolation lane (`make e2e-isolation`, also runnable from the CI workflow) proves the `multi` claims: a hostile tenant app tries to read platform secrets and files, another app's build cache and worktree, another app's bucket prefix and the bucket root from its release command, and to reach every internal API from its build, its release command and its Worker, and the lane asserts every attempt fails while internet egress still works.
 

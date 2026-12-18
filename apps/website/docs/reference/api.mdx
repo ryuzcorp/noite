@@ -3,28 +3,32 @@ title: API
 description: Runner HTTP API reference — auth, per-resource routes and statuses.
 ---
 
-Base: the runner listens on `127.0.0.1:8080` in-container; Caddy serves it at `api.<domain>`. All routes below are prefixed with that host unless noted.
+Base: the runner listens on `127.0.0.1:8080` in-container; Caddy serves it at `api.<domain>`. All routes below are prefixed with that host unless noted. The machine-readable contract is `GET /api/v1/openapi.json` (no grant; snapshot in `apps/runner/openapi/v1.json`).
+
+The canonical control plane is `/api/v1/*`, driven with scoped grant bearers (static grants or OAuth 2.1 access tokens). The legacy breaking-change `/v1/*` app/telemetry API below still answers to `RUNNER_TOKEN` for operator tooling.
 
 ## Auth
 
 | Credential | Sent as | Used for |
 | --- | --- | --- |
-| `RUNNER_TOKEN` | `Authorization: Bearer <token>` (or `x-runner-token` / `x-host-token` / `x-agent-token` fallback) | Runner `/v1` operator API |
+| `RUNNER_TOKEN` | `Authorization: Bearer <token>` (or `x-runner-token` / `x-host-token` / `x-agent-token` fallback) | Runner `/v1` operator API (legacy apps, deploys, storage, admin) and `/v1/errors/ingest` |
+| Grant bearer (project or instance, static or OAuth access token) | `Authorization: Bearer <bearer>` | Runner `/api/v1` API (projects, deployments, data, previews, CI, MCP, identity) — scoped per grant |
 | Grant bearer | Git Basic `git:<bearer>` | `git push` (needs `project:deploy`) / `git fetch` (needs `project:read`) on smart-HTTP remotes |
-| Grant bearer | `Authorization: Bearer <bearer>` | Runner `/api/v1` API (pairing, projects, storage, MCP) — scoped per grant |
 | Grant bearer (instance) or runner session cookie | `Authorization: Bearer <bearer>` or `__Host-noite_session` | `GET /api/v1/me` — principal, linked Noite ID identity and scopes; project tokens are refused `403` |
 
 ```bash
 curl -H "Authorization: Bearer $RUNNER_TOKEN" https://api.<domain>/v1/apps
 ```
 
-The browser dashboard pairs over `/api/v1/pairing` and keeps its grant in memory only — it never sees `RUNNER_TOKEN`. Git smart-HTTP authenticates the bearer against the runner database and enforces one scope per operation. Unknown slugs 404 at auth, and pushing to one never creates an app.
+The Noite Console (`https://app.noite.now`) never holds a runner token in the browser: you sign in there with your instance's API origin (`https://api.<domain>`), its server runs the instance's OAuth 2.1 flow and Noite ID passkey hand-off, keeps the encrypted refresh token, and proxies `/api/v1/*` with a short-lived access bearer. Third-party browser-direct clients can still pair with `POST /api/v1/pairing/token` (public; a one-use `ap_…` code from `noite-runner admin approve create` plus its PKCE verifier) and revoke with `POST /api/v1/pairing/revoke`.
+
+Git smart-HTTP authenticates the bearer against the runner database and enforces one scope per operation. Unknown slugs 404 at auth, and pushing to one never creates an app.
 
 A revoked grant stops working everywhere at once: git, `/api/v1`, and event ingest refuse it, and un-revoking is impossible — mint a new one.
 
-Public (no credential): `/health`, `/ready`, `/v1/git/*`, `/v1/edge/*`.
+Public (no credential): `/health`, `/ready`, `/v1/git/*`, `/v1/edge/*`, `/.well-known/oauth-authorization-server`, `/.well-known/oauth-protected-resource`, `/oauth/register`, `/oauth/token`, `/oauth/revoke`, `/api/v1/openapi.json`, `/api/v1/pairing/token`, `/api/v1/replay-links/{token}`, `/api/v1/preview-auth`, and the `/auth/login` Void CLI login page (its approval and token endpoints enforce their own grant, approval code or PKCE code). `/oauth/authorize` and `/oauth/consent` are browser pages gated by a runner session.
 
-`/v1/edge/*` is internal edge plumbing (fallback page, TLS ask gate, wake hop) — public and credential-less by design; not a client API.
+`/v1/edge/*` is internal edge plumbing (fallback page, TLS ask gate, wake hop, preview gate, asset fallback, browser beacon) — public and credential-less by design; not a client API.
 
 ## Identity
 
@@ -39,6 +43,10 @@ Public (no credential): `/health`, `/ready`, `/v1/git/*`, `/v1/edge/*`.
 ```
 
 It accepts any instance-scoped grant bearer (including an OAuth access token) or a live runner session cookie, and answers `Cache-Control: no-store`. `identity` is `null` when the principal has no linked Noite ID user; `admin` is true only when the credential holds `instance:admin`. Project tokens and project-scoped grants are refused `403`.
+
+Noite ID (`id.<domain>`) authenticates operators with passkeys: `noite-runner admin init` mints the first `instance:admin` operator principal and prints a one-time signup link, and `admin invite` or `POST /api/v1/invites` adds more operators. Disabling or deleting a Noite ID user revokes the linked principal's sessions and non-manual grants.
+
+OAuth 2.1 is served from the API origin: `GET /.well-known/oauth-authorization-server` and `GET /.well-known/oauth-protected-resource` (discovery), `GET /oauth/authorize` and `POST /oauth/consent` (browser consent after the Noite ID operator hand-off), `POST /oauth/token` (`authorization_code`, rotating `refresh_token` with reuse-kill, and `urn:ietf:params:oauth:grant-type:token-exchange`), `POST /oauth/revoke`, and `POST /oauth/register` (RFC 7591 public clients). Public clients use S256 PKCE; Client ID Metadata Documents are also accepted. The first-party console client is `https://app.noite.now` (loopback development uses the pre-known `http://localhost` client); `offline_access` is available to registered public clients and the first-party client. The console server keeps the refresh token and proxies `/api/v1` with the access bearer; see [Console](/self-hosting/console).
 
 The OAuth authorization endpoint accepts OIDC `max_age` (non-negative integer seconds; malformed values return `invalid_request`). When `max_age` is present, `/oauth/authorize` never mints silently from a runner session or stored consent: it sends the browser through the Noite ID operator hand-off carrying `max_age` in the signed state. Noite ID requires a passkey assertion no older than `max_age` seconds (email-code sessions never satisfy it, and `max_age=0` always forces a fresh passkey assertion) and carries `auth_time` into the OIDC ID token; the hand-off state's `max_age`, start time and per-flow `sid` are HMAC-signed and tamper-proof. The runner session carries the actual passkey assertion time from that hand-off: `max_age` continuations and `POST /oauth/consent` re-check against it, and `/oauth/token` responses include `auth_time` (Unix seconds) for authorization-code and refresh grants. Refresh-family rotations preserve the original `auth_time`, and Noite ID refresh grants keep their original `auth_time` in refreshed ID tokens. The OIDC `/consent` form also carries and re-checks `max_age`.
 
@@ -87,25 +95,25 @@ when the edge never counted a request).
 | `DELETE` | `/api/v1/projects/{id}` | `instance:projects` |
 | `PATCH` | `/api/v1/projects/{id}/labels` | `instance:projects` |
 | `GET` | `/api/v1/projects/{id}/settings` | `project:read` |
-| `PATCH` | `/api/v1/projects/{id}/settings` | `project:deploy`, plus `instance:limits` when limit fields are present |
+| `PATCH` | `/api/v1/projects/{id}/settings` | Per field class: `project:deploy` for `desiredState` (and an empty patch), `instance:limits` for limit fields and `browserTelemetry`; a mixed patch needs both |
 | `GET` | `/api/v1/projects/{id}/limits` | `project:read` |
 | `PUT` | `/api/v1/projects/{id}/limits` | `instance:limits` |
 | `GET` | `/api/v1/projects/{id}/state` | `project:read` |
 | `PUT` | `/api/v1/projects/{id}/state` | `instance:state` |
 | `GET` | `/api/v1/projects/{id}/domains` | `project:read` or `instance:domains`. Lists the TXT `challengeName` and, when `NOITE_CF_FALLBACK_HOST` is configured, `cnameTarget`. Only domain managers see the pending `verificationToken` |
 | `POST` / `POST …/verify` / `DELETE …/{host}` | `/api/v1/projects/{id}/domains…` | `instance:domains` |
-| `GET` | `/api/v1/projects/{id}/deployments`, `…/deployments/{deployment_id}`, `…/log`, `…/sync-status` | `project:read` |
-| `POST` | `/api/v1/projects/{id}/deployments`, `…/rollback` | `project:deploy` |
+| `GET` | `/api/v1/projects/{id}/deployments`, `…/deployments/{deployment_id}`, `…/log`, `…/stream`, `…/sync-status` | `project:read` |
+| `POST` | `/api/v1/projects/{id}/deployments`, `…/deployments/{deployment_id}/cancel`, `…/rollback` | `project:deploy` |
 | `POST` | `/api/v1/projects/{id}/commits` | `project:deploy` |
 | `GET` | `/api/v1/projects/{id}/tree`, `…/files/{path}`, `…/search`, `…/history`, `…/commits/{sha}`, `…/diff` | `project:read` |
 | `POST` | `/api/v1/projects/{id}/archives` | `project:deploy` |
 | `POST` | `/api/v1/projects/{id}/promote` | `project:deploy` |
 | `DELETE` | `/api/v1/projects/{id}/drafts/{draft_id}` | `project:deploy` |
-| `POST` / `GET` / `DELETE` | `/api/v1/projects/{id}/previews…` | `project:preview` (read also `project:read`) |
+| `POST` / `GET` / `DELETE` | `/api/v1/projects/{id}/previews`, `…/previews/{target_id}` | `project:preview` (read also `project:read`) |
 | `GET` / `POST` / `DELETE` | `/api/v1/projects/{id}/env…` | read `project:read`, write `project:deploy` (secrets sealed, masked on read) |
 | `POST` | `/api/v1/projects/{id}/look-tokens` | `project:read` |
-| `GET` / `POST` | `/api/v1/projects/{id}/data/d1…` (databases, tables, schema, rows, query) | `project:data:read` |
-| `POST` | `/api/v1/projects/{id}/data/d1/{db}/write`, `…/delete-rows` | `project:data:write` |
+| `GET` / `POST` | `/api/v1/projects/{id}/data/d1…` (databases, tables, schema, rows) | `project:data:read` |
+| `POST` | `/api/v1/projects/{id}/data/d1/{db}/query`, `…/write`, `…/delete-rows` | `project:data:write` |
 | `GET` / `POST` | `/api/v1/projects/{id}/data/d1/{db}/snapshots` | list `project:data:read`, create `project:data:write` |
 | `GET` / `DELETE` | `/api/v1/projects/{id}/data/d1/{db}/snapshots/{snapshot_id}` | download `project:data:read`, delete `project:data:write` |
 | `POST` | `/api/v1/projects/{id}/data/d1/{db}/snapshots/{snapshot_id}/restore` | `project:data:write` |
@@ -115,6 +123,26 @@ when the edge never counted a request).
 | `PATCH` | `/api/v1/projects/{id}/errors/{fingerprint}` (triage) | `project:deploy` |
 | `PATCH` | `/api/v1/projects/{id}/errors` (bulk triage) | `project:deploy` |
 | `GET` | `/api/v1/projects/{id}/events`, `/api/v1/events/stream` | `project:read` |
+| `GET` / `PUT` | `/api/v1/projects/{id}/alerts` | read `project:read`, write `project:deploy` |
+| `GET` / `PUT` | `/api/v1/projects/{id}/analytics`, `…/analytics/settings` | read `project:read`, write `project:deploy` |
+| `GET` | `/api/v1/projects/{id}/requests`, `…/triggers`, `…/targets`, `…/protection` | `project:read` |
+| `PUT` | `/api/v1/projects/{id}/protection` | `project:deploy` |
+| `POST` / `GET` | `/api/v1/projects/{id}/builds`, `…/builds/{build_id}`, `…/log` | `project:deploy` |
+| `GET` / `POST` | `/api/v1/projects/{id}/ci/required-checks`, `…/ci/runs`, `…/ci/runs/{run_id}`, `…/log`, `…/statuses` | reads `project:read`; queue, rerun, cancel, migrate and required-check writes need `project:deploy` |
+| `GET` / `POST` / `DELETE` | `/api/v1/projects/{id}/tokens…` | list needs `project:read` or `project:deploy`; mint/revoke need `project:deploy` |
+| `GET` / `PUT` | `/api/v1/projects/{id}/sandbox-policy` | GET needs `project:sandbox`; PUT needs `instance:admin` |
+| `POST` / `GET` / `DELETE` | `/api/v1/projects/{id}/sandboxes…` (open, status, exec, files, ports, close) | `project:sandbox` |
+| `GET` | `/api/v1/projects/{id}/data/kv…` | `project:data:read` |
+| `PUT` / `DELETE` | `/api/v1/projects/{id}/data/kv/{binding}/value` | `project:data:write` |
+| `GET` | `/api/v1/projects/{id}/d1/schema` | `project:data:read` |
+| `POST` / `GET` / `DELETE` | `/api/v1/replays`, `…/replays/{replay_id}`, `…/diff`, `…/display`, `…/cancel`, `…/links…` | `project:replay` |
+| `POST` / `GET` | `/api/v1/projects/{id}/quiesce`, `…/resume` | `instance:state` on an instance grant |
+| `POST` / `GET` | `/api/v1/projects/{id}/transfer/export`, `…/transfer/import`, `…/import/abandon`, `…/transfer/verification` | export needs `instance:state`; import and abandon need `project:deploy`; verification needs `project:read` |
+| `GET` | `/api/v1/instance` | any valid grant |
+| `GET` / `DELETE` | `/api/v1/members`, `/api/v1/members/{principal_id}` | `instance:admin` |
+| `GET` / `POST` / `DELETE` | `/api/v1/invites…`, `/api/v1/oidc-trust…` | `instance:admin` |
+| `GET` / `POST` / `PATCH` / `DELETE` | `/api/v1/identity/{users,groups,clients,invitations,signing-keys,settings}…` | `instance:admin` |
+| `POST` | `/api/v1/pairing/revoke` | the pairing grant itself |
 
 `GET /api/v1/projects/{id}/errors` defaults to open issues. Use `status=all` to
 include resolved and ignored issues. `source=server` groups all non-browser
@@ -159,6 +187,16 @@ Omit `environmentId` for production or pass it in the query for one preview.
 | `GET` / `POST` | `/v1/apps/{id}/env` | List; set (applies from the next deploy; not visible to Worker code at runtime) |
 | `DELETE` | `/v1/apps/{id}/env/{name}` | Removes one var |
 
+## Environments
+
+| Method | Route | Notes |
+| --- | --- | --- |
+| `GET` / `POST` | `/v1/apps/{id}/environments` | List; create a preview environment (quota-checked, see [Limits](/reference/limits)) |
+| `PATCH` / `DELETE` | `/v1/apps/{id}/environments/{env_id}` | Edit or tear down a preview environment |
+| `POST` | `/v1/apps/{id}/environments/{env_id}/deploy` | Queue a deploy of the environment's branch |
+| `GET` / `POST` / `DELETE` | `/v1/apps/{id}/environments/{env_id}/env…` | Preview-scoped env overrides (previews never inherit production vars) |
+| `POST` | `/v1/apps/{id}/environments/{env_id}/grant` | Mint a membership grant for a gated preview |
+
 ## Domains
 
 | Method | Route | Notes |
@@ -173,7 +211,7 @@ Omit `environmentId` for production or pass it in the query for one preview.
 | --- | --- | --- |
 | `GET` | `/v1/apps/{id}/tree?ref=` | File tree at `ref` (branch, tag or sha; defaults to the deployed sha, else `HEAD`). Each file carries `path`, `size`, the git blob `sha` and `mode` (`100644`/`100755`/`120000`); ≤ 5000 files, `truncated` above that |
 | `GET` | `/v1/apps/{id}/blob/{*path}?ref=` | File contents at `ref` |
-| `POST` | `/v1/apps/{id}/source/commit` | Browser-edit commit: up to 100 `files` (text, or `base64` uploads chosen by a per-file optional `encoding`), optional `deletes` paths and optional `moves` (`{ from, to }` pairs), a message and the session `actor` (`{userId, name}`), optional `branch` and `fromSha` so a protected `main` can send the edit to a new branch, and optional `expectedTip` — a compare-and-set: a branch that moved since the caller read it is refused `409` before any object is written; body cap 40 MiB (the runner caps a commit at 25 MiB decoded); wakes asleep apps |
+| `POST` | `/v1/apps/{id}/source/commit` | Browser-edit commit: up to 100 `files` (text, or `base64` uploads chosen by a per-file optional `encoding`), optional `deletes` paths and optional `moves` (`{ from, to }` pairs), a message and the session `actor` (`{userId, name}`), optional `branch` and `fromSha` to commit to a branch other than `main`, and optional `expectedTip` — a compare-and-set: a branch that moved since the caller read it is refused `409` before any object is written; body cap 40 MiB (the runner caps a commit at 25 MiB decoded); wakes asleep apps |
 
 ## Git forge
 
@@ -190,23 +228,7 @@ Reads resolve against the push mirror, which carries every pushed branch; a bran
 
 Storage and source reads classify the backend failure: a missing object, a missing D1 table, or a not-yet-deployed source is `404`, an invalid path is `400`, and every other mirror/S3/Cello failure is `500`. (These used to be folded into `409`.)
 
-## Pull requests
-
-Same-repo branches only (no forks); merging is always a squash. `actor` is `{userId, name}` and `role` is the caller's app role (`view`/`push`/`admin`).
-
-| Method | Route | Notes |
-| --- | --- | --- |
-| `GET` | `/v1/apps/{id}/pull_requests?state=&skip=&limit=` | Newest first, with comment counts and per-state totals; `state` is `open`/`closed`/`merged`/`all` |
-| `POST` | `/v1/apps/{id}/pull_requests` | Open one (body: `actor`, `title`, `body`, `base`, `head`); `409` when an open PR exists for the pair |
-| `GET` | `/v1/apps/{id}/pull_requests/{number}` | PR + comments, reviews, the live `base..head` compare, per-comment `outdated`, counted `approvals` and the `mergeState` |
-| `PATCH` | `/v1/apps/{id}/pull_requests/{number}` | Edit `title`/`body` and close/reopen (`state`); the author or an admin |
-| `POST` | `/v1/apps/{id}/pull_requests/{number}/comments` | Comment; a line comment carries `path`, `line`, `side` and `commitSha` |
-| `PATCH` / `DELETE` | `/v1/apps/{id}/comments/{comment_id}` | Edit (author) or delete (author or admin) a comment |
-| `POST` | `/v1/apps/{id}/pull_requests/{number}/reviews` | `approved` / `changes_requested` at the current head; never the PR author |
-| `POST` | `/v1/apps/{id}/pull_requests/{number}/merge` | Squash-merge (`title`, `message`, `deleteBranch`); `409` on conflicts, insufficient approvals or a moved base |
-| `GET` / `PUT` | `/v1/apps/{id}/branch_rules` | Per-app protection: `requirePr` (the `push` role cannot move `main` directly) and `requiredApprovals` (0/1/2) |
-
-## Commits (v2)
+## Commits
 
 Server-side commits without a git client (stack contract §4.6): Outer's stage/check/ship is commit-to-draft → preview build → promote-to-`main`. Writes need `project:deploy`; every read needs `project:read` (scopes never imply each other, and a grant for one project cannot touch another). Drafts stay out of the git advertisement and the push policy refuses them, so they are only reachable here.
 
@@ -241,7 +263,7 @@ Compare-and-set everywhere a ref moves: `parent` pins the tip the caller read, a
 | `POST` | `/v1/apps/{id}/storage/r2/{bucket}/delete` | Delete 1..100 objects by key in one batch (body: `keys`) |
 | `GET` | `/v1/apps/{id}/storage/r2/{bucket}/raw?key=` | Raw object bytes with the object's own content type |
 
-## Data, usage and events (v2)
+## Data, usage and events
 
 Per-project data, metering and the event feed behind scoped grants (`project:data:read` for reads, `project:data:write` for writes and restores, `instance:usage` for the metering feed). Scope is verified before existence everywhere: a grant that may not act gets `403` whether or not the row exists.
 
@@ -323,9 +345,9 @@ Stock Git protocol; no `git-remote-s3` on clients. Push to `main` to deploy.
 
 | Method | Route | Notes |
 | --- | --- | --- |
-| `GET` | `/v1/git/{slug}/info/refs` | Advertisement (`view` suffices) |
-| `POST` | `/v1/git/{slug}/git-upload-pack` | Fetch (`view` suffices) |
-| `POST` | `/v1/git/{slug}/git-receive-pack` | Push (`push` = create + fast-forward; `admin` = anything) |
+| `GET` | `/v1/git/{slug}/info/refs` | Advertisement (`project:read` suffices) |
+| `POST` | `/v1/git/{slug}/git-upload-pack` | Fetch (`project:read` suffices) |
+| `POST` | `/v1/git/{slug}/git-receive-pack` | Push (`project:deploy` = create + fast-forward only; `instance:admin` = anything) |
 
 ```bash
 git remote add noite https://git:<key>@git.<domain>/<slug>
@@ -337,12 +359,13 @@ git push noite main
 | Code  | Meaning                                                 |
 | ----- | ------------------------------------------------------- |
 | `400` | Invalid path or body (e.g. `blob`, `source/commit`, a malformed ref) |
-| `401` | Missing or wrong bearer token / API key                 |
-| `404` | Unknown app, slug, deploy, key, object, table or source |
-| `409` | Domain already taken; conflicting sleep/wake transition; lost `source/commit` race |
+| `401` | Missing or invalid credential (grant, OAuth access token, session or `/v1` `RUNNER_TOKEN`) |
+| `403` | Missing scope for the route, or resource outside the grant |
+| `404` | Unknown app, slug, project, deploy, key, object, table or source |
+| `409` | Conflict (domain taken, typed compare-and-set failures such as `tip_moved`, conflicting state or fence) |
 | `422` | `PATCH /v1/apps/{id}` body with unknown keys            |
 | `429` | Edge rate limit (+ `Retry-After`)                       |
 | `500` | Runner internal failure (mirror, S3, DB)                |
 | `503` | Fleet shedding load (+ `Retry-After`) or failed wake    |
 
-Every error answer is plain text: the runner's own message (`ApiError`), never a store internal.
+Legacy `/v1/*` errors answer plain text with the runner's own message (`ApiError`); `/api/v1/*` errors answer JSON `{"code": "...", "message": "..."}` (with typed errors such as `tip_moved` and `transfer_*` in `code`). Neither ever leaks a store or credential internal.

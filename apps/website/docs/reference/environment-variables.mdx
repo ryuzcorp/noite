@@ -27,6 +27,7 @@ These are install-level variables (Compose, the image environment). Per-app valu
 | `GIT_PUBLIC_BASE` | `http://git.noite.localhost:9080` / `https://git.<domain>` | Public Git remote base | runner-owned |
 | `CADDYFILE_PATH` | `/data/caddy/Caddyfile` | Generated Caddyfile location | runner-owned |
 | `CADDY_ACCESS_LOG` | `/data/caddy/access.log` | JSON access log tailed for device/path/ref stats | runner-owned |
+| `CADDY_ROUTES_PATH` | `/data/caddy/routes.json` | Pushed route table the edge module loads and the runner re-pushes live | runner-owned |
 | `CADDY_ADMIN_URL` | `http://127.0.0.1:2019` | Caddy admin endpoint for `/load` writes; must be a loopback `http://` URL because the pushed route table can carry the external-hook secret | runner-owned |
 | `RUNNER_BIND` | `0.0.0.0:8080` | Runner listen address | runner-owned |
 | `RUNNER_WORK_DIR` | `/data/runner` | Fleet working dirs, mirrors, builds | runner-owned |
@@ -43,16 +44,18 @@ These are install-level variables (Compose, the image environment). Per-app valu
 | `NOITE_EXTERNAL_INGRESS_UID` | _(empty)_ | Required with `NOITE_INGRESS=external`: the co-located authorities' uids allowed to dial the loopback edge, as one uid or a comma-separated list (`1001,999`, order preserved, first is primary). Every entry must be non-root, unique and outside the build/app/fleet uid ranges; the nft OUTPUT allowlist accepts exactly these uids and rejects every other uid on the edge `ip:port` | runner-owned (authority) |
 | `NOITE_TUNNEL_EDGE_UPSTREAM` | `127.0.0.1:8091` | Loopback `ip:port` the edge binds and the external authority/preflight must dial; also the tunnel target when `NOITE_INGRESS=tunnel` | runner-owned |
 | `NOITE_STATE_PATH_PREFIX` | `/.noite` | Reserved prefix the edge serves state pages under; an app can never serve it. Must name a path (`/` refuses the boot) | runner-owned (Caddy) |
-| `NOITE_COOKIE_ISOLATION` | unset = on in hosted, off elsewhere | `1`/`0` force host-locked app cookies on shared base domains on/off (never on custom domains); explicit `0` in hosted warns at boot and reads on `/ready` | runner-owned (Caddy) |
+| `NOITE_COOKIE_ISOLATION` | unset = on in `multi` and `hosted`, off in `single` | `1`/`0` force host-locked app cookies on shared base domains on/off (never on custom domains); explicit `0` in a multi-tenant mode warns at boot and reads on `/ready` | runner-owned (Caddy) |
 | `NOITE_COOKIE_PREFIX` | `__Host-n.` | Isolation prefix an app cookie travels under; must start with `__Host-` | runner-owned (Caddy) |
 | `NOITE_CF_API_TOKEN` | _(empty)_ | Cloudflare API token for cache purges on state change; needs `NOITE_CF_ZONE_ID` (set one without the other refuses the boot) | runner-owned |
 | `NOITE_CF_ZONE_ID` | _(empty)_ | Cloudflare zone id the purge targets | runner-owned |
+| `NOITE_CF_FALLBACK_HOST` | _(empty)_ | Cloudflare for SaaS fallback origin hostname; validated as a DNS hostname and exposed as `cnameTarget` on domain rows only when set | runner-owned |
 | `NOITE_EDGE_AUTH_SOCKET` | _(empty)_ | Absolute path to the external authorization hook's Unix socket (fixed resource `/v1/edge-auth`); never TCP. Parent must be a protected mount with no group/other access. Needs `NOITE_EDGE_AUTH_SECRET`; unset leaves native routing unchanged | runner-owned (Caddy) |
 | `NOITE_EDGE_AUTH_SECRET` | _(empty)_ | HMAC-SHA256 secret for hook requests, separate from every platform token | runner-owned (Caddy) |
 | `NOITE_EDGE_AUTH_TIMEOUT_MS` | `2000` | Hook timeout, 100–10000 ms; any timeout fails closed | runner-owned (Caddy) |
 | `NOITE_EDGE_AUTH_COOKIES` | _(empty)_ | Comma-separated `__Host-` auth cookie names the hook may receive and the app may never set or read | runner-owned (Caddy) |
 | `NOITE_EDGE_AUTH_CHALLENGE_PATH` | `<NOITE_STATE_PATH_PREFIX>/auth` | Canonical ASCII hook-owned challenge path (exact on the escaped path, under the state prefix); the only path whose POST body is forwarded | runner-owned (Caddy) |
 | `NOITE_EDGE_AUTH_OWNER` | _(empty)_ | Numeric uid trusted to own the socket parent when it is neither root nor the runner (the authority's user); the parent must still be `0700` | runner-owned (Caddy) |
+| `NOITE_EDGE_AUTH_REPORT_PATH` | _(empty)_ | Canonical subpath under `NOITE_STATE_PATH_PREFIX`, distinct from the challenge path, that carries one host's abuse report (`GET`/`POST`) to the same signed hook; needs the socket and secret | runner-owned (Caddy) |
 
 See [Edge state](/reference/edge-state) for the semantics.
 
@@ -77,7 +80,11 @@ Enabled-but-uncredentialed refuses the boot. Either credential file must be mode
 | Var | Default | Effect | Owner |
 | --- | --- | --- | --- |
 | `RUNNER_TOKEN` | `dev-runner-token` | Bearer token for the runner `/v1` operator API; refused off a `localhost` base at default | runner-owned |
-| `BETTER_AUTH_SECRET` | `dev-only-change-me-to-a-long-random-string` | Session signing secret; `dev-` values refused on real domains | worker-passthrough |
+| `NOITE_MASTER_KEY` | unset = generated `<data_dir>/master.key` | Instance KEK root sealing service credentials, grants and OIDC signing keys; strict 32-byte base64url (no padding). Supply it externally to back up and restore sealed rows, and set the same value on the destination | runner-owned |
+| `NOITE_AUTH_RATE_PER_MIN` | `60` | Per-key per-minute budget on `/auth/*` ceremony endpoints (per-IP on options/start, per-IP plus per-principal on complete) | runner-owned |
+| `NOITE_DASHBOARD_ORIGINS` | _(empty)_ | Extra comma-separated canonical HTTPS (or HTTP loopback) origins allowed for browser OAuth/CORS in addition to `https://app.noite.now` | runner-owned |
+
+Void apps receive `BETTER_AUTH_SECRET` and `BETTER_AUTH_URL` as per-app Worker env (auto-provisioned or set in Settings → Environment), not as install-level vars.
 
 ## Store
 
@@ -105,7 +112,9 @@ Enabled-but-uncredentialed refuses the boot. Either credential file must be mode
 | `NOITE_ENGINE` | `docker` | Container engine for the sandbox plane: `docker`, or `podman` for rootful Podman (the installer mounts the Podman socket and composes against it; see [Install](/self-hosting/install#container-engine)). Reported as `sandbox.engineName` in `/ready`; anything else refuses the boot | runner-owned |
 | `DOCKER_SOCKET` | `/var/run/docker.sock` | Host engine-socket path mounted at `/var/run/docker.sock` in the runner (runner-only; fleets get filtered per-fleet sockets). The installer writes the Podman socket here for `NOITE_ENGINE=podman` | Compose |
 | `RUNNER_BUILD_UID_BASE` / `RUNNER_BUILD_UID_RANGE` | `10030` / `1024` | Reserved per-app build uid range `[base, base + range)`; each app's builds and release commands run as their own uid from it | runner-owned |
+| `RUNNER_APP_UID_BASE` / `RUNNER_APP_UID_RANGE` | `200000` / `1024` | Reserved per-project uid range for `hosted` tenancy (fleets and builds share one uid per project; must stay below 600000 and not overlap build/fleet uids); accepts `none` for base in non-hosted modes | runner-owned |
 | `RUNNER_FLEET_UID` / `RUNNER_FLEET_GID` | `10020` | Tenant fleet user | runner-owned |
+| `RUNNER_CGROUP_ROOT` | `/sys/fs/cgroup` | cgroup v2 mount root used for fleet/build limits (test seam) | runner-owned |
 | `NOITE_FLEET_PORTS` | `20000-29999` | Fleet port range, two ports per app | runner-owned |
 | `NOITE_STOP_BUDGET_MS` | `25000` | Graceful-stop budget (min `5000`); fleets stop inside budget − 3 s | runner-owned |
 | `RUNNER_BUILD_MAX_MB` | `2048` | Refuse builds past this worktree size (MiB) | runner-owned |
@@ -129,7 +138,7 @@ shutdown, and migration quiesce trusts only that exit. Boot probes
 | `RUNNER_MAX_APPS_PER_USER` | `10` | Per-owner app quota, enforced on create | runner-owned |
 | `RUNNER_MAX_ENVIRONMENTS_PER_APP` | `5` | [Preview environments](/apps/environments) per app, enforced at create | runner-owned |
 | `RUNNER_MAX_ENVIRONMENTS` | `25` | Preview environments per instance, enforced at create | runner-owned |
-| `RUNNER_FLEET_MAX_RSS_MB` | `0` | → `CELLO_MAX_RSS_MB` when non-zero; container-wide shed threshold by design (Cello measures container-scale working set), never per-fleet; `0` = Cello default (80% of container memory) | worker-passthrough (fleet) |
+| `RUNNER_FLEET_MAX_RSS_MB` | `0` | → `CELLO_MAX_RSS_MB` when non-zero; container-wide shed threshold by design (Cello measures container-scale working set), never per-fleet. With per-fleet cgroups `0` leaves Cello's default (80% of the fleet's own `memory.max`); without them `0` derives a container-wide threshold (75% of detected memory, clamped 256–8192 MiB) | worker-passthrough (fleet) |
 | `RUNNER_FLEET_MEMORY_MB` | `512` | Per-fleet `memory.max` in MiB (own cgroup per fleet); per-app override in Settings → Limits; needs the multi-only cgroup grant (`docker/compose.multi.yaml`) — without it fleets share the container cgroup | runner-owned |
 | `RUNNER_FLEET_CPU_MAX` | `50000 100000` | Per-fleet `cpu.max` (`quota period`): half a core; the install ceiling for the per-app CPU percent (`cpuMaxPercent`, `100` = one core) | runner-owned |
 | `RUNNER_FLEET_MEMORY_MAX_MB` | default cap | Ceiling for a per-app memory override in MiB; in `multi` a tenant can only lower its cap, never raise it past this. Single installs ignore it | runner-owned |
@@ -149,7 +158,13 @@ shutdown, and migration quiesce trusts only that exit. Boot probes
 | `RUNNER_BUILD_CACHE_MB` | `1024` | Per-app persistent build cache cap (package managers and their caches); `0` disables | runner-owned |
 | `RUNNER_TELEMETRY_RETENTION_DAYS` | `30` | Days kept in bucket prune, metric tables, glob floor (min `1`; a non-integer or `< 1` value fails boot validation) | runner-owned |
 | `NOITE_SNAPSHOT_MAX_BYTES` | `33554432` | Largest D1 snapshot dump kept or restored, in bytes (min 1 MiB; smaller fails boot validation — a dump past the cap is refused instead of stored unrestorable) | runner-owned |
+| `RUNNER_FAROL_R2_UPLOAD_CAP` | `104857600` | Per-request cap (100 MiB) on R2 data uploads through the dashboard API | runner-owned |
 | `RUNNER_TIP_SWEEP_S` | `60` | Fallback S3 tip sweep per app; covers out-of-band bundle writes | runner-owned |
+| `RUNNER_VOID_CAS_GC_S` | `3600` | Void CAS garbage-collection cadence in seconds (`0` disables; minimum `60`) | runner-owned |
+| `RUNNER_VOID_CAS_RETENTION_S` | `604800` | Seconds an unreferenced Void CAS blob stays before GC may delete it (minimum `1800`) | runner-owned |
+| `RUNNER_VOID_CAS_GC_BATCH` | `250` | Maximum CAS blobs deleted in one GC tick | runner-owned |
+| `RUNNER_VOID_ASSET_FALLBACK_DEPLOYS` | `3` | Previous deployments per target whose immutable hashed assets stay reachable after a redeploy (maximum `50`; `0` disables fallback) | runner-owned |
+| `RUNNER_VOID_ASSET_FALLBACK_WINDOW_S` | `604800` | Seconds those previous deployments remain eligible for asset fallback (default 7 days) | runner-owned |
 | `RUNNER_DEPLOY_PROBE_PATH` | `/` | Pre-activation canary: after staging, the deploy asks the staged generation for `HEAD <path>` through `cello invoke` before the one activate serves it; an answer below 500 moves the pointer, anything else fails the deploy with the old generation still serving. Empty disables the probe (a Cello without `invoke`) | runner-owned |
 | `RUNNER_DEPLOY_PROBE_TIMEOUT_S` | `30` | Seconds the canary waits for the staged generation | runner-owned |
 | `RUNNER_MISSING_BUNDLE_GRACE_S` | `900` | Seconds a queued deploy/resume waits for its tip bundle before the driver closes it as failed; a store outage only defers the close (age keeps accruing), rollbacks fail fast immediately | runner-owned |
@@ -197,8 +212,50 @@ See [Edge protection](/self-hosting/protection) for how these fit together.
 | `NOITE_AI_API_KEY` | _(empty)_ | Optional upstream bearer key; rendered into the proxy only, never into app Worker variables | runner-owned |
 | `NOITE_AI_MODELS` | _(empty)_ | Optional JSON alias map `Void model name -> upstream model`; unmapped names pass through | runner-owned |
 | `NOITE_VOID_SANDBOX_MAX_CONCURRENT` | `4` | Max concurrent live sandboxes per Void fleet (`0` admits none) | runner-owned |
+| `VOID_SANDBOX_BUNDLE_DIR` | `/opt/noite/void-sandbox` | Fixed sandbox controller bundle (`worker.js` + `meta.json`) deployed as `noite-void-sandbox` (the image ships it; the dev stack builds it) | runner-owned |
 
 Unset `NOITE_AI_BASE_URL` (or no SMTP relay) means AI calls (or email sends) answer `501`; `/revalidate` needs no operator config. Email SMTP and AI credentials are operator config only — there are no per-app SMTP or AI credentials. See [Void AI](/self-hosting/void-ai) and [Void email and AI](/self-hosting/operations#void-email-and-ai). Misconfigured values refuse the boot naming the var. In multi tenancy the relay host and AI base URL host must be publicly reachable — loopback, private, link-local, CGNAT and ULA addresses, and obviously local names (`localhost`, `*.local`, `*.internal`, single-label names), refuse the boot naming the var.
+
+## Farol project sandboxes
+
+Project workspaces (Replay/sandbox API and `noite sandbox`) are disabled by default and unrelated to the Void `getSandbox()` plane above. Enabling needs a digest-pinned image allowlist and an opt-in project plus `project:sandbox` grant.
+
+| Var | Default | Effect | Owner |
+| --- | --- | --- | --- |
+| `NOITE_FAROL_SANDBOX_ENABLE` | off | Instance kill-switch for commit-bound project sandboxes; enabling requires `NOITE_FAROL_SANDBOX_IMAGES` | runner-owned |
+| `NOITE_FAROL_SANDBOX_IMAGES` | _(empty)_ | Comma-separated allowed digest-pinned images (`name@sha256:<64 hex>`); empty allows nothing | runner-owned |
+| `NOITE_FAROL_SANDBOX_MAX_PER_PROJECT` | `2` | Live sandboxes one project may hold (≥ 1 when enabled) | runner-owned |
+| `NOITE_FAROL_SANDBOX_MAX_TOTAL` | `4` | Live sandboxes the install may hold (≥ 1 when enabled) | runner-owned |
+| `NOITE_FAROL_SANDBOX_IDLE_S` | `1800` | Seconds without exec/port/file activity before a live sandbox is reclaimed | runner-owned |
+| `NOITE_FAROL_SANDBOX_TTL_S` | `86400` | Default lifetime of one sandbox since open (must not exceed the max) | runner-owned |
+| `NOITE_FAROL_SANDBOX_MAX_LIFETIME_S` | `604800` | Absolute lifetime ceiling since open | runner-owned |
+
+## R2 temporary credentials
+
+Set when `NOITE_CREDENTIAL_PROVIDER=r2` or to let `auto` use Cloudflare R2 temporary credentials instead of falling back to root keys.
+
+| Var | Default | Effect | Owner |
+| --- | --- | --- | --- |
+| `NOITE_R2_ACCOUNT_ID` / `NOITE_R2_API_TOKEN` | _(empty)_ | Required pair for R2 temporary credentials; one without the other refuses the boot | runner-owned |
+| `NOITE_R2_API_BASE` | `https://api.cloudflare.com/client/v4` | Cloudflare API base for minting temporary credentials | runner-owned |
+| `NOITE_R2_PARENT_ACCESS_KEY_ID` | `AWS_ACCESS_KEY_ID`, else `RUSTFS_ACCESS_KEY` | Parent key the temporary credentials derive from | runner-owned |
+| `NOITE_R2_CREDENTIAL_TTL_S` | `604800` | Temporary-credential lifetime in seconds (`3600`–`604800`) | runner-owned |
+
+## Transfer
+
+Operator project export/import ([Transfer export](/self-hosting/transfer-export) and [Transfer import](/self-hosting/transfer-import)).
+
+| Var | Default | Effect | Owner |
+| --- | --- | --- | --- |
+| `NOITE_TRANSFER_DEST_ENDPOINT` / `NOITE_TRANSFER_DEST_ACCESS_KEY_ID` / `NOITE_TRANSFER_DEST_SECRET_ACCESS_KEY` | _(empty)_ | Export destination origin and credentials; set all three or none (blank disables export; partial refuses the boot) | runner-owned |
+| `NOITE_TRANSFER_DEST_REGION` | `AWS_REGION`, else `us-east-1` | Export destination region | runner-owned |
+| `NOITE_TRANSFER_DEST_SESSION_TOKEN` | _(empty)_ | Temporary-credential session token for the export destination | runner-owned |
+| `NOITE_TRANSFER_SCRATCH_ENDPOINT` / `NOITE_TRANSFER_SCRATCH_BUCKET` / `NOITE_TRANSFER_SCRATCH_PREFIX` | _(empty)_ | Dedicated scratch store for detached D1 verification during import; all three required together, bucket must be dedicated | runner-owned |
+| `NOITE_TRANSFER_SCRATCH_REGION` | `AWS_REGION`, else `us-east-1` | Scratch-store region | runner-owned |
+| `NOITE_TRANSFER_SOURCE_HOSTS` | _(empty)_ | Extra comma/whitespace-separated `host` or `host:port` entries allowed as import artifact sources (the runner's own store endpoints are always allowed) | runner-owned |
+| `NOITE_TRANSFER_IMPORT_MAX_OBJECTS` | `100000` | Import artifact object cap (ceiling `1000000`) | runner-owned |
+| `NOITE_TRANSFER_IMPORT_MAX_BYTES` | `107374182400` (100 GiB) | Import artifact byte cap (ceiling 100 TiB) | runner-owned |
+| `NOITE_TRANSFER_IMPORT_DEADLINE_SECS` | `1800` | Overall import deadline in seconds (at most `3300`, inside the stale-claim lease) | runner-owned |
 
 ## Publish gate and platform contract
 

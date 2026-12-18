@@ -1,82 +1,136 @@
 ---
 title: Quickstart
-description: Install Noite on a fresh server with one command, pair the dashboard, then deploy your first app with git push.
+description: Install the 0.3 beta on a fresh server, create the first operator with a Noite ID passkey, sign in to the console, and deploy an app with the Void CLI or Git.
 ---
 
-From a fresh Ubuntu or Debian server to a live app. You need a server with a public IP, ports 80 and 443 free, and 2 GB of memory. Nothing gets cloned or built: the server pulls the release image, and your laptop needs only `git`.
+From a fresh Ubuntu or Debian server to a live app. You need a public server with ports 80 and 443 free and at least 2 GB of memory. The installer pulls the Noite image; nothing is cloned or built on your machine. On your laptop you need Git, and optionally Bun or Node for the stock Void CLI.
 
 <Steps>
   <Step title="Point DNS at the server">
-    Add `A` records for `api.<domain>`, `git.<domain>`, `id.<domain>` and `*.<domain>` pointing at the server. To try Noite without a domain, skip this: the installer falls back to `<server-ip>.sslip.io`, which resolves every subdomain to your IP.
+    Add DNS records pointing at the server's public IP:
+
+    | Record | Purpose |
+    | --- | --- |
+    | `api.<domain>` | Runner API (`/api/v1`) and console OAuth callbacks |
+    | `git.<domain>` | Git smart-HTTP remotes |
+    | `id.<domain>` | Noite ID passkey sign-in |
+    | `*.<domain>` | Production apps at `<slug>.<domain>` and previews at the flat `<slug>-p-<hash8>.<domain>` host |
+
+    No record is needed for the hosted console at `app.noite.now`. To try Noite without a domain, skip this step: the installer falls back to `<server-ip>.sslip.io`, which resolves every subdomain to your IP. See [Install prerequisites](/self-hosting/install#prerequisites).
   </Step>
+
   <Step title="Run the installer">
+    Install the newest beta release explicitly with `--pre`:
+
     ```bash
-    curl -fsSL https://noite.now/run.sh | bash -s install
+    curl -fsSL https://noite.now/run.sh | bash -s install --pre
     ```
-    It asks for the base domain (Enter keeps `<server-ip>.sslip.io`), installs Docker if missing, generates secrets into `/opt/noite/.env`, starts Noite and waits until it is ready. See [Install](/self-hosting/install) for its options.
+
+    The installer asks for the base domain (Enter keeps `<server-ip>.sslip.io`), installs Docker if missing, writes `/opt/noite/.env` and `compose.yaml`, starts Noite, and waits until it is ready. A plain `install` follows the promoted channel; `--pre` installs the newest release including pre-releases. See [Releases and channels](/self-hosting/operations#releases-and-channels) and [Install](/self-hosting/install) for options and manual steps.
+
+    :::warning
+    The installer creates no identity. Run `admin init` on the server to claim the instance. If the installer prints a “Pair the dashboard” message, skip the challenge command. The current Console uses your Noite ID passkey instead.
+    :::
   </Step>
-  <Step title="Mint the first operator grant">
-    On the server:
+
+  <Step title="Create the first operator">
+    On the server, mint the first operator grant and its one-time Noite ID signup link:
+
     ```bash
-    cd /opt/noite && docker compose exec -T noite noite-runner admin init
+    cd /opt/noite
+    docker compose exec -T noite noite-runner admin init
     ```
-    It prints the first operator grant's bearer once — keep it like a password for headless clients — plus a one-time Noite ID signup link (`https://id.<domain>/signup#nio_…`). Open that link in your browser, create a passkey, and you are linked to the new `instance:admin` operator principal; the bearer stays as the headless fallback. Later operators get a Noite ID invitation from `admin invite` or the invites API, and `admin recover --principal <id>` prints a one-time recovery link.
+
+    It prints:
+
+    - an `instance:admin` grant bearer, shown once. Store it securely. Give CI a separate, project-scoped grant;
+    - a one-time link `https://id.<domain>/signup#nio_…` that creates a Noite ID user and links it to the new `instance:admin` operator principal.
+
+    Open the link in your browser and create a passkey. That passkey is how you sign in as an operator. Later operators get an invitation from `noite-runner admin invite` or the invites interface; a lost passkey is replaced with `noite-runner admin recover --principal <id>`. See [Noite ID](/self-hosting/noite-id#operator-sign-in) and [Connect the console](/self-hosting/install#pair-the-dashboard).
   </Step>
-  <Step title="Pair the dashboard">
-    Open `https://app.noite.now`, point it at `https://api.<domain>`, and approve the pairing challenge from the server — the dashboard shows the exact command to paste (`noite-runner admin approve create --principal <id> --scope project:read --scope project:deploy --instance --challenge <challenge>`). The browser exchanges the one-use code for a grant it keeps in memory only. See [Pair the dashboard](/self-hosting/install#pair-the-dashboard).
+
+  <Step title="Sign in to the console">
+    Open [https://app.noite.now](https://app.noite.now), enter your instance domain (for example `noite.example.com` or `https://api.noite.example.com`), and choose **Continue with passkey**. Approve the consent on your instance with the passkey you just created.
+
+    The console server completes the OAuth exchange, keeps the instance's tokens encrypted on the server, and proxies runner calls to `https://api.<domain>/api/v1`. The browser only holds the console session cookie; it never receives a runner bearer. You can add more instances from the console's Instances page, or self-host the console with your own D1 database — see [Console](/self-hosting/console).
   </Step>
-  <Step title="Create an app">
-    In the paired dashboard, create an app and give it a slug (e.g. `hello`). Creating the app provisions its `git` remote. Then mint a push grant for it (`admin grant create`) — the grant's bearer is the password for `git push`.
-  </Step>
-  <Step title="Write a Worker">
-    On your laptop:
+
+  <Step title="Deploy an app with the Void CLI">
+    The stock [Void CLI](https://void.cloud/reference/cli) deploys a Void project directly to your instance. Use `void@1.17.1` with Noite's Void 1.17 platform API.
+
     ```bash
-    mkdir hello && cd hello
-    cat > wrangler.jsonc <<'EOF'
+    bun add -g void@1.17.1   # or: npm i -g void@1.17.1
+    void connect https://api.<domain>
+    void deploy
+    ```
+
+    `void connect` opens the runner's approval page in your browser. Sign in with your Noite ID passkey once — or approve from a headless client with a grant minted elsewhere — and the CLI stores a 30-day login grant. Then run `void deploy` from a Void project directory; `void deploy --preview <branch>` deploys a branch into its own preview environment. See [Create with the Void CLI](/apps/create#create-with-void-cli), [Void CLI login](/reference/cli#void-cli-login), and [Deploy](/apps/deploy).
+  </Step>
+
+  <Step title="Or deploy with Git">
+    A minimal app is a Wrangler config plus a module Worker:
+
+    ```jsonc title="wrangler.jsonc"
     {
       "name": "hello",
       "main": "index.js",
       "compatibility_date": "2026-09-01"
     }
-    EOF
-    cat > index.js <<'EOF'
+    ```
+
+    ```js title="index.js"
     export default {
       fetch: () => new Response("Hello from Noite"),
     };
-    EOF
     ```
-  </Step>
-  <Step title="Push it">
+
+    Projects on a 0.3 runner are created from the terminal, not from a web template form. Create the slug over the API with your operator grant (or use `void deploy` first), then push to the Git remote it provisions:
+
     ```bash
+    curl -fsS -X POST "https://api.<domain>/api/v1/projects" \
+      -H "Authorization: Bearer $NOITE_ADMIN_TOKEN" \
+      -H "Content-Type: application/json" \
+      -d '{"slug":"hello","name":"Hello","idempotencyKey":"hello-first"}'
+
     git init -b main
     git add -A && git commit -m "first deploy"
-    git remote add origin "https://git:<grant>@git.<domain>/hello"
+    git remote add origin https://git.<domain>/hello
     git push -u origin main
     ```
-    Authenticate as user `git` with a grant bearer (one carrying `project:deploy` on the app) as the password. Every push to `main` deploys; the dashboard shows the build log.
+
+    Git prompts for credentials: username `git`, password a grant bearer carrying `project:deploy` on the app. Mint one from the server with `noite-runner admin grant create` or the console's **Settings → Limits & Tokens** (the **Deploy tokens** section); keep it in your credential helper rather than embedding it in the remote URL. Every push to `main` deploys. See [Create with Git](/apps/create#create-with-git), [Create an app](/apps/create) and [Build](/apps/build) for static sites, Vite/Rsbuild builds and config rules.
+
+    Already on GitHub? Import a public repository once at creation, or bind a repository through Noite's GitHub App for sync and `Noite build` check runs. See [GitHub](/apps/create#github) and [GitHub check runs](/apps/deploy#github-check-runs).
   </Step>
+
   <Step title="Open the app">
-    Open `https://hello.<domain>`. The first visit to a new hostname waits a few seconds while its certificate is issued.
+    Open `https://<slug>.<domain>`. The first visit to a new hostname waits a few seconds while Caddy issues its certificate. The console's Deployments tab shows the build log and status; [Observe](/apps/observe) covers runtime logs, metrics, errors and sleep.
   </Step>
 </Steps>
 
 :::tip
-To try Noite on your own machine instead, no server needed: `curl -fsSLO https://raw.githubusercontent.com/ryuzcorp/noite/main/docker/compose.yaml && docker compose up -d`, mint the operator grant on the container (`docker compose exec -T noite noite-runner admin init`), then pair `https://app.noite.now` at `http://api.noite.localhost:9080`.
+To evaluate Noite locally without a server, run the Compose file from [`docker/compose.yaml`](https://raw.githubusercontent.com/ryuzcorp/noite/main/docker/compose.yaml), run `noite-runner admin init` inside the container, and use a self-hosted console with `CONSOLE_DEV=1` pointed at `http://api.noite.localhost:9080`. The hosted console refuses loopback instance origins. See [Running your own console](/self-hosting/console#running-your-own-console).
 :::
 
 ## Next steps
 
 <CardGroup cols={2}>
   <Card title="Deploy apps" href="/apps/deploy" icon="package">
-    Builds, deploying from CI, release commands, and rollback.
+    Builds, migrations, rollback, CI deploys and what each push runs.
   </Card>
   <Card title="How it works" href="/how-it-works" icon="diagram">
-    What a push does: receive-pack, bundle, build, release, deploy, reload.
+    Process tree, ports, bucket layout, and the pipeline end to end.
+  </Card>
+  <Card title="Preview environments" href="/apps/environments" icon="layers">
+    Per-branch deployments with their own host, fleet and empty storage.
+  </Card>
+  <Card title="Replay" href="/apps/replay" icon="flask">
+    Compare two pinned SHAs in disposable fleets and diff HTTP and D1 behaviour.
+  </Card>
+  <Card title="Agents (MCP)" href="/reference/mcp" icon="bot">
+    Point a coding agent at `https://api.<domain>/api/v1/mcp`.
   </Card>
   <Card title="Self-hosting" href="/self-hosting" icon="server">
-    Your own bucket, tenancy, Coolify and Railway, backups.
-  </Card>
-  <Card title="API" href="/reference/api" icon="book-open">
-    The full runner API surface.
+    Console, Noite ID, storage, tenancy, operations and backups.
   </Card>
 </CardGroup>

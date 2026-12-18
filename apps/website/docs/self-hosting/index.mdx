@@ -3,13 +3,15 @@ title: Self-hosting
 description: Run Noite on your own server with Docker Compose — install, storage, tenancy, platforms, and operations.
 ---
 
-Noite ships as one image, `ghcr.io/ryuzcorp/noite`. Its runner is PID 1 and supervises everything else in the container: Caddy (the edge) and one Cello fleet per tenant app. There is no control UI and no login page: the runner is headless, and operators pair a browser dashboard (or the CLI) with grants the runner itself minted. `compose.yaml` runs it next to the bundled RustFS store; there is no host-side build or deploy step.
+Noite ships as one image, `ghcr.io/ryuzcorp/noite`. Its runner is PID 1 and supervises everything else in the container: Caddy (the edge) and one Cello fleet per tenant app. There is no control UI or login page in the runner: it is headless and trusts only grants it minted. Operators sign in through Noite ID passkeys, either in the optional [Noite Console](/self-hosting/console) at `https://app.noite.now` (a server-side proxy to each instance's `/api/v1` API) or with the CLI and scoped grants. `compose.yaml` runs it next to the bundled RustFS store; there is no host-side build or deploy step.
 
 On a fresh Ubuntu or Debian server the whole install is one command:
 
 ```bash
-curl -fsSL https://noite.now/run.sh | bash -s install
+curl -fsSL https://noite.now/run.sh | bash -s install --pre
 ```
+
+`--pre` pins the newest published release, pre-releases included; plain `install` follows the promoted `alpha` channel ([Releases and channels](/self-hosting/operations#releases-and-channels)).
 
 The same `compose.yaml` also boots as-is on any Docker host, a cloud VM or a Compose store/panel (Arcane, Portainer, Dockge, …), and from Coolify or Railway.
 
@@ -29,7 +31,7 @@ Per-app concerns — creating apps, pushing code, env vars, custom domains, logs
     The optional dashboard: sign in with your instance, connect instances, sessions.
   </Card>
   <Card title="Known limits" href="/self-hosting/known-limits" icon="server">
-    What the alpha does not isolate or guarantee yet. Read before letting anyone push.
+    Which tenancy fits your tenants, and what is still not isolated. Read before letting anyone push.
   </Card>
   <Card title="Telemetry" href="/self-hosting/telemetry" icon="activity">
     The anonymous daily heartbeat: what it contains, where it goes, how to see it and turn it off.
@@ -40,7 +42,7 @@ Per-app concerns — creating apps, pushing code, env vars, custom domains, logs
   <Card title="Operations" href="/self-hosting/operations" icon="wrench">
     Updating, backups, restore, troubleshooting.
   </Card>
-  <Card title="Pairing" href="/self-hosting/install#pair-the-dashboard" icon="key">
-    First operator grant, Noite ID bootstrap link, invitations, and recovery from the server.
+  <Card title="First sign-in" href="/self-hosting/install#pair-the-dashboard" icon="key">
+    Run admin init, claim the Noite ID signup link with a passkey, then sign in to the console with your instance domain.
   </Card>
 </CardGroup>

@@ -1,26 +1,46 @@
 ---
 title: How it works
-description: The runner supervises Caddy and one Cello fleet per app over a single S3 bucket.
+description: The headless runner supervises Caddy and one Cello fleet per app over one S3 bucket; the console proxies /api/v1; deploys arrive by Git, Void CLI or GitHub.
 ---
 
-Noite is one image, `ghcr.io/ryuzcorp/noite`. The runner is PID 1 (under `tini`) and supervises every other process. State lives in one S3 bucket; the `/data` volume is a rebuildable cache. There is no control UI process: the runner is headless, and operators reach it over its API with grants it minted.
+Noite is one image, `ghcr.io/ryuzcorp/noite`. Inside it the Rust runner is PID 1 under `tini` and supervises the edge, Cello fleets and build processes. State lives in one S3 bucket (bundled RustFS by default); the `/data` volume is a rebuildable cache. The runner is headless, with no login page or control UI of its own: the optional **Noite Console** at [app.noite.now](https://app.noite.now) — or a self-hosted copy — is a separate Void app that talks to the runner's `/api/v1` API.
 
 ## Process tree
-```
+
+```text
 tini (PID 1: reaps zombies, forwards signals)
-└── noite-runner                        root; API on :8080
+└── noite-runner                        root; API on 127.0.0.1:8080
     ├── caddy run                      :80/:443 (or Cloudflare Tunnel ingress), admin 127.0.0.1:2019
-    ├── cello  tenant fleet × N        uid fleet (10020); public 127.0.0.1:{p}, internal 127.0.0.1:{p+1}
-    └── bun / node / sh               installs, builds and release, one uid per app (10030+), transient
+    ├── cello tenant fleet × N         uid per app; listener on 127.0.0.1:{p}, internal 127.0.0.1:{p+1}
+    └── bun / node / sh                installs, builds and release, one uid per app, transient
 ```
 
-The runner owns every child's lifecycle: restart with 1–30 s backoff, SIGTERM then SIGKILL past the stop budget. There is no second supervisor.
+The runner owns every child's lifecycle: it spawns fleets as needed, restarts them with 1–30 s backoff, and sends SIGTERM followed by SIGKILL past the stop budget. There is no second supervisor. The runner also serves **Noite ID** at `id.<domain>` and the MCP endpoint at `/api/v1/mcp`.
 
-## Ports
+The console is not part of this image. Its server holds each instance's OAuth tokens encrypted at rest, refreshes access tokens as needed, and forwards runner calls with a bearer:
 
-Published: `:80`/`:443` (host `HTTP_PORT`/`HTTPS_PORT`, default 9080/9443), or no inbound ports at all with [Cloudflare Tunnel](/self-hosting/protection#cloudflare-tunnel) ingress. `:8080` (runner API) is published only by the e2e lane. Each app takes two fleet ports from `NOITE_FLEET_PORTS` (default `20000-29999`); both Cello listeners bind `127.0.0.1`, so the fleet ports are never published and only the co-located edge can reach them. Exhaustion errors instead of wandering into ephemeral ports.
+```text
+browser ──cookie──▶ console server ──Bearer──▶ https://api.<domain>/api/v1
+```
 
-The edge routes by Host: `api.`/`git.` reach the runner, `{slug}.<domain>` reaches the app's fleet. It also rate-limits every site before a request reaches a worker; see [Edge protection](/self-hosting/protection).
+The browser never holds a runner token. The console needs a D1 database, `CONSOLE_ORIGIN`, and a 32-byte `CONSOLE_VAULT_KEY`; see [Console](/self-hosting/console).
+
+## Ports and routing
+
+Published: `:80`/`:443` (host `HTTP_PORT`/`HTTPS_PORT`, default 9080/9443 for local Compose), or no inbound ports at all with [Cloudflare Tunnel](/self-hosting/protection#cloudflare-tunnel) ingress. `:8080` (runner API) is published only by the e2e lane. Each app takes two fleet ports from `NOITE_FLEET_PORTS` (default `20000-29999`); both Cello listeners bind `127.0.0.1`, so fleet ports are never published and only the co-located edge can reach them. Exhaustion is an error instead of wandering into ephemeral ports.
+
+Caddy routes by `Host`:
+
+| Host | Reaches |
+| --- | --- |
+| `api.<domain>` | Runner API (`/api/v1`), OAuth endpoints and MCP |
+| `git.<domain>` | Git smart-HTTP for app repositories |
+| `id.<domain>` | Noite ID passkey provider and OIDC issuer |
+| `<slug>.<domain>` | An app's production fleet |
+| `<slug-prefix>-p-<hash8>.<domain>` | A [preview environment](/apps/environments)'s fleet (flat canonical host; legacy two-level hosts are accepted only by the gate) |
+| Verified custom domains | The app that proved ownership |
+
+The edge also enforces request-rate limits before traffic reaches a worker and cancels traffic for fenced projects; see [Edge protection](/self-hosting/protection). Certificates are issued on demand and gated so only live configured hosts get one.
 
 ## Bucket layout
 
@@ -28,36 +48,73 @@ Under `s3://<bucket>/`:
 
 | Prefix | Holds |
 | --- | --- |
-| `git/{slug}/` | Tip bundles from Git HTTP plus a `MANIFEST.json` linearization point (`{seq, refs}`) |
-| `fleets/{slug}/` | Tenant Cello state, deploys, and telemetry |
+| `git/{slug}/` | Tip bundles from Git HTTP and a `MANIFEST.json` linearization point (`{seq, refs}`) |
+| `fleets/{slug}/` | Tenant Cello state, deploys and telemetry for production |
 | `envs/{slug}/{label}/` | One [preview environment](/apps/environments)'s Cello and storage (starts empty, never seeded from production) |
 | `control/` | The runner's own telemetry (keyed on the reserved `_control` slug) |
 | `runner/state/` | Runner SQLite snapshots plus the `owner.json` fence |
 
-The bundled RustFS store provides this bucket with zero config; production uses a qualified store. See [Storage](/self-hosting/storage).
+The bundled RustFS store provides this bucket with zero configuration; production can use a qualified S3-compatible store. See [Storage](/self-hosting/storage).
 
-## A push, end to end
+## Three ways to deploy
 
-1. `git push` hits smart-HTTP at `git.<domain>/<slug>` (Basic `git` plus a grant bearer carrying `project:deploy`).
-2. receive-pack writes the tip as `refs/heads/main/<sha>.bundle` plus the `MANIFEST.json` linearization point, so half-written pushes stay invisible. Unknown slugs 404 — nothing is created by pushing.
-3. The runner checks out a worktree and runs the sandboxed install and build with the project's package manager (Bun by default; npm, pnpm and Yarn through jup) when declared. It then picks the config to deploy: what the build wrote, else the source's Wrangler config, else a `cloudflare.config.ts` converted to one, else one it generates for a static site or a `package.json` `main` Worker ([Build](/apps/build#which-config-deploys)).
-4. The optional `release` command runs (migrations). Noite strips its own `release` key before deploying; Cello rejects unknown keys.
-5. `cello deploy` uploads, then the runner spawns the fleet or calls `POST /reload` on its internal listener.
-6. Caddy routes `{slug}.<domain>` to the fleet's port. Deploy logs keep a 64 KB tail; a past successful `<sha>` redeploys via rollback.
+### Git push
+
+`git push` hits smart-HTTP at `git.<domain>/<slug>` with Basic auth: username `git`, password a grant bearer that carries `project:deploy` (a push) or `project:read` (a fetch). Never embed the grant in the remote URL; let Git prompt or use a credential helper.
+
+receive-pack writes the tip as `refs/heads/main/<sha>.bundle` plus the `MANIFEST.json` linearization point, so a half-written push stays invisible. Unknown slugs answer 404 — pushing never creates an app. A push must fast-forward unless the grant carries `admin`. Every push to the production branch deploys; pushes to other branches can feed preview environments.
+
+### Stock Void CLI
+
+Noite implements the Void 1.17 platform contract: `https://api.<domain>/.well-known/void-platform` advertises its login method and capabilities. `void@1.17.1` is the pinned, tested CLI.
+
+`void connect https://api.<domain>` logs the CLI in through the browser: the runner's approval page sends the operator through Noite ID's passkey sign-in (or a headless client approves with a grant minted elsewhere), then hands the CLI a one-time code exchanged for a 30-day login grant. `void deploy` then talks directly to the runner, uploading assets and Worker modules to content-addressed upload URLs and finalizing a manifest. The runner stages the upload as a Void build tree at an immutable SHA and drives it through the same pipeline as a Git push. `void deploy --preview <branch>` targets a preview environment. See [Void CLI login](/reference/cli#void-cli-login) and [Create with the Void CLI](/apps/create#create-with-void-cli).
+
+### GitHub
+
+For a public repository, creation can import `https://github.com/<owner>/<repo>` once (history included); that imported copy becomes the source of truth. For ongoing sync, a project can be bound to a repository through Noite's GitHub App: webhook deliveries are verified, deduplicated and recorded, and the reconcile loop observes repository tips. Builds of GitHub-bound projects can publish a `Noite build` check run on the head SHA when the App has `checks: write`. See [GitHub](/apps/create#github), [GitHub check runs](/apps/deploy#github-check-runs), and [CI via GitHub OIDC](/self-hosting/ci-oidc) for tokenless GitHub Actions deploys.
+
+## A deploy, end to end
 
 ```mermaid
 flowchart LR
-  dev[git push] --> git[smart-HTTP]
-  git --> bundle[tip bundle + MANIFEST]
-  bundle --> build[install / build]
-  build --> releaseCmd[release]
-  releaseCmd --> deploy[cello deploy]
-  deploy --> reload[fleet spawn / reload]
-  reload --> edge[Caddy routes slug to fleet]
+  git[git push] --> gitHttp[smart-HTTP]
+  cli[void deploy] --> upload[direct upload + manifest]
+  github[GitHub sync] --> gitHttp
+  upload --> pipeline[immutable SHA + manifest]
+  gitHttp --> pipeline
+  pipeline --> build[sandboxed install / build]
+  build --> config[resolve Wrangler / Void config]
+  config --> release[release / D1 migrations]
+  release --> deploy[cello deploy --no-activate]
+  deploy --> activate[cello activate]
+  activate --> edge[Caddy routes slug to fleet]
 ```
 
-Idle apps sleep and wake transparently; see [Observe](/apps/observe). Tenant isolation details live in [Tenancy](/self-hosting/tenancy).
+1. **Accept the source.** A Git push or GitHub sync lands a tip bundle and manifest; a Void upload lands content-addressed objects plus a manifest. Either way the runner records one immutable commit SHA and a build/upload source mode.
+2. **Install and build.** When the project declares install or build steps, the runner checks out a worktree and runs the package manager in the app's UID sandbox with bounded CPU and memory. Static sites and prebuilt uploads can skip the build. See [Build](/apps/build).
+3. **Choose the deploy config.** The runner picks what the build wrote, else the source's Wrangler config, else a converted `cloudflare.config.ts`, else one it generates for a static site or a `package.json` `main` Worker. The config is checked against the instance allowlist; runner-only keys (`build`, `release`) are stripped before deployment. See [Which config deploys](/apps/build#which-config-deploys).
+4. **Run release and migrations.** A Wrangler config's `release` command runs after the build. Void apps' D1 migrations are applied to the staged generation before traffic switches; migrations are forward-only, and each preview environment migrates its own database. A failed migration keeps the previous deployment serving.
+5. **Stage and activate the fleet.** `cello deploy --no-activate` stages each generation (the app, plus cohosted platform scripts such as the Void proxy or sandbox controller when needed); one `cello activate` then switches traffic atomically. A failed stage never activates, so the old generation keeps serving.
+6. **Serve and record.** Caddy routes the slug's hostnames to the fleet, tenant telemetry feeds logs, metrics and errors, and each deploy keeps a 64 KB log tail. A successful SHA is a rollback target; two consecutive failures at the same SHA pause automatic redeploys until a new push or an explicit deploy.
+
+## Preview environments
+
+A preview environment is a real deployment of one app branch on its own Cello fleet and bucket prefix (`envs/{slug}/{label}/`), served at the flat canonical host `<slug-prefix>-p-<hash8>.<domain>` (the hash derives from the project id and source ref; legacy two-level hosts are accepted only by the gate). It starts with empty storage — no production data is copied in — and has its own environment variable overrides. A repository can opt into synthetic preview seeding with `noite.seed.sql` at its root, applied once after that preview's migrations; production never seeds. A production deploy never rewrites an environment's fleet, bucket or `last_deploy_sha`, and an environment deploy never touches production. Previews are members-only by default and gated by Noite ID passkey sign-in, with access requiring a `project:preview` grant. Create, access and lifecycle details are on [Preview environments](/apps/environments).
+
+## Replay
+
+Replay compares two pinned SHAs on disposable fleets behind an egress fence: both sides run the same scenario with the same fixture data, apply migrations, exercise HTTP steps, and compare HTTP and D1 results. Live production and preview targets are never touched; the report is immutable and redacted. Replay runs need a grant with `project:replay`. Errors can prefill a replay scenario with **Reproduce in Replay**. See [Replay](/apps/replay), [API](/reference/api), and the `replay_*` MCP tools in [Agents (MCP)](/reference/mcp).
+
+## Auth, API and agents
+
+Access is grant-based. `noite-runner admin init` mints the first `instance:admin` operator grant and a one-time Noite ID signup link; `noite-runner admin grant create` and the console mint narrower project or instance grants. Scopes such as `project:read`, `project:deploy`, `project:preview`, `project:replay` and `project:data:write` are enforced per route. Noite ID at `id.<domain>` provides passkey sign-in for operators and an OIDC provider for apps; see [Noite ID](/self-hosting/noite-id).
+
+- **Console:** `https://app.noite.now` (or self-hosted) signs in with your instance domain and passkey, keeps tokens server-side, and proxies `/api/v1`; see [Console](/self-hosting/console).
+- **API:** `https://api.<domain>/api/v1` with `Authorization: Bearer <grant>`; routes and scopes are in [API](/reference/api).
+- **MCP:** `https://api.<domain>/api/v1/mcp` is a stateless Streamable HTTP JSON-RPC server using the same bearer grant and scopes; setup and tools are in [Agents (MCP)](/reference/mcp).
+- **CI:** `@noitenow/cli` pushes prebuilt output over Git smart-HTTP, or GitHub Actions can exchange an OIDC token for a short-lived grant; see [CLI](/reference/cli) and [CI via GitHub OIDC](/self-hosting/ci-oidc).
 
 ## Operating it
 
-Grants are the credentials for API and git access: `noite-runner admin init` mints the first operator grant on the server (`admin grant create` mints narrower ones). Human operators sign in with Noite ID: `init` also prints a one-time signup link at `https://id.<base>`, `admin invite` creates links for more principals, and the browser dashboard at `https://app.noite.now` pairs by exchanging a one-use code the operator approves over the same local admin socket before the consent flow hands the session back from Noite ID. See [Pair the dashboard](/self-hosting/install#pair-the-dashboard).
+Install on a server with `curl -fsSL https://noite.now/run.sh | bash -s install --pre` for the newest beta (plain `install` follows the promoted channel), run `noite-runner admin init`, then sign in at [app.noite.now](https://app.noite.now) with your instance domain and Noite ID passkey. See the [Quickstart](/quickstart), [Install](/self-hosting/install), [Operations](/self-hosting/operations), [Noite ID](/self-hosting/noite-id) and [Console](/self-hosting/console).

@@ -77,7 +77,7 @@ that raises the baseline never double-counts.
 
 ## Cookie isolation
 
-On shared base domains (`NOITE_COOKIE_ISOLATION=1`, on by default in hosted tenancy) the edge
+On shared base domains (`NOITE_COOKIE_ISOLATION=1`, on by default in every multi-tenant install — `multi` and `hosted` — and opt-in in `single`) the edge
 host-locks app cookies: on the way out an app cookie `foo` travels as
 `__Host-n.foo` (`NOITE_COOKIE_PREFIX`, default `__Host-n.`), and on the
 way in only the route's own prefixed cookies plus `__Host-` cookies are
@@ -124,9 +124,13 @@ closed. Unset, native routing is unchanged.
 The socket's parent must be a dedicated `0700` mount owned by root, by the
 runner, or by the uid named in `NOITE_EDGE_AUTH_OWNER`, not reachable by any
 fleet or build uid; mount it
-into the runner container and point the variable at the container path. The
-optional `docker/compose.edge-auth.yaml` overlay does that bind mount from
-`NOITE_EDGE_AUTH_DIR`:
+into the runner container and point the variable at the container path. The optional `docker/compose.edge-auth.yaml` overlay does that bind mount from
+`NOITE_EDGE_AUTH_DIR`. The optional `NOITE_EDGE_AUTH_REPORT_PATH` (a
+canonical subpath under `NOITE_STATE_PATH_PREFIX`, distinct from the
+challenge path) makes one exact tenant/custom host path carry that host's
+`GET`/`POST` abuse report to the same signed hook; reports spend no
+rate/monthly budget, never reach a fleet or wake one, and the hook signs
+their responses the same way.
 
 ```sh
 NOITE_EDGE_AUTH_DIR=/run/noite-auth \
@@ -160,8 +164,9 @@ The hook replaces Noite's Noite ID operator gate for previews when configured
 (`NOITE_EDGE_AUTH_CHALLENGE_PATH`, default `<state prefix>/auth`) is the one
 place a small form body is forwarded; it is exact-match on the escaped
 path, `GET`/`HEAD`/`POST` only, rate-budgeted before dispatch, and never
-reaches a fleet or wakes one. A Noite look token bypasses the held or
-suspended state page but not the external authority.
+reaches a fleet or wakes one. A Noite look token bypasses the held state page
+(and marks an active/sleeping request's hook payload) but never the
+external authority, and suspended or expired projects never admit it.
 
 Exactly one order applies: route lookup, then the non-active state page (a
 look token bypasses only that page), then the exact challenge path with its
@@ -226,8 +231,11 @@ own rate-limit key.
 A held project can still be shown to one visitor: `POST
 /api/v1/projects/{id}/look-tokens` (`project:read`, optional `{"ttlSecs":
 30}`, at most 60) mints a single-use bearer that admits one request past
-the state page — preferably as the `X-Noite-Look` header, or as
-`?noite_look=<token>` in the query. The token travels once, in the mint
+the held state page (suspended and expired projects never admit it) —
+preferably as the `X-Noite-Look` header, or as
+`?noite_look=<token>` in the query. On an active or sleeping project the
+same token still flags the request for the external authority and arms the
+look recorder. The token travels once, in the mint
 response; the database holds only its SHA-256 hash. With the external
 authorization hook configured, a look token bypasses only the state page:
 the hook still decides that request, and the token is never sent to it. The edge strips both

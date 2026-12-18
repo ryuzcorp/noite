@@ -1,25 +1,67 @@
 ---
 title: Create an app
-description: Create an app in the paired dashboard or over the API — then push to its Git remote.
+description: Create a Noite project with the stock Void CLI, over Git, or from a public GitHub repository.
 ---
 
-Create the app in the paired dashboard, or with `POST /api/v1/projects` carrying a grant that may create for the install. Every app gets its Git remote at creation, with `main` as the default branch. Name and slug are the only required fields.
+An app (project) has a name, a globally unique slug, and a stable project id. A project created over Git or from GitHub has its own Git mirror; a project created through the Void upload contract is upload-sourced and owns no Git remote. All three source paths feed the same runner build/deploy pipeline; they differ in how source arrives and where the source of truth lives.
 
-Start blank and push when you are ready, or point the creation at an existing repository: the runner clones a public `https://github.com/<owner>/<repo>` once (history included) and that copy becomes the source of truth — later upstream commits don't land on their own. The clone needs outbound HTTPS to `github.com` from the runner host ([Prerequisites](/self-hosting/install#prerequisites)); only that host is ever fetched, redirects are not followed, no credentials are sent, and each import is capped at **500 MiB** and **10 minutes**. An instance with no internet access still creates blank apps and serves pushes.
+## Create with Void CLI
 
-A push to a slug that does not exist yet is a plain 404 — nothing is created by pushing. Fetch needs a grant with `project:read` on the app, push needs `project:deploy`; an instance grant restores the `admin` push policy (force-push, delete, protected `main`), while plain `project:deploy` keeps the `push` policy (create plus fast-forward only).
+Noite exposes Void's upload contract, so the stock [Void CLI](https://void.cloud/reference/cli) creates and deploys a Void project without a Noite-specific deploy command. The `noite` binary on a server is the host operations CLI; app workflows belong to `void` (it deliberately redirects workflow command names to Void).
 
 ```bash
-git init -b main
-git add -A && git commit -m "first deploy"
-git remote add origin "https://git:<grant>@git.<domain>/<slug>"
-git push -u origin main
+bun add -g void
+void connect https://api.<domain>
+void deploy
 ```
 
-:::tip
-Slug rules are the same in every path: 1–48 chars, lowercase letters, digits and hyphens, starting and ending with a letter or digit. `_control` is always reserved, as is any slug that would collide with a platform host (`api`, `git`).
-:::
+`void connect` opens the runner's approval page. Sign in with your Noite ID passkey, or approve on a headless client with a grant minted elsewhere; the CLI stores a 30-day login grant. From a Void project directory, `void deploy` uploads the app's modules and assets to content-addressed upload URLs, finalizes a manifest, and the runner stages the upload as an immutable synthetic revision for the project's deploy pipeline.
 
-## Next
+The stock CLI creates or reuses the project for the slug through the Void `POST /projects` contract: a new project is upload-sourced (`sourceMode: "void"`) and owns no Git remote. Later upload deploys advance that Void project. Uploads are refused for projects created from Git (`void deploy targets a Void-created project; this project was created from git`). Choose the source path at project creation; Void projects are not switched to Git by pushing.
 
-The app is provisioned and counted against the install's per-account quota ([Limits](/reference/limits)). Continue with [Deploy](/apps/deploy) to ship it, [Source and history](/apps/source) to browse and edit code, or [Pull requests](/apps/pull-requests) to review branches before they reach `main`.
+Create a Void project and preview API/MCP targets are described under [Preview environments](/apps/environments); the runner does not currently route `void deploy --preview` to a preview target, so create previews through the preview API, MCP, or a GitHub pull request.
+
+## Create with Git
+
+Creating a blank Git project is an instance-scoped mutation. `POST /api/v1/projects` needs a grant carrying `instance:projects` on the instance (a project-scoped grant cannot create projects):
+
+```bash
+curl -X POST "https://api.<domain>/api/v1/projects" \
+  -H "Authorization: Bearer $NOITE_GRANT" \
+  -H "content-type: application/json" \
+  -d '{"slug":"my-app","name":"My App","idempotencyKey":"create-my-app-1"}'
+```
+
+`slug`, `name`, and `idempotencyKey` are fields; name and slug must be non-empty. Retrying with the same key and body returns the project the first request created; a different body under that key answers 409. Optional `labels` are validated; initial `limits`, `state`, or a transfer embargo require the additional `instance:limits` or `instance:state` scope.
+
+A Git project starts with a Git remote and `main` as its default branch, with no source yet. Add the remote and push:
+
+```bash
+git remote add noite https://git.<domain>/<slug>
+git push noite main
+```
+
+Authenticate as username `git` with a bearer carrying `project:deploy` on this project, or with a deploy token minted under the app's **Settings → Limits & Tokens** (the **Deploy tokens** section). Keep it in a credential helper rather than embedding it in the remote URL. Pushing a slug that does not exist answers 404; nothing is created by a push.
+
+A plain `project:deploy` grant follows the normal push policy: create refs and fast-forward only, no force-push or deletion, and `main` moves forward. A grant carrying `instance:admin` gets the admin push policy (force-push and ref deletion included). Every push to `main` deploys; a push to another branch stores its bundle and only deploys if that branch has a preview target.
+
+## GitHub
+
+There are two independent GitHub paths.
+
+**One-time public import.** Project creation through the operator API (`POST /v1/apps`, authenticated with the runner's operator token) accepts a Git source with `source.url` set to a public `https://github.com/<owner>/<repo>`. There is no console import form. The runner clones the repository once, history included; that copy becomes the project's source of truth, so later upstream commits do not arrive on their own. Only `https://github.com/<owner>/<repo>` is accepted: redirects, credentials, query strings, and other hosts are refused. The runner needs outbound HTTPS to `github.com`; each import is capped at 500 MiB and 10 minutes. Retry a failed import with `POST /v1/apps/{id}/retry-import`.
+
+**Ongoing GitHub App sync and checks.** For an existing project, an operator configures Noite's GitHub App (`noite github setup`; credentials are sealed in the runner) and binds the project to an installation and repository. Failed ownership/provisioning steps are reported as parked, never fabricated. Once bound, verified webhook deliveries are recorded, deduplicated, and observed together with a 60-second reconcile pass:
+
+- The repository's default branch is followed to the production target.
+- Pull request `opened`, `reopened`, and `synchronize` events create or advance the head branch's [preview target](/apps/environments) using the SHA resolved from the GitHub API, never from the webhook body.
+- A single sticky comment per pull request is posted or patched when App credentials and a binding exist (preview URL, serving SHA, D1 migration status), and builds can report a `Noite build` check run when the App has `checks: write`.
+- A closed pull request detaches its PR metadata from the branch target; the preview target itself is kept until deleted.
+
+Operators can read sync state at `GET /v1/apps/{id}/github-sync` and force a production sync at `POST /v1/apps/{id}/sync-from-github`; a sync that would overwrite Noite commits needs `confirm`, and a stale `expectedTip` answers 409. `hosted` tenancy disables GitHub integration. See [Pull requests](/apps/pull-requests) for the PR workflow and [Deploy](/apps/deploy#deploy-from-ci) for GitHub Actions deployments.
+
+## Slug rules
+
+Slugs are lowercase after normalization and match `^[a-z0-9]([a-z0-9-]{0,46}[a-z0-9])?$` (1–48 characters, starting and ending with a letter or digit). Reserved labels include `_control`, every platform host label (`api`, `git`, `id` under any tenant base), email local parts reserved by the install, and the `pod-`/flat-preview shapes the edge reserves (`<slug>-p-<hash8>`).
+
+Continue with [Deploy](/apps/deploy) to ship it, [Source and history](/apps/source) for Git and source APIs, [Preview environments](/apps/environments) for branch targets, or [Pull requests](/apps/pull-requests) for the GitHub workflow.

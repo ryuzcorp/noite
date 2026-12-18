@@ -68,7 +68,7 @@ Cello also honors declared module `rules` but ships none of Wrangler's defaults,
 
 Every deploy applies each D1 binding's `migrations_dir` (`migrations` by default) with wrangler semantics: ordered `NNNN_name.sql` files, each in its own transaction, tracked in a `d1_migrations` table (or the binding's `migrations_table`) so each file applies once. A redeploy runs them before the new generation takes traffic — a failed migration fails the deploy and the previous generation keeps serving. A rollback never un-applies: already-applied rows are skipped, only pending files run. Preview environments have their own D1, so migrations apply per environment. The deploy log names each applied migration. Apps that migrate themselves on first open (Durable Objects do) are unaffected.
 
-Noite runs the build, not a project's own deploy script, so anything that script provisions is yours to set. [Ember](https://github.com/NYLLON-SOFTWARE/ember-cloudflare) deploys as-is with its default Durable Object storage, but its deploy script mints `SESSION_SECRET`: add it under Settings → Environment ([Environment variables](/apps/configure#environment-variables)) and redeploy before the first sign-in, or setup answers 500.
+Noite runs the build, not a project's own deploy script, so anything that script provisions is yours to set. [Ember](https://github.com/NYLLON-SOFTWARE/ember-cloudflare) deploys as-is with its default Durable Object storage, but its deploy script mints `SESSION_SECRET`: add it in the project's **Environment** tab ([Environment variables](/apps/configure#environment-variables)) and redeploy before the first sign-in, or setup answers 500.
 
 ## Which config deploys
 
@@ -177,7 +177,7 @@ Static assets honour Cloudflare's `_headers` and `_redirects` files, with Cloudf
   Cache-Control: public, max-age=31536000, immutable
 ```
 
-Cello serves assets with `Cache-Control: max-age=0, must-revalidate`, so mark content-hashed files immutable as above. The full syntax and limits are in [Cello's static-assets documentation](https://cello.ryuz.eu/services/static-assets).
+Cello serves assets with `Cache-Control: max-age=0, must-revalidate`, so mark content-hashed files immutable as above. The full syntax and limits are in [Cello's static-assets documentation](https://cello.ryuzcorp.com/services/static-assets).
 
 ## Custom build command
 

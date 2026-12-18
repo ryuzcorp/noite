@@ -1,49 +1,55 @@
 ---
 title: Apps
-description: What an account holder can do with an app — deploy it, configure it, observe it.
+description: Create, deploy, configure, preview, and observe a Noite app.
 ---
 
-An app is a Worker or a static site, run by Cello, with a `git` remote. The owner creates it in the UI; deploys follow every push to that remote.
+An app is a Worker or static site built and deployed by the Noite runner on Cello. A Git project has its own Git repository; a Void project is upload-sourced and owns no Git remote. You can create it from the stock [Void CLI](/apps/create#create-with-void-cli), over [Git](/apps/create#create-with-git), or from a public [GitHub](/apps/create#github) repository.
 
 <Steps>
 <Step title="Create">
-Start blank, import a public GitHub repo once, pick a template, or create the app by pushing to a new slug.
+Create a Void-uploaded project, create a blank project and push over Git, or import a public GitHub repository once.
 </Step>
 <Step title="Deploy">
-Push code over Git smart-HTTP or from CI. Each push builds, releases, and goes live behind `https://<slug>.<domain>`.
+Push to `main` or deploy from CI. The runner builds, releases, and activates the app behind `https://<slug>.<domain>`.
 </Step>
-<Step title="Configure">
-Env vars, custom domains, rate limits, collaborators, source edits, and storage inspection — all from the app detail page.
+<Step title="Preview">
+Run each branch on its own fleet and host in an isolated [preview environment](/apps/environments), or reproduce a D1 regression between two pinned SHAs with [Replay](/apps/replay).
 </Step>
 <Step title="Observe">
-Runtime logs, request metrics with spans, errors, product-analytics events, and idle sleep behavior.
+Read logs, request metrics, analytics, errors, and scale-to-zero sleep from the project's Observability tab.
 </Step>
 </Steps>
 
 <CardGroup cols={2}>
   <Card title="Create an app" href="/apps/create" icon="rocket">
-    Blank, GitHub import, templates, and creating an app by pushing to a new slug.
+    Stock Void CLI, Git push, and GitHub imports and sync.
   </Card>
   <Card title="Deploy" href="/apps/deploy" icon="upload">
-    Create an app, push with git, deploy from CI, and what each push triggers.
+    Deployments, rollback, release commands, CI, and GitHub checks.
   </Card>
   <Card title="Build" href="/apps/build" icon="package">
-    Vite, Rsbuild, static sites, frameworks, custom build commands, and which config deploys.
+    Vite, Rsbuild, static sites, frameworks, custom build commands, and config selection.
   </Card>
   <Card title="Configure" href="/apps/configure" icon="settings">
-    Env vars, custom domains, rate limits, collaborator roles, web commits, and storage.
+    Environment variables, domains, limits, grants, and data tools.
   </Card>
   <Card title="Source and history" href="/apps/source" icon="diagram">
-    Browse branches and commits, compare refs, and edit files in the browser.
+    Git remotes, commits, branches, and the runner's source APIs.
+  </Card>
+  <Card title="Preview environments" href="/apps/environments" icon="cloud">
+    One isolated fleet, host, and empty storage per branch.
   </Card>
   <Card title="Pull requests" href="/apps/pull-requests" icon="users">
-    Open, review and squash-merge pull requests, and protect main with branch rules.
+    Use GitHub pull requests; Noite supplies previews, comments, and checks.
+  </Card>
+  <Card title="Replay" href="/apps/replay" icon="history">
+    Compare two pinned SHAs in disposable fenced fleets with a scenario.
   </Card>
   <Card title="Observe" href="/apps/observe" icon="chart">
-    Logs, metrics and spans, errors, events and insights, and scale-to-zero sleep.
+    Logs and requests, metrics and analytics, errors, events, and sleep.
   </Card>
 </CardGroup>
 
 New here? [Your first app, in order](/apps/deploy#your-first-app-in-order) is the short path. Limits (quotas, build size and time, rate limits, memory) are on [Limits](/reference/limits).
 
-App slugs are 1–48 chars: lowercase letters, digits, hyphens, starting and ending with a letter or digit. `_control` is always reserved, as is any slug that would collide with a platform host (`api`, `git`).
+App slugs are 1–48 characters: lowercase letters and digits, with hyphens allowed between them. `_control`, platform host labels (`api`, `git`, `id`), reserved email local parts, and preview-host shapes are refused.

@@ -48,13 +48,13 @@ With `CADDY_AUTO_HTTPS=off` on a real domain (Coolify, Railway) and no `NOITE_TR
 
 ## Headers in front of the edge
 
-A proxy you put in front of Noite should pass responses through unchanged. The dashboard is a static browser client against the runner's `/api/v1` API, so the responses that matter are the runner's own; nothing in front needs to rewrite HTML.
+A proxy you put in front of Noite should pass responses through unchanged. The console server proxies each instance's `/api/v1` API, so the responses that matter are the runner's own; nothing in front needs to rewrite HTML.
 
 ## Cloudflare in front
 
 A single server cannot absorb a large flood: the network link fills before any software sees the traffic. Cloudflare's free plan absorbs that in front of Noite.
 
-1. Add your domain to Cloudflare and create **proxied** (orange cloud) `A`/`AAAA` records for `app`, `api`, `git` and `*` pointing at the server. Cloudflare's free certificate covers one level of subdomains, which is every Noite hostname.
+1. Add your domain to Cloudflare and create **proxied** (orange cloud) `A`/`AAAA` records for `api`, `git`, `id` and `*` pointing at the server (add `app` if you serve a console on that hostname). Cloudflare's free certificate covers one level of subdomains, which is every Noite hostname.
 2. Under **SSL/TLS**, choose **Full (strict)**, and leave **Always Use HTTPS** off. Noite's Caddy gets its certificates through the plain-HTTP challenge, which Cloudflare's redirect would break; Caddy redirects everything else to HTTPS itself.
 3. Add `NOITE_TRUSTED_PROXIES=cloudflare` to `/opt/noite/.env` and apply it: `cd /opt/noite && docker compose up -d` (`-f compose.yaml -f compose.multi.yaml` added on a multi install).
 4. Let only Cloudflare reach ports 80 and 443. Otherwise an attacker who finds the server's address can skip Cloudflare. Use your hosting provider's firewall (Hetzner, DigitalOcean and most others have one) with [Cloudflare's IP list](https://www.cloudflare.com/ips/). `ufw` is not enough: Docker publishes ports around it.
@@ -79,4 +79,4 @@ Set exactly one credential shape (minted in your own Cloudflare account; the run
 - Credentials-file mode (preferred): `NOITE_TUNNEL_ID` plus `NOITE_TUNNEL_CREDENTIALS_FILE`. The runner writes the ingress file pinning every hostname to the loopback edge.
 - Token mode: `NOITE_TUNNEL_TOKEN_FILE` pointing at a file holding the token. Hostnames attach in the Cloudflare dashboard, which the runner cannot audit: point every public hostname at the service URL `http://127.0.0.1:8091`, and nothing else. Never target the runner itself (`:8080`, which believes loopback peer headers and would let visitors forge their client address past the edge's rate limits), Caddy's admin (`:2019`), the Docker socket, or RustFS.
 
-Point DNS at the tunnel: `CNAME` records for `app`, `api`, `git` and `*` to `<tunnel-id>.cfargotunnel.com`. Never migrate the tunnel to remote management in the dashboard, and never add private-network or WARP routes to it: both would expose the container's loopback beyond the edge. Full variable list: [Tunnel](/reference/environment-variables#tunnel).
+Point DNS at the tunnel: `CNAME` records for `api`, `git`, `id` and `*` to `<tunnel-id>.cfargotunnel.com` (add `app` if you serve a console on that hostname). Never migrate the tunnel to remote management in the dashboard, and never add private-network or WARP routes to it: both would expose the container's loopback beyond the edge. Full variable list: [Tunnel](/reference/environment-variables#tunnel).

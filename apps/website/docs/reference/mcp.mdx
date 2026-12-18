@@ -1,6 +1,6 @@
 ---
 title: Agents (MCP)
-description: Point an MCP client at a Noite install — the endpoint, the grant, copyable setup, and the tool list.
+description: Point an MCP client at a Noite install — the endpoint, auth, copyable setup, and the tool list.
 ---
 
 Noite runs a hosted [Model Context Protocol](https://modelcontextprotocol.io/) server on the runner itself, so a coding agent can list projects, follow a deploy, debug it and set variables. The agent runs as the grant its bearer belongs to, with that grant's scopes — project tools take a `projectId`, and every call is scoped exactly like the same route over `/api/v1`.
@@ -11,18 +11,22 @@ Noite runs a hosted [Model Context Protocol](https://modelcontextprotocol.io/) s
 | --- | --- |
 | URL | `https://api.<domain>/api/v1/mcp` (the runner API origin plus `/api/v1/mcp`) |
 | Method | `POST`, one JSON-RPC 2.0 message per request |
-| Transport | Streamable HTTP in its plain-JSON mode — stateless, no session, no SSE |
-| Auth | `Authorization: Bearer <grant>` |
+| Transport | Streamable HTTP in its plain-JSON mode — stateless, no MCP session, no SSE |
+| Auth | `Authorization: Bearer <grant>` (a static grant or an OAuth access token) |
 
-The server implements protocol revision `2025-06-18` and reports itself as `noite`. Because the transport is stateless, `GET` and `DELETE` answer `405`, and a notification answers `202` with no body. A bearer grant is required on every request; there is no OAuth and no session.
+The server implements protocol revisions `2025-11-25`, `2025-06-18` and `2025-03-26`, and reports itself as `noite`. It echoes a requested revision it supports and otherwise negotiates its latest (`2025-11-25`); an unsupported `MCP-Protocol-Version` header answers `400`. Because the transport is stateless, `GET` and `DELETE` answer `405`, and a notification answers `202` with no body.
+
+A bearer is required on every request. Without one, the `401` carries the RFC 9728 challenge `WWW-Authenticate: Bearer resource_metadata="https://api.<domain>/.well-known/oauth-protected-resource"`, so MCP clients can discover the runner's OAuth 2.1 authorization server (`/.well-known/oauth-authorization-server`, RFC 8414). Public clients register with `POST /oauth/register` (or identify by a Client ID Metadata Document) and run the PKCE S256 code flow against `/oauth/authorize` + `/oauth/token`; the resulting access token is the same scoped grant bearer. There is no separate MCP session state.
 
 ## Grant
 
-Mint a grant for the agent on the server (`noite-runner admin grant create --principal <id> --scope project:read --scope project:deploy --project <id>`), narrowed to the project it works on. The key is shown once at creation; keep it secret, since anyone holding it can act with its scopes. A `project:deploy` ceiling keeps an agent out of nothing it needs to ship, while `project:read` alone is enough to observe; data tools need `project:data:write`, previews need `project:preview`, sandboxes need `project:sandbox`.
+Mint a grant for the agent on the server (`noite grant create --principal <id> --scope project:read --scope project:deploy --project <id>`, or `noite-runner admin grant create …` over the local admin socket), narrowed to the project it works on. The bearer is shown once at creation; keep it secret, since anyone holding it can act with its scopes. A `project:deploy` ceiling keeps an agent out of nothing it needs to ship, while `project:read` alone is enough to observe; data tools need `project:data:write`, previews need `project:preview`, replays need `project:replay`, sandboxes need `project:sandbox`.
 
 :::tip
 Every tool takes `projectId` and resolves the grant's scopes on that project exactly as the `/api/v1` routes do. `list_projects` returns only the projects the grant may act on. A revoked grant stops working everywhere at once.
 :::
+
+MCP is unavailable on `NOITE_TENANCY=hosted` installs: `/api/v1/mcp` answers `404` there, and Replay and sandbox tools are likewise refused.
 
 ## Setup
 
@@ -57,33 +61,35 @@ url = "https://api.<domain>/api/v1/mcp"
 http_headers = { Authorization = "Bearer <grant>" }
 ```
 
+Clients that support remote OAuth can instead use the endpoint without a static header and walk the `401` discovery flow above.
+
 ## Tools
 
 | Tool | Does | Scope |
 | --- | --- | --- |
-| `list_projects` | Lists the projects this grant can see, with slug, status and URL. | any |
+| `list_projects` | Lists the projects this grant can see, with slug, status and URL; takes optional `cursor` and `limit`. | any |
 | `get_project` | One project's serving status. | `project:read` |
-| `deploy_status` | One deployment's persisted status. Poll this after a push. | `project:read` |
-| `deploy_log` | One deployment's stored build log. | `project:read` |
-| `deploy_target` | Queues one production deployment attempt for a pinned SHA (idempotent on the key). | `project:deploy` |
+| `deploy_status` | One deployment attempt's persisted status (a target attempt id, or a v1 production deploy id). Poll this after a push. | `project:read` |
+| `deploy_log` | One deployment attempt's stored build log or outcome line. | `project:read` |
+| `deploy_target` | Queues one production deployment attempt for a pinned SHA (`idempotencyKey` optional). | `project:deploy` |
 | `rollback_target` | Rolls the production target back to a SHA, pinning the rejected tip first. | `project:deploy` |
 | `project_sync_status` | The GitHub observe loop status and the production target pointers. | `project:read` |
 | `list_previews` | Lists a project's preview targets with status. | `project:read` |
 | `create_preview` | Gets or creates the preview target for a branch (`sourceRef` like `refs/heads/feat`) and queues a deploy of its tip. | `project:preview` |
-| `delete_preview` | Tears a preview target down (fleet, `envs/` storage, target row). | `project:preview` |
-| `get_preview_url` | One preview target's hostnames. | `project:read` |
-| `replay_run` | Queues a Replay comparison of two pinned SHAs under one scenario. | `project:replay` |
+| `delete_preview` | Tears a preview target down (fleet, `envs/` storage, target row). | `project:preview` on the project or target |
+| `get_preview_url` | One preview target's flat hostname URLs. | `project:read` or `project:preview` |
+| `replay_run` | Queues a Replay comparison of two pinned SHAs under one scenario (optional `fixtures` and `env`). | `project:replay` |
 | `replay_status` | One Replay run's lifecycle and pins. | `project:replay` |
 | `replay_diff` | One Replay run's redacted semantic diff. | `project:replay` |
-| `error_inspect_for_replay` | Bundles a captured error (trace, route, serving SHA, D1 schema) for Replay scenario authoring. Never carries PII or auth headers. | `project:read` |
-| `sandbox_open` | Opens a commit-bound workspace at a pinned SHA. | `project:sandbox` |
-| `sandbox_exec` | Starts, polls, or cancels a workspace command. | `project:sandbox` |
-| `sandbox_ports` | Grants, lists, or revokes forwarded-port grants. | `project:sandbox` |
-| `app_logs` | The app's recent runtime log lines (oldest first); pass `environmentId` for one preview target. | `project:read` |
-| `app_errors` | Error issues grouped by fingerprint, with occurrences. | `project:read` |
+| `error_inspect_for_replay` | Bundles a captured error (trace, route, serving SHA, D1 schema) for Replay scenario authoring. Never carries PII or auth headers. | `project:read` or `project:replay` |
+| `sandbox_open` | Opens a commit-bound workspace at a pinned SHA (optional `ttlSeconds`). | `project:sandbox` |
+| `sandbox_exec` | Starts (`command`, optional `pty`), polls, or cancels a workspace command (`op`). | `project:sandbox` |
+| `sandbox_ports` | Grants (`port`, optional `ttlSeconds`), lists, or revokes forwarded-port grants (`op`). | `project:sandbox` |
+| `app_logs` | The app's recent runtime log lines (oldest first); optional `environmentId` for one preview target and `limit`. | `project:read` |
+| `app_errors` | Error issues grouped by fingerprint, with occurrences (optional `fingerprint`, `status` and `environmentId`). | `project:read` |
 | `env_list` | Environment variable names with masked values (secrets never returned); `targetId` addresses one preview target's overrides. | `project:read` |
-| `env_set` | Writes one env var (the audit row names the variable, never its value); `targetId` writes one preview target's overrides. | `project:deploy` |
-| `d1_query` | Runs one SQL statement against a project's D1 database (always audited). | `project:data:write` |
+| `env_set` | Writes one env var (the audit row names the variable, never its value); `targetId` writes one preview target's overrides, and `secret: true` seals the value. | `project:deploy` |
+| `d1_query` | Runs one SQL statement against a project's D1 database (always audited); optional `target` addresses preview storage and `maxRows` caps the result. | `project:data:write` |
 
 A typical loop, all with one grant:
 

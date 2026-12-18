@@ -1,47 +1,40 @@
 ---
 title: Observe
-description: Logs, hourly metrics, errors, product-analytics events, and idle sleep for one app.
+description: Runtime logs and requests, request metrics, analytics, errors, events, and idle sleep for one app.
 ---
 
-:::note
-The **Metrics** and **Errors** tabs scope to one environment with a picker: **Production** first, then each [preview environment](/apps/environments) (`?env=` deep-links). Reads without an environment mean production only. Logs scope through the Deployments tab's environment groups (each group shows its own fleet's ingested telemetry plus live output). Custom events stay app-wide — their writes carry no environment identity — so the **Events** tab has no picker.
-:::
+The project's **Observability** tab groups **Logs & Requests**, **Analytics**, and **Errors & Alerts** in a sub-nav. Reads normally cover production; views that accept a preview target scope to that target's own fleet and telemetry when an environment/target is selected, and otherwise stay production-only. Custom product events remain app-wide because their writes carry no environment identity. The **Overview** tab shows a compact metrics/no-deploy summary, the **Deployments** tab owns per-target deploy history and logs, and preview cards show each preview's own status/last deploy/links.
 
-## Logs
+## Logs and requests
 
-The Deployments tab shows the app's runtime logs, live over SSE, and follows the tail while pinned; scroll up to hold still. It holds the last 24 hours of logs ingested from Cello's telemetry (up to 500 lines, about 40 s behind live traffic) followed by the fleet's live stdout/stderr, which lives in memory and resets when the runner restarts. Each deploy's build log is on its own row in the same tab. A deploy row inside a [preview environment](/apps/environments)'s group shows that environment's own fleet instead: its ingested telemetry plus its live stdout/stderr, never production's lines.
+**Logs & Requests** shows the project's runtime log history (the last 24 hours ingested from Cello telemetry, up to 500 lines, about 40 seconds behind live traffic) and a resumable feed. Build logs stay on each deploy row under **Deployments → History**; a preview target's group/row shows that target's own fleet ingest and live stdout/stderr, never production's. Runtime logs live in memory for the live tail and reset when the runner restarts.
 
-For a resumable feed of fleet stdout and stderr, use `GET /api/v1/projects/{id}/logs/entries` with `project:read`. Each entry has `seq`, `tsUs` (Unix microseconds), `stream` and `body`. The newest page is returned oldest first; pass its last `seq` as `sinceSeq` to follow, or the first as `beforeSeq` to page back. Cursors are exclusive and may have gaps. Set `limit` (1–500, default 100), `q`, `stream`, `level`, inclusive `fromMs` and `toMs`, or `environmentId` for a preview. This bounded journal survives runner restarts. It does not duplicate the separate OpenTelemetry history.
+For API access, `GET /api/v1/projects/{id}/logs/entries` requires `project:read` and returns oldest-first entries with `seq`, `tsUs` (Unix microseconds), `stream`, and `body`. Pass the newest page's last `seq` as `sinceSeq` to follow, or the first as `beforeSeq` to page back; cursors are exclusive and may have gaps. Filters include `limit` (1–500, default 100), `q`, `stream`, `level`, inclusive `fromMs`/`toMs`, and `environmentId` for a preview. The bounded journal survives runner restarts and does not duplicate the separate OpenTelemetry history. The project's live event feed is an SSE stream at `GET /api/v1/projects/{id}/events/stream`.
 
 ## Metrics
 
-`GET /api/v1/projects/{id}/metrics/summary?hours=24` returns a window of 24, 168 or 720 hours with request totals, hourly 4xx and 5xx counts, top paths and traffic. The window p50 and p95 use the combined latency histogram, not an average of hourly percentiles. Use `project:read` and pass `environmentId` for a preview.
+Metrics are stored per hour (window 24 hours, 7 days, or 30 days) from the edge's own access-log lines: request count, 4xx/5xx, p50/p95 latency from a fixed log-scale histogram (never an average of hourly percentiles), peak memory (cgroup charge sampled every few seconds), and CPU time. Responses served by the edge itself (HTTP→HTTPS redirect, gate refusal, rate limit, challenge page) are not tenant requests and do not count. Visitors/pageviews count only public browser document requests; loopback and agent fetches stay at zero.
 
-Counts land in two steps: the access log is tailed on the runner's reconcile poll (5 s by default), and while a deploy build is in flight the metrics tick waits for it. Expect a new app's first requests within seconds, or after the current build plus one poll. Visitors and pageviews only count public browser document requests — loopback and agent fetches stay at zero by design.
+`GET /api/v1/projects/{id}/metrics/summary?hours=24` (`project:read`; `environmentId` for a preview) returns totals and hourly series; hourly breakdown, version, and span APIs live under the same metrics routes (`/metrics`, `/metrics/version`, etc.). New requests normally land within the reconcile poll (5 seconds by default); while a deploy build is in flight the ingest waits for it. Retention follows `RUNNER_TELEMETRY_RETENTION_DAYS` (30 days by default).
 
-The **Metrics** tab covers the last 24 hours, 7 days or 30 days (the range picker; `?r=` keeps it across reloads): stat tiles for requests, error rate, p50/p95 latency, peak memory and CPU, then one chart per hour for requests, errors, p50 and p95 latency, peak memory and CPU. The Overview tab shows the same numbers in a smaller card (`View All` lands on this tab). The environment picker scopes every chart to one environment; without it the tab is production only.
-
-The numbers are the edge's own record of the hour, not an estimate from traces: every request a fleet's own proxy answers is one access-log line, which gives the hour's request count, its 5xx errors (error rate), and its latency percentiles (p50 and p95, from a fixed log-scale histogram of every served line's `duration`). The edge's own answers — the `:80` redirect, a gate refusal, a rate limit, the starting page — are not requests and do not count. Memory is the fleet cgroup's charge, sampled every few seconds, so an hour carries its peak and its exact mean; CPU is the Cello process tree's own time. Retention follows `RUNNER_TELEMETRY_RETENTION_DAYS`.
-
-Ingestion is idempotent and resumable: each pass rewrites the hours it reads, so a failed pass is retried instead of skipped, and after the runner has been down the gap is ingested hour by hour on restart (bounded by telemetry retention). An operator can replay a window by hand with [`noite-runner telemetry reingest`](/self-hosting/storage#replaying-a-window).
+Ingestion is idempotent and resumable: a failed pass holds its watermark and catches up hour by hour after the runner restarts. Operators can replay a telemetry window by hand with `noite-runner telemetry reingest`; see [Self-hosting storage](/self-hosting/storage#replaying-a-window) and [Operations](/self-hosting/operations).
 
 ## Analytics
 
-The **Analytics** tab breaks the same window down by **Browsers**, **Operating systems**, **Paths** and **Referrers**: each card lists its top 10 values by request count with the rest folded into a trailing `(other)`. They are counted from the same access-log lines as the charts, in the line's own transaction, so they cover exactly the fleet-served requests the counters cover — the edge's own answers never appear. The browser and OS are the log's coarse classification (an empty OS reads as `Other`); paths keep the query-less path; referrers keep only the bare host — well-known social and search sources by name, an empty referrer as `Direct` — and never a path or query. Paths and referrers are attacker-controlled, so each hour keeps at most 50 distinct values per card and counts the overflow under `(other)`. Like the charts, the cards follow the range picker and the environment picker.
+**Analytics** breaks a metrics window down into **Browsers**, **Operating systems**, **Paths**, and **Referrers** cards. Each card lists the top 10 values by request count with the remainder folded into `(other)`, counted from the same tenant-served access-log lines as the charts. Browser/OS use the coarse log classification (empty OS → `Other`); paths keep the query-less path; referrers keep the bare host and never query/path, with well-known social/search names and empty referrer as `Direct`. Each hour keeps a bounded set of distinct values so attacker-controlled paths/referrers cannot grow the store without limit.
 
 ## Errors
 
-The **Errors** tab collects exceptions without an SDK. Noite reads them from the same telemetry as Metrics, so they show up about a minute after they happen. The environment picker scopes the tab to one environment's issues; without it the tab is production only.
+**Errors & Alerts** collects exceptions without requiring an app SDK. Errors are read from the same telemetry as metrics and normally appear about a minute after they happen; an environment picker (when offered) scopes the view to one preview target's own errors, otherwise production only.
 
-- **What counts:** anything a handler throws or rejects (fetch, Durable Objects, alarms, queues, cron), a rejected `ctx.waitUntil()`, and `console.error(err)` when `err` carries a stack. A `console.error("text")` without a stack stays a log line.
-- **Grouping:** occurrences group into one error by type plus the functions in your code on the stack. Line numbers are ignored, so a redeploy doesn't split an error in two. Errors without a stack group by message, with numbers and ids masked.
-- **Each occurrence** keeps the stack trace (runtime frames dimmed), the request's method, path (never the query string), status and browser, the log lines from the same request, and the commit that was live. The last 20 occurrences are kept per error.
-- **Triage:** anyone with push access can resolve, ignore or reopen an error. A resolved error that happens again reopens and is marked _Regressed_. An ignored one keeps counting but never reopens.
-- **Retention** follows telemetry retention (`RUNNER_TELEMETRY_RETENTION_DAYS`, 30 days by default).
+- **What counts:** anything a handler throws or rejects (fetch, Durable Objects, alarms, queues, cron), rejected `ctx.waitUntil()`, and `console.error(err)` when `err` carries a stack. A bare `console.error("text")` without a stack remains a log line.
+- **Grouping:** occurrences group into one issue by error type plus the functions in your code on the stack; line numbers are ignored so a redeploy does not split an issue. Errors without a stack group by message with numbers/ids masked.
+- **Each occurrence** keeps the stack trace (runtime frames dimmed), request method, path without query string, status, browser, log lines from the same request, and the commit that was live. The last 20 occurrences are kept per error.
+- **Triage:** callers with write/deploy authority can resolve, ignore, or reopen an issue; a resolved issue that happens again reopens and is marked _Regressed_, while an ignored issue keeps counting but never reopens. Status changes are scoped to the project and audited. Retention follows telemetry retention (30 days default).
 
 ### Browser errors via Sentry
 
-Server-side errors need no SDK, but anything thrown in the browser needs the stock Sentry SDK pointed at Noite. Install `@sentry/browser` and initialize it with the DSN from Settings → Error reporting:
+Server errors need no SDK, but browser exceptions need the stock Sentry SDK pointed at Noite. Use the DSN from the project's error reporting settings:
 
 ```ts
 import * as Sentry from "@sentry/browser";
@@ -53,39 +46,25 @@ Sentry.init({
 });
 ```
 
-Browser events land in the same Errors tab with the same grouping, labelled **Browser**, and each occurrence keeps the page URL plus the release and environment rows. Envelopes are gzipped by the SDK, capped at 200 KB, and non-error items (transactions, sessions, replays, attachments, client reports) are accepted and dropped with a 200 so the SDK never retries them.
+Browser events land in the same Errors view with the same grouping, labelled **Browser**, keeping the page URL plus release/environment rows. The envelope endpoint accepts gzipped SDK envelopes capped at 200 KB; non-error items (transactions, sessions, replay artifacts, attachments, client reports) are accepted and dropped with 200 so the SDK does not retry. Use a per-project ingest key and rotate it if leaked; see [Project errors](/apps/configure) for related access.
 
 ### Source maps
 
-Each successful deploy stores its source maps under `maps/<deploy-sha>/` in its own bucket prefix (production or the environment's), and the Errors tab symbolicates every occurrence against the maps of the commit it ran on: the stack shows the original file, line and function, with the minified frame kept on a dimmer line below.
+Each successful deploy stores its source maps under `maps/<deploy-sha>/` in that target's bucket prefix (production or the preview's own), and error occurrences symbolicate against the maps of the commit they ran on, showing original file/line/function above the raw minified frame.
 
-- **Worker maps need no config.** Each app deploy passes `--sourcemap` to `cello deploy`, which writes the bundled Worker's map with project-root-relative sources — the deployed bytes stay byte-identical — chained through the build's own map when the entry carries one. For a `no_bundle` entry, Cello collects the entry's sibling map instead, so those stacks resolve too. Asset-only and Python projects get no worker map (Cello has nothing to map), as does a `no_bundle` entry without a sibling map.
-- **Browser maps come from your build.** Only maps the build emitted are collected, never generated. With Vite, set `build.sourcemap: "hidden"` in `vite.config.ts`: the `hidden` setting emits `*.js.map` next to the bundles without the `sourceMappingURL` comment, so browsers fetch no map file while the runner can still symbolicate. Like any hidden-map setup, the map files stay publicly fetchable by exact URL — the same tradeoff as Cloudflare.
-- **Grouping still reads the raw frames**, so a minified rename can split one bug into an issue per deploy; each occurrence still resolves to its original source. Maps are kept for the last ten successful deploys plus the current one (and deleted with the app or its environment); older occurrences render their raw stacks.
+- **Worker maps need no config:** the runner asks Cello to emit matching Worker maps while keeping deployed bytes identical; for `no_bundle` entries it can use the entry's sibling map. Asset-only and Python projects get no Worker map.
+- **Browser maps come from the build:** only maps the build emitted are collected, never generated. For Vite, set `build.sourcemap: "hidden"` in `vite.config.ts` to emit `*.js.map` without the `sourceMappingURL` comment so browsers do not fetch maps while the runner can symbolicate. Hidden maps remain fetchable by exact URL if served, the same tradeoff as on other platforms. Grouping still reads raw frames, so minified renames can split issues; maps are kept for the last ten successful deploys plus the current one and deleted with the app or preview target.
 
-::::note
-`@sentry/cloudflare` inside the Worker is _untested_ until an AsyncLocalStorage spike on Cello confirms it.
-::::
+`@sentry/cloudflare` inside a Worker remains untested until an AsyncLocalStorage validation on Cello; use `@sentry/browser` for browser errors.
 
 ## Events and insights
 
-The **Events** tab is tenant-facing product analytics, separate from metrics. The app emits events into named channels; the UI offers channel filter, text search, paging, per-event tags and user properties, and insight widgets over the feed.
-
-Before the first event lands, the tab shows an ingest snippet for that app. Identified users carry properties that appear with their events.
+Noite keeps a tenant-facing product-analytics stream separate from HTTP metrics. Apps send custom events and identify users through the project events API on the v1 apps surface (`POST /v1/apps/{id}/events`, `GET /v1/apps/{id}/events`, `GET /v1/apps/{id}/events/channels`, `POST /v1/apps/{id}/identify`; matching MCP/event tools and insights reads use the same backing store). Insights are saved queries/widgets over the event feed (channels, text search, paging, per-event tags and user properties); writes and reads need project authority accordingly. Events are app-wide because their writes carry no environment identity, so there is no preview target picker for custom event queries.
 
 ## The runner's own telemetry
 
-The runner records its own traffic too, keyed on the reserved `_control` slug: the same metrics, errors and logs surfaces every app gets, served on the same runner routes (`/v1/apps/_control/metrics|spans|logs|errors`). It has no app row, no fleet and no source — only telemetry, ingested exactly like a tenant's (Parquet under `control/telemetry/`). It is visible to an instance grant only, and both the page and every stream behind it re-check that rule server-side.
+The runner records its own traffic under the reserved `_control` slug with the same metrics, errors, and logs surfaces. It has no app row, fleet, or source; telemetry lives under `control/telemetry/`. It is visible only to instance-level grants, and every page/stream re-check that server-side. `noite-runner telemetry` operators can inspect or reingest it; see [Self-hosting telemetry](/self-hosting/telemetry).
 
-## Sleep
+## Sleep (scale to zero)
 
-An app with no requests for a day stops costing anything; the next request wakes it.
-
-- **Asleep is not stopped.** Desired state stays `running`; status reads `sleeping`. A stopped app never sleeps or wakes.
-- **Idle window:** 24 h of no requests by default. A fresh deploy or manual start gets a full window before it can sleep.
-- **Wake is invisible.** The edge holds the request — body included — while the fleet cold-starts, typically a few seconds, then proxies it as if the app had never slept. Concurrent requests wait on the same wake, and only a few apps start at once host-wide (`RUNNER_WAKE_CONCURRENCY`); only a failed wake answers 503.
-- **Deploy wakes.** A push, rollback, or web commit to a sleeping app starts the fleet first.
-
-:::tip
-Custom-domain certificates keep renewing while an app sleeps — TLS checks treat sleeping apps as live.
-:::
+An app with no requests for a day stops consuming CPU/memory and is woken by the next request. Asleep is a status, not desired state: desired state stays `running`, status reads `sleeping`, and a stopped app never sleeps or wakes. The default idle window is 24 hours with no requests; a fresh deploy or manual start gets a full window before it can sleep. A woken fleet takes a moment to become ready; the edge holds/impatient clients see the wake path, and requests during wake are subject to the project's rate limits. Preview fleets have their own sleep/wake behavior and state. Operators can tune the idle window and inspect per-project sleep status through the project limits/settings and runner `noite` status commands; see [Self-hosting operations](/self-hosting/operations).

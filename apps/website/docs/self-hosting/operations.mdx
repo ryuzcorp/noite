@@ -9,9 +9,9 @@ Installs follow releases, not `main`. `NOITE_IMAGE` (or `NOITE_VERSION` for the 
 
 | Tag | What it is |
 | --- | --- |
-| `alpha` | The newest promoted release of any kind. The default while Noite is alpha. |
+| `alpha` | The newest promoted release of any kind. The default while Noite is in beta. |
 | `stable` | The newest final release (no `-alpha.N` in its version). Absent until the first one. |
-| `0.1.0-alpha.1` | One release, pinned: an update changes nothing. |
+| `0.3.0-beta.12` | One release, pinned: an update changes nothing. |
 | short SHA, `edge` | A build of `main`. Not for installs: for CI and rollbacks. |
 
 Every release is tagged `v<version>` and passes the end-to-end lanes (grant ceremony, git push, deploys, and the hostile-tenant suite) before its image is published. Its notes are in [CHANGELOG.md](https://github.com/ryuzcorp/noite/blob/main/CHANGELOG.md) and on its [GitHub release](https://github.com/ryuzcorp/noite/releases); each has an **Operator action required** section, even when it is "None". Read it before you update.
@@ -26,32 +26,32 @@ Once the pre-release is marked as a full release on GitHub, the channels point a
 
 To roll back, set `NOITE_IMAGE` to the previous version tag. That works across releases that did not change the database schema; a release that did refuses to be downgraded (see [Troubleshooting](#troubleshooting)), so take a [backup](#backups) first.
 
-### Across the 0.2.0 beta reset: reinstall, no upgrade
+### Across the 0.3.0 clean break: reinstall, no upgrade [#across-the-020-beta-reset-reinstall-no-upgrade]
 
-Installs from Noite 0.1.0 (alpha/beta) cannot be upgraded in place: the
-installer refuses them with the reinstall steps (and `--yes` does not
-bypass the refusal), and the runner refuses to boot their data, instead
-of migrating anything. To start fresh: [make a backup](#backups) first if
-you need anything it holds, `docker compose down -v` (multi installs add
-`-f compose.yaml -f compose.multi.yaml`), move the old `.env` aside (the
-installer refuses a `.env` with `CELLD_*` or a `0.1.0` image pin, so
-re-running it against the old file refuses again), empty the bucket or point
-the fresh install at an empty bucket or prefix, re-run the installer, and
-re-create your apps. The moved-aside `.env` still holds secrets
-(`RUNNER_TOKEN`, the RustFS keys): keep it
-`chmod 600` and delete it securely once the reinstall works.
+Noite 0.3.0 is a clean break from 0.2.x and earlier. There is no in-place
+upgrade: the runner refuses pre-0.3 data at boot (`refusing to start: this database was written by a Noite release before 0.3.0 and cannot be upgraded`) and never migrates it; the installer also refuses an old `.env`
+with `CELLD_*` or a `0.1.0` image pin (`--yes` does not bypass that).
 
-Once the first post-reset release ships, upgrades resume on the new
-lineage: every release proves the previous release's data upgrades in
-place before its image ships. A release's notes name any operator action;
-downgrades across a schema change are refused, never silently applied —
-restore a [backup](#backups) taken before the upgrade instead. Renamed
-settings keep the old name working through a compatibility shim — a rename
-that silently falls back to a default is a bug, not an upgrade path.
+To start fresh on 0.3: [back up](#backups) first if you need anything the
+old install holds; stop it and delete its data (`docker compose down -v`;
+multi installs add `-f compose.yaml -f compose.multi.yaml`); move the old
+`.env` aside so the fresh install generates new secrets; empty the bucket or
+point the reinstall at an empty bucket or prefix; then re-run the installer.
+Re-create your apps and mint fresh scoped grants — 0.2.x credentials do not
+carry over — and escrow `NOITE_MASTER_KEY` separately (outside backups) when
+it was set externally. The moved-aside `.env` still holds secrets
+(`RUNNER_TOKEN`, the RustFS keys): keep it `chmod 600` and delete it securely
+once the reinstall works.
+
+Within 0.3.x, releases migrate the previous release's data in place;
+re-running the installer keeps `.env` and volumes and cold-boots every
+tenant fleet. Read each release's **Operator action required** before
+moving. Downgrades across a schema change are refused, never silently
+applied — restore a [backup](#backups) taken before the upgrade instead.
 
 ## Updating
 
-Re-run the installer, or update by hand. By hand, replace the compose files with the ones from the release you are moving to before you pull: `compose.yaml` lists every setting the runner receives from `.env`, so an old file silently drops settings that newer releases added (a configured AI upstream or SMTP relay never reaches the runner, for example).
+Re-run the installer on the channel you follow (plain `install` follows promoted releases; add `--pre` to pin the newest release, pre-releases included), or update by hand. By hand, replace the compose files with the ones from the release you are moving to before you pull: `compose.yaml` lists every setting the runner receives from `.env`, so an old file silently drops settings that newer releases added (a configured AI upstream or SMTP relay never reaches the runner, for example).
 
 ```bash
 curl -fsSL https://noite.now/run.sh | bash -s install
@@ -170,9 +170,9 @@ Image rules follow the platform's container rules, with two sandbox additions. A
 
 ## Troubleshooting
 
-- **Boot stops with `refusing to start: the runner database is schema version N`**: the data was written by a newer Noite than the image you started. Run the newer image again, or [restore](#restore) a backup taken before the upgrade. Downgrading across a schema change is not supported, and the refusal is what stops an old image from damaging newer data.
-- **Boot stops with `refusing to start` naming the reset, or the installer refuses a `.env` with a pre-reset setting or a `0.1.0` image pin**: that install predates the 0.2.0 beta reset and cannot be upgraded — reinstall ([Across the 0.2.0 beta reset](#across-the-020-beta-reset-reinstall-no-upgrade)) instead of restoring a backup of the same data.
-- **Locked out of operator sign-in or lost your passkey**: from the server, `cd /opt/noite && docker compose exec -T noite noite-runner admin recover --principal <id>` prints a one-time Noite ID recovery link. Opening it adds a passkey to the linked Noite ID user and, following Noite ID's takeover rules, revokes the old passkeys, sessions and every non-manual grant; manual grants and entitlements stay. A lost grant bearer is minted again with `admin grant create`. See [Pair the dashboard](/self-hosting/install#pair-the-dashboard).
+- **Boot stops with `refusing to start: this database was written by a newer Noite release (schema version N)`**: the data was written by a newer Noite than the image you started. Run the newer image again, or [restore](#restore) a backup taken before the upgrade. Downgrading across a schema change is not supported, and the refusal is what stops an old image from damaging newer data.
+- **Boot stops with `refusing to start` naming a pre-0.3 database, or the installer refuses a `.env` with `CELLD_*` or a `0.1.0` image pin**: that install predates the 0.3.0 clean break and cannot be upgraded — reinstall ([Across the 0.3.0 clean break](#across-the-020-beta-reset-reinstall-no-upgrade)) instead of restoring a backup of the same data.
+- **Locked out of operator sign-in or lost your passkey**: from the server, `cd /opt/noite && docker compose exec -T noite noite-runner admin recover --principal <id>` prints a one-time Noite ID recovery link (`admin recover` without `--principal` picks the oldest operator). Opening it adds a passkey to the linked Noite ID user and, following Noite ID's takeover rules, revokes the old passkeys, sessions and every non-manual grant; manual grants and entitlements stay. A lost grant bearer is replaced with `admin grant create`. See [Connect the console](/self-hosting/install#pair-the-dashboard).
 - **`/ready` answers 503**: its body names the failing gate (`reconcile`, `bucket`, `isolation`, `caddy`).
 - **`isolation: …` in multi**: the container lacks a capability, `nft`, or the per-fleet cgroups (`per-fleet cgroups unavailable …` names the cgroup cause). Grant `NET_ADMIN`, `SETUID`, `SETGID` and `CHOWN` in compose, then layer the multi cgroup grant on top (`docker compose -f docker/compose.yaml -f docker/compose.multi.yaml up -d`), or run `NOITE_TENANCY=single`.
 - **Boot stops with `runner state restore failed`**: the volume is empty and the bucket did not answer. The runner refuses to start with an empty database (it would overwrite the good snapshot); fix the store and it retries on restart.

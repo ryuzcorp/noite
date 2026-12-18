@@ -1,0 +1,156 @@
+---
+title: Replay
+description: Reproduce a D1-backed regression between two pinned SHAs in disposable fenced fleets with noite.replay.yaml.
+---
+
+Replay runs one typed scenario against two pinned commits of a project, each in its own disposable Cello fleet and D1 database, then compares the HTTP responses and selected D1 rows. It is built for questions like "this bug reproduces on the base SHA but not on the fix SHA" without touching production or a preview.
+
+## What a Replay does
+
+1. **Queue.** `POST /api/v1/replays` validates the scenario and fixture inputs, pins `baseSha` and `headSha`, fingerprints the inputs, and stores a `queued` run. Queueing never touches a fleet.
+2. **Provision.** The worker takes one shared heavy-job permit (the same admission pool as builds/deploys), verifies the egress fence, then creates two disposable sides under bucket prefixes `replays/<replayId>/{base,head}/` and boots each side's own Cello fleet. The revision tree is checked out at its pinned SHA and staged as-is through Cello's deploy/activate seam; it does not trigger a runner build step.
+3. **Seed and migrate.** Each side starts empty. The same fixture SQL (if any) is applied first, then that revision's D1 migrations in plan order with `d1_migrations` bookkeeping. Each side has one disposable D1 database in v1: a project that declares multiple D1 databases is refused.
+4. **Execute.** Steps run sequentially against both sides behind the egress fence, with captures rendered into later requests (cookies flow through a bounded deterministic jar).
+5. **Compare.** Step status/body differences and D1 assertion diffs are recorded into an immutable, redacted report. Both sides are torn down afterwards.
+
+Runs end in a terminal status `matched`, `diff_found`, `errored`, `cancelled`, or `expired`. A provisioning/migration/timeout failure records a `sideError` (`side`, `stage`, `message`) instead of fabricating a diff.
+
+## Requirements and limits
+
+- **Pinned SHAs only.** `baseSha` and `headSha` must be full 40- or 64-character lowercase hex SHAs present in the project's Git mirror; branches, tags, short SHAs, and absent commits are refused. A SHA can be a production or preview commit; both sides deploy from the mirror, never from a live fleet.
+- **Fence required.** Replay checks host egress-fence capability before provisioning; with no fence (`nftables` or user namespaces, depending on install/tenancy) the run fails closed. All non-loopback outbound traffic is blocked. On multi-tenant installs, side provisioning requires scoped storage credentials; `hosted` tenancy disables Replay and MCP.
+- **One D1 database per side.** v1 provisions one disposable D1 per side; a project with several databases is refused at prepare.
+- **No registered outbound stubs yet.** The scenario accepts up to 16 declared `stubs`, but they are parsed and displayed only; the executor ignores them and outbound traffic stays hard-blocked. Do not rely on external APIs in a Replay step.
+- **Bounds.** Scenario document at most 64 KiB; up to 32 steps and 32 assertions; timeout `timeout_seconds` 1–600 (default 120); up to 8 fixture bindings, 1 MiB per fixture and 4 MiB total; up to 32 env vars; request paths local (`/…`, no scheme/host/`..`) up to 2048 bytes; up to 24 headers per step and a 64 KiB request body; capture names `[A-Za-z_][A-Za-z0-9_]*` and must be defined by a strictly earlier step; `Cookie`, `Host`, and `Content-Length` request headers are refused because the executor owns them.
+- **Synthetic env only.** Scenario/API `env` is for non-secret values; secret-looking names and runner-reserved prefixes are refused. Fixtures, request bodies, and env values never appear in run status, diff output, or report links.
+
+## Scenario file (`noite.replay.yaml`)
+
+The scenario is a strict YAML document (version 1). The same shape works as the inline JSON twin for MCP/API. Unknown fields are refused.
+
+```yaml
+version: 1
+timeout_seconds: 60
+env:
+  APP_MODE: replay
+egress: block
+steps:
+  - name: create-order
+    request:
+      method: POST
+      path: /api/orders
+      headers:
+        content-type: application/json
+      body:
+        sku: pro-seat
+        qty: 2
+    capture:
+      order_id: "$.id"
+    expect_status: [200, 201]
+  - name: fetch-order
+    request:
+      method: GET
+      path: /api/orders/{{order_id}}
+    expect_status: [200]
+assertions:
+  d1:
+    - binding: DB
+      name: orders-state
+      sql: "SELECT sku, qty, status FROM orders ORDER BY sku, qty, status"
+```
+
+- `steps[*].request.method` is one of `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`; `path` is origin-local. `headers` and `body` are optional; JSON bodies are serialized compactly.
+- `capture` maps a name to a strict JSONPath subset (`$`, `.field`, `[N]`, `[*]`); `{{name}}` can be interpolated in later steps' path, headers, and string bodies. Captured values are replaced with `[captured:name]` in the stored diff.
+- `expect_status` lists acceptable HTTP statuses for the step.
+- `assertions` may be the `d1:` map shown or a flat sequence of `{binding, name, sql}` items. SQL must be a single read-only `SELECT` statement; enforcement uses each side's read-only storage connection, and at most 10,000 rows are compared per assertion. Results are compared as sorted multisets up to the capped diff rows per table. Use `normalize.json_fields` (strict JSON paths) and `normalize.sql_columns` (table → columns) to ignore volatile values such as timestamps or generated ids; `$` alone is refused.
+- `fixture.d1` declares an optional binding → safe relative seed path. The API/MCP request supplies the actual seed SQL bytes for each declared binding (`fixtures` map); the worker does not fetch client-side files. Seed SQL runs before migrations on both sides, so write fixtures for the schema each revision's migrations expect to evolve (for example a baseline schema with data), not for production's final schema. Seed errors fail the run; migrations then run per revision.
+- `egress` accepts only `block`.
+
+## Start and follow a run over HTTP
+
+The console's **Deployments → Replay** page (`/i/<instance>/p/<project>/labs/replay`) exposes the same API with inputs for base SHA, head SHA, and scenario, plus **Start replay**, **Refresh status**, **Load diff**, **Cancel run**, and **Dump D1 schema** buttons. Its Scenario field is a single-line text input and the runner parses it as YAML, not natural language; the error-page shortcut prefills `Reproduce error <fingerprint>`, which is not itself a valid scenario document, so replace it with YAML. For multi-line scenarios, fixtures, or env maps, the API/MCP route below is easier.
+
+Start with `project:replay` on the project:
+
+```bash
+curl -X POST "https://api.<domain>/api/v1/replays" \
+  -H "Authorization: Bearer $NOITE_GRANT" \
+  -H "content-type: application/json" \
+  -d '{
+    "projectId": "<projectId>",
+    "baseSha": "<40-or-64-hex-base>",
+    "headSha": "<40-or-64-hex-head>",
+    "scenario": "version: 1\ntimeout_seconds: 60\nsteps:\n  - name: health\n    request:\n      method: GET\n      path: /health\n    expect_status: [200]\n"
+  }'
+```
+
+Omit `fixtures` and `env` when the scenario needs none. If the scenario declares `fixture.d1` bindings (for example `DB: fixtures/seed.sql`), every declared binding must be present in the request's `fixtures` map with its seed SQL text, or the request is refused; for instance `"fixtures": {"DB": "CREATE TABLE baseline (...); INSERT INTO baseline ...;"}` is sent alongside the scenario declaration. The response is the queued run id and status:
+
+```json
+{"replayId": "rpl_...", "status": "queued"}
+```
+
+Then read lifecycle, immutable diff, and display summary:
+
+```bash
+# lifecycle: status, pins, sideError when failed, optional reportId
+curl -H "Authorization: Bearer $NOITE_GRANT" \
+  "https://api.<domain>/api/v1/replays/<replayId>"
+
+# immutable redacted diff: verdict, matched, stepDiffs, tableDiffs, schemas
+curl -H "Authorization: Bearer $NOITE_GRANT" \
+  "https://api.<domain>/api/v1/replays/<replayId>/diff"
+
+# v2.1 display: status, verdict, mode (run/observe), banners, stubs, side-effect counts
+curl -H "Authorization: Bearer $NOITE_GRANT" \
+  "https://api.<domain>/api/v1/replays/<replayId>/display"
+
+# cancel a queued/active run (returns {"cancelled": true|false})
+curl -X POST -H "Authorization: Bearer $NOITE_GRANT" \
+  "https://api.<domain>/api/v1/replays/<replayId>/cancel"
+```
+
+The **Dump D1 schema** action calls `GET /api/v1/projects/<projectId>/d1/schema?database=<binding>` (requires `project:data:read` or an admin grant) and shows the live DDL and applied migrations to help author assertions; it reads the live schema, not either disposable side.
+
+### MCP and agents
+
+The runner's MCP server exposes the same Replay callbacks:
+
+- `replay_run` — args `projectId`, `baseSha`, `headSha`, `scenario`, optional `fixtures`, `env`; scope `project:replay`.
+- `replay_status` — args `replayId`; scope `project:replay`.
+- `replay_diff` — args `replayId`; scope `project:replay`.
+- `error_inspect_for_replay` — bundle a captured production error (trace, route, serving SHA, D1 schema, scenario hint) for authoring a scenario; never includes PII or auth headers. Scope `project:read` or `project:replay`.
+
+MCP is disabled on hosted tenancy. The runner's `GET /api/v1/replays/{id}/display` is read-only for report display: it re-parses the stored scenario to list declared stubs and banners, while side-effect totals reflect what was recorded (Replay never applies changes to a live target).
+
+## Interpret the diff
+
+- `matched: true` / verdict `matched` means no recorded step or table difference. `diff_found` means at least one difference was recorded; the diff lists `stepDiffs` (step index, name, kind) and `tableDiffs` (`binding`, `name`, row counts, added/removed counts and columns, changed columns; snake_case fields on the wire for table diffs).
+- D1 assertion diffs show changed columns, with at most 50 added/removed rows recorded per table and truncation flags when a report is capped.
+- The display response lists `stubs` declared by the scenario, `banners` (including any volatile-field normalization or schema truncation notes), and side-effect summaries. v1 records no side-effect calls; stubs are display-only.
+- `verdict` and `status` are separate: a run can finish `errored` (for example a migration or fixture failure on one side) without a verdict, while a completed comparison has `matched` or `diff_found`.
+
+## Share a report link
+
+After a run has produced a report, mint a revocable bearer link:
+
+```bash
+curl -X POST "https://api.<domain>/api/v1/replays/<replayId>/links" \
+  -H "Authorization: Bearer $NOITE_GRANT" \
+  -H "content-type: application/json" \
+  -d '{"ttlHours": 24}'
+```
+
+The response gives `linkId`, `path` (for example `/api/v1/replay-links/<token>`), and `expiresAt`. The token is shown once; only its digest is stored. `ttlHours` defaults to 12 and is clamped to 1–720 hours (30 days). Anyone with the link can `GET https://api.<domain><path>` without a grant and receives the same redacted immutable diff; no fixtures, bodies, or secrets are included. Revoke it with `DELETE /api/v1/replays/<replayId>/links/<linkId>` (requires `project:replay`). A revoked or expired link fails; rotate/mint a new link rather than sharing a long-lived one.
+
+Report links are not automatically posted to GitHub pull requests: the current sticky PR comment reports `Replay: not run for this SHA` and does not yet include Replay status/link. Paste a report link manually into a PR or handoff if a reviewer needs the diff, and remember the link is a bearer capability.
+
+## Practical workflow
+
+1. Pick the last known-good base SHA and the candidate head SHA (both full SHAs from the project's mirror).
+2. Write a scenario that exercises the route/query that regressed and asserts the D1 rows that should match you; if the failure is data-dependent, provide the fixture SQL map and write it for the pre-migration schema as described above.
+3. Start the run and poll `GET /api/v1/replays/{id}` until terminal; if `errored`, read `sideError.stage`/`message` (prepare, seed, migrate, execute, compare) and fix the scenario/host rather than the app.
+4. Read `/diff` and `/display`; use `matched` as the no-difference result and inspect `stepDiffs`/`tableDiffs` for the behavior change.
+5. Mint a short-TTL report link for a PR or review handoff, or keep the run id in your own notes. Delete disposable artifacts by letting teardown complete; a cancelled run releases its sides and bucket prefix.
+
+See [Source and history](/apps/source) for SHAs/drafts, [Preview environments](/apps/environments) for per-branch deploys, and [MCP](/reference/mcp) for the agent surface.

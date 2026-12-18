@@ -11,8 +11,8 @@ description: Quotas, fleet bounds, rate limits, and the scale-to-zero sleep mech
 | `RUNNER_MAX_ENVIRONMENTS_PER_APP` | `5` | [Preview environments](/apps/environments) per app, enforced at create |
 | `RUNNER_MAX_ENVIRONMENTS` | `25` | Preview environments per instance, enforced at create; each one is a Cello fleet and one on-demand certificate |
 | `RUNNER_BUILD_MAX_MB` | `2048` | Builds refused past this worktree size (MiB) |
-| `RUNNER_BUILD_TIMEOUT_S` | `300` | Each install and build step is killed past this (seconds) |
-| `RUNNER_BUILD_CACHE_MB` | `512` | Per-app build cache cap (Bun, npm, pnpm, Yarn and their jup-managed releases); over it, whole caches are dropped, largest first; `0` disables |
+| `RUNNER_BUILD_TIMEOUT_S` | `1800` | Each install and build step is killed past this (seconds) |
+| `RUNNER_BUILD_CACHE_MB` | `1024` | Per-app build cache cap (Bun, npm, pnpm, Yarn and their jup-managed releases); over it, whole caches are dropped, largest first; `0` disables |
 | `RUNNER_TELEMETRY_RETENTION_DAYS` | `30` | Telemetry lifetime in bucket prune, metric tables, and glob floor |
 
 ## Worker invocation limits
@@ -104,6 +104,20 @@ Each fleet leaf carries `memory.max`, `cpu.max` and `pids.max`; a project can lo
 | pids (`pidsMax`) | `64`–`4096` | `4096` (`FLEET_PIDS_MAX`) | `pids.max` processes and threads. The ceiling is the install cap; a project can only lower it |
 
 `GET …/limits` reports the project's own values; the v1 `/v1/apps/{id}/limits` view adds `defaults` with `memoryMb`, `cpuMaxPercent`/`cpuMaxPercentMax` and `pidsMax`/`pidsMaxMax`. `/ready` reports the same install ceilings under `fleet_limits` (`memory_mb`, `cpu_max`, `cpu_max_percent`, `cpu_max_percent_max`, `pids_max`) for `make doctor`. New values apply on the next fleet spawn.
+
+## Other project overrides
+
+The per-project limits object (returned by `GET …/limits` and `GET …/settings`, set by `PUT …/limits` with omitted/`null` resetting to the install value, or patched field-by-field by `PATCH …/settings` where an absent field is left unchanged) also carries:
+
+| Field | Range | Default | Effect |
+| --- | --- | --- | --- |
+| Per-visitor rate limit (`clientRpm`) | `0`–`600000`, `null` = default | install `NOITE_EDGE_RPM` | Per-client-IP requests per minute for this app's hosts; `0` disables |
+| Whole-app rate limit (`appRpm`) | `0`–`600000`, `null` = default | install `NOITE_EDGE_APP_RPM` | Requests per minute across all clients for this app; `0` disables |
+| Sleep after (`sleepAfterS`) | `60`–`2592000` or `0` (never), `null` = default | install sleep window | Idle seconds before this app parks (see [Sleep](#sleep-scale-to-zero)); previews use their owning app's override |
+| Monthly cap (`monthlyCap`) | `0`+ or `null` (none) | none | Admitted requests per calendar month; enforced by the edge (see [Edge state](/reference/edge-state)) |
+| Indexing policy (`indexPolicy`) | `index` / `noindex` | `index` | `noindex` sends `X-Robots-Tag: noindex` and serves a denying `/robots.txt` (see [Edge state](/reference/edge-state)) |
+
+`PATCH …/settings` also takes `browserTelemetry` (boolean, no `null` reset; absent rows default on) and `desiredState` (`running`/`stopped`). Setting limit or telemetry fields needs `instance:limits`; `desiredState` and an empty patch need `project:deploy`.
 
 ## Data retention
 

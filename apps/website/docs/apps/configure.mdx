@@ -1,90 +1,76 @@
 ---
 title: Configure
-description: Env vars, custom domains, rate limits, collaborators, source edits, and storage for one app.
+description: Environment variables, custom domains, rate limits, grants, and data tools for one project.
 ---
 
-All of this lives in the app's **Settings** page (`/apps/<id>/settings`), the item directly under **Pull requests** in the sidebar. Every section is stacked on that one page, each with its own heading and save flow: Identity, Domains, Limits, Error reporting, Collaborators and Environment, then Branch protection and Danger zone for app admins. `?section=` is the deep link — so Settings → Domains is `/apps/<id>/settings?section=domains`, which opens scrolled to the Domains heading. There is no in-page section nav and no app-level Settings tab; the app's own tabs (Overview / Deployments / Metrics / Errors / Events) carry no Settings item. Old `?panel=settings` links redirect to the page and keep their `?section=`.
+Project configuration lives across the project's top tabs: **Overview**, **Deployments**, **Observability**, **Data**, **Environment**, **Domains**, and **Settings**. Settings uses a sub-nav with **General & Git**, **Access (Noite ID)**, **Email**, **Triggers**, and **Limits & Tokens** (`?section=` links into Settings sections are no longer the page layout). The console addresses a project at `/i/<instance>/p/<project>/…`; the documentation pages here stay under `/apps/…`.
 
 ## Environment variables
 
-Settings → Environment. Variables reach the install, the build and the release command, so a bundler can inline them (for example Vite's `import.meta.env`), and every variable also becomes a Worker `vars` entry the deployed code reads as `env.NAME` — a setting wins over the `wrangler.jsonc`'s own value for that name. A change applies from the next deploy; redeploy to apply it now. Values are hidden after saving; reads are view-gated, writes admin-gated. Download mirrors the `.dev.vars` file local dev expects. Names starting with `FLAG_` render as on/off toggles (`1`/`0`).
-Secrets stay sealed: `POST …/env` with `secret: true` (the API body field; the dashboard sends plain values) encrypts the value under the instance master key. A sealed variable reads back masked — an empty value with its secret badge — and never appears in logs, errors or audit rows; only the build, release and fleet inject paths unseal it. The gate manifest carries the built tree, so do not inline secrets at build time (see [Publish gate](/apps/deploy#publish-gate)). Editing a sealed variable replaces it; deleting clears both the plaintext and the sealed row. Preview targets keep their own overrides and never inherit production values, sealed or not.
+The **Environment** tab manages runtime values for **Production** first and then each preview target in its target picker. A value set on Production reaches the install/build/release stages, the running fleet, and the deployed Worker's `vars`; a Worker reads it as `env.NAME`. `process.env` remains empty at runtime.
 
-:::info
-Worker code reads these variables at runtime (`env.NAME`); `process.env` stays empty. Values travel as plaintext `vars` in the deployed config — Cello has no separate secret store — so anything the Worker serves must treat them as the Worker's own data, not as platform secrets.
-:::
+- **Change timing:** a change applies to that target's next deployment; redeploy to apply it now. Frame/flags and preview overrides follow the same rule.
+- **Secrets:** `secret: true` (API body field) seals the value under the instance master key. A sealed value is masked on read (empty value plus secret badge) and never appears in logs, errors, or audit rows; the build, release, and fleet injection paths unseal it only in process. Editing replaces it; deleting clears the sealed row. Do not inline secrets in build/release commands or config: the build environment can inline values into output (see [Publish gate](/apps/deploy#publish-gate)).
+- **Previews:** a preview target has its own overrides and never inherits production values, sealed or not. Removing an override unsets the name for that preview rather than falling back. See [Preview environments](/apps/environments).
+- **Reserved names:** the process environment drops reserved runner/platform prefixes (`PORT`, `HOST`, `AWS_*`, `S3_*`, `CELLO_*`, `RUNNER_*`, `NOITE_*`, `BETTER_AUTH_*`, `CADDY_*`, `LD_*`, `NODE_OPTIONS`, `BUN_*` except the cache var, `VOID_PROXY_*`). Worker `vars` refuse runner-owned names loudly (`__VOID_PROXY`, `__PROJECT_ID`, `__VOID_PROXY_TOKEN`, `__VOID_PROJECT_SLUG`, `__VOID_EMAIL_DOMAIN`, `__VOID_EMAIL_DEPLOYMENT_ID`, `__VOID_SANDBOX`, `__VOID_SANDBOX_ADMISSION`, `__VOID_SANDBOX_ADMISSION_NAME`, `__VOID_SANDBOX_MAX_CONCURRENT`, `__VOID_SANDBOX_SOURCE`); a deploy naming one fails. Void apps also receive runner-injected identity variables, a `__VOID_PROXY` binding, per-fleet `ISR_CACHE`, and reserved proxy/sandbox names; see [Void AI](/self-hosting/void-ai) and [Self-hosting configuration](/self-hosting/console).
 
-Reserved names come in two sets. For the install/build/release/fleet process environment the reserved prefixes are dropped silently: `PORT`, `HOST`, `AWS_*`, `S3_*`, `CELLO_*`, `RUNNER_*`, `NOITE_*`, `BETTER_AUTH_*`, `CADDY_*`, `LD_*`, `NODE_OPTIONS`, `BUN_*` (except the cache var), `VOID_PROXY_*`. For Worker `vars` only the runner-owned names are refused — and loudly: a setting or a config `vars` entry named `__VOID_PROXY`, `__PROJECT_ID`, `__VOID_PROXY_TOKEN`, `__VOID_PROJECT_SLUG`, `__VOID_EMAIL_DOMAIN`, `__VOID_EMAIL_DEPLOYMENT_ID`, `__VOID_SANDBOX`, `__VOID_SANDBOX_ADMISSION`, `__VOID_SANDBOX_ADMISSION_NAME`, `__VOID_SANDBOX_MAX_CONCURRENT` or `__VOID_SANDBOX_SOURCE` fails the deploy naming it. Every other name, `BETTER_AUTH_*` included, deploys as a Worker var. Full detail: [Environment variables](/reference/environment-variables).
-
-Void apps (built with the Void framework) get runner-owned additions at deploy time. The deploy injects identity vars — `__PROJECT_ID` (the app id), `__VOID_PROJECT_SLUG` (the slug) and `__VOID_PROXY_TOKEN` (a random per-fleet token, minted once and stored as a setting), plus `__VOID_EMAIL_DOMAIN` when the operator configured a sender domain — the `__VOID_PROXY` service binding to the platform's cohosted proxy script, and the `ISR_CACHE` KV namespace each fleet gets its own of, so a preview never shares production's ISR cache. That makes `ISR_CACHE` and the whole `VOID_PROXY_*` namespace reserved Worker-var names on Void apps only, and a Worker config named `noite-void-proxy` or `noite-void-sandbox` fails the deploy (those names belong to the platform's Void proxy and sandbox controller scripts). A sandbox app also gets the `__VOID_SANDBOX` service binding to that controller, and a `secrets.required` entry naming it is satisfied by the runner like the other provisioned names. When a fleet has no `BETTER_AUTH_SECRET` value, the deploy generates one and stores it as a setting — Settings → Environment for production, the environment's own Variable overrides for a preview (each fleet gets its own secret; a preview deploy never touches the app row) — set your own value to replace it. Previews sharing an external `DATABASE_URL` share sessions regardless. Provisioned settings list like any other (values hidden as usual) and never reach the build, release or fleet process env; deleting one just re-mints it on the next deploy. Native Wrangler apps that declare `ai` or `send_email` get only the cohosted proxy script (with its own rendered identity); the runner does not inject identity vars, `__VOID_PROXY` or `ISR_CACHE` into their config, so a native app's own `ISR_CACHE` binding deploys.
-
-Void apps send email and call AI through that proxy (`revalidate()`, `sendEmail()`, `ai.*` in the Void runtime), which each fleet carries beside the app. Email uses the operator's configured SMTP relay, sender domain, recipient policy and quotas — there are no per-app SMTP credentials ([Email (Void compatible)](/apps/email)). AI uses the operator-configured OpenAI-compatible endpoint and alias map ([Void AI](/self-hosting/void-ai)); there are no per-app AI credentials either. Unset operator config makes email and AI calls answer `501`. Direct `cloudflare.ai` and `send_email` bindings are served by Cello's native bindings backed by the same cohosted proxy and policy; they need no `__VOID_PROXY` call in app code ([Void AI](/self-hosting/void-ai#direct-binding-cloudflareai), [Email](/apps/email#direct-send_email-binding)).
+Values are stored as plaintext in the deployed config (`vars`); Cello has no separate secret store, so anything the Worker serves must treat its own environment as application data, not platform secrets.
 
 ## Custom domains
 
-Settings → Domains. Adding a hostname claims it for the app; proving
-ownership takes one DNS step: publish the TXT record the panel shows
-(`_noite-challenge.<hostname>` containing the claim's token — the same shape
-as ACME's `_acme-challenge` DNS proof, under our own label), then press
-**Verify**. Only a verified hostname routes, resolves and gets a certificate
-on the first visit (ask-gated on-demand TLS), picked up on the next reconcile
-(seconds). Then point DNS at the server:
+The **Domains** tab (not inside Settings) claims custom hostnames for the project:
 
-```bash
-dig +short app.<domain>
-```
+1. Add a lowercase DNS hostname (at least two labels; no wildcard, IP, port, path, or platform hostname). Adding creates a pending claim with a TXT record name/value shown by the console.
+2. Publish that TXT record (`_noite-challenge.<hostname>` with the claim token) and press **Verify**. Only a verified hostname routes, gets a certificate on first visit (ask-gated on-demand TLS), and serves the project; verification is picked up on the next reconcile pass (seconds).
+3. Point traffic at the runner's edge. A hostname another project already verified answers 409; verifying a claim drops rival pending claims for that host. Removing a hostname asks first, releases the route, and drops its certificate.
 
-Validation rules: lowercase DNS shape, ≥ 2 labels, no wildcard/IP/port/path.
-Platform hostnames are refused. Several apps may hold a pending claim for one
-hostname, but the first to verify wins: a hostname another app already
-verified answers 409, and verifying drops rival pending claims. In `single`
-tenancy (one trusted operator) a claim verifies immediately, with no TXT
-step. Removing a hostname asks first, then releases it: the edge drops the
-route and the hostname's certificate.
-When the operator configures `NOITE_CF_API_TOKEN` with `NOITE_CF_ZONE_ID`, adding a hostname also registers it as a Cloudflare for SaaS custom hostname on the instance's zone: the claim reads `pending` until Cloudflare reports it `active`, and removing the hostname deletes the registration (best-effort — the route is released first, so a Cloudflare outage never strands a hostname). Without that config, verification is the DNS proof alone.
+In `single` tenancy (one trusted operator) a claim verifies immediately without the TXT step. When the operator configures `NOITE_CF_API_TOKEN` and `NOITE_CF_ZONE_ID`, adding a hostname also registers it as a Cloudflare for SaaS custom hostname on that zone: the claim stays pending until Cloudflare reports `active`; removal deletes the registration best-effort after releasing the route. Without that config, DNS TXT proof alone verifies. See [Edge protection](/self-hosting/protection) and [Platforms](/self-hosting/platforms) for DNS/certificate notes.
 
 ## Rate limits
 
-Settings → Limits (app admins). Requests per minute the edge lets through to this app, across all its hostnames: per visitor (client IP) and for the whole app. Leave a field empty for the platform default or enter `0` for no limit; the edge applies a change within seconds. Past a limit, visitors get `429 Too Many Requests` with `Retry-After`. Behind a proxy the edge does not trust, per-visitor limits are off and the field says so. See [Edge protection](/self-hosting/protection).
+Limits live under **Settings → Limits & Tokens** (the limits section and **Deploy tokens**) and are applied per project on the edge:
+
+- `clientRpm` — per-visitor requests per minute (keyed by client IP); fields can be left empty for the platform default or `0` for no limit. Behind an untrusted proxy per-visitor limits are disabled and the console says so.
+- `appRpm` — whole-app requests per minute across all its hostnames; `0` means no limit.
+- Other project limits (memory, CPU, pids, sleep timeout, monthly cap, retention/backups) are set on the same project limits resource (`PUT /api/v1/projects/{id}/limits`). Changes are enforced by the runner/edge within seconds and over-limit requests answer `429 Too Many Requests` with `Retry-After`.
+
+Platform defaults and per-plan bounds are listed under [Limits](/reference/limits). See [Self-hosting edge protection](/self-hosting/protection) for global client zones and upload limits.
 
 ## Grants
 
-Access is a grant, minted on the server (`noite-runner admin grant create`) or through the paired dashboard — never an account or an invitation. A grant carries scopes, optionally narrowed to one project (and, for previews, one target):
+Access is grant-based, not account/collaborator-based. A grant is minted on the server (`noite-runner admin grant create …`) or through the console's OAuth/Noite ID flow; it carries scopes and is optionally narrowed to one project (and, for preview targets, one target). The bearer is shown once; only digests/revocations are kept. There is no separate project invitation/account system and legacy pairing routes do not exist in current Noite.
 
-| Scope | Can |
+| Scope | Allows |
 | --- | --- |
-| `project:read` | Read the app, logs, metrics, storage |
-| `project:preview` | Preview environments |
-| `project:replay` | Replay runs and their data |
-| `project:deploy` | Everything read allows, plus push code (create + fast-forward only) |
-| `project:data:read` / `project:data:write` | Read / write the app's data |
-| `project:sandbox` | Interactive workspace access |
-| `instance:admin` | Everything, on every app, plus platform management |
+| `project:read` | Read the project, deployments, logs, metrics, errors, source, targets |
+| `project:deploy` | Read, plus push/commit and deploy/rollback production |
+| `project:preview` | Create, update, and delete preview targets; read previews |
+| `project:replay` | Start/follow/cancel Replays, read diffs, mint/revoke report links |
+| `project:data:read` / `project:data:write` | Read / write D1, R2, KV, and Durable Object data |
+| `project:sandbox` | Sandbox/workspace operations |
+| `instance:admin` | Everything on every project plus instance management |
+| `instance:projects` | Create projects (`POST /api/v1/projects`) |
+| `instance:limits` / `instance:state` | Set initial project limits/state at create or the separate mutations |
 
-Revoking the grant (`admin grant revoke <id>`) removes access immediately. An instance grant manages every app without further grants.
+Revoking a grant stops its bearer immediately everywhere. A project deploy token minted under **Settings → Limits & Tokens** is a project-scoped bearer for Git/CI (shown once). An install-level grant and a project-scoped grant do not imply each other except where the holder is an instance admin. The **Access (Noite ID)** settings page configures project-facing Noite ID/passkey access; see [Self-hosting console](/self-hosting/console) for instance-wide Noite ID settings.
 
 ## Source browser and web commits
 
-While you are on an app, the sidebar lists four items under it: **App** (this page), **Code**, **Pull requests** ([Pull requests](/apps/pull-requests)) and **Settings** (the sections below). **Code** opens `/apps/<id>/source`: the files of the default branch, deep-linkable through `?ref=`, `?file=` and `?panel=`. Editing files there stages a web commit, which pushes like a deploy and wakes a sleeping app. The same page browses any branch, tag or commit, shows history and diffs, and compares refs; see [Source and history](/apps/source).
-
-:::warning
-The browser caps blobs at 256 KB and diffs at 1 MB. Binary files are detected, not rendered.
-:::
+There is no in-console source browser, web editor, compare page, or branch editor; those old pages were removed. Source lives in the project's Git mirror and is read/written through Git, the stock Void CLI, and the runner's typed source API (trees, files, search, history, diff, archives, commits, drafts, promote). See [Source and history](/apps/source). Commits through the API require `project:deploy` and use compare-and-swap parent pins; there is no browser UI for them.
 
 ## Storage
 
-The Overview tab lists the app's storage resources; each row opens a detail browser. Kinds: D1 databases, Durable Objects, R2 buckets — as declared by the deployed Wrangler config (read first) or the pushed source. R2 keys browse by prefix.
+The **Data** tab opens the project's storage resources: D1 databases, Durable Objects, R2 buckets, and KV namespaces, as declared by the deployed config/source. Each resource has its own browser and editor:
+
+- **D1** — table list with row counts, schema/rows views, SQL query runner, snapshots/restore, and the table editor below. Live D1 schema is also available over `GET /api/v1/projects/{id}/d1/schema?database=<binding>` (`project:data:read`), which [Replay](/apps/replay) uses.
+- **R2** — browse keys by prefix, upload/download/delete objects, and view object metadata.
+- **KV** — list/search keys, read/write keys (with expiry/metadata), and delete.
+- **Durable Objects** — inspect object ids/classes and fetched state through the console; writes are audited like every data mutation.
 
 ### D1 table editor
 
-A D1 database opens a full-height table editor. The left rail lists every table with its row count (and a lock on tables the caller may not write), with its own table search; on small screens it collapses into a table picker above the grid.
+The D1 workbench supports schema and rows navigation, server-side search, filters (column/operator/value, ANDed, up to 10), sort, refresh, insert, edit, and delete, plus a SQL view and snapshots. Filter, sort, page, search, and view state are URL query state so a view is deep-linkable. The grid shows primary-key/type indicators, NULL vs empty string distinctly, long-value tooltips/copy, timestamp hints, and a bulk-delete bar when the caller may delete.
 
-The toolbar searches rows server-side, and offers a filter popover (column / operator / value, AND-ed, up to 10), a sort picker (clicking a column header cycles ascending → descending → off), refresh, and **Insert**. Filter, sort, page and page size are URL state (`?table=`, `?page=`, `?size=`, `?sort=col:asc`, `?f=`, `?q=`, `?view=`), so a view is deep-linkable.
+Clicking a row opens a side editor that keeps values as raw text (never silently reformatting an untouched field), exposes NULL as an explicit toggle, and applies only changed columns on save so untouched insert fields take DDL defaults. It offers Now/Format JSON helpers and foreign-key navigation; delete asks inline and shows the key. Footer paging (25/50/100 per page) sits beside a **Data | Definition** switch where Definition shows columns, indexes, foreign keys, and the `CREATE TABLE` statement with a copy button. Callers with only `project:read` see the table and data read-only; writes need `project:data:write` (or an admin grant). Every D1 query/write is a scoped runner mutation with audit logging.
 
-The grid has a sticky header (primary-key icon, column name, declared type, sort indicator); a NULL cell renders as a `NULL` badge and an empty string as a faint `""`, and long values truncate with the full value in the tooltip plus a hover copy button. Timestamp-looking columns show the raw value with a local-time hint. Tables that allow deletes get a checkbox column with a bulk-delete bar.
-
-Clicking a row opens the right-side row editor: every field stays raw text (never a typed date/number input, so a stored value survives an untouched round-trip), NULL is an explicit toggle, and long, multiline or JSON-looking values get an auto-growing textarea. Helpers never reformat a value the user did not touch: **Now** writes in the field's existing format, **Format JSON** pretty-prints valid JSON (and flags invalid JSON), a boolean column gets a 0/1 toggle, and a foreign key gets an **Open →** jump to the referenced table filtered to that value. Changed fields are highlighted, the footer counts the changes, and only the changed columns travel — an untouched insert field is omitted so its DDL default applies. Delete asks inline and shows the key.
-
-Footer paging (page input, prev/next, 25/50/100 per page, record count) sits next to a **Data | Definition** switch; Definition shows the columns, indexes, foreign keys and the `CREATE TABLE` statement with a copy button.
-
-Grants that may write see the same editor with full write controls; a grant limited to `project:read` sees it read-only.
+For storage isolation, environment prefixes, and backup/restore behavior, see [Self-hosting storage](/self-hosting/storage) and [Tenancy](/self-hosting/tenancy). Transfer export excludes preview prefixes (`envs/`).

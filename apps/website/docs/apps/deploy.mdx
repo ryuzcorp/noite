@@ -1,160 +1,76 @@
 ---
 title: Deploy
-description: Create an app and ship it — push over Git, deploy from CI, and what each push triggers.
+description: What a push deploys, rollback, release commands, CI deploys, GitHub checks, and the Deployments tab.
 ---
 
-## Create the app
+An app has a production target on `main` and optional [preview targets](/apps/environments) for branches or drafts. Every deployment is pinned to an immutable commit SHA; the runner builds that SHA and asks Cello to activate it. Nothing deploys from a branch name alone.
 
-Create the app in the paired dashboard (or `POST /api/v1/projects` with a grant): give it a name and slug. Creating the app provisions its `git` remote; deploys follow each push. Pushing to a slug that does not exist yet is a plain 404 — nothing is created by pushing. The start modes and import limits are on [Create an app](/apps/create).
+## Your first app in order
 
-Slug rules: 1–48 chars, lowercase letters/digits/hyphens, starting and ending with a letter or digit. `_control` is always reserved, as is any slug that would collide with a platform host (`api`, `git`).
+1. **Create the project** over the [Void CLI, Git, or GitHub](/apps/create). A Git project has a Git remote and `main`; a Void project is upload-sourced and owns no Git remote.
+2. **Set runtime values** in the project's **Environment** tab. Values reach the build, release command, and Worker `vars`; sealed values are encrypted at rest. See [Environment variables](/apps/configure#environment-variables).
+3. **Push to `main`** (`git push noite main`) or run `void deploy` for a Void project.
+4. **Follow the deploy** in **Deployments → History**: status, serving SHA, attempt id, and the full build log. Poll the API (`GET /api/v1/projects/{id}/deployments/{attempt}` and `/log`) or the MCP tools `deploy_status` / `deploy_log`.
+5. **Open the app** at `https://<slug>.<domain>` (or a verified custom domain). The first visit may wait while Caddy issues the host certificate.
 
-## Push with git
+The build itself is described under [Build](/apps/build): config selection, install/build commands, and framework output.
 
-Every app has a Git remote at `https://git.<domain>/<slug>`. Authenticate as user `git` with a grant bearer as the password; the grant needs `project:deploy` on the app (`project:read` fetches). Each push to `main` deploys.
+## Deploy from Git
 
-The smallest app is a Wrangler config plus a module Worker:
+Pushing `main` advances production. Pushing any other branch updates the project's Git mirror and stores its built/ref state; it starts a deployment only when a [preview target](/apps/environments) tracks that branch or a GitHub pull request targets it.
 
-```jsonc title="wrangler.jsonc"
-{
-  "name": "hello",
-  "main": "index.js",
-  "compatibility_date": "2026-09-01",
-}
-```
+The deployment pipeline resolves the SHA before building, holds the shared heavy-job permit, builds the pinned tree, runs the revision's D1 migrations and optional release command and publish gate as configured, deploys to Cello, and activates the target. Deployments are recorded per target with an immutable intent:
 
-```js title="index.js"
-export default {
-  fetch: () => new Response("Hello from Noite"),
-};
-```
+- `deploy` for a push, web/API commit, or runner tip sweep;
+- `rollback` for a rollback action;
+- `redeploy` for a preview/environment deploy action;
+- `branch` for a one-off branch deployment, naming the branch in the actor.
 
-```bash
-git init -b main
-git add -A && git commit -m "first deploy"
-git remote add origin "https://git:<api-key>@git.<domain>/<slug>"
-git push -u origin main
-```
-
-Open the result at `https://<slug>.<domain>`. With a `package.json`, the runner installs and builds it first with the project's package manager (npm, pnpm, Yarn or Bun), so Vite and Rsbuild apps need no CI ([Build](/apps/build)); without one it deploys the tree as is. The Wrangler config is optional: a static site (a build that writes `dist/index.html`) or a `package.json` `main` that exports `fetch` deploys without one ([No config at all](/apps/build#no-config-at-all)). Pushes must fast-forward unless you hold the `admin` role.
-
-## Your first app, in order
-
-1. **Create the app** and a grant that carries `project:deploy` on it (above).
-2. **Describe the Worker** with a `wrangler.jsonc` or, if you use the `cf` CLI, a `cloudflare.config.ts` ([which one](/apps/build#wranglerjsonc-or-cloudflareconfigts)). Or neither, for a static site or a `fetch` module ([no config at all](/apps/build#no-config-at-all)).
-3. **Add a build** if you have one: a `build` script or `build.command` ([Build](/apps/build#steps)).
-4. **Set env vars** in the app's Settings → Environment. They reach the build and the release command, and the running Worker reads each one as `env.NAME` ([Configure](/apps/configure#environment-variables)).
-5. **Push to `main`**, watch the Deployments tab, open `https://<slug>.<domain>`.
-6. **Check what does not run**: Node HTTP servers (Express, Fastify, `app.listen()`) are refused at deploy ([Frameworks and Node servers](/apps/build#frameworks-and-node-servers)). Quotas, rate limits and memory bounds are on [Limits](/reference/limits).
+The API exposes the v2 deployment surface under `/api/v1/projects/{id}/deployments` (queue a pinned SHA, read status, read the stored log, cancel) and `/api/v1/projects/{id}/rollback`. The v1 operator surface remains under `/v1/apps/{id}/deploys`, `/rollback`, and `/deploy`.
 
 ## Release command
 
-A `release` string in the Wrangler config runs once per deploy, after the build and before `cello deploy`: the place for database migrations.
+After the build, the runner runs a configured `release` command before activation. It runs in a shell (`sh -c`) in the build working directory with the build/release environment, so it can run migrations or generate artifacts that belong in the deployed output. A failing release command fails the deployment and nothing new is activated.
 
-```jsonc title="wrangler.jsonc"
-{
-  "name": "my-app",
-  "main": "src/index.ts",
-  "compatibility_date": "2026-09-01",
-  "release": "bun run db:migrate",
-}
-```
-
-It runs with `sh -c` in the project with your app's env vars, and is killed after 10 minutes. The command is capped at 500 characters. A non-zero exit fails the deploy and **the previous deployment keeps serving**. `release` is removed from the config before `cello deploy`.
-
-:::warning
-In multi-tenant mode (`NOITE_TENANCY=multi`, the default off a `localhost` base) release commands are **skipped**, with a line in the deploy log: running them would need the install's root storage keys. Migrate from the app itself at startup, or ask the operator to run `single`. See [Tenancy](/self-hosting/tenancy#what-multi-does-and-does-not-promise-alpha).
-:::
-
-## Database migrations (Void apps)
-
-Void apps keep their schema in `db/migrations/*.sql`, and every deploy applies what is pending — no `release` command needed. On a redeploy the runner calls the migration endpoints against the *staged* generation before traffic switches to it, with the fleet's own token — checking the Worker's migration list against the pushed tree — and only then activates. The log reports `migrate: applied N, skipped M` with the file names; a redeploy skips what is already applied, and a failed migration fails the deploy with `migration <name> failed: <error>`, leaving the old version serving.
-
-Migrations are **forward-only**: rolling back the code never un-applies them, so keep migrations backward-compatible with the previous release (add tables/columns first, remove them in a later deploy). Each preview environment migrates its own database — preview data never touches production.
-
-Like `release` (where a failure keeps the old deployment serving), a failed staged `migrate` keeps the old Worker serving: traffic only switches at activation, after the migrations succeed. On a first deploy — or when the fleet has no live node — the step runs after activation instead, as before; there a failed `migrate` leaves the new Worker serving a half-migrated schema while the deploy reads Failed. Fix the migration and redeploy — applied migrations are skipped. The step is bounded: worker responses past 4 MiB fail the deploy, warning and name lists log the first 20 plus a count, and per-request timeouts (300 s executions; probes and reconciles budget 60 s each on the staged path for the cold pool build) cap the worst case at about 15 minutes (18 for older runtimes on the legacy endpoint).
-
-Postgres/MySQL apps are refused at this step: their migrations need a Hyperdrive binding Noite does not provide, and deploying them would serve an empty database. Move the app to D1 (`database.dialect: "sqlite"` in `void.json`).
-
-## Accepted config keys
-
-The Wrangler config that deploys is checked against an instance allowlist before anything builds. The default allowlist is the Outer vocabulary the platform contract ports: `$schema`, `name`, `main`, `no_bundle`, `compatibility_date`, `compatibility_flags`, `durable_objects`, `migrations`, `assets`, `services`, `triggers`, `vars`, `d1_databases`, `kv_namespaces`, `queues`, `workflows`, `r2_buckets`, `worker_loaders`, `containers`, `define` and `rules`. Operators can replace it with a comma-separated `NOITE_ACCEPTED_CONFIG_KEYS` (an explicit empty value refuses the boot — unset it for the default). `release` and `build` never appear in the list: the runner consumes and strips them before the check runs. A config naming any other key fails the deploy before the install, naming the offending key.
+Do not place secrets inline in build or release commands: the release/install environment is visible to the process, and logs may capture command output. Seal them as environment variables instead. Production and preview fleets each inject their own target's variables.
 
 ## Publish gate
 
-Operators can hold every deploy behind an HTTP hook the instance calls synchronously after the build and before activation — the seam the platform contract reserves for moderation and quota checks. Unconfigured, the gate is inert: deploys proceed exactly as before.
+When the operator sets `NOITE_PUBLISH_GATE_URL`, the runner POSTs each built deployment to that hook before activation. The gate can allow or refuse the release; a refusal or failed gate stops activation and the deploy log records the outcome. Use it for policy checks, malware scanning, or an approval service; without the URL the gate is inert. Keep secrets out of built output regardless of the gate.
 
-When `NOITE_PUBLISH_GATE_URL` is set, the runner POSTs one JSON body per deploy: the deploy id, project id, slug, sha and target (`production` or a preview id), plus the extracted text manifest of the built tree — every file's path, size and sha256, with bounded excerpts of text files (skipping `node_modules`, `.git` and `target`). The manifest carries the built tree: build-time env is already resolved into it, so do not inline secrets at build time (a bundler that bakes `import.meta.env` values into `dist/` puts them in the shipped bundle and in this excerpt — the hook is the operator's own, but the manifest is also logged and audited by coordinates). The hook answers `{"decision": "allow" | "deny" | "hold", "reason": "…"}`; `hold` parks like `deny` (there is no resume lane — fix or approve, then retrigger). The decision and its reason land in the deploy log; one `deploy.publish_gate` audit row records the decision and latency only.
+## Accepted config keys
 
-Requests are signed with HMAC-SHA256 over `<timestamp>.<body>` using `NOITE_PUBLISH_GATE_SECRET`, sent as `X-Noite-Gate-Signature: sha256=<hex>` with `X-Noite-Gate-Timestamp`. A receiver verifies like this:
-
-```python
-import hashlib, hmac
-
-def allowed(secret: bytes, timestamp: str, body: bytes, signature: str) -> bool:
-    expected = "sha256=" + hmac.new(secret, timestamp.encode() + b"." + body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, signature)
-```
-
-Reject timestamp skew and compare with a constant-time equality. The hook must answer within `NOITE_PUBLISH_GATE_TIMEOUT_SECS` (default 10, 1–300). Anything else — timeout, unreachable host, non-2xx, unparsable answer, unknown decision — fails the deploy (`deny`), unless the operator explicitly sets `NOITE_PUBLISH_GATE_ON_ERROR=allow`, in which case a gate error lets the deploy through and says so in the log. Setting the URL without the secret refuses the boot: unsigned gate requests are never sent. Rollbacks consult the gate like any other deploy: during a gate outage a rollback fails closed too (unless `ON_ERROR=allow`), so keep the hook as available as the runner itself — a down gate freezes the fleet on its current release, it never reverts it.
+The runner deploys the Wrangler config or generated config for the build, with only the config keys the platform accepts. The default allowlist is the Outer vocabulary; an operator can replace it with `NOITE_ACCEPTED_CONFIG_KEYS` (an explicitly empty value refuses to boot). Deploys fail naming an unsupported key rather than silently dropping it. See [Environment variables](/reference/environment-variables) for the operator variable and [Build](/apps/build) for config selection.
 
 ## Deploy from CI
 
-`@noitenow/cli` pushes a prebuilt `dist/` plus `wrangler.jsonc` as a synthetic fast-forward commit — no server build, a grant carrying `project:deploy` suffices, never force-pushes.
+CI builds outside the runner can deploy in three ways:
 
-```bash
-bunx @noitenow/cli deploy --slug <slug> --url https://git.<domain> --token "$NOITE_API_KEY"
-```
+- **Noite CLI (`@noitenow/cli deploy`)** pushes a prebuilt `dist` directory plus `wrangler.jsonc` as a synthetic fast-forward commit over Git smart-HTTP. The server performs no build for that commit. It authenticates like Git with a `project:deploy` grant bearer or deploy token for the slug, never force.
+- **The runner's own CI runs** execute a `noite.ci.yaml` workflow on the runner and record results under **Deployments → CI Runs**. A standalone run is queued for a pinned 40-character commit SHA (or through `POST /api/v1/projects/{id}/ci/runs`); workflow push/pull_request triggers are managed in [CI](/apps/ci).
+- **GitHub OIDC** lets a GitHub Actions job obtain a short-lived Noite grant without a stored bearer. Register a trust policy on the runner and exchange GitHub's OIDC token; see [CI via GitHub OIDC](/self-hosting/ci-oidc).
 
-```yaml
-- run: bun run build
-- run: bunx @noitenow/cli deploy --comment update
-  env:
-    NOITE_API_KEY: ${{ secrets.NOITE_API_KEY }}
-    NOITE_BASE: https://git.<domain>
-```
-
-| Flag | Env | Default |
-| --- | --- | --- |
-| `--dist` | — | `dist` |
-| `--slug` | `NOITE_SLUG` | repo name, slugified |
-| `--url` | `GIT_PUBLIC_BASE` / `NOITE_BASE` | `http://git.noite.localhost:9080` |
-| `--token` | `NOITE_API_KEY` / `NOITE_GIT_TOKEN` | — |
-| `--wrangler` | — | `wrangler.jsonc` |
-| `--message` | — | `deploy <sha12>` |
-| `--comment` | — | `update` (`create` / `off`) |
-
-In Actions it writes `url=` + `sha=` to `$GITHUB_OUTPUT` and posts (or updates, via marker) a PR comment. A `Worker` may be declared in `cloudflare.config.ts` instead of `wrangler.json(c)` — the runner converts it after the build when no Wrangler config exists.
-
-## What happens on push
-
-1. Tip `.bundle` lands; the runner updates its bare mirror and worktree.
-2. The sandboxed install and build (`build.command` or the `build` script) run when the tree declares them, with the project's package manager.
-3. The runner picks the config to deploy: the build's output when it produced one, else the source config, else one it generates ([Which config deploys](/apps/build#which-config-deploys)).
-4. Optional `release` command (e.g. migrations) runs. A failed release keeps the old deployment serving.
-5. The config is stripped of runner-only keys (`release`, `build`), Settings merge into Worker `vars` (Void apps split their proxy-only credentials out first, then get their runner-owned identity vars, services and `ISR_CACHE`), then the fleet deploys in order: each script of the generation is staged first with `cello deploy --no-activate` — each cohosted script first (Void apps: the platform's Void proxy, plus the sandbox controller for apps with a managed sandbox — each skipped when unchanged), the app last — then one `cello activate` serves the generation with a single atomic pointer write, each command retried once on infra errors. A failed stage runs no activate, so the previous generation keeps serving. A new fleet spawns or the existing one gets `POST /reload`, whose outcome the runner checks — a refused adoption fails the deploy with Cello's error instead of leaving the old generation serving under a Success row.
-6. Void apps with D1 migrations get a `migrate` step: on a redeploy the runner drives the staged generation's migration endpoints through `cello invoke` before the activate, everywhere else the new Worker's endpoints after adoption, before the deploy is marked success ([Database migrations](#database-migrations-void-apps)). A failed staged `migrate` runs no activate, so the previous generation keeps serving.
-
-The **Deployments** tab shows status per push with a build-log pane: one `▸ step: command` line per step and its output tail, and on failure the step that failed. Every finished row says how long the run took (`took 1m 42s`), and a failed, stopped or timed-out row shows its one-line reason in the row itself (`build failed: …`), so the app header does not repeat it. Deploy logs keep a 64 KB tail.
-
-A deploy ends as **success**, **failed**, **Stopped** (`cancelled`: the operator pressed Stop, and `ERROR: cancelled by the operator` is appended) or **Timed out** (`stalled`: the runner was interrupted or a step outlived its bound, logged as `ERROR: deploy stalled (host interrupted or timed out)`). All four are final — a late log line or a second Stop never rewrites a closed row — and only a successful deploy is a rollback target. The runner's API and its type bindings spell the new two `cancelled` and `stalled`; older rows keep `failed`.
+For `@noitenow/cli` details and flags, see [CLI](/reference/cli).
 
 ## GitHub check runs
 
-A build of a project whose source is a GitHub repository bound through Noite's GitHub App (the GitHub sync) publishes a **`Noite build`** check run on the head SHA being built, using the App's existing credentials: `in_progress` when the build starts, then `completed` with `success` or `failure`, a summary and a link to the deployment attempt. An operator stop completes it `cancelled`; a newer deploy superseding the build completes it `neutral` instead of reporting a failure.
+Builds of a project bound to a GitHub repository through Noite's GitHub App can publish a `Noite build` check run on the built head SHA. The run is created `in_progress` and completed as `success`, `failure`, `cancelled`, or `neutral` (a newer generation superseded it). Reporting is best effort: an App without `checks: write`, a GitHub API error, or a timeout is logged and never fails or delays the deployment. A check run is not enforced by Noite; require `Noite build` in GitHub branch protection if you want it to gate merges. Hosted tenancy disables GitHub integration. See [Create an app](/apps/create#github).
 
-Reporting is best effort: a GitHub 5xx or timeout is logged and never fails or delays the build, and a project whose source is not GitHub makes no GitHub API call. The GitHub App must carry the **`checks: write`** permission (Repository permissions → Checks: Read and write) for these check runs; without it the calls fail and are logged while deploys continue normally.
+## Deployments, rollback, and previews
 
-## Rollback
+The project's **Deployments** tab has three sections:
 
-A failing deploy is not retried forever: after **two consecutive failed deploys of the same target (app or environment) at the same SHA**, the runner pauses its automatic deploys of that SHA — the push fast path and the fallback tip sweep both stop — and the Deployments tab says so. The state is derived from the deploy history, so it survives a restart. A new push, or an explicit **Deploy**, **Redeploy** or **Roll back** (UI, CLI or API) resumes it — that deploy is also how a settings or env-var change that affects the build lands. A deploy you **Stop** is not a failure and never counts toward the two, but it also leaves the SHA alone until one of those actions happens.
+- **History** lists deployments across the production and preview targets, with target/status filters, live updates, per-row logs, and actions. **Inspect** opens the attempt and build output; **Rollback to `<sha>`** queues a new production deployment of that immutable SHA; **Promote** moves a successful preview deployment's SHA to production; **Cancel** stops a queued/in-flight deploy.
+- **CI Runs** lists runner CI runs and lets a caller with `project:deploy` queue a standalone run at a pinned SHA.
+- **Replay** is the D1 regression lab, documented in [Replay](/apps/replay).
 
-`POST /v1/apps/<id>/rollback {sha}` redeploys a past successful SHA — bundles are immutable per SHA. The UI offers rollback on success rows.
+Rollback is a fresh deployment of an existing SHA, not an in-place rewrite of history. It records the `rollback` intent, pins the rejected newer tip so the next sweep does not put it back, and leaves preview targets untouched. Rolling back to a one-off branch deployment's SHA deploys that commit through the production target, not the branch target. Each preview target has its own deployment history; a preview deploy never writes production's fleet, bucket, or serving SHA.
 
-Every deploy row also records why it exists: `intent` is `deploy` for a push, a web commit or the runner's tip sweep, `rollback` for a rollback, `redeploy` for an environment deploy (the Redeploy action), and `branch` for a one-off branch deploy (with the branch ref in `actor`). It is settled when the row is created and never rewritten, so a rollback that then fails is still a rollback; the API serves it on every deploy row, and the Deployments tab labels those rows **Rollback to `<sha>`**, **Redeploy** and **Deploy `<branch>`@`<sha>`**.
+Every deploy row carries its error and stored log; the live log stream is at `GET /api/v1/projects/{id}/events/stream` and deployment logs are available through the v2 deployment log route. See [Observe](/apps/observe) for runtime logs and metrics after activation.
 
-## Deploy another branch
+## Next
 
-The app header's **Deploy** menu has a branch picker. With the production branch selected (the default) it is exactly **Redeploy**: it re-runs the pipeline at the commit production serves. With any other branch selected, **Deploy** builds that branch's current tip and serves it in production once — a way to ship a hotfix branch without merging it first. The production branch setting is unchanged, so its next push deploys as usual (and the history says `Deploy <branch>@<sha>` for the one-off run). The runner's tip sweep leaves the one-off release alone until that push, even if the production branch's current tip failed to build, and rolling back to the one-off sha reads the branch's own bundle. It needs the `push` role, like Redeploy — except on an app with branch protection on (a required pull request or approvals), where only an admin can deploy a branch: everyone else must open a pull request.
-
-`POST /v1/apps/<id>/deploy?role=push {ref}` runs the same action (`role` may also go in the body; use `admin` while branch protection is on); the ref resolves the branch tip, and the run reads that branch's own tip bundle. It answers `202` with the queued deploy's id and sha.
+- [Preview environments](/apps/environments): branches and drafts on isolated fleets.
+- [Pull requests](/apps/pull-requests): GitHub reviews with Noite previews and checks.
+- [Replay](/apps/replay): compare two pinned SHAs with a D1 scenario.
+- [Configure](/apps/configure): variables, domains, limits, grants, and data.

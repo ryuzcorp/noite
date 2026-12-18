@@ -1,62 +1,51 @@
 ---
 title: Pull requests
-description: Open, review, comment on and squash-merge pull requests for an app's branches, then gate main with branch protection.
+description: Noite does not host pull requests. GitHub owns review; Noite supplies branch previews, sticky comments, and build check runs.
 ---
 
-Pull requests work between branches of the **same app**; there are no forks. They have their own pages: the **Pull requests** item under the app in the sidebar shows the open count and opens the list (`/apps/<id>/pulls`). The title carries **New pull request**, and the list filters by **Open**, **Closed**, **Merged** or **All**, with a count on every filter (including `0`). A pull request is at `/apps/<id>/pulls/<number>`. When the head branch has a [preview environment](/apps/environments), the page shows its card: status, URL, last deploy (commit, time, link to its log) and links to that environment's Metrics and Errors — or a **Create environment** button when there is none and you have `push` access.
+Noite does not implement its own pull-request forge, reviews, inline comments, merge buttons, or branch protection. There is no `/pulls` API or console Pull requests page. Branches, review policy, required approvals, and merges belong to GitHub (or your Git host). What Noite adds for a GitHub-bound project is preview automation and build status.
 
-## Open one
+## GitHub pull request previews
 
-Two ways:
+When an operator configures Noite's GitHub App (`noite github setup`, an owner step; App credentials are sealed in the runner) and binds a project to an installation and repository, the runner accepts verified `pull_request` webhook deliveries:
 
-- **From Compare.** Pick a base and head on the compare page and press **Open pull request** ([Source and history](/apps/source#compare)).
-- **From the list.** **New pull request** (`/apps/<id>/pulls/new`) takes a base branch, a head branch, a title and an optional description. The form shows a compare summary (commits and files ahead) and, while Create is off, the reason: no other branch, base equal to head, no title, an already-open pull for the pair (with a link to it), or a head with no commits over the base.
+- **`opened`, `reopened`, `synchronize`** — the runner resolves the PR head branch's current tip from the GitHub API (never trusts a SHA in the webhook body), get-or-creates the branch's [preview target](/apps/environments) for `refs/heads/<branch>`, and advances it to that tip through the normal deploy pipeline. The target's flat host is `<slug-prefix>-p-<hash8>.<domain>`.
+- **Sticky comment** — after a successful advance/coalesce, Noite posts or patches one issue comment per PR, marked by `<!-- noite-farol-status -->`. The current body reports the preview URL, the exact serving SHA (or "not yet serving"), the D1 status ("migrations applied" or "not yet migrated"), and `Replay: not run for this SHA` (Replay is not started automatically for PRs and the comment does not yet carry a Replay link). Comment failures are logged and retried on later events; they never fail the trigger.
+- **Pinned or busy targets** — if an operator has pinned the preview target or another deployment is already driving it, the PR trigger holds or coalesces instead of overwriting; the next sync/event converges the tip.
+- **`closed`** — Noite detaches the PR metadata from the branch. The preview target, its fleet, and its storage remain until deleted through the preview API/MCP or console controls; an explicitly configured or pinned branch preview always survives its PR.
 
-Opening is refused when one is already open for the same base/head pair, and when the head has no commits over the base — push a commit to the head first. Closing and reopening are done from the pull request page; you need `push` access, and only the author or an admin may edit or close it.
+Pull request events with no installation/repository hints, or for a repository not bound to a project, trigger nothing. Webhook deliveries are verified with the App's HMAC secret, deduplicated, and recorded; a delivery can be observed through the reconcile loop even if processing initially fails. If App credentials or the project binding are absent, PR commentary and attach provisioning are **parked** (logged with the owner step that is missing), not fabricated.
 
-## Conversation, Commits and Files
+## Sync loop and production
 
-A pull request has three tabs (Left/Right/Home/End move between them).
+The reconcile loop runs about every 60 seconds (and wakes on accepted webhook deliveries). For a bound project it:
 
-**Conversation** holds the description, the comment and review timeline, and the comment box. The description is editable in place. Comments and reviews appear oldest first.
+- follows the repository's default branch tip to the production target;
+- advances only preview targets that already exist (a branch push never creates a new preview target);
+- maintains PR metadata and the sticky comment when the delivery succeeded;
+- refuses to overwrite an operator pin or a busy target.
 
-**Commits** lists the commits only on the head branch (oldest first, like the compare page), each linking to its commit page.
+A push sync that would overwrite commits made in Noite's own mirror/origin is refused without the appropriate admin/confirm path (GitHub owns review policy once bound). The operator v1 routes are `GET /v1/apps/{id}/github-sync` for status/blocking errors and `POST /v1/apps/{id}/sync-from-github` to force a sync; a stale `expectedTip` returns 409, and a sync that would overwrite Noite commits requires `confirm`.
 
-**Files** shows the live `base..head` diff. Click a line, or **Comment on a line**, to leave a comment anchored to it; anchored threads render next to their line, with **Reply** to answer in place. A very large file's diff is collapsed behind **Large diff — show anyway**. Line comments can be edited by their author and deleted by the author or an admin. Commenting needs `push` access; viewers see a note instead of the composer.
+## Check runs
 
-When a later commit changes the line a comment was anchored to, the comment is marked **Outdated** and moves to the Conversation tab, where it keeps its file, line and original text.
+Builds for a GitHub-bound project can publish a `Noite build` check run on the head SHA: `in_progress` when the build starts, then `completed` as `success`, `failure`, `cancelled` (operator stop), or `neutral` (superseded by a newer generation). Check-run reporting is best effort and requires the App installation to grant `checks: write`; a GitHub failure never delays or fails the deploy. Make the check required in GitHub branch protection if you want it to gate merges. See [Deploy](/apps/deploy#github-check-runs).
 
-## Reviews
+## Manual branch previews
 
-A reviewer with `push` access — anyone except the pull request's author — can **Approve** or **Request changes** at the current head; the box also shows **You approved** or **You requested changes**, and the button that would repeat your latest review is disabled. Each new push to the head branch **dismisses reviews recorded on older commits**, so an approval always refers to the code you approved.
+For native Git or API draft branches, create, inspect, and delete preview targets directly:
 
-Counted approvals are the latest review per reviewer that is `approved`, has not been dismissed, was recorded at the current head, and is not by the author. An admin bypasses the threshold. **Request changes** does **not** block the merge at `required_approvals=0` (GitHub semantics); the merge area shows a `<name> requested changes` warning instead.
+```bash
+curl -X POST "https://api.<domain>/api/v1/projects/<projectId>/previews" \
+  -H "Authorization: Bearer $NOITE_GRANT" \
+  -H "content-type: application/json" \
+  -d '{"sourceRef":"refs/heads/feature"}'
+```
 
-## Squash merge
+`project:preview` is required to create/delete; `project:read` reads targets. MCP exposes `list_previews`, `create_preview`, `delete_preview`, and `get_preview_url`. A preview target can be made public or private per target; private previews use the Noite ID passkey/preview-auth gate described under [Preview environments](/apps/environments).
 
-Merging is always a **squash**: one commit on the base branch, authored by the pull request's author. If the base is `main`, that commit deploys like any push.
+## Hosting support and limits
 
-**Merge**, on the right of the pull's title, opens the squash form: the commit title (the pull's title by default), an optional extended description, and **Delete `<head>` after merging** — off by default. When the head branch has a preview environment, the checkbox warns that deleting the branch also deletes that environment and its data. **Close** (and **Reopen**, for the author or an app admin) sits next to it. The header's second line shows the merge state with the approval count, `<approvals> of <required> approvals · …` when approvals gate the merge (never a bare `0/0`) — one state at a time:
+GitHub sync, webhooks, the sticky PR comment, and check runs require Noite's GitHub App configuration. `hosted` tenancy deliberately disables GitHub integration, and MCP is also unavailable there; preview targets still work through the scoped HTTP API on supported tenancies. Previews are per-app branches in the same project; there are no forks or cross-project pull requests.
 
-| State | Meaning |
-| --- | --- |
-| **Ready to merge** | No conflicts and enough approvals. |
-| **Merge conflicts** | The head does not merge cleanly; the conflicting files are listed. |
-| **Waiting for approvals** | Fewer counted approvals than `required_approvals`. |
-| **Closed** / **Merged** | Not open. |
-| **Head branch is gone** | The head branch was deleted. |
-
-A pull request with conflicts cannot be merged. Merge the base into the head locally, resolve, and push — the page re-checks on the next load.
-
-The head and base names in the header link into Code mode at those branches, and **Compare** opens the compare page. When a merge deleted the head branch, the page says so.
-
-Commits Noite makes use the noreply identity: `<your name> <your user id>@users.noreply.<domain>`, never your email.
-
-## Branch protection
-
-**Settings → Branch protection** (app admins only, off by default) protects `main`:
-
-- **Require a pull before merging into `main`** (`require_pr`): the `push` role can no longer move `main` directly — not by `git push`, not by browser edits, and not by deleting the branch. Everyone except admins commits to a branch and opens a pull. In the browser, the Changes panel then only pushes to a new branch, and links to opening the pull afterwards.
-- **Required approvals** (`required_approvals`): `0`, `1` or `2` approvals a merge into `main` needs. `0` means none.
-
-Admins bypass both rules. The same gate is enforced in git, in the browser and by the runner API, so a protected `main` cannot be force-pushed or deleted by a `push`-role collaborator.
+For reviewing a branch's behavior before merge, use its preview environment and optionally create a [Replay](/apps/replay) comparison between the branch's base and head SHAs. Report links from Replay are minted manually through the Replay API and are not posted to GitHub automatically.
