@@ -308,6 +308,17 @@
   font-size: 1.06rem;
 }
 
+.farol .install p.install-next {
+  margin: 1rem auto 1.4rem;
+  font-size: 0.92rem;
+  color: var(--dim);
+}
+
+.farol .install-next code {
+  color: var(--tint);
+  font-size: 0.95em;
+}
+
 .farol .install-tabs {
   display: flex;
   width: fit-content;

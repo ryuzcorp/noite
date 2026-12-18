@@ -15,6 +15,7 @@ import {
   verifyImageDigest,
 } from "./check-pins";
 import type { PinFiles } from "./check-pins";
+import { cargoPackageVersion, checkCliVersion } from "./check-versions";
 
 const root = new URL("../", import.meta.url).pathname;
 
@@ -637,5 +638,73 @@ describe("online comparators", () => {
     expect(
       verifyFetchedPin(probe, JSON.stringify({ dist: { integrity: "sha1-x" } }))
     ).toContain("publishes sha1-x");
+  });
+});
+
+describe("CLI version guard", () => {
+  test("reads the [package] version and ignores dependency versions", () => {
+    const toml = [
+      "[package]",
+      'name = "noite-cli"',
+      'version = "0.3.0-beta.14"',
+      "",
+      "[dependencies]",
+      'serde = { version = "1", features = ["derive"] }',
+      "",
+      "[workspace.dependencies]",
+      'version = "9.9.9"',
+    ].join("\n");
+
+    expect(cargoPackageVersion(toml)).toBe("0.3.0-beta.14");
+  });
+
+  test("accepts a CLI version at or ahead of the latest dated CHANGELOG section", () => {
+    const changelog =
+      "# Changelog\n\n## [Unreleased]\n\n## [0.3.0-beta.13] - 2026-12-18\n";
+
+    expect(
+      checkCliVersion('[package]\nversion = "0.3.0-beta.13"\n', changelog)
+    ).toEqual({
+      failures: [],
+      message: "cli: 0.3.0-beta.13 (>= [0.3.0-beta.13])",
+    });
+    expect(
+      checkCliVersion('[package]\nversion = "0.3.0"\n', changelog).failures
+    ).toEqual([]);
+  });
+
+  test("rejects a missing, non-semver, or behind CLI version", () => {
+    const changelog = "## [Unreleased]\n\n## [0.3.0-beta.13] - 2026-12-18\n";
+
+    expect(
+      checkCliVersion('[package]\nname = "noite-cli"\n', changelog).failures
+    ).toEqual(["cli: apps/cli/Cargo.toml version is not semver (missing)"]);
+    expect(
+      checkCliVersion('[package]\nversion = "next"\n', changelog).failures
+    ).toEqual(["cli: apps/cli/Cargo.toml version is not semver (next)"]);
+    expect(
+      checkCliVersion('[package]\nversion = "0.3.0-beta.12"\n', changelog)
+        .failures
+    ).toEqual([
+      "cli: 0.3.0-beta.12 is behind the latest CHANGELOG section [0.3.0-beta.13] (bump apps/cli/Cargo.toml in the release commit)",
+    ]);
+  });
+
+  test("accepts a fresh baseline with no dated CHANGELOG section", () => {
+    expect(
+      checkCliVersion('[package]\nversion = "0.3.0"\n', "## [Unreleased]\n")
+    ).toEqual({
+      failures: [],
+      message: "cli: 0.3.0 (fresh baseline, no dated section yet)",
+    });
+  });
+
+  test("the repository CLI version is at least the latest dated section", () => {
+    expect(
+      checkCliVersion(
+        readRepoFile("apps/cli/Cargo.toml"),
+        readRepoFile("CHANGELOG.md")
+      ).failures
+    ).toEqual([]);
   });
 });

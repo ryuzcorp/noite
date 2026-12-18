@@ -99,7 +99,7 @@ const night = themeStyle({
     <section class:list={[theme("dark"), "night", "install"]} style={night}>
       <div class="wrap">
         <h2>Start with <em>one server.</em></h2>
-        <p>Install the latest beta on a fresh Ubuntu or Debian VPS with curl, or install the host CLI with mise. Use the bundled object store to try it out, or bring your own S3 bucket.</p>
+        <p>Install the noite CLI with curl or mise on a fresh Ubuntu or Debian server, then run <code>noite up</code> to provision and start Noite. Use the bundled object store to try it out, or bring your own S3 bucket.</p>
         <div class="install-tabs" id="install-tabs" role="tablist" aria-label="Install method">
           {INSTALL_METHODS.map((method, index) => (
             <button
@@ -120,6 +120,7 @@ const night = themeStyle({
           <code id="install-command">{INSTALL_METHODS[0].command}</code>
           <button hidden class={button({ size: "sm", variant: "outline" })} type="button" id="copy-install" aria-live="polite">Copy</button>
         </div>
+        <p class="install-next">Next step on the server: <code>noite up</code>, then follow the Noite ID operator setup.</p>
         <a class="text-link" href="/self-hosting/install">Installation options →</a>
       </div>
     </section>

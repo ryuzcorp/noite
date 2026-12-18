@@ -1,4 +1,6 @@
 import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
 import nodePath from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -14,25 +16,25 @@ import {
   waitForDeploy,
 } from "./helpers";
 
-// The published artifact (`@noitenow/cli`), built from the tree and driven
-// through the lane exactly like an operator's machine: stock git pushes to
-// the runner, the CLI talks to the versioned API with the lane grant bearer
-// (`NOITE_GRANT`, never a flag), and the app serves on its fleet port. The
-// bundle runs under plain node — never bun — so this is also the smoke test
-// for the runtime the package declares.
+// The merged Rust `noite` binary, built from the tree and driven through the
+// lane exactly like an operator's machine: stock git pushes to the runner,
+// the CLI talks to the versioned API with the lane grant bearer
+// (`NOITE_GRANT`, never a flag), and the app serves on its fleet port.
 const CLI_SLUG = "cli";
 
-const cliDir = fileURLToPath(new URL("../../packages/cli", import.meta.url));
-const cliBin = nodePath.join(cliDir, "dist", "bin.js");
+const cliDir = fileURLToPath(new URL("../../apps/cli", import.meta.url));
+const cliBin = nodePath.join(cliDir, "target", "debug", "noite");
+const cargoDefault = nodePath.join(homedir(), ".cargo", "bin", "cargo");
+const cargo = existsSync(cargoDefault) ? cargoDefault : "cargo";
 
-/** Run the built CLI under plain node, resolving stdout. The CLI prints its
- * JSON answer on stdout and its logs on stderr by contract, so only stdout
- * parses — stderr joins the failure message when the command exits non-zero. */
+/** Run the built binary directly, resolving stdout. The CLI prints its JSON
+ * answer on stdout and its logs on stderr by contract, so only stdout parses
+ * — stderr joins the failure message when the command exits non-zero. */
 const runCli = (
   args: readonly string[],
   env: Record<string, string>
 ): string => {
-  const proc = spawnSync("node", [cliBin, ...args], {
+  const proc = spawnSync(cliBin, args, {
     encoding: "utf-8",
     env: { ...process.env, ...env },
     killSignal: "SIGKILL",
@@ -82,9 +84,10 @@ test.afterAll(async ({ request }) => {
 });
 
 test.beforeAll(() => {
-  const proc = spawnSync("bun", ["run", "build"], {
+  const proc = spawnSync(cargo, ["build", "--locked"], {
     cwd: cliDir,
     encoding: "utf-8",
+    env: { ...process.env, CARGO_TARGET_DIR: nodePath.join(cliDir, "target") },
     killSignal: "SIGKILL",
     timeout: CHILD_PROC_TIMEOUT_MS,
   });
@@ -93,7 +96,8 @@ test.beforeAll(() => {
     throw proc.error;
   }
 
-  expect(proc.status).toBe(0);
+  expect(proc.status, proc.stdout + proc.stderr).toBe(0);
+  expect(existsSync(cliBin)).toBe(true);
 });
 
 test("noite project drives the versioned API with the lane grant", async ({
@@ -194,7 +198,7 @@ test("noite project drives the versioned API with the lane grant", async ({
 
   // The grant never travels in argv: it is env-only by construction, and
   // the CLI refuses to run without it.
-  const denied = spawnSync("node", [cliBin, "project", "list"], {
+  const denied = spawnSync(cliBin, ["project", "list"], {
     encoding: "utf-8",
     env: { ...process.env, NOITE_GRANT: "", NOITE_RUNNER_URL: runnerUrl },
     killSignal: "SIGKILL",

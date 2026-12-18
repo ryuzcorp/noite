@@ -36,7 +36,7 @@ export interface AreaMap {
 const AREA_PREFIXES: { area: Area; prefix: string }[] = [
   { area: "runner", prefix: "apps/runner/" },
   { area: "e2e", prefix: "e2e/" },
-  { area: "cli", prefix: "packages/cli/" },
+  { area: "cli", prefix: "apps/cli/" },
   { area: "workflows", prefix: ".github/" },
   { area: "workflows", prefix: "docker/" },
   { area: "docs", prefix: "apps/website/" },

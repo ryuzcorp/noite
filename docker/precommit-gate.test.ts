@@ -233,7 +233,7 @@ describe("areaOf", () => {
   test("maps the runner/cli/dashboard prefixes", () => {
     expect(areaOf("apps/runner/src/x.rs")).toBe("runner");
     expect(areaOf("e2e/specs/deploy.spec.ts")).toBe("e2e");
-    expect(areaOf("packages/cli/src/x.ts")).toBe("cli");
+    expect(areaOf("apps/cli/src/x.rs")).toBe("cli");
     expect(areaOf("apps/dashboard/pages/index.tsx")).toBe("dashboard");
     expect(areaOf("apps/dashboard/bun.lock")).toBe("dashboard");
   });
@@ -571,26 +571,24 @@ describe("runGate", () => {
   test("runs the cli chain only when cli files are staged", () => {
     const repo = makeRepo();
     commitFixtures(repo);
-    stage(repo, "packages/cli/src/x.ts", "export const x = 1;\n");
+    stage(repo, "apps/cli/src/x.rs", "fn x() {}\n");
 
-    const node = writeFake("node", "exit 0");
     const { bun, bunx, cargo, docker, sqlite3 } = passFakes();
 
     const report = runGate({
       pathPrefix: fakeBin,
       root: repo,
       targetDir: targetDir(),
-      tools: { bun, bunx, cargo, docker, node, sqlite3 },
+      tools: { bun, bunx, cargo, docker, sqlite3 },
     });
 
     expect(report.code).toBe(0);
 
     for (const name of [
-      "cli build",
-      "cli smoke (--version)",
-      "cli smoke (--help)",
-      "cli typecheck",
-      "cli test",
+      "cli cargo fmt --check",
+      "cli cargo check",
+      "cli cargo clippy",
+      "cli cargo test",
     ]) {
       expect(
         report.outcomes.some(
@@ -598,6 +596,33 @@ describe("runGate", () => {
         )
       ).toBe(true);
     }
+  });
+
+  test("missing cargo fails loudly on cli changes", () => {
+    const repo = makeRepo();
+    commitFixtures(repo);
+    stage(repo, "apps/cli/src/x.rs", "fn x() {}\n");
+
+    const { bun, bunx, docker, sqlite3 } = passFakes();
+
+    const report = runGate({
+      pathPrefix: fakeBin,
+      root: repo,
+      targetDir: targetDir(),
+      tools: { bun, bunx, cargo: "/nonexistent/cargo-xyz", docker, sqlite3 },
+    });
+
+    expect(report.code).toBe(1);
+
+    const fmt = report.outcomes.find(
+      ({ name }) => name === "cli cargo fmt --check"
+    );
+
+    expect(fmt?.status).toBe("fail");
+    expect(fmt?.detail).toMatch(/cargo-xyz/u);
+    expect(report.outcomes.some(({ name }) => name === "cli cargo test")).toBe(
+      false
+    );
   });
 
   test("runs script unit tests only when script files are staged", () => {

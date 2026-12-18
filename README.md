@@ -47,9 +47,10 @@ On a fresh Ubuntu or Debian server with ports 80 and 443 free:
 
 ```bash
 curl -fsSL https://noite.now/run.sh | bash -s install
+sudo noite up
 ```
 
-The installer asks for a base domain (press Enter to use `<server-ip>.sslip.io`, which needs no DNS), installs Docker if missing, generates secrets into `/opt/noite/.env`, and waits until Noite is ready. Re-run it to upgrade. Then pair the dashboard at `https://app.noite.now` (point it at `https://api.<domain>`): mint the first operator grant on the server (`noite-runner admin init`, which also prints a one-time Noite ID signup link at `https://id.<domain>/signup#…`) and approve the pairing challenge — Noite has no control UI, and human operators sign in through Noite ID.
+`run.sh` installs only the `noite` CLI binary (Linux or macOS, amd64 or arm64). On the server, `noite up` installs Docker if missing, asks for a base domain (press Enter to use `<server-ip>.sslip.io`, which needs no DNS), writes `/opt/noite/.env` and `compose.yaml`, starts Noite and waits until it is ready. Re-run `noite update` to upgrade. Then mint the first operator on the server with `cd /opt/noite && sudo noite init` (which prints a one-time Noite ID signup link at `https://id.<domain>/signup#…`) and connect the console at `https://app.noite.now` to `https://api.<domain>` with that Noite ID passkey.
 
 ### On your machine
 
@@ -84,7 +85,7 @@ The full walkthrough is in the [Quickstart](https://noite.now/quickstart/).
 |  |  |
 | --- | --- |
 | 🚀 **Deploys** | `git push` to `main`, Vite/Rsbuild/Wrangler builds with npm, pnpm, Yarn or Bun, release commands for migrations, and [one-click rollback](https://noite.now/apps/deploy/) to any earlier deploy. |
-| 🤖 **CI deploys** | `bunx @noitenow/cli deploy` ships a prebuilt `dist/` from GitHub Actions and comments the URL on your pull request ([CLI](https://noite.now/reference/cli/)). |
+| 🤖 **CI deploys** | `noite deploy` ships a prebuilt `dist/` from GitHub Actions and comments the URL on your pull request ([CLI](https://noite.now/reference/cli/)). |
 | 📈 **Observability** | Live logs, metrics over 24 h, 7 d or 30 d (requests, errors, latency, CPU), slow-request spans and error tracking for every app, with no collector to run ([Observe](https://noite.now/apps/observe/)). |
 | 🗄️ **Data browser** | Browse each app's D1 tables, R2 objects and Durable Objects from the dashboard. |
 | 🌐 **Domains & TLS** | Automatic `<slug>.<domain>` subdomains and custom domains, with certificates issued on demand. No wildcard certificate or DNS API needed. |
@@ -97,7 +98,7 @@ The full walkthrough is in the [Quickstart](https://noite.now/quickstart/).
 
 | Where | How |
 | --- | --- |
-| **Any VPS** | `curl -fsSL https://noite.now/run.sh \| bash -s install` ([Install](https://noite.now/self-hosting/install/)) |
+| **Any VPS** | `curl -fsSL https://noite.now/run.sh \| bash -s install` then `sudo noite up` ([Install](https://noite.now/self-hosting/install/)) |
 | **Docker Compose** | `docker compose -f docker/compose.yaml up -d`: every variable has a default |
 | **Coolify** | A Docker Compose resource pointed at this repo ([Platforms](https://noite.now/self-hosting/platforms/)) |
 | **Railway** | One service from the image, a volume at `/data`, and a bucket ([Platforms](https://noite.now/self-hosting/platforms/)) |
@@ -162,7 +163,7 @@ The dev base is `noite.localhost`, never bare `localhost`: every app and every p
 | [`apps/runner`](apps/runner) | Rust runner: deploys, fleets, edge config, telemetry, supervision |
 | [`e2e/test`](e2e/test) | sample apps and the hostile-tenant isolation probe |
 | [`apps/website`](apps/website) | [noite.now](https://noite.now) and the docs |
-| [`packages/cli`](packages/cli) | `@noitenow/cli`, deploys from CI |
+| [`apps/cli`](apps/cli) | `noite` CLI: host ops, CI deploys, projects, sandboxes, Replay and CI workflows |
 | [`docker/`](docker) | the Dockerfile, Compose files and the installer |
 
 [AGENTS.md](AGENTS.md) holds the conventions every change must follow and indexes the task-specific pages under [docs/agents/](docs/agents); [SPEC.md](SPEC.md) is the design record, and [ROADMAP.md](ROADMAP.md) the roadmap and design history. Run `bun x ultracite fix` before committing.

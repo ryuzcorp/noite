@@ -1,8 +1,8 @@
 # Promotes a release to the install channels: points `alpha` (and, for a final
 # version with no `-`, `stable`) at the image `images.yml` already published for
 # that version. A re-tag of the same multi-arch manifest, no rebuild, so what
-# was tried with `run.sh | bash -s install --pre` is byte-for-byte what every
-# `bash -s install` then pulls.
+# was tried with `noite up --pre` / `noite update --pre` is byte-for-byte what
+# a plain update then pulls.
 #
 # Trigger: a pre-release edited into a full release on GitHub (or a release
 # published as one directly). Only the latest release moves the channels, so

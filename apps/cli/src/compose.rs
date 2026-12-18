@@ -4,6 +4,46 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+pub const DEFAULT_INSTALL_DIR: &str = "/opt/noite";
+
+/// Explicit `--dir` wins, then non-empty `NOITE_DIR`, then `/opt/noite` for
+/// managed host operations. Never defaults to the current directory.
+pub fn resolve_install_dir(explicit: Option<PathBuf>) -> PathBuf {
+    if let Some(dir) = explicit {
+        return dir;
+    }
+    if let Ok(dir) = std::env::var("NOITE_DIR") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    PathBuf::from(DEFAULT_INSTALL_DIR)
+}
+
+/// Host Compose project: `--project` flag (handled by callers), then `PROJECT`
+/// env, then `noite`.
+pub fn default_project() -> String {
+    std::env::var("PROJECT")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "noite".into())
+}
+
+/// `compose.yaml` may live at the install root or under `docker/` (checkout).
+pub fn is_installed(install_dir: &Path) -> bool {
+    install_dir.join(".env").is_file() && compose_dir(install_dir).join("compose.yaml").is_file()
+}
+
+/// Dry runs still print an argv when no engine is installed; fall back to
+/// docker so the planned command is visible.
+pub fn engine_for(dry_run: bool) -> Result<Engine, String> {
+    if dry_run {
+        Ok(detect_engine().unwrap_or(Engine::Docker))
+    } else {
+        detect_engine()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Engine {
     Docker,
@@ -180,6 +220,26 @@ mod tests {
             .windows(2)
             .any(|w| w[0] == "--env-file" && w[1].ends_with("/.env")));
         assert!(argv.iter().any(|a| a.ends_with("compose.multi.yaml")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_install_dir_and_installed_detection() {
+        let explicit = PathBuf::from("/tmp/explicit-noite-dir");
+        assert_eq!(resolve_install_dir(Some(explicit.clone())), explicit);
+
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("noite-cli-installed-{ns}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!is_installed(&dir));
+        std::fs::write(dir.join(".env"), "BASE_DOMAIN=localhost\n").unwrap();
+        assert!(!is_installed(&dir));
+        std::fs::write(dir.join("compose.yaml"), "services: {}\n").unwrap();
+        assert!(is_installed(&dir));
+        assert_eq!(compose_dir(&dir), dir);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

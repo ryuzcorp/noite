@@ -1,7 +1,7 @@
 # Shared pull-request / release gate, extracted so `ci.yml` (pull requests)
 # and `images.yml` (before a release image) cannot drift: lint and formatting,
 # version-pin drift, every compose variant renders, every script parses, the
-# runner schema applies twice, and the CLI builds and smoke-runs.
+# runner schema applies twice, and the e2e harness typechecks and tests.
 #
 # `changelog: true` (release tags only) additionally requires a CHANGELOG
 # entry for the tag being built.
@@ -272,9 +272,9 @@ jobs:
           void_worker_store_staging
           EOF
 
-  # packages/cli ships to npm but no other lane builds it: guard the bundle,
-  # the typecheck, and the version it advertises (inlined from package.json).
-  cli:
+  # The e2e harness (specs, helpers, setup) is otherwise only compiled when
+  # a container lane boots: guard its typecheck and unit tests on every gate.
+  e2e-harness:
     runs-on: ubuntu-latest
     # ~3x the 0.4 min p95 (50 runs, 2026-11-11), floor 10.
     timeout-minutes: 10
@@ -296,16 +296,3 @@ jobs:
         run: bunx tsc --noEmit -p e2e
       - name: e2e harness unit tests
         run: bun run --cwd e2e test
-      - name: build
-        working-directory: packages/cli
-        run: bun run build
-      - name: smoke (--version, --help)
-        working-directory: packages/cli
-        run: |
-          node dist/bin.js --version
-          node dist/bin.js --help
-      - name: typecheck
-        run: bunx tsc --noEmit -p packages/cli
-      - name: unit tests
-        working-directory: packages/cli
-        run: bun run test

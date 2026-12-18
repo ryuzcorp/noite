@@ -1,136 +1,133 @@
-//! `noite` — Operational CLI for self-hosted Noite instances (Void CLI compatible).
+//! `noite` — host operations and API/CI CLI for self-hosted Noite instances.
 
+mod admin;
+mod ci;
 mod commands;
 mod compose;
+mod deploy;
 mod envfile;
+mod gh;
+mod git;
+mod http;
+mod installer;
+mod project;
+mod replay;
+mod sandbox;
 
-use std::path::PathBuf;
 use std::process::ExitCode;
 
-use commands::{
-    cmd_compose, cmd_start, cmd_status, cmd_update, run_ops_script, void_redirect, GlobalOpts,
-    VERSION,
-};
+use commands::{print_help, run as run_host, void_redirect, VERSION};
 
-fn next_val<'a>(argv: &'a [String], i: &mut usize, f: &str) -> Result<&'a str, (u8, String)> {
-    *i += 1;
-    argv.get(*i)
-        .map(String::as_str)
-        .ok_or_else(|| (2, format!("{f} requires a value")))
+fn print_version() {
+    println!(
+        "noite {VERSION} ({}-{})",
+        std::env::consts::ARCH,
+        std::env::consts::OS
+    );
+}
+
+fn doctor_is_remote(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        a == "--project"
+            || a.starts_with("--project=")
+            || a == "--runner-url"
+            || a.starts_with("--runner-url=")
+    })
 }
 
 fn run(argv: &[String]) -> Result<(), (u8, String)> {
-    let first = argv.first().map_or("-h", String::as_str);
-    if matches!(first, "-h" | "--help" | "help") {
-        println!("noite {VERSION} — host ops CLI (start|stop|restart|update|status|doctor|backup|restore|logs|usage|uninstall|version)\napp workflows: `void` (https://void.cloud/reference/cli)");
+    if argv.is_empty() {
+        print_help();
         return Ok(());
     }
-    if matches!(first, "-V" | "--version" | "version") {
-        println!(
-            "noite {VERSION} ({}-{})",
-            std::env::consts::ARCH,
-            std::env::consts::OS
-        );
-        return Ok(());
-    }
-    let (mut opts, mut pos) = (GlobalOpts::default(), Vec::<&str>::new());
-    let (mut domain, mut tenancy, mut version, mut recipient, mut identity, mut tail) =
-        (None, None, None, None, None, None);
-    let (mut window, mut skip_backup, mut as_json, mut follow, mut yes, mut i) =
-        ("600", false, false, false, false, 0);
-    while i < argv.len() {
-        match argv[i].as_str() {
-            "-h" | "--help" => return run(&[]),
-            "--dir" => opts.dir = PathBuf::from(next_val(argv, &mut i, "--dir")?),
-            "--project" => opts.project = next_val(argv, &mut i, "--project")?.into(),
-            "--dry-run" => opts.dry_run = true,
-            "--domain" => domain = Some(next_val(argv, &mut i, "--domain")?),
-            "--tenancy" => tenancy = Some(next_val(argv, &mut i, "--tenancy")?),
-            "--version" => version = Some(next_val(argv, &mut i, "--version")?),
-            "--skip-backup" => skip_backup = true,
-            "--json" => as_json = true,
-            "--recipient" => recipient = Some(next_val(argv, &mut i, "--recipient")?),
-            "--identity" => identity = Some(next_val(argv, &mut i, "--identity")?),
-            "-f" | "--follow" => follow = true,
-            "--tail" => tail = Some(next_val(argv, &mut i, "--tail")?),
-            "--window" => window = next_val(argv, &mut i, "--window")?,
-            "-y" | "--yes" => yes = true,
-            s if s.starts_with('-') => return Err((2, format!("unknown flag `{s}`"))),
-            s => pos.push(s),
+
+    // Only host global flags may precede the command; subcommand flags are
+    // parsed by the owning module/command, never greedily here.
+    let mut idx = 0usize;
+    let mut prefix: Vec<String> = Vec::new();
+    while idx < argv.len() {
+        let arg = argv[idx].as_str();
+        match arg {
+            "-h" | "--help" | "help" => {
+                print_help();
+                return Ok(());
+            }
+            "-V" | "--version" | "version" => {
+                print_version();
+                return Ok(());
+            }
+            "--dry-run" => {
+                prefix.push(arg.to_string());
+                idx += 1;
+            }
+            "--dir" => {
+                let value = argv
+                    .get(idx + 1)
+                    .ok_or_else(|| (2, format!("{arg} requires a value")))?;
+                prefix.push(arg.to_string());
+                prefix.push(value.clone());
+                idx += 2;
+            }
+            s if s.starts_with("--dir=") => {
+                prefix.push(arg.to_string());
+                idx += 1;
+            }
+            s if s.starts_with('-') => {
+                return Err((2, format!("unknown flag `{s}`")));
+            }
+            _ => break,
         }
-        i += 1;
     }
-    let Some(&cmd) = pos.first() else {
-        return run(&[]);
+
+    let Some(cmd) = argv.get(idx) else {
+        print_help();
+        return Ok(());
     };
+    let after: Vec<String> = prefix
+        .into_iter()
+        .chain(argv[idx + 1..].iter().cloned())
+        .collect();
+
     if let Some(msg) = void_redirect(cmd) {
         return Err((2, msg));
     }
-    let res = match cmd {
-        "start" => cmd_start(&opts, domain, tenancy),
-        "stop" | "restart" => cmd_compose(&opts, &[cmd]),
-        "update" => cmd_update(&opts, version, skip_backup),
-        "status" => cmd_status(&opts, as_json),
-        "doctor" => run_ops_script(&opts, "sh", "doctor.sh", &[], &[]),
-        "backup" => {
-            let mut a: Vec<String> = pos.get(1).map(|d| vec![(*d).into()]).unwrap_or_default();
-            if let Some(r) = recipient {
-                a.extend(["--recipient".into(), r.into()]);
-            }
-            run_ops_script(&opts, "sh", "backup.sh", &a, &[])
-        }
-        "restore" => {
-            let mut a = vec![pos
-                .get(1)
-                .copied()
-                .ok_or((2, "usage: noite restore <FROM>".into()))?
-                .into()];
-            if let Some(id) = identity {
-                a.extend(["--identity".into(), id.into()]);
-            }
-            run_ops_script(&opts, "sh", "restore.sh", &a, &[])
-        }
-        "logs" => {
-            let mut sub = vec!["logs"];
-            if follow {
-                sub.push("-f");
-            }
-            if let Some(t) = tail {
-                if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err((2, format!("invalid --tail `{t}`")));
-                }
-                sub.extend(["--tail", t]);
-            }
-            if let Some(&svc) = pos.get(1) {
-                sub.push(svc);
-            }
-            cmd_compose(&opts, &sub)
-        }
-        "usage" => {
-            if window.is_empty() || !window.bytes().all(|b| b.is_ascii_digit()) {
-                Err(format!("invalid --window `{window}`"))
+
+    match cmd.as_str() {
+        "up" | "down" | "start" | "stop" | "restart" | "update" | "status" | "doctor"
+        | "backup" | "restore" | "logs" | "usage" | "uninstall" => {
+            if cmd == "doctor" && doctor_is_remote(&after) {
+                ci::run_doctor(&after)
             } else {
-                run_ops_script(&opts, "sh", "usage.sh", &[window.into()], &[])
+                let host_argv: Vec<String> = std::iter::once(cmd.clone()).chain(after).collect();
+                run_host(&host_argv)
             }
         }
-        "uninstall" => run_ops_script(
-            &opts,
-            "bash",
-            "uninstall.sh",
-            &[],
-            if yes { &[("NOITE_CONFIRM", "1")] } else { &[] },
-        ),
-        other => Err(format!("unknown command `{other}`")),
-    };
-    res.map_err(|e| (1, e))
+        "deploy" => deploy::run(&after),
+        "project" => project::run(&after),
+        "sandbox" => sandbox::run(&after),
+        "replay" => replay::run(&after),
+        "fixture" => replay::run_fixture(&after),
+        "ci" => ci::run(&after),
+        "admin" => admin::run(&after),
+        "grant" => admin::run_grant(&after),
+        "init" => admin::run_init(&after),
+        other => Err((2, format!("unknown command `{other}` (see `noite --help`)"))),
+    }
 }
 
 fn main() -> ExitCode {
-    match run(&std::env::args().skip(1).collect::<Vec<_>>()) {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    match run(&argv) {
         Ok(()) => ExitCode::SUCCESS,
         Err((code, msg)) => {
-            eprintln!("error: {msg}");
-            ExitCode::from(code)
+            if !msg.is_empty() {
+                eprintln!("error: {msg}");
+            }
+            if code == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(code)
+            }
         }
     }
 }
@@ -138,20 +135,73 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| (*x).into()).collect()
     }
 
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("noite-cli-main-{tag}-{ns}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
-    fn redirects_void_cli_and_validates_dry_runs() {
+    fn help_and_version_and_unknown_commands() {
+        assert!(run(&[]).is_ok());
+        for arg in ["-h", "--help", "help", "-V", "--version", "version"] {
+            assert!(run(&s(&[arg])).is_ok(), "{arg}");
+        }
+        let (code, msg) = run(&s(&["definitely-not-a-command"])).unwrap_err();
+        assert_eq!(code, 2);
+        assert!(msg.contains("unknown command"));
+    }
+
+    #[test]
+    fn redirects_void_cli_but_not_moved_commands() {
         for c in [
-            "deploy", "connect", "db", "project", "github", "init", "migrate",
+            "migrate",
+            "info",
+            "connect",
+            "db",
+            "github",
+            "secrets",
+            "env",
+            "prepare",
+            "gen",
+            "domain",
+            "email",
+            "platform",
+            "cloudflare",
+            "auth",
+            "account",
+            "build",
+            "flags",
+            "projects",
         ] {
             let (code, msg) = run(&s(&[c])).expect_err("must redirect");
             assert_eq!(code, 2);
-            assert!(msg.contains("void.cloud/reference/cli") && msg.contains(&format!("void {c}")));
+            assert!(
+                msg.contains("https://void.cloud/reference/cli")
+                    && msg.contains(&format!("void {c}")),
+                "{c}: {msg}"
+            );
         }
-        let d = std::env::temp_dir().to_string_lossy().into_owned();
+        for c in ["init", "deploy", "project"] {
+            assert!(void_redirect(c).is_none(), "{c} must not redirect");
+        }
+    }
+
+    #[test]
+    fn dry_runs_and_validation() {
+        let dir = temp_dir("dry");
+        let d = dir.to_string_lossy().into_owned();
         for ok in [
             &[
                 "start",
@@ -169,6 +219,9 @@ mod tests {
                 "0.3.0-beta.3",
                 "--dry-run",
             ][..],
+            &["up", "--dir", &d, "--dry-run"][..],
+            &["down", "--dir", &d, "--dry-run"][..],
+            &["--dir", &d, "up", "--dry-run"][..],
         ] {
             assert!(run(&s(ok)).is_ok(), "{ok:?}");
         }
@@ -179,5 +232,16 @@ mod tests {
         ] {
             assert!(run(&s(bad)).is_err(), "{bad:?}");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doctor_flag_routing() {
+        assert!(doctor_is_remote(&s(&["--project", "p1"])));
+        assert!(doctor_is_remote(&s(&["--project=p1"])));
+        assert!(doctor_is_remote(&s(&["--runner-url", "https://api.x"])));
+        assert!(doctor_is_remote(&s(&["--runner-url=https://api.x"])));
+        assert!(!doctor_is_remote(&s(&["--dir", "/opt/noite"])));
+        assert!(!doctor_is_remote(&s(&["--dry-run"])));
     }
 }

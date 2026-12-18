@@ -88,7 +88,7 @@ export const areaOf = (file: string): GateArea => {
     return "dashboard";
   }
 
-  if (file.startsWith("packages/cli/")) {
+  if (file.startsWith("apps/cli/")) {
     return "cli";
   }
 
@@ -179,7 +179,6 @@ export interface ToolPaths {
   bunx?: string;
   cargo?: string;
   docker?: string;
-  node?: string;
   sh?: string;
   sqlite3?: string;
 }
@@ -483,7 +482,6 @@ interface ResolvedTools {
   bunx: string | undefined;
   cargo: string | undefined;
   docker: string | undefined;
-  node: string | undefined;
   sh: string | undefined;
   sqlite3: string | undefined;
 }
@@ -508,9 +506,9 @@ const resolveTools = (override: ToolPaths = {}): ResolvedTools => {
     bun: override.bun ?? process.execPath,
     bunx: override.bunx ?? whichBinary("bunx") ?? undefined,
     cargo:
-      override.cargo ?? (existsSync(cargoDefault) ? cargoDefault : undefined),
+      override.cargo ??
+      (existsSync(cargoDefault) ? cargoDefault : whichBinary("cargo")),
     docker: override.docker ?? whichBinary("docker") ?? undefined,
-    node: override.node ?? whichBinary("node") ?? undefined,
     sh: override.sh ?? whichBinary("sh") ?? undefined,
     sqlite3: override.sqlite3 ?? whichBinary("sqlite3") ?? undefined,
   };
@@ -978,54 +976,64 @@ const runE2eGates = (ctx: SectionContext): void => {
 };
 
 const runCliGates = (ctx: SectionContext): void => {
-  const { fail, gate, has, skip, tmp, tools } = ctx;
+  const { fail, gate, has, root, skip, targetDirOverride, tmp, tools } = ctx;
 
   if (!has("cli")) {
     skip(
       "cli gates",
-      "no packages/cli/** staged (main CI covers build/smoke/typecheck/test)"
+      "no apps/cli/** staged (main CI covers the Rust CLI gates)"
     );
 
     return;
   }
 
-  const { node } = tools;
+  const { cargo } = tools;
 
-  if (node === undefined) {
+  if (cargo === undefined) {
     fail(
       "cli gates",
-      "node not found on PATH: refusing to skip the CLI smoke tests silently"
+      "cargo not found on PATH or ~/.cargo/bin/cargo: refusing to skip the CLI Rust gates silently"
     );
 
     return;
   }
 
-  const { bunx } = tools;
+  const cli = path.join(tmp, "apps/cli");
+  const targetDir = resolveHookTargetDir(root, targetDirOverride);
 
-  if (bunx === undefined) {
+  try {
+    mkdirSync(targetDir, { recursive: true });
+  } catch (error) {
     fail(
       "cli gates",
-      "bunx not found on PATH: refusing to skip the CLI typecheck silently"
+      `cannot create hook target dir ${targetDir}: ${error instanceof Error ? error.message : String(error)}`
     );
 
     return;
   }
 
-  const cli = path.join(tmp, "packages/cli");
+  const cargoEnv = { CARGO_TARGET_DIR: targetDir };
 
-  const steps: [string, string[], string][] = [
-    ["cli build", [tools.bun, "run", "build"], cli],
-    ["cli smoke (--version)", [node, "dist/bin.js", "--version"], cli],
-    ["cli smoke (--help)", [node, "dist/bin.js", "--help"], cli],
-    ["cli typecheck", [bunx, "tsc", "--noEmit", "-p", "packages/cli"], tmp],
-    ["cli test", [tools.bun, "test"], cli],
-  ];
+  const formatted =
+    gate("cli cargo fmt --check", [cargo, "fmt", "--check"], cli) &&
+    gate(
+      "cli cargo check",
+      [cargo, "check", "--locked", "--all-targets"],
+      cli,
+      cargoEnv
+    ) &&
+    gate(
+      "cli cargo clippy",
+      [cargo, "clippy", "--locked", "--all-targets", "--", "-D", "warnings"],
+      cli,
+      cargoEnv
+    );
 
-  for (const [name, command, cwd] of steps) {
-    if (!gate(name, command, cwd)) {
-      break;
-    }
+  if (!formatted) {
+    return;
   }
+
+  gate("cli cargo test", [cargo, "test", "--locked"], cli, cargoEnv);
 };
 
 const runDashboardGates = (ctx: SectionContext): void => {

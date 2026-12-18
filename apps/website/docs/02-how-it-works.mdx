@@ -108,13 +108,13 @@ Replay compares two pinned SHAs on disposable fleets behind an egress fence: bot
 
 ## Auth, API and agents
 
-Access is grant-based. `noite-runner admin init` mints the first `instance:admin` operator grant and a one-time Noite ID signup link; `noite-runner admin grant create` and the console mint narrower project or instance grants. Scopes such as `project:read`, `project:deploy`, `project:preview`, `project:replay` and `project:data:write` are enforced per route. Noite ID at `id.<domain>` provides passkey sign-in for operators and an OIDC provider for apps; see [Noite ID](/self-hosting/noite-id).
+Access is grant-based. `noite init` (inside the container, `noite-runner admin init`) mints the first `instance:admin` operator grant and a one-time Noite ID signup link; `noite-runner admin grant create` and the console mint narrower project or instance grants. Scopes such as `project:read`, `project:deploy`, `project:preview`, `project:replay` and `project:data:write` are enforced per route. Noite ID at `id.<domain>` provides passkey sign-in for operators and an OIDC provider for apps; see [Noite ID](/self-hosting/noite-id).
 
 - **Console:** `https://app.noite.now` (or self-hosted) signs in with your instance domain and passkey, keeps tokens server-side, and proxies `/api/v1`; see [Console](/self-hosting/console).
 - **API:** `https://api.<domain>/api/v1` with `Authorization: Bearer <grant>`; routes and scopes are in [API](/reference/api).
 - **MCP:** `https://api.<domain>/api/v1/mcp` is a stateless Streamable HTTP JSON-RPC server using the same bearer grant and scopes; setup and tools are in [Agents (MCP)](/reference/mcp).
-- **CI:** `@noitenow/cli` pushes prebuilt output over Git smart-HTTP, or GitHub Actions can exchange an OIDC token for a short-lived grant; see [CLI](/reference/cli) and [CI via GitHub OIDC](/self-hosting/ci-oidc).
+- **CI:** `noite deploy` pushes prebuilt output over Git smart-HTTP, or GitHub Actions can exchange an OIDC token for a short-lived grant; see [CLI](/reference/cli) and [CI via GitHub OIDC](/self-hosting/ci-oidc).
 
 ## Operating it
 
-Install on a server with `curl -fsSL https://noite.now/run.sh | bash -s install --pre` for the newest beta (plain `install` follows the promoted channel), run `noite-runner admin init`, then sign in at [app.noite.now](https://app.noite.now) with your instance domain and Noite ID passkey. See the [Quickstart](/quickstart), [Install](/self-hosting/install), [Operations](/self-hosting/operations), [Noite ID](/self-hosting/noite-id) and [Console](/self-hosting/console).
+Install the `noite` CLI with `curl -fsSL https://noite.now/run.sh | bash -s install` (or mise), run `sudo noite up` (add `--pre` for the newest published beta; plain follows the promoted channel), then run `noite init` and sign in at [app.noite.now](https://app.noite.now) with your instance domain and Noite ID passkey. See the [Quickstart](/quickstart), [Install](/self-hosting/install), [Operations](/self-hosting/operations), [Noite ID](/self-hosting/noite-id) and [Console](/self-hosting/console).

@@ -12,7 +12,7 @@ This file holds only what every session needs. Everything else is a page, read o
 | the local stack, `make` targets, probing the runner | [docs/agents/local-stack.md](docs/agents/local-stack.md) |
 | e2e lanes, suites, isolation coverage | [docs/agents/e2e.md](docs/agents/e2e.md) |
 | PRs, review, merge queue, stacks | [docs/agents/merging.md](docs/agents/merging.md) |
-| a release, tags, npm publish | [docs/agents/release.md](docs/agents/release.md) |
+| a release, tags, CLI binaries | [docs/agents/release.md](docs/agents/release.md) |
 | image pins, baked tools | [docs/agents/pins.md](docs/agents/pins.md) |
 | runner Rust, REST shapes, schema | [docs/agents/runner.md](docs/agents/runner.md) |
 | state machines, transitions | [docs/agents/state-machines.md](docs/agents/state-machines.md) |

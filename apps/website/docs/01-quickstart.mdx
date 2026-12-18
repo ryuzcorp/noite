@@ -1,9 +1,9 @@
 ---
 title: Quickstart
-description: Install the 0.3 beta on a fresh server, create the first operator with a Noite ID passkey, sign in to the console, and deploy an app with the Void CLI or Git.
+description: Install the noite CLI and 0.3 beta on a fresh server, create the first operator with a Noite ID passkey, sign in to the console, and deploy an app with the Void CLI or Git.
 ---
 
-From a fresh Ubuntu or Debian server to a live app. You need a public server with ports 80 and 443 free and at least 2 GB of memory. The installer pulls the Noite image; nothing is cloned or built on your machine. On your laptop you need Git, and optionally Bun or Node for the stock Void CLI.
+From a fresh Ubuntu or Debian server to a live app. You need a public server with ports 80 and 443 free and at least 2 GB of memory. Install the `noite` CLI with the release installer or mise, then run `noite up` to provision and start the server; nothing is cloned or built on your machine. On your laptop you need Git, and optionally Bun or Node for the stock Void CLI.
 
 <Steps>
   <Step title="Point DNS at the server">
@@ -19,17 +19,18 @@ From a fresh Ubuntu or Debian server to a live app. You need a public server wit
     No record is needed for the hosted console at `app.noite.now`. To try Noite without a domain, skip this step: the installer falls back to `<server-ip>.sslip.io`, which resolves every subdomain to your IP. See [Install prerequisites](/self-hosting/install#prerequisites).
   </Step>
 
-  <Step title="Run the installer">
-    Install the newest beta release explicitly with `--pre`:
+  <Step title="Install the CLI and start Noite">
+    Install the `noite` binary, then provision and start the server with `noite up`:
 
     ```bash
-    curl -fsSL https://noite.now/run.sh | bash -s install --pre
+    curl -fsSL https://noite.now/run.sh | bash -s install
+    noite up
     ```
 
-    The installer asks for the base domain (Enter keeps `<server-ip>.sslip.io`), installs Docker if missing, writes `/opt/noite/.env` and `compose.yaml`, starts Noite, and waits until it is ready. A plain `install` follows the promoted channel; `--pre` installs the newest release including pre-releases. See [Releases and channels](/self-hosting/operations#releases-and-channels) and [Install](/self-hosting/install) for options and manual steps.
+    The curl script installs only the CLI binary (or `mise use -g 'github:ryuzcorp/noite[prerelease=true]'`). On a fresh server `noite up` re-executes through `sudo` from a terminal (non-interactive: `sudo "$(command -v noite)" up`). It asks for the base domain (Enter keeps `<server-ip>.sslip.io`; pass `--domain example.com` or `NOITE_DOMAIN=example.com` to skip the prompt), installs Docker if missing, writes `/opt/noite/.env` and `compose.yaml`, starts Noite, and waits until it is ready. Plain `noite up` follows the promoted channel; `noite up --pre` installs the newest release including pre-releases, and `noite update` / `noite update --pre` upgrades an existing install. See [Releases and channels](/self-hosting/operations#releases-and-channels) and [Install](/self-hosting/install) for options and manual steps.
 
     :::warning
-    The installer creates no identity. Run `admin init` on the server to claim the instance. If the installer prints a “Pair the dashboard” message, skip the challenge command. The current Console uses your Noite ID passkey instead.
+    Setup creates no identity. Run `noite init` on the server to claim the instance. The current Console uses your Noite ID passkey instead of a pairing challenge.
     :::
   </Step>
 
@@ -38,8 +39,10 @@ From a fresh Ubuntu or Debian server to a live app. You need a public server wit
 
     ```bash
     cd /opt/noite
-    docker compose exec -T noite noite-runner admin init
+    sudo noite init
     ```
+
+    `noite init` runs inside the installed container automatically; the fallback is `docker compose exec -T noite noite-runner admin init`.
 
     It prints:
 
@@ -109,7 +112,7 @@ From a fresh Ubuntu or Debian server to a live app. You need a public server wit
 </Steps>
 
 :::tip
-To evaluate Noite locally without a server, run the Compose file from [`docker/compose.yaml`](https://raw.githubusercontent.com/ryuzcorp/noite/main/docker/compose.yaml), run `noite-runner admin init` inside the container, and use a self-hosted console with `CONSOLE_DEV=1` pointed at `http://api.noite.localhost:9080`. The hosted console refuses loopback instance origins. See [Running your own console](/self-hosting/console#running-your-own-console).
+To evaluate Noite locally without a server, run the Compose file from [`docker/compose.yaml`](https://raw.githubusercontent.com/ryuzcorp/noite/main/docker/compose.yaml), run `noite init` from that directory (or `noite-runner admin init` inside the container), and use a self-hosted console with `CONSOLE_DEV=1` pointed at `http://api.noite.localhost:9080`. The hosted console refuses loopback instance origins. See [Running your own console](/self-hosting/console#running-your-own-console).
 :::
 
 ## Next steps

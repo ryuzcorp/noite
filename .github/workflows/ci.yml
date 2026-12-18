@@ -1,7 +1,7 @@
 # Pull-request and direct-main gate: the shared checks below (`check.yml`:
 # lint, formatting, version-pin drift, every compose variant, script parsing,
-# schema idempotency, the CLI bundle), the Rust crate warning-free with its
-# tests, and a build of the release image
+# schema idempotency, the e2e harness typecheck/unit tests), the Rust crates
+# warning-free with their tests, and a build of the release image
 # (pushed nowhere). Release images are a separate workflow (`images.yml`).
 #
 # The end-to-end lanes (`make e2e`, `make e2e-isolation`) need a container
@@ -201,9 +201,9 @@ jobs:
             grep -qF "test ${test} ... ok" "$log"
             grep -q 'test result: ok. 1 passed; 0 failed' "$log"
           done
-      # The host CLI (`apps/cli`) is a zero-dependency crate outside the
-      # runner workspace: gate it here too, since the release job builds the
-      # same source into the tag's static `noite` binaries.
+      # The host CLI (`apps/cli`) is its own crate outside the runner
+      # workspace: gate it here too, since the release job builds the same
+      # source into the tag's `noite` binaries.
       - run: cargo fmt --check
         working-directory: apps/cli
       - run: cargo check --locked --all-targets
@@ -367,7 +367,7 @@ jobs:
               - 'apps/runner/**'
               - 'apps/void-proxy/**'
               - 'apps/void-sandbox/**'
-              - 'packages/**'
+              - 'apps/cli/**'
               - 'edge/**'
               - 'docker/**'
               - 'Makefile'

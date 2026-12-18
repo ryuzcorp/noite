@@ -5,7 +5,7 @@ description: Update Noite, back up and restore its volumes, and troubleshoot rea
 
 ## Releases and channels
 
-Installs follow releases, not `main`. `NOITE_IMAGE` (or `NOITE_VERSION` for the installer) picks what an update pulls:
+Installs follow releases, not `main`. `NOITE_IMAGE` (or `NOITE_VERSION`, or `noite up --pre` / `noite update --pre`) picks what an update pulls:
 
 | Tag | What it is |
 | --- | --- |
@@ -16,13 +16,17 @@ Installs follow releases, not `main`. `NOITE_IMAGE` (or `NOITE_VERSION` for the 
 
 Every release is tagged `v<version>` and passes the end-to-end lanes (grant ceremony, git push, deploys, and the hostile-tenant suite) before its image is published. Its notes are in [CHANGELOG.md](https://github.com/ryuzcorp/noite/blob/main/CHANGELOG.md) and on its [GitHub release](https://github.com/ryuzcorp/noite/releases); each has an **Operator action required** section, even when it is "None". Read it before you update.
 
-A new release starts as a GitHub **pre-release**: its version tag exists, but `alpha` and `stable` don't move. To try it on your own server first, run the installer with `--pre`, which installs the newest release (pre-releases included) pinned to its version, with the installer and `compose.yaml` from its tag:
+A new release starts as a GitHub **pre-release**: its version tag exists, but `alpha` and `stable` don't move. To try it on your own server first, update with `--pre`, which installs the newest release (pre-releases included) pinned to its version, with the installer and `compose.yaml` from its tag:
 
 ```bash
-curl -fsSL https://noite.now/run.sh | bash -s install --pre
+# existing server
+sudo noite update --pre
+# fresh server: install the CLI binary first, then provision at the newest release
+curl -fsSL https://noite.now/run.sh | bash -s install
+sudo noite up --pre
 ```
 
-Once the pre-release is marked as a full release on GitHub, the channels point at the same image (no rebuild): `alpha` always, and `stable` too for a final version. A plain `install` then puts a `--pre` server back on the channel without a restart, since the image is the same. Only the latest release moves the channels; the maintainers re-point them by hand to roll a channel back.
+Once the pre-release is marked as a full release on GitHub, the channels point at the same image (no rebuild): `alpha` always, and `stable` too for a final version. A plain `noite update` then puts a `--pre` server back on the channel without a restart, since the image is the same. Only the latest release moves the channels; the maintainers re-point them by hand to roll a channel back.
 
 To roll back, set `NOITE_IMAGE` to the previous version tag. That works across releases that did not change the database schema; a release that did refuses to be downgraded (see [Troubleshooting](#troubleshooting)), so take a [backup](#backups) first.
 
@@ -36,7 +40,7 @@ To start fresh on 0.3: [back up](#backups) first if you need anything the
 old install holds; stop it and delete its data (`docker compose down -v`;
 multi installs add `-f compose.yaml -f compose.multi.yaml`); move the old
 `.env` aside so the fresh install generates new secrets; empty the bucket or
-point the reinstall at an empty bucket or prefix; then re-run the installer.
+point the reinstall at an empty bucket or prefix; then install the CLI if needed and run `sudo noite up` to start fresh.
 Re-create your apps and mint fresh scoped grants — 0.2.x credentials do not
 carry over — and escrow `NOITE_MASTER_KEY` separately (outside backups) when
 it was set externally. The moved-aside `.env` still holds secrets
@@ -44,17 +48,17 @@ it was set externally. The moved-aside `.env` still holds secrets
 once the reinstall works.
 
 Within 0.3.x, releases migrate the previous release's data in place;
-re-running the installer keeps `.env` and volumes and cold-boots every
+`noite update` re-applies the installer, keeps `.env` and volumes, and cold-boots every
 tenant fleet. Read each release's **Operator action required** before
 moving. Downgrades across a schema change are refused, never silently
 applied — restore a [backup](#backups) taken before the upgrade instead.
 
 ## Updating
 
-Re-run the installer on the channel you follow (plain `install` follows promoted releases; add `--pre` to pin the newest release, pre-releases included), or update by hand. By hand, replace the compose files with the ones from the release you are moving to before you pull: `compose.yaml` lists every setting the runner receives from `.env`, so an old file silently drops settings that newer releases added (a configured AI upstream or SMTP relay never reaches the runner, for example).
+Run `noite update` on the channel you follow (plain `noite update` follows promoted releases; add `--pre` to pin the newest release, pre-releases included), or update by hand. The `noite` CLI binary itself is upgraded separately: re-run the curl installer (`curl -fsSL https://noite.now/run.sh | bash -s install [--version <tag>]`) or `mise upgrade`. By hand, replace the compose files with the ones from the release you are moving to before you pull: `compose.yaml` lists every setting the runner receives from `.env`, so an old file silently drops settings that newer releases added (a configured AI upstream or SMTP relay never reaches the runner, for example).
 
 ```bash
-curl -fsSL https://noite.now/run.sh | bash -s install
+sudo noite update
 # or, by hand (ref is the release tag your NOITE_IMAGE points at):
 cd /opt/noite && ref=vX.Y.Z
 cp compose.yaml compose.yaml.bak
@@ -63,6 +67,8 @@ docker compose pull && docker compose up -d
 # multi installs also fetch docker/compose.multi.yaml and add the cgroup grant to every recreating command:
 # docker compose -f compose.yaml -f compose.multi.yaml pull && docker compose -f compose.yaml -f compose.multi.yaml up -d
 ```
+
+`sudo noite down` stops serving and preserves data; `sudo noite up` starts an existing install and waits until it is ready. `sudo noite status` prints the install state and `compose ps`.
 
 The image is disposable and state lives in the volumes and the bucket, so an update is a pull plus a recreate. The runner stops every fleet in parallel inside its stop budget (`NOITE_STOP_BUDGET_MS`, 25 s; Compose's `stop_grace_period` is 35 s), then Caddy, then writes a final state snapshot — measured at ~0.3 s for 15 running fleets.
 
@@ -74,11 +80,11 @@ The ingest is idempotent, so a window can be replayed by hand to recover rows an
 
 ### Release check (opt-out)
 
-The runner watches for new releases so operators hear about them: **on by default**, once a day, it makes one anonymous `GET` of the public release list (`https://api.github.com/repos/ryuzcorp/noite/releases` — a fixed URL, a fixed `noite-update-check` User-Agent, no auth). `make doctor` reports the check state and the newest release seen, and `alpha` installs hear about every promoted release while a final release hears only about finals; `dev` and SHA builds never notify. Drafts and unpromoted pre-releases never notify.
+The runner watches for new releases so operators hear about them: **on by default**, once a day, it makes one anonymous `GET` of the public release list (`https://api.github.com/repos/ryuzcorp/noite/releases` — a fixed URL, a fixed `noite-update-check` User-Agent, no auth). `noite doctor` reports the check state and the newest release seen, and `alpha` installs hear about every promoted release while a final release hears only about finals; `dev` and SHA builds never notify. Drafts and unpromoted pre-releases never notify.
 
 **What is sent:** nothing about the instance. The request carries no version, no install id, no identifiers of any kind — it reads the same public list a browser would. Failures are silent (a debug log) and keep the last result.
 
-**Turning it off:** set `NOITE_UPDATE_CHECK=0` in `/opt/noite/.env` and recreate (`false` and `off` work too; the installer accepts it as well). `make doctor` reports the check state and the newest release seen.
+**Turning it off:** set `NOITE_UPDATE_CHECK=0` in `/opt/noite/.env` and recreate with `sudo noite update` (or `docker compose up -d`; `false` and `off` work too, and `NOITE_UPDATE_CHECK` passes through `noite up` as well). `noite doctor` reports the check state and the newest release seen.
 
 Stop-budget tuning lives in [Environment variables](/reference/environment-variables).
 
@@ -172,7 +178,7 @@ Image rules follow the platform's container rules, with two sandbox additions. A
 
 - **Boot stops with `refusing to start: this database was written by a newer Noite release (schema version N)`**: the data was written by a newer Noite than the image you started. Run the newer image again, or [restore](#restore) a backup taken before the upgrade. Downgrading across a schema change is not supported, and the refusal is what stops an old image from damaging newer data.
 - **Boot stops with `refusing to start` naming a pre-0.3 database, or the installer refuses a `.env` with `CELLD_*` or a `0.1.0` image pin**: that install predates the 0.3.0 clean break and cannot be upgraded — reinstall ([Across the 0.3.0 clean break](#across-the-020-beta-reset-reinstall-no-upgrade)) instead of restoring a backup of the same data.
-- **Locked out of operator sign-in or lost your passkey**: from the server, `cd /opt/noite && docker compose exec -T noite noite-runner admin recover --principal <id>` prints a one-time Noite ID recovery link (`admin recover` without `--principal` picks the oldest operator). Opening it adds a passkey to the linked Noite ID user and, following Noite ID's takeover rules, revokes the old passkeys, sessions and every non-manual grant; manual grants and entitlements stay. A lost grant bearer is replaced with `admin grant create`. See [Connect the console](/self-hosting/install#pair-the-dashboard).
+- **Locked out of operator sign-in or lost your passkey**: from the server, `cd /opt/noite && sudo noite admin recover --principal <id>` prints a one-time Noite ID recovery link (`admin recover` without `--principal` picks the oldest operator; `noite admin` runs inside the installed container automatically, and the fallback is `docker compose exec -T noite noite-runner admin recover --principal <id>`). Opening it adds a passkey to the linked Noite ID user and, following Noite ID's takeover rules, revokes the old passkeys, sessions and every non-manual grant; manual grants and entitlements stay. A lost grant bearer is replaced with `sudo noite grant create …` (or `noite-runner admin grant create` inside the container). See [Connect the console](/self-hosting/install#pair-the-dashboard).
 - **`/ready` answers 503**: its body names the failing gate (`reconcile`, `bucket`, `isolation`, `caddy`).
 - **`isolation: …` in multi**: the container lacks a capability, `nft`, or the per-fleet cgroups (`per-fleet cgroups unavailable …` names the cgroup cause). Grant `NET_ADMIN`, `SETUID`, `SETGID` and `CHOWN` in compose, then layer the multi cgroup grant on top (`docker compose -f docker/compose.yaml -f docker/compose.multi.yaml up -d`), or run `NOITE_TENANCY=single`.
 - **Boot stops with `runner state restore failed`**: the volume is empty and the bucket did not answer. The runner refuses to start with an empty database (it would overwrite the good snapshot); fix the store and it retries on restart.

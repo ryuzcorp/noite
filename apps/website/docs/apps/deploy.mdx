@@ -46,11 +46,11 @@ The runner deploys the Wrangler config or generated config for the build, with o
 
 CI builds outside the runner can deploy in three ways:
 
-- **Noite CLI (`@noitenow/cli deploy`)** pushes a prebuilt `dist` directory plus `wrangler.jsonc` as a synthetic fast-forward commit over Git smart-HTTP. The server performs no build for that commit. It authenticates like Git with a `project:deploy` grant bearer or deploy token for the slug, never force.
+- **Noite CLI (`noite deploy`)** pushes a prebuilt `dist` directory plus `wrangler.jsonc` as a synthetic fast-forward commit over Git smart-HTTP. `noite` is a release binary installed with the curl installer or mise; see [Install](/reference/cli#install). The server performs no build for that commit. It authenticates like Git with a `project:deploy` grant bearer or deploy token for the slug, never force.
 - **The runner's own CI runs** execute a `noite.ci.yaml` workflow on the runner and record results under **Deployments → CI Runs**. A standalone run is queued for a pinned 40-character commit SHA (or through `POST /api/v1/projects/{id}/ci/runs`); workflow push/pull_request triggers are managed in [CI](/apps/ci).
 - **GitHub OIDC** lets a GitHub Actions job obtain a short-lived Noite grant without a stored bearer. Register a trust policy on the runner and exchange GitHub's OIDC token; see [CI via GitHub OIDC](/self-hosting/ci-oidc).
 
-For `@noitenow/cli` details and flags, see [CLI](/reference/cli).
+For `noite deploy` details and flags, see [CLI](/reference/cli).
 
 ## GitHub check runs
 

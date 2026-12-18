@@ -1,29 +1,46 @@
 ---
 title: CLI
-description: Deploy prebuilt dist directories with @noitenow/cli, operate a self-hosted instance with the host CLI, and drive projects from a terminal.
+description: Install the noite binary, deploy prebuilt dist directories, operate a self-hosted instance, and drive projects, sandboxes, replays and CI from a terminal.
 ---
 
-There are two `noite` command-line tools: the npm package `@noitenow/cli` for CI deploys and project API operations, and the release-binary host CLI for operating a self-hosted instance. Which `noite` executable you get depends on how you installed it.
+The `noite` CLI is a single static Rust binary (it uses system `git` for `deploy`). One executable covers host and instance lifecycle (setup, start/stop, updates, backups, uninstall), prebuilt `dist` deploys, runner API commands (`deploy`, `project`, `sandbox`, `replay`, `fixture`, `ci`, `doctor --project`) and server-local administration (`init`, `admin`, `grant`).
 
-## CI deploys and project commands (`@noitenow/cli`)
+It does not replace the [Void CLI](https://void.cloud/reference/cli). App-workflow commands owned by Void are refused with a pointer to `void` — see [Void-owned commands](#void-owned-commands) and [Void CLI login](#void-cli-login).
 
-`@noitenow/cli` deploys a CI-built `dist` plus `wrangler.jsonc` as a synthetic fast-forward commit over Git smart-HTTP — zero server build. Same auth as `git push` (Basic `git` + a grant bearer carrying `project:deploy`, never force).
+## Install
 
-### Install
-
-Node 20+ must be on the machine that runs it (ships as a plain Node bundle — Bun works too):
+The release binary is for Linux and macOS on amd64 and arm64. Use the [mise](https://mise.jdx.dev/) backend:
 
 ```bash
-bun add -g @noitenow/cli   # Bun
-npm i -g @noitenow/cli     # npm/pnpm/yarn — same tarball
-bunx @noitenow/cli deploy  # one-off, no install
+mise use -g 'github:ryuzcorp/noite[prerelease=true]'
 ```
+
+While Noite releases are pre-releases the `prerelease=true` flag is required; drop it once a stable release exists. mise's default `minimum_release_age` hides releases younger than 24 hours, so right after a tag pin the version (`'github:ryuzcorp/noite[prerelease=true]@0.3.0-beta.13'`) or set `MISE_MINIMUM_RELEASE_AGE=0`. Pin it in `mise.toml` if you prefer:
+
+```toml
+[tools]
+"github:ryuzcorp/noite" = { version = "latest", prerelease = true }
+```
+
+Or install the release tarball directly with the installer script:
 
 ```bash
-bunx @noitenow/cli deploy --slug <slug> --url https://git.<domain> --token $NOITE_API_KEY
+curl -fsSL https://noite.now/run.sh | bash -s install
 ```
 
-### Flags
+That downloads the newest published GitHub release (pre-releases included), verifies its entry in `SHA256SUMS`, and installs only the `noite` binary to `/usr/local/bin` as root, else `${XDG_BIN_HOME:-$HOME/.local/bin}` (override with `NOITE_BIN_DIR`). It does not install Docker or start a server. Pin a release with `--version <tag>` or `NOITE_VERSION=<tag>`; `--pre` is accepted and selects the same newest published release. Then run `noite up` on the server to provision and start Noite.
+
+Build from the checkout if needed:
+
+```bash
+cargo build --manifest-path apps/cli/Cargo.toml --release
+```
+
+Host flags are `--dir <path>` (install directory holding the compose files and `.env`; default `NOITE_DIR` or `/opt/noite`), `--project <name>` (Compose project; default `PROJECT` env or `noite`; not for API commands or top-level `doctor --project`), and `--dry-run`. Each API/CI command parses `--project <id>` as its runner project id.
+
+## CI deploys (`noite deploy`)
+
+`noite deploy` pushes a CI-built `dist` plus `wrangler.jsonc` as a synthetic fast-forward commit over Git smart-HTTP — zero server build. Same auth as `git push` (Basic `git` + a grant bearer carrying `project:deploy`, never force).
 
 Flags fall back to env, then to GitHub Actions context:
 
@@ -39,15 +56,21 @@ Flags fall back to env, then to GitHub Actions context:
 
 A slug that spells a platform host is refused: `app`/`api`/`git`. Otherwise the tree carries `dist/*` + `wrangler.jsonc` with no `package.json`, so the runner skips to release → `cello deploy`. Commits parent the remote tip (fast-forward); values are never logged, and the token is passed to `git` as its HTTP Basic auth header through the environment — never in the remote URL, the process arguments or the workdir's `.git/config`, so a retained temp dir holds no key.
 
-### Workflow
+```bash
+noite deploy --slug <slug> --url https://git.<domain> --token "$NOITE_API_KEY"
+```
+
+### GitHub Actions workflow
 
 ```yaml
 - run: bun run build
-- run: bunx @noitenow/cli deploy --comment update
+- run: noite deploy --comment update
   env:
     NOITE_API_KEY: ${{ secrets.NOITE_API_KEY }}
     NOITE_BASE: https://git.<domain>
 ```
+
+Install `noite` in the job before this step (with `mise` or the installer script).
 
 ### Outputs and PR comments
 
@@ -63,87 +86,97 @@ Reporting soft-fails: a missing `gh`, a missing token, a non-zero `gh` exit, no 
 
 Preview environments are managed in the console's project **Deployments** tab — the CLI has no environment subcommands. Agents get the same surface over the [MCP tools](/reference/mcp): `list_previews`, `create_preview`, `delete_preview` and `get_preview_url`, scoped by the grant exactly like the `/api/v1` routes.
 
-### The runner API from a terminal
+## The runner API from a terminal
 
-The remaining `@noitenow/cli` commands split into API clients (`project`, `sandbox`, `replay`, `fixture`, `ci`, `doctor`) and local admin commands (`init`, `admin`, `grant`). The API clients talk to the runner's canonical `/api/v1` API directly: they take `--runner-url` (or `NOITE_RUNNER_URL`, the `https://api.<domain>` origin — plain `http` is allowed only for loopback) and read the grant bearer from `NOITE_GRANT` only, so it never passes through argv or shell history. Redirects are refused so the bearer cannot leave the origin:
+The API clients talk to the runner's canonical `/api/v1` API directly: they take `--runner-url` (or `NOITE_RUNNER_URL`, the `https://api.<domain>` origin — plain `http` is allowed only for loopback) and read the grant bearer from `NOITE_GRANT` only, so it never passes through argv or shell history. Redirects are refused so the bearer cannot leave the origin:
 
 ```bash
 export NOITE_RUNNER_URL=https://api.<domain> NOITE_GRANT=<grant>
-noite project list                        # every project the grant sees
-noite project get <project>               # status and serving SHA
-noite project deploy <sha> <project>      # queue one production attempt (--idempotency-key for safe retries)
+
+# project (7)
+noite project list [--cursor <token>] [--limit <n>]      # projects this grant sees
+noite project get <project>                               # one project
+noite project deploy <sha> <project> [--idempotency-key <key>]
 noite project deploy-status <attempt> <project>
 noite project deploy-log <attempt> <project>
-noite project rollback <sha> <project>    # roll production back to a SHA, pinning the rejected tip
-noite project sync-status <project>       # GitHub observe loop and production pointers
+noite project rollback <sha> <project>                   # pin the rejected tip
+noite project sync-status <project>                      # GitHub observe loop + pointers
+
+# sandbox (4)
 noite sandbox open --project <id> --sha <sha> --image <name@sha256:…> [--ttl <seconds>]
 noite sandbox exec <sandbox> --project <id> --command <cmd>   # --pty, --poll, --cancel
-noite sandbox ports <sandbox> --project <id> --grant <port>   # --list, --revoke <port>
+noite sandbox ports <sandbox> --project <id> [--grant <port>] [--list] [--revoke <port>]
 noite sandbox close <sandbox> --project <id> [--reason <text>]
+
+# replay (4) and fixture (1)
 noite replay run <base> <head> --project <id> --scenario-file <noite.replay.yaml>
 noite replay status <replay>
 noite replay diff <replay>
 noite replay display <replay>
 noite fixture dump-schema --project <id> [--database <binding>]
+
+# ci (5)
 noite ci run --project <id> --sha <sha> [--trigger <push|local|manual|pull_request>] [--pr-number <n>] [--idempotency-key <key>]
-noite ci watch <run> --project <id>       # also: logs <run>, rerun <run>
+noite ci watch <run> --project <id>
+noite ci logs <run> --project <id>
+noite ci rerun <run> --project <id>
 noite ci migrate --project <id> --file <workflow.yml>
-noite doctor --project <id>               # cutover preflight (exit 0 ready, 1 not-ready, 2 probe failed)
-noite init --display operator             # on the server: bootstraps over the local admin socket
-noite admin recover --principal <id>      # on the server: Noite ID recovery link
-noite grant create --principal <id> --scope project:deploy --project <id>   # on the server: mints a scoped grant
-noite grant list --principal <id>         # never prints bearers
-noite grant revoke <grant-id>
+
+# cutover preflight
+noite doctor --project <id>        # exit 0 ready, 1 not-ready, 2 probe failed
 ```
 
-`noite replay run` also accepts repeatable/comma-separated `--fixture BINDING=path` SQL seeds and `--env KEY=value` pairs. The local commands (`init`, `admin`, `grant`) shell out to `noite-runner admin …` over the Unix admin socket (`NOITE_ADMIN_DIR`, default `/data/run`) or `--runner-bin` / `NOITE_RUNNER_BIN`; container installs run the same command inside the container, e.g. `docker compose exec noite noite-runner admin init` (`noite admin` covers `recover`, `principal create`, and `reissue`; `noite init` is the operator bootstrap).
+`noite replay run` also accepts repeatable/comma-separated `--fixture BINDING=path` SQL seeds and `--env KEY=value` pairs. `noite fixture dump-schema` exports a project's live D1 schema (DDL plus migrations, zero rows).
 
-A `service` principal is the program acting for a whole install. Create it and its closed instance grant over the same local socket (`--kind service`; see [Service plane](/reference/api#service-plane)):
+`noite doctor --project <id>` is the remote cutover preflight: it checks runner reachability and auth, the project's GitHub sync state and required checks. It exits `0` ready, `1` not-ready (actionable failure lines printed), or `2` when the probe itself failed (transport/auth).
+
+## Local administration (`init`, `admin`, `grant`)
+
+These commands talk to `noite-runner` over the Unix admin socket — no HTTP and no bearer. On an installed server (an install directory containing `compose.yaml`), the CLI automatically runs them inside the container with `docker compose exec`, so `noite init` from `/opt/noite` is all you need. Inside the container the equivalent is `noite-runner admin …`.
+
+Off the installed-host path (a local `noite-runner` process, or an explicit binary) point at the socket with `--admin-dir` / `NOITE_ADMIN_DIR` (default `/data/run`) and `--runner-bin` / `NOITE_RUNNER_BIN` instead of Compose exec.
 
 ```bash
+noite init --display operator            # bootstrap instance identity + first admin grant
+noite admin recover --principal <id>     # Noite ID recovery link
 noite admin principal create --kind service --display outer
+noite admin reissue
+noite grant create --principal <id> --scope project:deploy --project <id> [--label <text>]
+noite grant list [--principal <id>]      # never prints bearers
+noite grant revoke <grant-id>
 noite grant create --principal <id> --instance --scope instance:projects,instance:limits,instance:state,instance:domains,instance:usage,instance:grants,instance:audit --label outer
 ```
 
-## Host operations (`noite` release binary)
+`noite grant create` mints a narrower grant and prints its bearer once. A `service` principal is the program acting for a whole install, created and granted over the same local socket (`--kind service`; see [Service plane](/reference/api#service-plane)).
 
-The separate host CLI is a zero-dependency static Rust binary for Linux amd64 and arm64. It owns host/instance lifecycle only and refuses app workflows (`init`, `migrate`, `info`, `deploy`, `connect`, `db`, `project`, `projects`, `github`, `secrets`, `env`), telling you to use the stock Void CLI `void <command>` ([Void CLI](https://void.cloud/reference/cli)).
+## Host lifecycle
 
-Since `v0.3.0-beta.13`, [releases](https://github.com/ryuzcorp/noite/releases) include Linux CLI tarballs and `SHA256SUMS`, so you can install with [mise](https://mise.jdx.dev/):
-
-```bash
-mise use -g 'github:ryuzcorp/noite[prerelease=true]'
-```
-
-While Noite releases are pre-releases the `prerelease=true` flag is required; drop it once a stable release exists. mise's default `minimum_release_age` hides releases younger than 24 hours, so right after a tag pin the version (`'github:ryuzcorp/noite[prerelease=true]@0.3.0-beta.13'`) or set `MISE_MINIMUM_RELEASE_AGE=0`. Pin it in `mise.toml` if you prefer:
-
-```toml
-[tools]
-"github:ryuzcorp/noite" = { version = "latest", prerelease = true }
-```
-
-Without mise (or for releases before `v0.3.0-beta.13`), build from the checkout:
-
-```bash
-cargo build --manifest-path apps/cli/Cargo.toml --release
-```
-
-Global flags are `--dir <path>` (install directory holding `docker/compose.yaml` and `.env`; default current directory), `--project <name>` (Compose project; default `PROJECT` env or `noite`), and `--dry-run`.
+`noite` owns the install lifecycle as well.
 
 | Command | Options | Does |
 | --- | --- | --- |
+| `noite up` | `--domain <domain>` `--tenancy <mode>` `--version <tag>` `--pre` `--yes` | On a fresh server, provisions Noite through the installer (requires root/sudo; `--pre` selects the newest published release); on an existing install, starts the stack and waits until ready. `NOITE_*` settings such as `NOITE_DOMAIN`, `NOITE_ENGINE`, `NOITE_TENANCY`, `NOITE_TELEMETRY` and `NOITE_SWAP` pass through to setup |
+| `noite down` | — | Stops serving (`compose down --remove-orphans`); data and `.env` are preserved |
 | `noite start` | `--domain <domain>` `--tenancy <mode>` | Writes `BASE_DOMAIN` (and `NOITE_TENANCY`) to `.env` when given, then brings the Compose stack up |
 | `noite stop` / `noite restart` | — | Stops or restarts the Compose stack |
-| `noite update` | `--version <tag>` `--skip-backup` | Runs the backup script when `NOITE_BACKUP_RECIPIENT` is set, optionally retags `NOITE_IMAGE`, pulls and recreates, then runs `doctor.sh` |
+| `noite update` | `--pre` `--version <tag>` `--yes` `--skip-backup` | Upgrades via the installer: refreshes compose files, pulls and recreates, then runs the install doctor |
 | `noite status` | `--json` | Prints CLI, project, engine, tenancy, domain and image; also `compose ps` |
-| `noite doctor` | — | Runs the install's `doctor.sh` |
+| `noite doctor` | — | Runs the install's `doctor.sh` (host health; not the remote `--project` preflight) |
 | `noite backup` | `[dir]` `--recipient <to>` | Runs `backup.sh` |
 | `noite restore` | `<FROM>` `--identity <file>` | Runs `restore.sh` |
 | `noite logs` | `-f` / `--follow` `--tail <n>` `[service]` | Shows Compose logs |
 | `noite usage` | `--window <seconds>` (default `600`) | Runs `usage.sh` over the window |
 | `noite uninstall` | `-y` / `--yes` | Runs `uninstall.sh` (without `--yes` it asks for confirmation) |
-| `noite version` | — | Prints the host CLI version, architecture and OS |
+| `noite version` | — | Prints the CLI version, architecture and OS |
+
+On a fresh host, `sudo noite up --domain example.com` (or `NOITE_DOMAIN=example.com sudo noite up`) provisions and starts it; `NOITE_ENGINE=podman sudo noite up` selects the rootful Podman sandbox plane. On an existing install, `noite up` starts it and waits for readiness; `noite update --pre` moves it to the newest published release. See [Install](/self-hosting/install) and [Operations](/self-hosting/operations).
+
+## Void-owned commands
+
+App workflows owned by the stock Void CLI — project setup and deploy workflows, database/secrets/github operations and the rest of the `void` surface — are not reimplemented here. A top-level Void command that `noite` does not own (for example `connect`, `db`, `github`, `secrets`, `env`) is refused with a pointer to `void <command>` ([Void CLI](https://void.cloud/reference/cli)); use `noite deploy` for the prebuilt-dist helper and the `noite` commands documented above for everything else. Noite implements Void's platform API, so the stock CLI works against your instance.
 
 ## Void CLI login
 
 The stock Void CLI logs in through the browser against your install: `void connect` opens `GET /auth/login` on the runner (PKCE, `provider=noite`), which renders the runner-owned approval page. Approve it either with a live passkey session on the page (`POST /auth/login/decision`, same-origin gated) or on the host through the break-glass paths: `POST /auth/cli/approve` carrying a grant minted elsewhere, or an approval reserved with `noite-runner admin approve create --principal <id> --scope … --instance --challenge <challenge>` and its printed `ap_…` code. The page hands the CLI a one-time code it exchanges at `POST /auth/cli/token` for an instance-scoped login grant (30 days, capped to the approver's scopes). A login grant can never approve further logins, and the legacy `RUNNER_TOKEN` is not an approval credential. See the discovery document at `/.well-known/void-platform` for the install's login method and capabilities.
+
+Use `void@1.17.1` while Noite implements Void 1.17. See [Quickstart](/quickstart), [Create with the Void CLI](/apps/create#create-with-void-cli), and [Deploy](/apps/deploy).

@@ -1,17 +1,18 @@
 ---
 title: Self-hosting
-description: Run Noite on your own server with Docker Compose — install, storage, tenancy, platforms, and operations.
+description: Run Noite on your own server — install the noite CLI, start it with noite up, and manage storage, tenancy, platforms and operations.
 ---
 
 Noite ships as one image, `ghcr.io/ryuzcorp/noite`. Its runner is PID 1 and supervises everything else in the container: Caddy (the edge) and one Cello fleet per tenant app. There is no control UI or login page in the runner: it is headless and trusts only grants it minted. Operators sign in through Noite ID passkeys, either in the optional [Noite Console](/self-hosting/console) at `https://app.noite.now` (a server-side proxy to each instance's `/api/v1` API) or with the CLI and scoped grants. `compose.yaml` runs it next to the bundled RustFS store; there is no host-side build or deploy step.
 
-On a fresh Ubuntu or Debian server the whole install is one command:
+On a fresh Ubuntu or Debian server, install the `noite` CLI binary and start Noite:
 
 ```bash
-curl -fsSL https://noite.now/run.sh | bash -s install --pre
+curl -fsSL https://noite.now/run.sh | bash -s install
+sudo noite up
 ```
 
-`--pre` pins the newest published release, pre-releases included; plain `install` follows the promoted `alpha` channel ([Releases and channels](/self-hosting/operations#releases-and-channels)).
+`run.sh` installs only the CLI (or use `mise use -g 'github:ryuzcorp/noite[prerelease=true]'`). `noite up` needs root/sudo on a fresh server: it provisions Docker, `/opt/noite/.env` and the compose files, then starts Noite and waits until ready (existing installs just start). On a fresh server `noite up --pre` installs the newest published release, pre-releases included, while plain `noite up` follows the promoted `alpha` channel; `noite update` / `noite update --pre` does the same for an existing install ([Releases and channels](/self-hosting/operations#releases-and-channels)).
 
 The same `compose.yaml` also boots as-is on any Docker host, a cloud VM or a Compose store/panel (Arcane, Portainer, Dockge, …), and from Coolify or Railway.
 
@@ -19,7 +20,7 @@ Per-app concerns — creating apps, pushing code, env vars, custom domains, logs
 
 <CardGroup cols={2}>
   <Card title="Install" href="/self-hosting/install" icon="download">
-    One-command installer, manual Compose install, your own bucket, verify.
+    Install the noite CLI, start with noite up, manual Compose install, your own bucket, verify.
   </Card>
   <Card title="Storage" href="/self-hosting/storage" icon="database">
     Qualified stores, volumes, snapshots, telemetry pipeline.
@@ -43,6 +44,6 @@ Per-app concerns — creating apps, pushing code, env vars, custom domains, logs
     Updating, backups, restore, troubleshooting.
   </Card>
   <Card title="First sign-in" href="/self-hosting/install#pair-the-dashboard" icon="key">
-    Run admin init, claim the Noite ID signup link with a passkey, then sign in to the console with your instance domain.
+    Run noite init, claim the Noite ID signup link with a passkey, then sign in to the console with your instance domain.
   </Card>
 </CardGroup>

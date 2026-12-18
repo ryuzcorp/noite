@@ -388,7 +388,7 @@ describe("detectAreas", () => {
   test("maps paths to runner, cli, e2e, docs and workflows areas", () => {
     const areas = detectAreas([
       "apps/runner/src/main.rs",
-      "packages/cli/src/index.ts",
+      "apps/cli/src/x.rs",
       "e2e/specs/deploy.spec.ts",
       "apps/website/docs/self-hosting/telemetry.mdx",
       "docker/check-changelog.ts",
@@ -397,7 +397,7 @@ describe("detectAreas", () => {
     ]);
 
     expect(areas.runner).toEqual(["apps/runner/src/main.rs"]);
-    expect(areas.cli).toEqual(["packages/cli/src/index.ts"]);
+    expect(areas.cli).toEqual(["apps/cli/src/x.rs"]);
     expect(areas.e2e).toEqual(["e2e/specs/deploy.spec.ts"]);
     expect(areas.docs).toEqual([
       "apps/website/docs/self-hosting/telemetry.mdx",
@@ -760,12 +760,12 @@ describe("workflow job timeouts", () => {
 
     // These files install dependencies with bun: each must contribute at
     // least one install step, so a parser or indentation change cannot make
-    // the rule vacuously pass for them.
+    // the rule vacuously pass for them. `images.yml` runs only Docker and
+    // Rust release jobs, so it no longer installs bun packages.
     for (const file of [
       "check.yml",
       "ci.yml",
       "e2e.yml",
-      "images.yml",
       "pin-drift.yml",
       "upgrade.yml",
       "website.yml",

@@ -31,8 +31,8 @@
 #                      follows final releases only, a version or a short SHA
 #                      holds an install in place — except a pre-reset 0.1.0
 #                      pin, which the installer refuses (reinstall instead);
-#                      `run.sh … install --pre` pins the newest release,
-#                      pre-releases included)
+#                      `noite up --pre` / `noite update --pre` pins the newest
+#                      release, pre-releases included)
 #   NOITE_ENGINE       container engine for Sandbox containers: `docker`
 #                      (default) or `podman` (rootful Podman, socket-activated,
 #                      zero idle daemon). Podman installs mount the Podman

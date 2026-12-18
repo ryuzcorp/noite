@@ -1,89 +1,242 @@
 #!/usr/bin/env bash
-# Noite script runner: runs docker/<script>.sh from the repo.
+# Noite CLI installer: downloads the `noite` release binary and installs it.
 #
 #   curl -fsSL https://noite.now/run.sh | bash -s install
-#   curl -fsSL https://noite.now/run.sh | bash -s install --pre
-#   curl -fsSL https://noite.now/run.sh | bash -s uninstall
+#   curl -fsSL https://noite.now/run.sh | bash -s install --version 0.3.0-beta.13
 #
-# (bash -s reads this from stdin and passes the rest as arguments.) This
-# site's CDN and raw.githubusercontent.com's /main both serve cached copies,
-# so NOITE_REF (default main) is resolved to a commit first: a file at a
-# commit is never stale, and install's compose.yaml comes from the same one.
+# This only installs the `noite` binary. It does not install Docker, write
+# /opt/noite, create a server configuration or start anything. On a fresh
+# server, install the CLI and then run `noite up` to provision and start Noite.
 #
-# `install --pre` installs the newest GitHub release, pre-releases included,
-# pinned: the installer and compose.yaml from its tag, the image by its
-# version (NOITE_VERSION). That is how a release is tried before it is
-# promoted to the `alpha` channel; a plain `install` afterwards goes back to
-# the channel. NOITE_REF / NOITE_VERSION, when set, win over the release's.
+# Environment:
+#   NOITE_VERSION   release tag to install (same as --version; leading v optional)
+#   NOITE_BIN_DIR   install directory override
 set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+usage: curl -fsSL https://noite.now/run.sh | bash -s install [--version <tag>] [--pre]
+
+Installs the noite CLI binary from the ryuzcorp/noite GitHub release for this
+platform. Does not install or start the Noite server; run `noite up` after.
+
+Options:
+  --version <tag>  install a specific release tag (leading v optional)
+  --pre            accept the newest published release, pre-releases included
+                   (the default already selects the newest release)
+  -h, --help       show this help
+
+Environment:
+  NOITE_VERSION    release tag to install (same as --version)
+  NOITE_BIN_DIR    install directory (default: /usr/local/bin as root,
+                   else ${XDG_BIN_HOME:-$HOME/.local/bin})
+
+To stop or remove a server install, use `noite down` or `noite uninstall`.
+EOF
+}
+
 [[ "${1:-}" != "-s" ]] || shift
+
 name="${1:-}"
 case "$name" in
-  install | uninstall) shift ;;
+  install)
+    shift
+    ;;
+  -h | --help | help | "")
+    usage
+    [[ -n "$name" || "${1:-}" == "-h" || "${1:-}" == "--help" || "${1:-}" == "help" ]] || exit 1
+    exit 0
+    ;;
+  uninstall)
+    echo "error: run.sh only installs the noite CLI; remove a server with 'noite uninstall'" >&2
+    exit 1
+    ;;
   *)
-    echo "usage: curl -fsSL https://noite.now/run.sh | bash -s install [--pre] [--yes] | uninstall" >&2
+    usage >&2
+    echo "error: unknown command '$name' (expected install)" >&2
     exit 1
     ;;
 esac
-args=()
-pre=0
-for arg in "$@"; do
-  if [[ "$name" == install && "$arg" == --pre ]]; then pre=1; else args+=("$arg"); fi
+
+version_input="${NOITE_VERSION:-}"
+while (($# > 0)); do
+  case "$1" in
+    --version)
+      (($# >= 2)) || { echo "error: --version requires a value" >&2; exit 2; }
+      version_input="$2"
+      shift 2
+      ;;
+    --version=*)
+      version_input="${1#--version=}"
+      shift
+      ;;
+    --pre)
+      # Accepted for compatibility: the default already selects the newest
+      # published release, pre-releases included.
+      shift
+      ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    *)
+      usage >&2
+      echo "error: unknown option '$1'" >&2
+      exit 2
+      ;;
+  esac
 done
 
-# Pre-reset installs (Noite 0.1.0 alpha/beta, any `CELLD_*` in .env) cannot be
-# upgraded: refuse before fetching anything, with the reinstall steps. The
-# fetched installer repeats this check itself; this early refusal keeps a
-# stale local checkout from pulling an image that will never serve the old
-# data. `--yes` must not bypass this.
-if [[ "$name" == install ]]; then
-  reset_env="${NOITE_DIR:-/opt/noite}/.env"
-  if [[ -f "$reset_env" ]] && { grep -qE '^CELLD_[A-Za-z0-9_]+=' "$reset_env" 2>/dev/null || grep -qE '^NOITE_IMAGE=.*:0\.1\.0-' "$reset_env" 2>/dev/null; }; then
-    cat >&2 <<EOF
-error pre-reset install: this install was written by Noite 0.1.0 (alpha/beta) before the 0.2.0 beta reset and cannot be upgraded. Across the 0.2.0 beta reset: reinstall, no upgrade. To start fresh: (1) optionally back up first (https://noite.now/self-hosting/operations#backups); (2) cd ${NOITE_DIR:-/opt/noite} && docker compose down -v (multi installs add -f compose.yaml -f compose.multi.yaml); (3) move the old .env aside (the installer refuses a .env with CELLD_* or a 0.1.0 image pin); (4) empty the bucket, or point the fresh install at an empty bucket or prefix; (5) re-run this installer. The moved-aside .env still holds secrets: keep it chmod 600 and delete it securely once the reinstall works.
-EOF
+need() {
+  command -v "$1" >/dev/null 2>&1 || { echo "error: required command '$1' not found" >&2; exit 1; }
+}
+need curl
+need tar
+need mktemp
+need install
+
+# OS and architecture. Only Linux and macOS hosts are supported.
+raw_os=$(uname -s)
+case "$raw_os" in
+  Linux) os=linux ;;
+  Darwin) os=darwin ;;
+  *)
+    echo "error: unsupported operating system '$raw_os' (supported: Linux, Darwin)" >&2
+    exit 1
+    ;;
+esac
+raw_arch=$(uname -m)
+case "$raw_arch" in
+  x86_64 | amd64) arch=amd64 ;;
+  arm64 | aarch64) arch=arm64 ;;
+  *)
+    echo "error: unsupported architecture '$raw_arch' (supported: x86_64/amd64, arm64/aarch64)" >&2
+    exit 1
+    ;;
+esac
+
+normalize_version() {
+  local v="$1"
+  v="${v#v}"
+  [[ "$v" =~ ^[0-9A-Za-z._+-]+$ ]] || { echo "error: invalid release version '$1'" >&2; exit 1; }
+  printf '%s' "$v"
+}
+
+if [[ -n "$version_input" ]]; then
+  version=$(normalize_version "$version_input")
+else
+  # The newest published release, pre-releases included. GitHub's list order is
+  # not "newest first": a release marked Latest can precede newer pre-releases,
+  # so sort by published_at. Drafts have no published_at; skip them explicitly.
+  releases=$(curl -fsSL --max-time 20 \
+    -H 'Accept: application/vnd.github+json' \
+    "https://api.github.com/repos/ryuzcorp/noite/releases?per_page=30") || {
+    echo "error: could not fetch the Noite release list from GitHub" >&2
+    exit 1
+  }
+  tag=$(printf '%s\n' "$releases" |
+    awk '
+      /"tag_name"[[:space:]]*:/ {
+        line = $0
+        sub(/^.*"tag_name"[[:space:]]*:[[:space:]]*"/, "", line)
+        sub(/".*$/, "", line)
+        tag = line
+      }
+      /"published_at"[[:space:]]*:/ {
+        line = $0
+        sub(/^.*"published_at"[[:space:]]*:[[:space:]]*"/, "", line)
+        sub(/".*$/, "", line)
+        if (tag != "" && line != "" && line != "null") print line "\t" tag
+        tag = ""
+      }
+      /"draft"[[:space:]]*:[[:space:]]*true/ { tag = "" }
+    ' | sort -r | awk -F'\t' 'NR == 1 { print $2 }') || tag=""
+  [[ -n "$tag" ]] || {
+    echo "error: could not find a published Noite release on GitHub" >&2
+    exit 1
+  }
+  version=$(normalize_version "$tag")
+fi
+
+asset="noite-${version}-${os}-${arch}.tar.gz"
+base_url="https://github.com/ryuzcorp/noite/releases/download/v${version}"
+
+tmp=$(mktemp -d)
+cleanup() { rm -rf "$tmp"; }
+trap cleanup EXIT
+
+download() {
+  local url="$1" dest="$2" what="$3"
+  if ! curl -fsSL --retry 2 --max-time 300 -o "$dest" "$url"; then
+    echo "error: could not download ${what} from ${url} (is v${version} a published release with ${os}-${arch} binaries?)" >&2
     exit 1
   fi
-fi
-if ((pre)); then
-  # The newest published release, pre-releases included. GitHub's list order
-  # is not "newest first": a release marked Latest comes ahead of newer
-  # pre-releases, so the first entry installed the old release. Pick by
-  # published_at instead (drafts have none and never show unauthenticated).
-  tag=$(curl -fsS --max-time 10 "https://api.github.com/repos/ryuzcorp/noite/releases?per_page=30" |
-    grep -o -E '"(tag_name|published_at)": *"[^"]*"' |
-    awk -F'"' '$2 == "tag_name" { tag = $4 } $2 == "published_at" { print $4, tag }' |
-    sort -r | awk 'NR == 1 { print $2 }') || tag=""
-  [[ "$tag" == v* ]] || { echo "--pre: could not find the newest release on GitHub" >&2; exit 1; }
-  echo "--pre: installing ${tag} (image ${NOITE_VERSION:-${tag#v}})" >&2
-  NOITE_REF="${NOITE_REF:-$tag}"
-  NOITE_VERSION="${NOITE_VERSION:-${tag#v}}"
-fi
-ref="${NOITE_REF:-main}"
-sha=$(curl -fsS --max-time 10 -H 'Accept: application/vnd.github.sha' \
-  "https://api.github.com/repos/ryuzcorp/noite/commits/$ref") || sha="$ref"
-script=$(curl -fsSL "https://raw.githubusercontent.com/ryuzcorp/noite/$sha/docker/$name.sh")
+}
 
-# NOITE_* settings pass through sudo, which would otherwise drop them. PROJECT
-# and COMPOSE_PROJECT_NAME select which compose project uninstall removes, so
-# they must survive the sudo hop too: dropping them would silently target the
-# default install.
-vars=()
-for v in "${!NOITE_@}"; do vars+=("$v=${!v}"); done
-for v in PROJECT COMPOSE_PROJECT_NAME; do [[ -n "${!v:-}" ]] && vars+=("$v=${!v}"); done
-vars+=("NOITE_REF=$sha")
+download "${base_url}/${asset}" "$tmp/$asset" "$asset"
+download "${base_url}/SHA256SUMS" "$tmp/SHA256SUMS" "SHA256SUMS"
 
-if [[ "$(id -u)" -ne 0 ]]; then
-  # The script asks questions on the terminal, which only its foreground
-  # process group may read. sudo hands the terminal on only when it leads its
-  # own process group, and in `curl | bash` curl leads it: with use_pty (the
-  # default since sudo 1.9.14) the script then runs in the background of
-  # sudo's pty and cannot ask. Job control (set -m) starts sudo as its own
-  # foreground group instead of exec'ing it into curl's.
-  command -v sudo >/dev/null || { echo "run as root: sudo is not installed" >&2; exit 1; }
-  (: </dev/tty) 2>/dev/null || { echo "no terminal for sudo: run as root" >&2; exit 1; }
-  set -m
-  sudo env "${vars[@]}" bash -c "$script" "$name.sh" ${args[@]+"${args[@]}"} </dev/tty
-  exit
+expected=$(awk -v f="$asset" '
+  {
+    name = $2
+    sub(/^\*/, "", name)
+    sub(/^\.\//, "", name)
+    if (name == f) { print tolower($1); found = 1; exit }
+  }
+  END { if (!found) exit 1 }
+' "$tmp/SHA256SUMS") || {
+  echo "error: SHA256SUMS has no entry for ${asset}" >&2
+  exit 1
+}
+[[ "$expected" =~ ^[0-9a-f]{64}$ ]] || {
+  echo "error: malformed SHA256SUMS entry for ${asset}" >&2
+  exit 1
+}
+
+if command -v sha256sum >/dev/null 2>&1; then
+  actual=$(sha256sum "$tmp/$asset" | awk '{ print $1 }')
+elif command -v shasum >/dev/null 2>&1; then
+  actual=$(shasum -a 256 "$tmp/$asset" | awk '{ print $1 }')
+else
+  echo "error: need sha256sum or shasum to verify the download" >&2
+  exit 1
 fi
-exec env "${vars[@]}" bash -c "$script" "$name.sh" ${args[@]+"${args[@]}"}
+actual=$(printf '%s' "$actual" | tr 'A-F' 'a-f')
+if [[ "$actual" != "$expected" ]]; then
+  echo "error: checksum mismatch for ${asset}" >&2
+  echo "  expected: ${expected}" >&2
+  echo "  actual:   ${actual}" >&2
+  exit 1
+fi
+
+mkdir -p "$tmp/extract"
+tar -xzf "$tmp/$asset" -C "$tmp/extract"
+[[ -f "$tmp/extract/noite" ]] || {
+  echo "error: archive ${asset} does not contain the noite binary" >&2
+  exit 1
+}
+
+if [[ -n "${NOITE_BIN_DIR:-}" ]]; then
+  bin_dir="$NOITE_BIN_DIR"
+elif [[ "$(id -u)" -eq 0 ]]; then
+  bin_dir=/usr/local/bin
+else
+  bin_dir="${XDG_BIN_HOME:-$HOME/.local/bin}"
+fi
+
+mkdir -p "$bin_dir" || { echo "error: could not create ${bin_dir}" >&2; exit 1; }
+install -m 0755 "$tmp/extract/noite" "$bin_dir/noite" || {
+  echo "error: could not install noite into ${bin_dir}" >&2
+  exit 1
+}
+
+case ":${PATH:-}:" in
+  *":${bin_dir}:"*) ;;
+  *)
+    echo "note: ${bin_dir} is not on PATH; add it, for example:" >&2
+    echo "  export PATH=\"${bin_dir}:\$PATH\"" >&2
+    ;;
+esac
+
+echo "Installed noite ${version} (${os}-${arch}) to ${bin_dir}/noite" >&2
+echo "Next: run 'noite up' on your server to provision and start Noite (requires root/sudo)." >&2

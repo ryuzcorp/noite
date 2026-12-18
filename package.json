@@ -5,7 +5,6 @@
   "workspaces": [
     "apps/*",
     "!apps/dashboard",
-    "packages/*",
     "e2e"
   ],
   "type": "module",

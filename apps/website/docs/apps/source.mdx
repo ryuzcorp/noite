@@ -67,6 +67,6 @@ A project can be cloned once from a public GitHub repository at creation (histor
 
 ## Limits and behavior
 
-Source blobs and archives are bounded by the runner's source limits; very large repositories should be kept out of the commit API and deployed from CI with [@noitenow/cli](/apps/deploy#deploy-from-ci). A commit or push that cannot be built still leaves a real commit/ref in the mirror and records a failed deployment; rolling back to an earlier SHA is a deployment action on that SHA, never a rewrite of Git history. Live previews and production are isolated: editing a draft does not touch the production fleet until promoted and deployed.
+Source blobs and archives are bounded by the runner's source limits; very large repositories should be kept out of the commit API and deployed from CI with [`noite deploy`](/apps/deploy#deploy-from-ci). A commit or push that cannot be built still leaves a real commit/ref in the mirror and records a failed deployment; rolling back to an earlier SHA is a deployment action on that SHA, never a rewrite of Git history. Live previews and production are isolated: editing a draft does not touch the production fleet until promoted and deployed.
 
 The project's **Overview** shows the current source mode and serving SHA. Deployment history, logs, and rollback are under [Deploy](/apps/deploy); branch isolation is under [Preview environments](/apps/environments).

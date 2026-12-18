@@ -11,12 +11,12 @@
 #   main push        `edge` + short SHA (CI and rollbacks; not an install target)
 #   v* tag           the version (`0.1.0-alpha.1`) and short SHA, then a GitHub
 #                    PRE-release with that version's CHANGELOG notes and the
-#                    static Linux `noite` CLI release tarballs (amd64/arm64)
-#                    with SHA256SUMS and GitHub build-provenance attestations
-#                    (`mise use -g 'github:ryuzcorp/noite[prerelease=true]'`),
-#                    then `@noitenow/cli` at that exact version to npm (dist-tag
-#                    `alpha` for a prerelease, `latest` for a final). No channel
-#                    moves: try it with `run.sh | bash -s install --pre`.
+#                    static `noite` CLI release tarballs for Linux (musl) and
+#                    macOS, amd64 and arm64, with SHA256SUMS and GitHub
+#                    build-provenance attestations
+#                    (`mise use -g 'github:ryuzcorp/noite[prerelease=true]'`).
+#                    No channel moves: try it with `run.sh | bash -s install --version <tag>`
+#                    and `noite up --pre` / `noite update --pre`.
 #
 # A release tag is a gate, not a trigger: the e2e lanes (`make e2e`, `make
 # e2e-isolation`), the refusal lane (`make e2e-upgrade`: the last pre-reset
@@ -215,10 +215,10 @@ jobs:
           DOCKER_METADATA_OUTPUT_JSON: ${{ steps.meta.outputs.json }}
           IMAGE: ghcr.io/${{ github.repository_owner }}/noite
 
-  # Release tags only: static Linux `noite` host CLI tarballs (amd64 and arm64)
-  # with matching SHA256SUMS. Attached to the tag's pre-release below, so
-  # `mise use -g 'github:ryuzcorp/noite[prerelease=true]'` can verify the
-  # checksum and GitHub artifact attestation.
+  # Release tags only: static `noite` CLI tarballs for Linux (musl) and macOS,
+  # amd64 and arm64, with per-target SHA256SUMS. Attached to the tag's
+  # pre-release below, so `mise use -g 'github:ryuzcorp/noite[prerelease=true]'`
+  # can verify the checksum and GitHub artifact attestation.
   binaries:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: check
@@ -227,11 +227,21 @@ jobs:
       matrix:
         include:
           - runs-on: ubuntu-latest
+            os: linux
             suffix: amd64
             target: x86_64-unknown-linux-musl
           - runs-on: ubuntu-24.04-arm
+            os: linux
             suffix: arm64
             target: aarch64-unknown-linux-musl
+          - runs-on: macos-15-intel
+            os: darwin
+            suffix: amd64
+            target: x86_64-apple-darwin
+          - runs-on: macos-15
+            os: darwin
+            suffix: arm64
+            target: aarch64-apple-darwin
     runs-on: ${{ matrix.runs-on }}
     timeout-minutes: 20
     permissions:
@@ -248,11 +258,22 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: apps/cli
+      # rustls/ring compile C for musl: musl-tools provides musl-gcc and
+      # CC_<target> points the crate build at it for static linking.
+      - name: install musl toolchain
+        if: matrix.os == 'linux'
+        working-directory: .
+        timeout-minutes: 5
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
       - name: build static binary
         env:
+          OS: ${{ matrix.os }}
           TARGET: ${{ matrix.target }}
         run: |
           version="${GITHUB_REF_NAME#v}"
+          if [ "$OS" = "linux" ]; then
+            export "CC_${TARGET//-/_}=musl-gcc"
+          fi
           NOITE_VERSION="$version" cargo build --release --locked --target "$TARGET"
           bin="target/${TARGET}/release/noite"
           test -x "$bin"
@@ -263,7 +284,7 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           version="${GITHUB_REF_NAME#v}"
-          name="noite-${version}-linux-${{ matrix.suffix }}"
+          name="noite-${version}-${{ matrix.os }}-${{ matrix.suffix }}"
           staging="${RUNNER_TEMP}/${name}"
           rm -rf "$staging"
           mkdir -p "$staging" dist
@@ -271,13 +292,17 @@ jobs:
           cp LICENSE NOTICE "$staging/"
           chmod 0755 "$staging/noite"
           tar -C "$staging" -czf "dist/${name}.tar.gz" noite LICENSE NOTICE
-          (cd dist && sha256sum "${name}.tar.gz" > "SHA256SUMS-${{ matrix.suffix }}")
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum "${name}.tar.gz" > "SHA256SUMS-${{ matrix.os }}-${{ matrix.suffix }}")
+          else
+            (cd dist && shasum -a 256 "${name}.tar.gz" > "SHA256SUMS-${{ matrix.os }}-${{ matrix.suffix }}")
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: noite-cli-${{ matrix.suffix }}
+          name: noite-cli-${{ matrix.os }}-${{ matrix.suffix }}
           path: |
             dist/noite-*.tar.gz
-            dist/SHA256SUMS-${{ matrix.suffix }}
+            dist/SHA256SUMS-${{ matrix.os }}-${{ matrix.suffix }}
           if-no-files-found: error
           retention-days: 7
 
@@ -372,72 +397,3 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_EXISTS: ${{ steps.existing.outputs.exists }}
           TAG: ${{ github.ref_name }}
-
-  # Release tags only, after everything above passed: `@noitenow/cli` to npm
-  # at the tag's exact version — or a logged skip when that version is
-  # already published (the owner hand-publishes the first one, so the
-  # bootstrap tag must stay green). OIDC trusted publishing
-  # (`id-token: write`),
-  # so there is no npm token to rotate or leak; the trusted-publisher entry
-  # on npmjs.com names this workflow file (`images.yml`). Provenance is
-  # automatic for OIDC publishes from a public repo (no `--provenance`
-  # flag). `publishConfig.access: public` in the package sets visibility;
-  # `--tag` keeps prereleases off `latest` without needing dist-tag rights.
-  npm-cli:
-    needs: prerelease
-    if: ${{ startsWith(github.ref, 'refs/tags/v') && needs.prerelease.result == 'success' }}
-    runs-on: ubuntu-latest
-    # ~3x the 0.4 min p95 (50 runs, 2026-11-11), floor 10.
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        timeout-minutes: 3
-      # npm >= 11.5.1 speaks OIDC; node 24 ships it.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
-        timeout-minutes: 5
-        with:
-          node-version: 24
-          registry-url: "https://registry.npmjs.org"
-      # No package cache on the publish path: install straight from the registry.
-      - name: install root deps
-        timeout-minutes: 5
-        run: sh .github/scripts/bun-install.sh
-      - name: build
-        working-directory: packages/cli
-        run: bun run build
-      - name: publish at the tag's exact version
-        working-directory: packages/cli
-        run: |
-          version="$(node -p "require('./package.json').version")"
-          tag="${GITHUB_REF_NAME#v}"
-          if [ "$version" != "$tag" ]; then
-            echo "::error::packages/cli is $version but the tag is $tag: bump it in the release commit (docker/check-versions.ts guards this)"
-            exit 1
-          fi
-          # Idempotent: the owner publishes the first version by hand
-          # (bootstrap), so the tag's own run must skip, not fail, when the
-          # version is already on npm. Only E404 means "not published";
-          # any other `npm view` failure (network, auth) fails the job.
-          if view_out="$(npm view "@noitenow/cli@${version}" version 2>&1)"; then
-            echo "version ${version} is already published (${view_out}): skipping"
-            exit 0
-          fi
-          case "$view_out" in
-            *E404*)
-              echo "version ${version} is not on npm yet: publishing"
-              ;;
-            *)
-              echo "::error::npm view for @noitenow/cli@${version} failed:"
-              printf '%s\n' "$view_out"
-              exit 1
-              ;;
-          esac
-          case "$version" in
-            *-* ) dist_tag=alpha ;;
-            * ) dist_tag=latest ;;
-          esac
-          npm publish --tag "$dist_tag"
