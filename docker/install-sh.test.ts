@@ -126,6 +126,28 @@ describe("install.sh writes no identity", () => {
 
     expect(result.status).toBe(0);
     expect(hasActive(readEnv(), "RUNNER_TOKEN")).toBe(false);
+    expect(readEnv()).toContain("BASE_DOMAIN=noite.localhost");
+  });
+
+  test("a localhost .env without BASE_DOMAIN keeps the dev default on re-run", () => {
+    writeFileSync(
+      path.join(dir, ".env"),
+      "NOITE_IMAGE=ghcr.io/ryuzcorp/noite:0.3.0-beta.14\n"
+    );
+
+    // No public IP and no terminal: choosing a fresh domain must not run.
+    const result = runBash(
+      `${PRELUDE}
+       public_ip() { echo 203.0.113.9; }
+       can_ask() { return 1; }
+       write_config`,
+      {}
+    );
+
+    expect(result.status).toBe(0);
+    expect(readEnv()).toContain("BASE_DOMAIN=noite.localhost");
+    expect(hasActive(readEnv(), "RUNNER_TOKEN")).toBe(false);
+    expect(result.stderr).toContain("keeping the dev default noite.localhost");
   });
 
   test("a kept .env value survives a re-run without a prompt", () => {

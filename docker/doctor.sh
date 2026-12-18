@@ -27,10 +27,25 @@ if [ "${E2E_RAW_PORTS:-}" = 1 ]; then
   API="http://127.0.0.1:${E2E_API_PORT:-8080}"
   API_HOST=""
   PROJECT="${E2E_PROJECT:-noite-e2e}"
+  EDGE_OPTS=""
 else
   EDGE="http://127.0.0.1:${HTTP_PORT:-9080}"
   API="$EDGE"
   API_HOST="api.${BASE_HOST}"
+  EDGE_OPTS=""
+  # Direct TLS answers :80 with a 308 to https://api.<base>. Probe the HTTPS
+  # listener on loopback (real SNI + Host) so the edge auth checks below see
+  # the handler, not the redirect. `-k` because the certificate names the
+  # public host, not 127.0.0.1.
+  edge_probe="$(curl -s -o /dev/null -w '%{http_code}' -H "Host: ${API_HOST}" "${EDGE}/api/v1/projects" 2>/dev/null || true)"
+  case "$edge_probe" in
+  301 | 302 | 303 | 307 | 308)
+    HTTPS_PORT="${HTTPS_PORT:-443}"
+    EDGE="https://${API_HOST}:${HTTPS_PORT}"
+    API="$EDGE"
+    EDGE_OPTS="--insecure --resolve ${API_HOST}:${HTTPS_PORT}:127.0.0.1"
+    ;;
+  esac
   # The project `make` drives (it exports PROJECT); a direct run checks the
   # one .env names, else the default install.
   PROJECT="${_PROJECT_ARG:-${PROJECT:-noite}}"
@@ -51,10 +66,11 @@ check() {
 }
 
 api() {
+  # shellcheck disable=SC2086
   if [ -n "$API_HOST" ]; then
-    curl -fs -H "Host: ${API_HOST}" "$@"
+    curl -fs $EDGE_OPTS -H "Host: ${API_HOST}" "$@"
   else
-    curl -fs "$@"
+    curl -fs $EDGE_OPTS "$@"
   fi
 }
 
@@ -201,9 +217,9 @@ fi
 # gone), the API host routes to the runner (bearer grants only), and the
 # grant boundary holds at the edge (anonymous /api/v1 is refused, never routed
 # to a login page). Only the static contract `/api/v1/openapi.json` is public.
-check "edge serves no control UI on the bare base" sh -c "! curl -s -H 'Host: ${BASE_HOST}' -H 'Accept: text/html' '${EDGE}/' | grep -qi '<html>'"
-check "edge routes the API host" sh -c "curl -fs -H 'Host: api.${BASE_HOST}' -H 'Authorization: Bearer ${TOKEN}' '${EDGE}/v1/apps' >/dev/null"
-check "edge refuses anonymous /api/v1" sh -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: api.${BASE_HOST}' '${EDGE}/api/v1/projects')\" = 401"
-check "edge serves the public /api/v1 contract" sh -c "curl -fs -H 'Host: api.${BASE_HOST}' '${EDGE}/api/v1/openapi.json' >/dev/null"
+check "edge serves no control UI on the bare base" sh -c "! curl -s ${EDGE_OPTS} -H 'Host: ${BASE_HOST}' -H 'Accept: text/html' '${EDGE}/' | grep -qi '<html>'"
+check "edge routes the API host" sh -c "curl -fs ${EDGE_OPTS} -H 'Host: api.${BASE_HOST}' -H 'Authorization: Bearer ${TOKEN}' '${EDGE}/v1/apps' >/dev/null"
+check "edge refuses anonymous /api/v1" sh -c "test \"\$(curl -s ${EDGE_OPTS} -o /dev/null -w '%{http_code}' -H 'Host: api.${BASE_HOST}' '${EDGE}/api/v1/projects')\" = 401"
+check "edge serves the public /api/v1 contract" sh -c "curl -fs ${EDGE_OPTS} -H 'Host: api.${BASE_HOST}' '${EDGE}/api/v1/openapi.json' >/dev/null"
 
 exit "$fail"

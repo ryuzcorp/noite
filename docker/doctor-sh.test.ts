@@ -1,5 +1,11 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -101,5 +107,74 @@ describe("doctor.sh generation gate", () => {
 
     expect(result.stdout).not.toContain("FAIL pre-0.3 data");
     expect(result.stdout).toContain("newer Noite release");
+  });
+
+  test("a direct-TLS HTTP redirect probes the HTTPS edge on loopback", () => {
+    const bin = path.join(dir, "bin");
+    const curlLog = path.join(dir, "curl.log");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(
+      path.join(bin, "docker"),
+      `#!/bin/sh
+case "$1" in
+  ps) echo "deadbeef testproj_noite_1" ;;
+  exec) printf '%s' "$FAKE_READY" ;;
+  logs) exit 0 ;;
+  *) exit 0 ;;
+esac
+`
+    );
+    writeFileSync(
+      path.join(bin, "curl"),
+      `#!/bin/sh
+printf '%s\\n' "$*" >> "$FAKE_CURL_LOG"
+last=""
+for a in "$@"; do last="$a"; done
+case "$last" in
+  http://127.0.0.1:9080/api/v1/projects) printf 308; exit 0 ;;
+  https://api.example.com:443/api/v1/projects)
+    case "$*" in *"%{http_code}"*) printf 401 ;; esac
+    exit 0 ;;
+esac
+exit 0
+`
+    );
+
+    for (const name of ["docker", "curl"]) {
+      spawnSync("chmod", ["+x", path.join(bin, name)]);
+    }
+
+    const proc = spawnSync("sh", [DOCTOR], {
+      env: {
+        ...process.env,
+        BASE_DOMAIN: "example.com",
+        FAKE_CURL_LOG: curlLog,
+        FAKE_READY: JSON.stringify({
+          ok: true,
+          credentials: "scoped (rustfs)",
+          cgroups: { active: true, detail: "ok" },
+          snapshot: {
+            owner: true,
+            last_upload_secs_ago: null,
+            last_error: null,
+          },
+          sandbox: { enabled: false, detail: "off" },
+        }),
+        HTTPS_PORT: "443",
+        HTTP_PORT: "9080",
+        PATH: `${bin}:${process.env.PATH}`,
+        PROJECT: "testproj",
+        RUNNER_TOKEN: "tok",
+      },
+    });
+
+    const stdout = proc.stdout.toString();
+    const log = readFileSync(curlLog, "utf-8");
+
+    expect(proc.status).toBe(0);
+    expect(stdout).toContain("ok   edge refuses anonymous /api/v1");
+    expect(stdout).not.toContain("FAIL edge");
+    expect(log).toContain("--insecure --resolve api.example.com:443:127.0.0.1");
+    expect(log).toContain("https://api.example.com:443/api/v1/projects");
   });
 });

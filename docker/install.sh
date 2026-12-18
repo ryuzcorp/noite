@@ -486,9 +486,13 @@ refuse_prereset_install() {
 ensure_env_defaults() {
   ENV_ADDED=()
   # A `localhost`-family .env is a dev setup that compose.yaml's defaults
-  # already serve, so it is left alone.
+  # already serve, so only its domain is recorded (so later installer runs
+  # can keep it without prompting or choosing a public sslip domain). No
+  # secrets or public ports are written.
   case "$DOMAIN" in
-  localhost | *.localhost) return 0 ;;
+  localhost | *.localhost)
+    env_default BASE_DOMAIN "$DOMAIN"
+    return 0 ;;
   esac
   # `resolve_engine` normalizes this in the real flow; tests and hand runs
   # of `write_config` alone get the same default here.
@@ -565,8 +569,13 @@ write_config() {
     # (ensure_env_defaults); a set value is kept.
     DOMAIN=$(env_get BASE_DOMAIN)
     if [[ -z "$DOMAIN" ]]; then
-      warn "$NOITE_DIR/.env has no BASE_DOMAIN; choosing one now"
-      choose_domain
+      if [[ -n "${NOITE_DOMAIN:-}" ]]; then
+        warn "$NOITE_DIR/.env has no BASE_DOMAIN; choosing one now"
+        choose_domain
+      else
+        DOMAIN="noite.localhost"
+        warn "$NOITE_DIR/.env has no BASE_DOMAIN; keeping the dev default $DOMAIN"
+      fi
     elif [[ -n "${NOITE_DOMAIN:-}" && "$NOITE_DOMAIN" != "$DOMAIN" ]]; then
       warn "keeping BASE_DOMAIN=$DOMAIN (uninstall to start over)"
     else
