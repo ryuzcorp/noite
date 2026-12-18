@@ -1,4 +1,4 @@
-//! Typed v2 CI reads and run lifecycle (stack spec §8.1, §10).
+//! Typed CI reads and run lifecycle (stack spec §8.1, §10).
 //!
 //! Thin adapters over [`crate::workflows`], the same functions the (future)
 //! MCP tools will call, so HTTP and MCP cannot disagree. Queueing a run pins
@@ -62,7 +62,7 @@ async fn audit(
     }
 }
 
-/// v2 route table for this module. The parent merges it into the combined
+/// Route table for this module. The parent merges it into the combined
 /// `/api/v1` router under the scoped-grant middleware.
 pub fn router() -> Router<AppState> {
     use super::farol::FarolRouteExt;

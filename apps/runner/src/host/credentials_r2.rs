@@ -16,8 +16,9 @@
 //! is cache eviction plus Cloudflare-side expiry (temporary credentials
 //! cannot be listed or deleted; the TTL bounds them).
 //!
-//! Prefix shapes are Noite's, not Outer's: `fleets/{slug}/` for an app and
-//! `envs/{slug}/{label}/` for a preview environment. Outer's one
+//! Prefix shapes are Noite's, not Outer's: `fleets/{slug}/` for an app,
+//! `envs/{slug}/{label}/` for a preview environment, and
+//! `replays/{id}/{base|head}/` for a Replay side. Outer's one
 //! `fleets/{slug}/wake-` legacy exception does not exist here (Noite has no
 //! wake keys), so every legal prefix is slash-terminated.
 
@@ -44,9 +45,10 @@ fn should_reuse(age: Duration, refresh_after: Duration) -> bool {
         .is_some_and(|left| left >= REUSE_MARGIN)
 }
 
-/// The only prefix shapes this provider ever mints for: an app's fleet root
-/// or an environment's root. Non-empty, relative, free of `..`, always
-/// slash-terminated — the trailing `/` keeps `fleets/a/` off `fleets/ab/`.
+/// The only prefix shapes this provider ever mints for: an app's fleet root,
+/// an environment's root, or a Replay side's root. Non-empty, relative, free
+/// of `..`, always slash-terminated — the trailing `/` keeps `fleets/a/` off
+/// `fleets/ab/`.
 pub fn validate_prefix(prefix: &str) -> anyhow::Result<()> {
     if prefix.is_empty() {
         anyhow::bail!("credential prefix must not be empty");
@@ -60,15 +62,28 @@ pub fn validate_prefix(prefix: &str) -> anyhow::Result<()> {
     if !prefix.ends_with('/') {
         anyhow::bail!("credential prefix {prefix:?} must end with '/'");
     }
-    let rest = prefix.trim_end_matches('/');
+    // Strip exactly one trailing slash: a second slash would be an empty
+    // extra segment and must not collapse into a valid shape.
+    let rest = prefix
+        .strip_suffix('/')
+        .expect("ends_with('/') checked above");
     let mut parts = rest.split('/');
     match (parts.next(), parts.next(), parts.next(), parts.next()) {
         (Some("fleets"), Some(slug), None, None) if !slug.is_empty() => Ok(()),
         (Some("envs"), Some(slug), Some(label), None) if !slug.is_empty() && !label.is_empty() => {
             Ok(())
         }
+        (Some("replays"), Some(id), Some(side), None)
+            if !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                && matches!(side, "base" | "head") =>
+        {
+            Ok(())
+        }
         _ => anyhow::bail!(
-            "credential prefix {prefix:?} must be fleets/<slug>/ or envs/<slug>/<label>/"
+            "credential prefix {prefix:?} must be fleets/<slug>/, envs/<slug>/<label>/, or replays/<id>/<base|head>/"
         ),
     }
 }
@@ -463,6 +478,8 @@ mod tests {
             "fleets/a-b_2/",
             "envs/shop/preview/",
             "envs/a-b_2/label-9/",
+            "replays/abc123/base/",
+            "replays/r-1_2/head/",
         ] {
             validate_prefix(ok).expect("scoped shape validates");
             validate_prefixes(&[ok.to_string()]).expect("grant list validates");
@@ -480,6 +497,18 @@ mod tests {
             "envs//label/",
             "other/shop/",
             "fleets/shop/wake-",
+            "fleets/shop//",
+            "replays/",
+            "replays/id/",
+            "replays/id/other/",
+            "replays/id/base/extra/",
+            "replays/id/base//",
+            "replays//base/",
+            "replays/id//",
+            "replays/a b/base/",
+            "replays/a.b/base/",
+            "replays/../base/",
+            "replays/id/base",
             "deploy/",
             "deploy-blobs/x/",
         ] {
@@ -579,7 +608,7 @@ mod tests {
         assert!(!should_reuse(Duration::from_secs(7 * 86400), refresh));
     }
 
-    /// Fail-before evidence for the hosted guarantee: the provider mints
+    /// Fail-before evidence for the cloud guarantee: the provider mints
     /// nothing without a session-capable grant — the mint path validates the
     /// shape before any network, so an unscoped prefix never reaches
     /// Cloudflare even when the minter is fully configured.

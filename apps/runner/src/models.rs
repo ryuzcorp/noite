@@ -827,7 +827,7 @@ pub struct ProjectStateRow {
 }
 
 /// A project's browser-telemetry switch: one row per project that set the
-/// switch explicitly. Absent means ON (the hosted default), so projects
+/// switch explicitly. Absent means ON (the cloud default), so projects
 /// created before the switch existed report until opted out. Kept off
 /// `project_edge`: that writer deletes default rows, which would silently
 /// reset an explicit opt-out.

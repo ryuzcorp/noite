@@ -13,9 +13,9 @@
 //! validated and normalized by `service::domains`; this module only maps
 //! auth scopes and the wire shapes. Reads need `project:read` or
 //! `instance:domains`; mutations (add, remove, verify-on-status) follow
-//! v2's `require_mutation(..., Scope::InstanceDomains, ...)` gate. Pending
+//! the runner API's `require_mutation(..., Scope::InstanceDomains, ...)` gate. Pending
 //! challenge tokens (`ownership_verification`) are revealed only to callers
-//! that may manage domains (`instance:domains`), matching v2's
+//! that may manage domains (`instance:domains`), matching the runner API's
 //! `settings_domain`. The traffic target is the operator's
 //! `NOITE_CF_FALLBACK_HOST` when configured, else the install's base domain
 //! (a CNAME to the instance resolves to the runner's edge).
@@ -78,7 +78,7 @@ fn status_word(row: &AppDomain) -> &'static str {
 }
 
 /// Pending claims surface Noite's TXT challenge in Void's shape only to
-/// callers that may manage domains (`instance:domains`), matching v2's
+/// callers that may manage domains (`instance:domains`), matching the runner API's
 /// `settings_domain`; verified claims drop it (upstream drops the challenge
 /// once ownership is proven).
 fn ownership_verification(row: &AppDomain, can_manage: bool) -> Option<Value> {
@@ -355,7 +355,7 @@ pub async fn status_handler(
     };
     let mut verification_errors: Vec<String> = Vec::new();
     // Verifying flips a pending claim (a write), so only a caller that holds
-    // `instance:domains` triggers the DNS/CF poll (matching v2's mutation
+    // `instance:domains` triggers the DNS/CF poll (matching the runner API's mutation
     // scope); other readers see the stored state without the token.
     if !claim.is_verified() && can_manage {
         match service::domains::verify(&state, &app.id, &hostname, Some("admin")).await {
@@ -765,7 +765,7 @@ mod tests {
         assert_eq!(status, StatusCode::FORBIDDEN);
 
         // A project-scoped deploy token cannot manage domains even on its
-        // own project: domain mutations need `instance:domains` (v2 parity).
+        // own project: domain mutations need `instance:domains` (runner API parity).
         let (status, body) = roundtrip(
             router_app(&state),
             request(

@@ -12,7 +12,7 @@
 //! [`crate::api::router`] outside the v1 bearer middleware:
 //! [`public_router`] carries no credential (discovery, the browser login
 //! page, single-use codes/tokens), [`router`] enforces runner grants (the
-//! same [`crate::authority`] policy as the v2 API, no second identity
+//! same [`crate::authority`] policy as the runner API, no second identity
 //! store).
 //!
 //! Blunt edges of the spike (see the §13 gap list): edge rule translation

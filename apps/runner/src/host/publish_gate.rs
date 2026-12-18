@@ -6,7 +6,7 @@
 //! coordinates plus an extracted text manifest of the built tree — paths,
 //! sizes and content hashes for every file, plus content for reviewable
 //! files, never live secrets (sealed env values are injected after
-//! activation, so they cannot appear here). Hosted tenancy sends the
+//! activation, so they cannot appear here). Cloud tenancy sends the
 //! complete manifest ([`build_complete_text_manifest`]); other tenancies
 //! keep the sampled excerpts. The hook answers `allow | deny | hold`
 //! with an optional human reason.
@@ -148,8 +148,8 @@ pub fn build_text_manifest(root: &Path) -> anyhow::Result<TextManifest> {
     Ok(manifest)
 }
 
-/// Hosted-profile manifest caps: the complete-manifest sibling of the
-/// sampled builder above. The hosted receiver reviews only what it is
+/// Cloud-profile manifest caps: the complete-manifest sibling of the
+/// sampled builder above. The cloud receiver reviews only what it is
 /// sent, so completeness is a sender obligation: every reviewable file
 /// travels in full, and anything the caps cannot carry fails the deploy
 /// here instead of travelling truncated or unnamed.
@@ -175,20 +175,20 @@ const MAX_REVIEWABLE_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_REVIEWABLE_TEXT_BYTES: u64 = 8 * 1024 * 1024;
 /// Longest accepted manifest path, in bytes (the receiver's bound).
 const MAX_COMPLETE_PATH_BYTES: usize = 1024;
-/// Largest serialized hosted gate request: the receiver's body bound.
+/// Largest serialized cloud gate request: the receiver's body bound.
 /// Escaping can expand in-caps text past it, so the serialized length is
 /// checked before sending (see `consult_inner`).
-const MAX_HOSTED_REQUEST_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_CLOUD_REQUEST_BYTES: u64 = 16 * 1024 * 1024;
 /// Script extensions that can carry visitor-visible copy (mirrors the
-/// receiver's hosted classification exactly).
+/// receiver's cloud classification exactly).
 const SCRIPT_EXTS: &[&str] = &["ts", "tsx", "js", "jsx", "mjs"];
 
-/// Whether the complete (hosted-profile) manifest applies: the gate is
-/// configured and the instance runs hosted tenancy. Every other tenancy
+/// Whether the complete (cloud-profile) manifest applies: the gate is
+/// configured and the instance runs cloud tenancy. Every other tenancy
 /// keeps the sampled builder above, and an unconfigured gate builds no
-/// manifest at all — disclosure never widens outside the hosted profile.
+/// manifest at all — disclosure never widens outside the cloud profile.
 pub fn uses_complete_manifest(cfg: &Config) -> bool {
-    is_configured(cfg) && cfg.tenancy.is_hosted()
+    is_configured(cfg) && cfg.tenancy.is_cloud()
 }
 
 /// Credential-shaped paths whose content never travels, whatever the
@@ -248,7 +248,7 @@ fn file_stem(lower: &str) -> &str {
 }
 
 /// Whether `rel` carries reviewable copy in a built tree. This mirrors
-/// the receiver's hosted classification verbatim — dot-segments and
+/// the receiver's cloud classification verbatim — dot-segments and
 /// `node_modules` segments are unreviewable, an exact
 /// `manifest.webmanifest` basename is JSON, `.svg`/`.sql`/`.html`/
 /// `.md`/`.txt`/`.json` anywhere in the built tree (any `dist/` prefix
@@ -306,7 +306,7 @@ fn is_valid_manifest_path(rel: &str) -> bool {
             .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
 }
 
-/// Walk `root` into a complete [`TextManifest`] for the hosted profile.
+/// Walk `root` into a complete [`TextManifest`] for the cloud profile.
 /// Deterministic: files sort by relative path. Fail-closed throughout —
 /// over the file cap, a reviewable file over its cap or the total text
 /// cap, binary or non-UTF-8 reviewable content, a symlink or unsupported
@@ -565,18 +565,18 @@ async fn consult_inner(
             return error_verdict(on_error, format!("gate request does not serialize: {e}"));
         }
     };
-    // Hosted profile: the serialized request must fit the receiver's
+    // Cloud profile: the serialized request must fit the receiver's
     // body cap before anything is sent. This refuses regardless of the
     // on_error policy — escaping can push an in-caps manifest past the
     // receiver bound, and an allow-on-error must never wave content
     // through unreviewed.
-    if fail_closed_on_oversize && body.len() as u64 > MAX_HOSTED_REQUEST_BYTES {
+    if fail_closed_on_oversize && body.len() as u64 > MAX_CLOUD_REQUEST_BYTES {
         return GateVerdict {
             proceed: false,
             decision: "error-deny".to_string(),
             log_line: format!(
                 "publish gate: gate request over the {} MiB cap (failing closed)",
-                MAX_HOSTED_REQUEST_BYTES / (1024 * 1024)
+                MAX_CLOUD_REQUEST_BYTES / (1024 * 1024)
             ),
             latency_ms: 0,
         };
@@ -1107,7 +1107,7 @@ mod tests {
     }
 
     #[test]
-    fn complete_manifest_is_hosted_only() {
+    fn complete_manifest_is_cloud_only() {
         let mut cfg = crate::config::config_for_tests();
         assert!(
             !uses_complete_manifest(&cfg),
@@ -1119,10 +1119,10 @@ mod tests {
             !uses_complete_manifest(&cfg),
             "single tenancy keeps the sampled manifest"
         );
-        cfg.tenancy = crate::config::Tenancy::Hosted;
+        cfg.tenancy = crate::config::Tenancy::Cloud;
         assert!(
             uses_complete_manifest(&cfg),
-            "hosted tenancy with a configured gate sends the complete manifest"
+            "cloud tenancy with a configured gate sends the complete manifest"
         );
     }
 
@@ -1242,7 +1242,7 @@ mod tests {
                 "query.sql",
                 "src/worker.ts",
             ],
-            "mirrors the receiver's hosted classification: built JSON and any dist/ class are reviewable; dot-segments, test scripts and non-class extensions are not"
+            "mirrors the receiver's cloud classification: built JSON and any dist/ class are reviewable; dot-segments, test scripts and non-class extensions are not"
         );
         assert_eq!(
             manifest.files.len(),
@@ -1411,10 +1411,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hosted_oversize_request_is_refused_before_http_even_on_allow() {
+    async fn cloud_oversize_request_is_refused_before_http_even_on_allow() {
         let stub = gate_stub("allow").await;
         let mut cfg = gated_cfg(&stub);
-        cfg.tenancy = crate::config::Tenancy::Hosted;
+        cfg.tenancy = crate::config::Tenancy::Cloud;
         cfg.publish_gate_on_error = PublishGateOnError::Allow;
         let mut request = test_request();
         // 8 MiB of quotes serializes past 16 MiB (each quote escapes).
@@ -1422,7 +1422,7 @@ mod tests {
         let verdict = consult(&cfg, &request).await;
         assert!(
             !verdict.proceed,
-            "a hosted oversize request refuses even under on_error=allow: {}",
+            "a cloud oversize request refuses even under on_error=allow: {}",
             verdict.log_line
         );
         assert_eq!(verdict.decision, "error-deny");

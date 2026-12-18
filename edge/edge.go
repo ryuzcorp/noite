@@ -768,7 +768,7 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 	// prefix, limits, hook dispatch for ordinary pages, wake and the
 	// fleet. The script is suppressed on a look-admitted render (the
 	// recorder owns that page); the beacon carries its own dispatch.
-	// A hosted hand-back upstream reserves both paths even after an
+	// A cloud hand-back upstream reserves both paths even after an
 	// opt-out. An inconsistent enabled route without one must still
 	// fail closed in serveBeacon rather than leaking a beacon to a fleet.
 	telemetryPaths := mode.appShape() && (snap.tab.ApiUpstream != "" || route.BrowserTelemetry)

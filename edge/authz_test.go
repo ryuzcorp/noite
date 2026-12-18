@@ -757,7 +757,7 @@ func TestAuthzReservedCookiesOnCustomDomains(t *testing.T) {
 	}
 }
 
-// TestAuthzIsolateStripsReservedCookiesBothWays exercises the hosted
+// TestAuthzIsolateStripsReservedCookiesBothWays exercises the cloud
 // shared-domain branch (Isolate=true) the runner uses by default.
 func TestAuthzIsolateStripsReservedCookiesBothWays(t *testing.T) {
 	h := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter, _ *http.Request, p authzPayload) {

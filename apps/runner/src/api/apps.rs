@@ -18,7 +18,7 @@ use crate::AppState;
 use crate::{Readiness, ReadyFailure};
 
 /// Live cgroup contribution to `/ready`: a failed fleet limit trips
-/// install-wide containment after boot, so `multi` and `hosted` refuse
+/// install-wide containment after boot, so `multi` and `cloud` refuse
 /// exactly like a boot-time failure while `single` keeps warning.
 fn cgroup_readiness(tenancy: &Tenancy, active: bool, detail: &str) -> Option<ReadyFailure> {
     (!active && tenancy.enforces_isolation()).then(|| ReadyFailure::Cgroups(detail.to_string()))
@@ -94,7 +94,7 @@ pub async fn ready(State(state): State<AppState>) -> impl IntoResponse {
         let iso = state.isolation.read().await;
         // The live probe, not the boot snapshot: a capability that failed
         // after boot blocks here exactly like a boot-time failure. Only an
-        // enforcing install (`multi`, `hosted`) blocks; single runs the
+        // enforcing install (`multi`, `cloud`) blocks; single runs the
         // checks and warns.
         let iso_failures = iso.failures();
         if iso.blocked() {
@@ -156,20 +156,16 @@ pub async fn ready(State(state): State<AppState>) -> impl IntoResponse {
     let credential_sweep = crate::host::credentials::orphan_sweep_status();
     // Sandbox plane: informational only, never fails the gate.
     let sandbox = crate::host::sandbox::plane::sandbox_status(state.config.sandbox_disabled);
-    let hosted_without_isolation =
-        state.config.tenancy.is_hosted() && !state.config.cookie_isolation;
+    let cloud_without_isolation = state.config.tenancy.is_cloud() && !state.config.cookie_isolation;
     let body = json!({ "ok": failing.is_empty(), "service": "noite-runner",
         "tenancy": state.config.tenancy.as_str(),
-        // Stack spec §4.10: the hosted profile serves strangers through the
-        // service principal only, so the human/developer surfaces refuse.
-        "hosted": crate::api::farol_hosted::ready_surface(state.config.tenancy.is_hosted()),
-        // Shared-domain cookie isolation: on by default in hosted, so off
+        // Shared-domain cookie isolation: on by default in cloud, so off
         // there means an explicit opt-out (warned at boot). Informational
         // only — never fails the gate — but visible next to the tenancy.
         "cookie_isolation": {
             "enabled": state.config.cookie_isolation,
-            "warning": hosted_without_isolation.then_some(
-                "NOITE_COOKIE_ISOLATION=0 with NOITE_TENANCY=hosted: app cookies are not isolated on shared base domains"
+            "warning": cloud_without_isolation.then_some(
+                "NOITE_COOKIE_ISOLATION=0 with NOITE_TENANCY=cloud: app cookies are not isolated on shared base domains"
             ),
         },
         "cgroups": { "active": cgroups_active, "detail": cgroups_detail },
@@ -379,6 +375,36 @@ async fn state_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ready_reports_cloud_tenancy_without_hosted_block() {
+        use tower::ServiceExt as _;
+        let h = crate::api::tests::Harness::with_config(|cfg| {
+            cfg.tenancy = Tenancy::Cloud;
+            cfg.app_uid_base = Some(crate::config::APP_UID_BASE);
+        })
+        .await;
+        let res = h
+            .router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/ready")
+                    .body(axum::body::Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("ready response");
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(body["tenancy"], "cloud");
+        assert!(body.get("hosted").is_none(), "{body}");
+        assert!(body["cookie_isolation"].is_object(), "{body}");
+        assert!(body.get("edge_ingress").is_some(), "{body}");
+        h.finish().await;
+    }
 
     /// The state stream feeds every live badge and the Deployments pause line:
     /// a frame built without the automatic-deploy annotation reported

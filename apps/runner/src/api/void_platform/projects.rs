@@ -81,7 +81,7 @@ pub async fn app_scoped(
 }
 
 /// Refusal audit: denied creates/deletes are recorded with the acting
-/// grant, like v2's `require_mutation` refusals.
+/// grant, like the runner API's `require_mutation` refusals.
 async fn audit_refused(
     pool: &sqlx::SqlitePool,
     access: &Access,
@@ -330,7 +330,7 @@ pub async fn delete_handler(
     Extension(access): Extension<Access>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    // Deletion follows v2's project lifecycle gate: an instance-scoped grant
+    // Deletion follows the runner API's project lifecycle gate: an instance-scoped grant
     // with `instance:projects` (the browser-login grant carries it and never
     // `instance:admin`). A project-scoped CI token cannot delete its project,
     // and an instance admin wildcard still passes. The gate runs before the

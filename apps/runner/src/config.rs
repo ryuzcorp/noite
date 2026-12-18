@@ -127,11 +127,12 @@ pub fn strip_endpoint_userinfo(endpoint: &str) -> String {
 pub enum Tenancy {
     Single,
     Multi,
-    /// Mutually hostile strangers (stack spec §4.4): every multi check
-    /// plus one uid per project for fleets and builds, per-project cgroup
-    /// caps, a per-project egress fence, scoped R2 credentials and
-    /// fail-closed `/ready`. Explicit opt-in only, never the default.
-    Hosted,
+    /// Full managed-cloud platform profile (stack spec §4.4): every multi
+    /// check plus one uid per project for fleets and builds, per-project
+    /// cgroup caps, a per-project egress fence, scoped R2 credentials and
+    /// fail-closed `/ready`, with every Noite platform surface enabled.
+    /// Explicit opt-in only, never the default.
+    Cloud,
 }
 
 impl Tenancy {
@@ -139,18 +140,18 @@ impl Tenancy {
         match self {
             Tenancy::Single => "single",
             Tenancy::Multi => "multi",
-            Tenancy::Hosted => "hosted",
+            Tenancy::Cloud => "cloud",
         }
     }
 
     /// Whether this mode enforces tenant isolation at all: multi and
-    /// hosted fail closed on missing containment, single only warns.
+    /// cloud fail closed on missing containment, single only warns.
     pub fn enforces_isolation(&self) -> bool {
         !matches!(self, Tenancy::Single)
     }
 
-    pub fn is_hosted(&self) -> bool {
-        matches!(self, Tenancy::Hosted)
+    pub fn is_cloud(&self) -> bool {
+        matches!(self, Tenancy::Cloud)
     }
 
     pub fn is_single(&self) -> bool {
@@ -199,7 +200,7 @@ pub enum PublishGateOnError {
     Allow,
 }
 
-/// External edge-authorization hook (stack spec §4.5/§4.4, hosted tenancy):
+/// External edge-authorization hook (stack spec §4.5/§4.4, cloud tenancy):
 /// the operator-configured Unix socket the edge consults before any wake or
 /// fleet forwarding. It carries its own secret, so the hook can
 /// prove the request came from this edge; the edge table carries it to the
@@ -458,22 +459,23 @@ fn parse_edge_auth(state_path_prefix: &str, problems: &mut Vec<String>) -> Optio
     }
 }
 
-fn parse_tenancy(raw: Option<&str>, base_domain: &str) -> Tenancy {
+fn parse_tenancy(raw: Option<&str>, base_domain: &str) -> Result<Tenancy, String> {
     let raw = raw
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(|v| v.to_ascii_lowercase());
     match raw.as_deref() {
-        Some("single") => Tenancy::Single,
-        Some("multi") => Tenancy::Multi,
-        Some("hosted") => Tenancy::Hosted,
-        _ => {
-            if is_localhost_domain(base_domain) {
-                Tenancy::Single
-            } else {
-                Tenancy::Multi
-            }
-        }
+        Some("single") => Ok(Tenancy::Single),
+        Some("multi") => Ok(Tenancy::Multi),
+        Some("cloud") => Ok(Tenancy::Cloud),
+        Some(other) => Err(format!(
+            "NOITE_TENANCY={other:?} is not a valid tenancy (expected `single`, `multi` or `cloud`)"
+        )),
+        None => Ok(if is_localhost_domain(base_domain) {
+            Tenancy::Single
+        } else {
+            Tenancy::Multi
+        }),
     }
 }
 
@@ -1122,7 +1124,7 @@ impl VoidProxyConfig {
     /// problems: shapes first, then the cross-field rules that would
     /// otherwise fail only at send time. The runner itself sends mail, so a
     /// loopback SMTP sink with `none` security works in every tenancy; any
-    /// remote relay in multi/hosted tenancy must still be publicly
+    /// remote relay in multi/cloud tenancy must still be publicly
     /// reachable (the previous SSRF/private-address policy).
     fn validate(&self, tenancy: Tenancy, problems: &mut Vec<String>) {
         if !self.email_domain.is_empty()
@@ -1180,7 +1182,7 @@ impl VoidProxyConfig {
         };
         if let Some(reason) = smtp_refusal {
             problems.push(format!(
-                "NOITE_SMTP_HOST {:?} is unreachable in multi/hosted tenancy ({}; use a publicly reachable relay)",
+                "NOITE_SMTP_HOST {:?} is unreachable in multi/cloud tenancy ({}; use a publicly reachable relay)",
                 self.smtp_host, reason
             ));
         }
@@ -1201,7 +1203,7 @@ impl VoidProxyConfig {
                     };
                     if let Some((host, reason)) = egress_refusal {
                         problems.push(format!(
-                            "NOITE_AI_BASE_URL host {:?} is unreachable from tenant fleets in multi/hosted tenancy ({}; fleet egress rejects loopback and private destinations, so use a publicly reachable endpoint)",
+                            "NOITE_AI_BASE_URL host {:?} is unreachable from tenant fleets in multi/cloud tenancy ({}; fleet egress rejects loopback and private destinations, so use a publicly reachable endpoint)",
                             host, reason
                         ));
                     }
@@ -1350,19 +1352,19 @@ pub fn is_local_domain(domain: &str) -> bool {
 /// `/etc/passwd` (docker/Dockerfile) because Node's `os.userInfo()` throws
 /// for a uid with no passwd entry.
 pub const BUILD_UID_BASE: u32 = 10030;
-/// First uid of the reserved per-project range for hosted tenancy (stack
+/// First uid of the reserved per-project range for cloud tenancy (stack
 /// spec §4.4). One uid per project covers its fleets AND its builds — the
 /// shared fleet uid plus cgroup attribution is not enough against hostile
 /// tenants. Must not overlap the build range or a system user; unlike the
-/// baked build range it is operator-configured, so `host::hosted_uids`
+/// baked build range it is operator-configured, so `host::cloud_uids`
 /// materializes it into `/etc/passwd`/`/etc/group` at boot (Node's
 /// `os.userInfo()` throws for a uid with no passwd entry).
 pub const APP_UID_BASE: u32 = 200_000;
-/// Projects covered by the hosted uid range (one uid per project).
+/// Projects covered by the cloud uid range (one uid per project).
 pub const APP_UID_RANGE: u32 = 1024;
-/// Lowest hosted project uid: system and container users live below.
+/// Lowest cloud project uid: system and container users live below.
 pub const APP_UID_MIN: u32 = 100_000;
-/// Hosted project uids stay below this: container runtimes hand out subuids
+/// Cloud project uids stay below this: container runtimes hand out subuids
 /// from 600000 up. Boot also refuses to materialize an end past it.
 pub const APP_UID_MAX_END: u32 = 600_000;
 /// Apps covered by the build uid range (one uid per app).
@@ -2319,7 +2321,7 @@ pub struct Config {
     /// runner re-pushes live on every lifecycle event (`CADDY_ROUTES_PATH`).
     pub routes_path: String,
     pub cello_bin: String,
-    /// Largest R2 object the v2 data upload route spools to disk before
+    /// Largest R2 object the data upload route spools to disk before
     /// `cello r2 put` (`RUNNER_FAROL_R2_UPLOAD_CAP`, 100 MiB). The body
     /// streams chunk by chunk into a spool file, so the runner never holds
     /// the whole object in memory; past the cap the upload is refused with
@@ -2383,7 +2385,7 @@ pub struct Config {
     /// (`RUNNER_FLEET_CPU_MAX`, `50000 100000` = half a core: the Outer
     /// `OUTER_FLEET_CPU_MAX` default): every fleet leaf carries it as
     /// `cpu.max`, so a spinner burns its own quota instead of starving its
-    /// neighbours (SPEC, Hosted tenancy). Platform-wide — the per-project
+    /// neighbours (SPEC, Cloud tenancy). Platform-wide — the per-project
     /// `PUT …/limits` knob is memory; CPU needs no per-app override because
     /// the quota already shares the box fairly.
     pub fleet_cpu_max: String,
@@ -2555,10 +2557,10 @@ pub struct Config {
     /// `base: None` = no uid drop (dev only, single-tenant).
     pub build_uid_base: Option<u32>,
     pub build_uid_range: u32,
-    /// The per-project uid range for hosted tenancy: `[base, base + range)`,
+    /// The per-project uid range for cloud tenancy: `[base, base + range)`,
     /// allocated one-to-one to projects (`db::alloc::ensure_app_uid`). A
-    /// hosted project's fleets AND builds share its uid, and no two projects
-    /// share one (stack spec §4.4). `base: None` disables the range; hosted
+    /// cloud project's fleets AND builds share its uid, and no two projects
+    /// share one (stack spec §4.4). `base: None` disables the range; cloud
     /// refuses to boot without it.
     pub app_uid_base: Option<u32>,
     pub app_uid_range: u32,
@@ -2579,16 +2581,17 @@ pub struct Config {
     /// even when the tunnel is off (a typo'd value must fail loudly, never
     /// arm a wider bind on a later enable).
     pub tunnel_edge_bind: String,
-    /// How much runner API the public tunnel may carry, from
+    /// How much runner API the public-facing loopback edge may carry, from
     /// `NOITE_TUNNEL_PUBLIC_API` (`tailscale-only` default, `grants`).
-    /// Rendered into the tunnel listener only: `tailscale-only` 404s the
-    /// `api`/`git` routes there, `grants` serves the same table as direct
-    /// mode (every route still enforces its own grant).
+    /// Rendered for both `tunnel` and `external` ingress: `tailscale-only`
+    /// 404s the `api`/`git`/`id` routes there, `grants` serves them too
+    /// (every route still enforces its own grant).
     pub tunnel_public_api: crate::host::tunnel::PublicApiMode,
     /// External ingress (stack spec §4.1, `NOITE_INGRESS=external`): the edge
     /// serves the loopback bind only, no `cloudflared` is supervised, and no
-    /// public site is rendered — platform API hosts stay off the public
-    /// internet while the co-located product reaches the edge on loopback.
+    /// public site is rendered — the co-located product reaches the edge on
+    /// loopback, and `tunnel_public_api=grants` exposes the platform hosts
+    /// through that same loopback edge.
     pub external_ingress: bool,
     /// The uids allowed to dial the external-ingress loopback edge
     /// (`NOITE_EXTERNAL_INGRESS_UID`, comma-separated, order preserved —
@@ -2618,7 +2621,7 @@ pub struct Config {
     /// [`cookie_prefix`] `__Host-` names on the way out and mapped back on
     /// the way in, with the `document.cookie` shim. Never applies to
     /// custom domains. On by default in every multi-tenant mode (`multi`
-    /// and `hosted`; explicit opt-out warns at boot and reads on `/ready`);
+    /// and `cloud`; explicit opt-out warns at boot and reads on `/ready`);
     /// opt-in in single.
     pub cookie_isolation: bool,
     /// Isolation cookie prefix (`NOITE_COOKIE_PREFIX`, default `__Host-n.`):
@@ -2758,7 +2761,17 @@ impl Config {
         });
         let auto_https =
             parse_auto_https(env::var("CADDY_AUTO_HTTPS").ok().as_deref(), &base_domain);
-        let tenancy = parse_tenancy(env::var("NOITE_TENANCY").ok().as_deref(), &base_domain);
+        let tenancy = match parse_tenancy(env::var("NOITE_TENANCY").ok().as_deref(), &base_domain) {
+            Ok(tenancy) => tenancy,
+            Err(problem) => {
+                env_problems.push(problem);
+                if is_localhost_domain(&base_domain) {
+                    Tenancy::Single
+                } else {
+                    Tenancy::Multi
+                }
+            }
+        };
         let credential_setting = ProviderSetting::parse(
             env::var("NOITE_CREDENTIAL_PROVIDER").ok().as_deref(),
             &mut env_problems,
@@ -2885,7 +2898,7 @@ impl Config {
         }
         let edge_auth = parse_edge_auth(&state_path_prefix, &mut env_problems);
         // Hostile strangers share base domains in every multi-tenant mode
-        // (`multi` and `hosted`), so isolation defaults on there: reaching
+        // (`multi` and `cloud`), so isolation defaults on there: reaching
         // boot with it off means an explicit opt-out, which the boot log
         // warns about and `/ready` reports. Any other explicit value besides
         // the bool spellings below is a boot problem, like every other
@@ -2900,7 +2913,7 @@ impl Config {
             Some("0") | Some("false") | Some("no") | Some("off") => false,
             Some(other) => {
                 env_problems.push(format!(
-                    "NOITE_COOKIE_ISOLATION={other:?} must be a bool (1/true/yes/on or 0/false/no/off); unset defaults to the tenancy (on for multi and hosted)"
+                    "NOITE_COOKIE_ISOLATION={other:?} must be a bool (1/true/yes/on or 0/false/no/off); unset defaults to the tenancy (on for multi and cloud)"
                 ));
                 false
             }
@@ -3373,21 +3386,6 @@ impl Config {
             ),
             env_problems,
         };
-        let mut cfg = cfg;
-        if cfg.tenancy.is_hosted() {
-            // Stack spec §4.10: sandboxes are off on hosted installs — the
-            // engine plane never starts (the boot gates key off
-            // `sandbox_disabled`) and no workspace opens. Deliberately no
-            // `NOITE_HOSTED_ALLOW_SANDBOXES` escape hatch: re-enabling is an
-            // owner decision that re-opens this site first.
-            if !cfg.sandbox_disabled || cfg.farol_sandbox.enabled {
-                tracing::warn!(
-                    "NOITE_TENANCY=hosted forces sandboxes off (ignoring NOITE_SANDBOX / NOITE_FAROL_SANDBOX_ENABLE)"
-                );
-            }
-            cfg.sandbox_disabled = true;
-            cfg.farol_sandbox.enabled = false;
-        }
         cfg.validate()?;
         Ok(cfg)
     }
@@ -3406,27 +3404,27 @@ impl Config {
         Ok(())
     }
 
-    /// Why `hosted` cannot boot with these credentials, if it cannot:
+    /// Why `cloud` cannot boot with these credentials, if it cannot:
     /// mutually hostile strangers require prefix-scoped keys per project, so
     /// the root fallback `multi` names as a warned mode is a refusal here
     /// (stack spec §4.4). `auto` against an unidentified store is still
     /// undecided when [`from_env`](Self::from_env) validates; the same call
     /// after [`resolve_credentials`](Self::resolve_credentials) refuses the
     /// boot there. Other tenancies always keep the root mode unchanged.
-    pub fn hosted_credentials_refusal(&self) -> Option<String> {
-        if !self.tenancy.is_hosted() {
+    pub fn cloud_credentials_refusal(&self) -> Option<String> {
+        if !self.tenancy.is_cloud() {
             return None;
         }
         match &self.credentials {
             Credentials::Scoped(_) => None,
             Credentials::Root { reason } => Some(format!(
-                "NOITE_TENANCY=hosted requires prefix-scoped bucket credentials, but the provider \
+                "NOITE_TENANCY=cloud requires prefix-scoped bucket credentials, but the provider \
                  fell back to the root keys ({reason}); configure R2 temporary credentials \
                  (NOITE_CREDENTIAL_PROVIDER=r2 with NOITE_R2_ACCOUNT_ID and NOITE_R2_API_TOKEN) or \
                  an IAM provider for this store, or run NOITE_TENANCY=multi"
             )),
             Credentials::Detect => Some(
-                "NOITE_TENANCY=hosted cannot boot until the bucket credentials resolve to a \
+                "NOITE_TENANCY=cloud cannot boot until the bucket credentials resolve to a \
                  scoped provider (NOITE_CREDENTIAL_PROVIDER=auto against an unidentified store)"
                     .into(),
             ),
@@ -3517,7 +3515,7 @@ impl Config {
         // 0 as no cap.
         if self.tenancy.enforces_isolation() && self.fleet_memory_mb == 0 {
             problems.push(
-                "RUNNER_FLEET_MEMORY_MB must be >= 64 in multi/hosted (0 would leave every fleet uncapped)".into(),
+                "RUNNER_FLEET_MEMORY_MB must be >= 64 in multi/cloud (0 would leave every fleet uncapped)".into(),
             );
         }
         if self.fleet_memory_mb != 0 && self.fleet_memory_mb < 64 {
@@ -3681,22 +3679,22 @@ impl Config {
                 }
             }
         }
-        // Hosted tenancy is one uid per project: without the range there is
-        // nothing to allocate from, so hosted refuses at boot rather than
+        // Cloud tenancy is one uid per project: without the range there is
+        // nothing to allocate from, so cloud refuses at boot rather than
         // sharing an identity. Multi and single keep the shared fleet uid.
-        if self.tenancy.is_hosted() && self.app_uid_base.is_none() {
+        if self.tenancy.is_cloud() && self.app_uid_base.is_none() {
             problems.push(
-                "RUNNER_APP_UID_BASE=none with NOITE_TENANCY=hosted: hosted needs one uid per project; set a range"
+                "RUNNER_APP_UID_BASE=none with NOITE_TENANCY=cloud: cloud needs one uid per project; set a range"
                     .into(),
             );
         }
-        // Hosted strangers never share the object store's root keys. A
+        // Cloud tenants never share the object store's root keys. A
         // provider already resolved to root (explicit `root`, missing
         // `NOITE_R2_*` on R2, a refused minter) refuses the boot here;
         // `auto` against an unidentified store stays undecided until the
         // boot probe, which main.rs re-checks with the same helper.
         if !matches!(self.credentials, Credentials::Detect) {
-            if let Some(refusal) = self.hosted_credentials_refusal() {
+            if let Some(refusal) = self.cloud_credentials_refusal() {
                 problems.push(refusal);
             }
         }
@@ -3772,7 +3770,7 @@ impl Config {
         if self.external_ingress {
             if self.tenancy == Tenancy::Single {
                 problems.push(
-                    "NOITE_INGRESS=external needs multi or hosted tenancy: single has no tenant uid separation and installs no egress policy".into(),
+                    "NOITE_INGRESS=external needs multi or cloud tenancy: single has no tenant uid separation and installs no egress policy".into(),
                 );
             }
             if matches!(self.tenancy, Tenancy::Multi) && self.build_uid_base.is_none() {
@@ -4534,7 +4532,7 @@ mod tests {
         assert!(cfg.validate().is_err(), "owner inside the build range");
         cfg.edge_auth = Some(auth(10020));
         assert!(cfg.validate().is_err(), "owner is the fleet uid");
-        cfg.tenancy = Tenancy::Hosted;
+        cfg.tenancy = Tenancy::Cloud;
         cfg.app_uid_base = Some(APP_UID_BASE);
         cfg.edge_auth = Some(auth(APP_UID_BASE + 1));
         assert!(cfg.validate().is_err(), "owner inside the app range");
@@ -4565,7 +4563,7 @@ mod tests {
             },
         );
         for (name, cookies, challenge, timeout) in [
-            ("unhosted cookie", "session", "/.noite/auth", "2000"),
+            ("non-host cookie", "session", "/.noite/auth", "2000"),
             (
                 "duplicate cookie",
                 "__Host-a,__Host-a",
@@ -4647,44 +4645,70 @@ mod tests {
 
     #[test]
     fn tenancy_defaults_single_on_the_localhost_family() {
-        assert_eq!(parse_tenancy(None, "localhost"), Tenancy::Single);
-        assert_eq!(parse_tenancy(None, "noite.localhost"), Tenancy::Single);
-        assert_eq!(parse_tenancy(None, "noite.now"), Tenancy::Multi);
+        assert_eq!(parse_tenancy(None, "localhost"), Ok(Tenancy::Single));
+        assert_eq!(parse_tenancy(None, "noite.localhost"), Ok(Tenancy::Single));
+        assert_eq!(parse_tenancy(None, "noite.now"), Ok(Tenancy::Multi));
         assert_eq!(
             parse_tenancy(Some("multi"), "noite.localhost"),
-            Tenancy::Multi
+            Ok(Tenancy::Multi)
         );
-        assert_eq!(parse_tenancy(Some("single"), "noite.now"), Tenancy::Single);
+        assert_eq!(
+            parse_tenancy(Some("single"), "noite.now"),
+            Ok(Tenancy::Single)
+        );
     }
 
     #[test]
-    fn tenancy_hosted_is_explicit_opt_in() {
-        // Hosted is never the default: strangers need an explicit decision.
-        assert_eq!(parse_tenancy(None, "noite.now"), Tenancy::Multi);
-        assert_eq!(parse_tenancy(Some("hosted"), "noite.now"), Tenancy::Hosted);
+    fn tenancy_cloud_is_explicit_opt_in() {
+        // Cloud is never the default: strangers need an explicit decision.
+        assert_eq!(parse_tenancy(None, "noite.now"), Ok(Tenancy::Multi));
         assert_eq!(
-            parse_tenancy(Some("hosted"), "noite.localhost"),
-            Tenancy::Hosted
+            parse_tenancy(Some("cloud"), "noite.now"),
+            Ok(Tenancy::Cloud)
         );
         assert_eq!(
-            parse_tenancy(Some(" HOSTED "), "noite.now"),
-            Tenancy::Hosted
+            parse_tenancy(Some("cloud"), "noite.localhost"),
+            Ok(Tenancy::Cloud)
         );
-        assert!(Tenancy::Hosted.enforces_isolation());
-        assert!(Tenancy::Hosted.is_hosted());
+        assert_eq!(
+            parse_tenancy(Some(" CLOUD "), "noite.now"),
+            Ok(Tenancy::Cloud)
+        );
+        // Retired profile names are rejected, never aliased.
+        for invalid in ["hosted", " HOSTED ", "cloudy"] {
+            assert!(
+                parse_tenancy(Some(invalid), "noite.now").is_err(),
+                "{invalid}"
+            );
+        }
+        assert!(Tenancy::Cloud.enforces_isolation());
+        assert!(Tenancy::Cloud.is_cloud());
         assert!(Tenancy::Multi.enforces_isolation());
-        assert!(!Tenancy::Multi.is_hosted());
+        assert!(!Tenancy::Multi.is_cloud());
         assert!(!Tenancy::Single.enforces_isolation());
     }
 
     #[test]
-    fn hosted_tenancy_validates_its_uid_range() {
+    fn invalid_tenancy_refuses_boot() {
+        for value in ["hosted", "bogus"] {
+            with_env(&[("NOITE_TENANCY", value)], || {
+                let error = Config::from_env().expect_err("unknown tenancy must refuse boot");
+                assert!(
+                    format!("{error:#}").contains("NOITE_TENANCY"),
+                    "the refusal names the variable: {error:#}"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn cloud_tenancy_validates_its_uid_range() {
         let mut cfg = config_for_tests();
-        cfg.tenancy = Tenancy::Hosted;
-        // The test cfg carries no app range: hosted refuses without one.
-        assert!(cfg.validate().is_err(), "hosted without an app range");
+        cfg.tenancy = Tenancy::Cloud;
+        // The test cfg carries no app range: cloud refuses without one.
+        assert!(cfg.validate().is_err(), "cloud without an app range");
         cfg.app_uid_base = Some(APP_UID_BASE);
-        assert!(cfg.validate().is_ok(), "hosted with the default range");
+        assert!(cfg.validate().is_ok(), "cloud with the default range");
         // The per-project range must not take another range's uids.
         cfg.app_uid_base = Some(10030);
         cfg.app_uid_range = 1024;
@@ -4704,7 +4728,7 @@ mod tests {
     }
 
     #[test]
-    fn hosted_tenancy_refuses_root_bucket_credentials() {
+    fn cloud_tenancy_refuses_root_bucket_credentials() {
         let store = StoreAccess {
             endpoint: "http://rustfs:9000".into(),
             identity_endpoint: "http://rustfs:9000".into(),
@@ -4713,18 +4737,18 @@ mod tests {
             secret_key: "secret".into(),
         };
         let mut cfg = config_for_tests();
-        cfg.tenancy = Tenancy::Hosted;
+        cfg.tenancy = Tenancy::Cloud;
         cfg.app_uid_base = Some(APP_UID_BASE);
         // `auto` against an unidentified store is undecided here: the boot
         // probe decides, and main.rs re-checks with the same helper.
         assert!(cfg.validate().is_ok(), "undecided auto still validates");
         assert!(
-            cfg.hosted_credentials_refusal().is_some(),
+            cfg.cloud_credentials_refusal().is_some(),
             "the unresolved case refuses once the probe has run"
         );
         cfg.credentials = Credentials::configure(ProviderSetting::Rustfs, &store, "noite");
         assert!(cfg.validate().is_ok(), "scoped credentials boot");
-        assert!(cfg.hosted_credentials_refusal().is_none());
+        assert!(cfg.cloud_credentials_refusal().is_none());
         // Explicit root, and R2 with no temporary-credentials inputs, both
         // resolve to root and refuse instead of booting with warnings.
         for root in [
@@ -4734,19 +4758,19 @@ mod tests {
             Credentials::configure(ProviderSetting::R2, &store, "noite"),
         ] {
             cfg.credentials = root;
-            let error = cfg.validate().expect_err("hosted refuses root keys");
+            let error = cfg.validate().expect_err("cloud refuses root keys");
             let message = format!("{error:#}");
             assert!(
-                message.contains("NOITE_TENANCY=hosted requires prefix-scoped bucket credentials"),
+                message.contains("NOITE_TENANCY=cloud requires prefix-scoped bucket credentials"),
                 "{message}"
             );
             assert!(
                 message.contains("NOITE_R2_API_TOKEN"),
                 "the refusal names the R2 fix: {message}"
             );
-            assert!(cfg.hosted_credentials_refusal().is_some());
+            assert!(cfg.cloud_credentials_refusal().is_some());
         }
-        // Outside hosted the same provider is the explicit, warned mode.
+        // Outside cloud the same provider is the explicit, warned mode.
         for tenancy in [Tenancy::Multi, Tenancy::Single] {
             cfg.tenancy = tenancy;
             assert!(
@@ -4754,7 +4778,7 @@ mod tests {
                 "{} keeps the root mode",
                 tenancy.as_str()
             );
-            assert!(cfg.hosted_credentials_refusal().is_none());
+            assert!(cfg.cloud_credentials_refusal().is_none());
         }
     }
 
@@ -5068,17 +5092,17 @@ mod tests {
         cfg.external_ingress_uids = vec![20000, 0];
         assert!(cfg.validate().is_err(), "root among the trusted uids");
 
-        let mut hosted = config_for_tests();
-        hosted.tenancy = Tenancy::Hosted;
-        hosted.app_uid_base = Some(APP_UID_BASE);
-        hosted.external_ingress = true;
-        hosted.external_ingress_uids = vec![APP_UID_BASE + 7];
+        let mut cloud = config_for_tests();
+        cloud.tenancy = Tenancy::Cloud;
+        cloud.app_uid_base = Some(APP_UID_BASE);
+        cloud.external_ingress = true;
+        cloud.external_ingress_uids = vec![APP_UID_BASE + 7];
         assert!(
-            hosted.validate().is_err(),
+            cloud.validate().is_err(),
             "trusted uid inside the app range"
         );
-        hosted.external_ingress_uids = vec![20000];
-        assert!(hosted.validate().is_ok(), "trusted uid outside every range");
+        cloud.external_ingress_uids = vec![20000];
+        assert!(cloud.validate().is_ok(), "trusted uid outside every range");
 
         let mut stray = config_for_tests();
         stray.external_ingress_uids = vec![20000];
@@ -5132,12 +5156,12 @@ mod tests {
     }
 
     #[test]
-    fn cookie_isolation_defaults_on_for_multi_and_hosted() {
+    fn cookie_isolation_defaults_on_for_multi_and_cloud() {
         // Hostile strangers share base domains in every multi-tenant mode:
-        // multi and hosted boot isolated unless the operator opts out.
-        with_env(&[("NOITE_TENANCY", "hosted")], || {
-            let cfg = Config::from_env().expect("hosted boots");
-            assert!(cfg.cookie_isolation, "hosted defaults to isolation on");
+        // multi and cloud boot isolated unless the operator opts out.
+        with_env(&[("NOITE_TENANCY", "cloud")], || {
+            let cfg = Config::from_env().expect("cloud boots");
+            assert!(cfg.cookie_isolation, "cloud defaults to isolation on");
         });
         with_env(&[("NOITE_TENANCY", "multi")], || {
             let cfg = Config::from_env().expect("multi boots");
@@ -5152,7 +5176,7 @@ mod tests {
         // warns, `/ready` reports); explicit opt-in works in single; garbage
         // refuses the boot.
         with_env(
-            &[("NOITE_TENANCY", "hosted"), ("NOITE_COOKIE_ISOLATION", "0")],
+            &[("NOITE_TENANCY", "cloud"), ("NOITE_COOKIE_ISOLATION", "0")],
             || {
                 let cfg = Config::from_env().expect("explicit opt-out boots");
                 assert!(!cfg.cookie_isolation);
@@ -5174,7 +5198,7 @@ mod tests {
         });
         with_env(
             &[
-                ("NOITE_TENANCY", "hosted"),
+                ("NOITE_TENANCY", "cloud"),
                 ("NOITE_COOKIE_ISOLATION", "bogus"),
             ],
             || {

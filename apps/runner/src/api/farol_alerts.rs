@@ -164,7 +164,7 @@ async fn put_alerts_handler(
     }
 }
 
-/// v2 route table for project error alerts.
+/// Route table for project error alerts.
 pub fn router() -> Router<AppState> {
     use super::farol::FarolRouteExt;
     Router::new().farol_route(

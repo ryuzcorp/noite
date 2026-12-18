@@ -150,7 +150,7 @@ pub struct BuildLogQuery {
     pub offset: Option<usize>,
 }
 
-/// v2 route table for this module (parent merges it under the scoped-grant
+/// Route table for this module (parent merges it under the scoped-grant
 /// middleware).
 pub fn router() -> Router<AppState> {
     use super::farol::FarolRouteExt;

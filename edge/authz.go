@@ -1,6 +1,6 @@
-// External edge-authorization hook (stack spec §4.4/§4.5, hosted tenancy).
+// External edge-authorization hook (stack spec §4.4/§4.5, cloud tenancy).
 //
-// A hosted instance's edge can be configured (operator env, carried to this
+// A cloud instance's edge can be configured (operator env, carried to this
 // module in the pushed route table) to ask a loopback product service —
 // Outer — whether one validated app request may proceed. The hook knows no
 // product policy: it answers allow, refusal, or a redirect/challenge, and
@@ -341,7 +341,7 @@ func validChallengePath(path string) bool {
 	return true
 }
 
-// appShape reports whether the route is a tenant app or a hosted preview —
+// appShape reports whether the route is a tenant app or a preview environment —
 // the routes the external hook can authorize.
 func (m Mode) appShape() bool {
 	return m.shape == ShapeFleet || m.shape == ShapeEnv || m.shape == ShapeParked

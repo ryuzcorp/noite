@@ -179,13 +179,13 @@ pub async fn ensure_app_build_uid(
     ))
 }
 
-/// A stable per-project uid for hosted tenancy (stack spec §4.4): allocated
+/// A stable per-project uid for cloud tenancy (stack spec §4.4): allocated
 /// from `[base, base + range)` on first need and remembered in `app_uid`, so
 /// a project's fleets AND its builds share one identity and no two projects
 /// share one. Unlike the build uid, the row is never deleted: a recreated
 /// project must never inherit the departed tenant's uid while its old trees
 /// may still exist, so exhaustion (not reuse) is the range-full answer.
-/// `None` when the range is disabled (`RUNNER_APP_UID_BASE=none`, but hosted
+/// `None` when the range is disabled (`RUNNER_APP_UID_BASE=none`, but cloud
 /// refuses to boot that way) or the app row is gone.
 pub async fn ensure_app_uid(
     pool: &SqlitePool,
@@ -257,8 +257,8 @@ pub async fn ensure_app_uid(
     ))
 }
 
-/// Every allocated per-project uid by app id: the hosted egress fence joins
-/// these to live fleet ports (`host::netisolation::hosted_own_ports`).
+/// Every allocated per-project uid by app id: the cloud egress fence joins
+/// these to live fleet ports (`host::netisolation::cloud_own_ports`).
 pub async fn app_uid_map(
     pool: &SqlitePool,
 ) -> sqlx::Result<std::collections::HashMap<String, u32>> {
@@ -490,7 +490,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The hosted per-project uid contract (stack spec §4.4, hostile ports
+    /// The cloud per-project uid contract (stack spec §4.4, hostile ports
     /// 2/3/5): stable per project, unique across projects, inside the range,
     /// and — unlike the build uid — never reused after delete, so a
     /// recreated project cannot inherit the departed tenant's identity while

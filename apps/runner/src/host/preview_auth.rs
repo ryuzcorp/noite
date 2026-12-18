@@ -1,7 +1,7 @@
 //! Flat preview hostnames + runner-owned preview auth (stack spec §5.3).
 //!
 //! Cloudflare Universal SSL covers `*.<base>` (one DNS label), never
-//! `*.*.<base>`, so every v2 preview serves on a single flat label:
+//! `*.*.<base>`, so every preview serves on a single flat label:
 //!
 //! ```text
 //! <slug-prefix>-p-<hash8>.<base>

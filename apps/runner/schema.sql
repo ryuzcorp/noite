@@ -446,7 +446,7 @@ CREATE TABLE IF NOT EXISTS app_purge (
   build_uid INTEGER
 );
 
--- Per-project uid for hosted tenancy (stack spec §4.4): one uid per project
+-- Per-project uid for cloud tenancy (stack spec §4.4): one uid per project
 -- covers its fleets AND its builds, and no two projects share one. Rows are
 -- never deleted (not even on app delete): a recreated project must never
 -- inherit the departed tenant's uid while its trees may still exist, and the

@@ -53,7 +53,7 @@ pub struct BlobResponse {
     /// The resolved revision this blob was read at.
     pub sha: String,
     pub path: String,
-    /// The blob id (40 hex): the v2 commits API takes it back as a per-file
+    /// The blob id (40 hex): the commits API takes it back as a per-file
     /// compare-and-swap pin (`expectBlob`).
     pub blob: String,
     pub size: u64,

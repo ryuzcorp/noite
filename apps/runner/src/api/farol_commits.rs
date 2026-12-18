@@ -1,10 +1,9 @@
-//! Typed v2 commits API (stack spec §4.6): server-side commits without a
+//! Typed commits API (stack spec §4.6): server-side commits without a
 //! client, draft refs, and the reads Outer needs so it can stop running its
 //! own git server.
 //!
 //! Writes need `project:deploy` on the project, reads `project:read`
-//! (archives are read-scoped too; legacy `project:deploy` is still accepted
-//! through rollout for older Outer pins):
+//! (archives are read-scoped too):
 //!
 //! - `POST /api/v1/projects/{id}/commits` — file changes (put, delete, rename),
 //!   a message, an author, the expected parent (compare-and-swap) and a target
@@ -21,8 +20,7 @@
 //!   preview on it is torn down with the ref (the env teardown path).
 //! - Reads: `tree`, `files/{*path}`, `search`, `history`, `commits/{sha}`,
 //!   `diff`, and `archives` (zip bytes uploaded to the store, answered as a
-//!   presigned URL valid one hour; accepts `project:read`, with legacy
-//!   `project:deploy` also accepted).
+//!   presigned URL valid one hour; needs `project:read`).
 //!
 //! Size limits mirror the browser commit surface (100 files, 256 KB text,
 //! 10 MB per upload, 25 MB decoded per commit); search caps matches at 200
@@ -117,19 +115,6 @@ fn require_project_deploy(access: &Access, project_id: &str) -> Result<(), ApiEr
     }
 }
 
-/// Archives export source, so `project:read` authorizes them. Legacy
-/// `project:deploy` grants are also accepted through rollout for older Outer
-/// pins; this is an endpoint-level alternative, not scope implication.
-fn require_project_archive(access: &Access, project_id: &str) -> Result<(), ApiError> {
-    if access.allows(Scope::ProjectRead, Some(project_id), None)
-        || access.allows(Scope::ProjectDeploy, Some(project_id), None)
-    {
-        Ok(())
-    } else {
-        Err(ApiError::forbidden("project not visible to this grant"))
-    }
-}
-
 /// Best-effort mutation audit: a failure to append never fails the mutation
 /// itself, it only logs.
 async fn audit_mutation(
@@ -156,7 +141,7 @@ async fn audit_mutation(
     }
 }
 
-/// The forge's error vocabulary for the v2 reads and ref moves: an unknown
+/// The forge's error vocabulary for reads and ref moves: an unknown
 /// ref is a 404, a malformed one a 400, a lost compare-and-swap a coded 409
 /// (`tip_moved`, so Outer retries against the fresh tip instead of
 /// re-reading), a stale blob pin a coded 409 (`blob_conflict`).
@@ -500,7 +485,7 @@ pub struct Archive {
     pub expires_at: String,
 }
 
-/// v2 route table for this module. The parent merges it into the combined
+/// Route table for this module. The parent merges it into the combined
 /// `/api/v1` router under the scoped-grant middleware and its 64 KiB body limit,
 /// so the large commit body rides the dedicated `commit_router` below.
 pub fn router() -> Router<AppState> {
@@ -1898,10 +1883,9 @@ async fn tree_bytes(bare: &std::path::Path, rev: &str) -> anyhow::Result<u64> {
 }
 
 /// MCP/HTTP shared mutation: zip one revision into the store and answer a
-/// one-hour presigned download. Needs `project:read` (legacy `project:deploy`
-/// is also accepted through rollout) even though it writes a content-addressed
-/// store object, because no project state moves. Trees over 64 MiB are
-/// refused with 400.
+/// one-hour presigned download. Needs `project:read` even though it writes a
+/// content-addressed store object, because no project state moves. Trees over
+/// 64 MiB are refused with 400.
 pub async fn create_archive(
     state: &AppState,
     access: &Access,
@@ -1921,7 +1905,7 @@ pub async fn create_archive(
         .await;
         return Err(limited);
     }
-    let (app, bare) = app_repo(state, access, project, require_project_archive).await?;
+    let (app, bare) = app_repo(state, access, project, require_project_read).await?;
     let sha = resolve_read_ref(&bare, body.r#ref.as_deref()).await?;
     if tree_bytes(&bare, &sha)
         .await
@@ -2308,7 +2292,7 @@ mod tests {
         sha
     }
 
-    /// A project-scoped v2 grant bearer (`scopes` is the JSON array literal).
+    /// A project-scoped grant bearer (`scopes` is the JSON array literal).
     async fn grant_token(h: &Harness, scopes: &str, project: &str) -> String {
         let token = crate::authority::mint_bearer();
         let now = crate::models::now_iso();
@@ -2409,9 +2393,9 @@ mod tests {
     }
 
     /// Every route's scope gate: writes need `project:deploy` on the project,
-    /// reads `project:read` (archives accept either, see the archive tests),
-    /// and a grant for one project cannot touch another (scopes never imply
-    /// each other, so `deploy` cannot read either).
+    /// reads `project:read` (including archives, see the archive tests), and
+    /// a grant for one project cannot touch another (scopes never imply each
+    /// other, so `deploy` cannot read either).
     #[tokio::test]
     async fn scope_gates_and_cross_project_refusal() {
         let h = Harness::new().await;
@@ -3092,7 +3076,7 @@ mod tests {
         assert!(adv.contains("refs/heads/main"));
         assert!(!adv.contains("refs/drafts/"));
         // Even an admin push of the draft ref is refused: drafts move only
-        // through the v2 commits API (CAS + idempotency + audit).
+        // through the commits API (CAS + idempotency + audit).
         for role in ["push", "admin"] {
             let cmds = vec![crate::host::git_policy::PushCommand {
                 old: "0000000000000000000000000000000000000000".to_string(),
@@ -3274,9 +3258,8 @@ mod tests {
         h.finish().await;
     }
 
-    /// Archives are read-scoped (`project:read`, with legacy `project:deploy`
-    /// still accepted for older Outer pins), answer a one-hour presigned URL,
-    /// and the object key carries the project id and the archived sha.
+    /// Archives are read-scoped (`project:read`), answer a one-hour presigned
+    /// URL, and the object key carries the project id and the archived sha.
     #[tokio::test]
     async fn archive_presigned_scoped_expiring() {
         let h = Harness::new().await;
@@ -3318,10 +3301,9 @@ mod tests {
                 .with_timezone(&chrono::Utc);
         let ttl = (expires - chrono::Utc::now()).num_seconds();
         assert!((3500..3700).contains(&ttl), "ttl {ttl}");
-        // Legacy deploy-only grants still archive during rollout.
-        let (status, legacy) = req(&h, "POST", &url, Some(&deploy), Some(json!({}))).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(legacy["sha"], archive["sha"]);
+        // A deploy-only grant cannot export source: archives require read.
+        let (status, _) = req(&h, "POST", &url, Some(&deploy), Some(json!({}))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
         h.finish().await;
     }
 
@@ -3510,7 +3492,7 @@ mod tests {
         let h = Harness::new().await;
         let app = h.seed_app("limit-app").await;
         seed_main(&h, &app.slug).await;
-        let deploy = grant_token(&h, r#"["project:deploy"]"#, &app.id).await;
+        let rw = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
         let bad_archive = json!({"ref": "refs/heads/no-such-branch"});
         for _ in 0..60 {
             assert_eq!(
@@ -3518,7 +3500,7 @@ mod tests {
                     &h,
                     "POST",
                     &format!("/api/v1/projects/{}/archives", app.id),
-                    Some(&deploy),
+                    Some(&rw),
                     Some(bad_archive.clone()),
                 )
                 .await
@@ -3530,7 +3512,7 @@ mod tests {
             &h,
             "POST",
             &format!("/api/v1/projects/{}/archives", app.id),
-            Some(&deploy),
+            Some(&rw),
             Some(bad_archive),
         )
         .await;
@@ -3540,7 +3522,7 @@ mod tests {
             &h,
             "POST",
             &commits_url(&app.id),
-            Some(&deploy),
+            Some(&rw),
             Some(commit_put("src/late.ts", "export const late = 1;\n")),
         )
         .await;

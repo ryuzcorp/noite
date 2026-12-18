@@ -314,7 +314,7 @@ is_multi_tenancy() {
   tenancy="$(printf '%s' "$(env_get NOITE_TENANCY)" | tr 'A-Z' 'a-z' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
   case "$tenancy" in
     single) return 1 ;;
-    multi) return 0 ;;
+    multi | cloud) return 0 ;;
   esac
   base="$(env_get BASE_DOMAIN)"
   base="$(printf '%s' "${base:-localhost}" | tr 'A-Z' 'a-z' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/\.*$//')"
@@ -552,9 +552,9 @@ write_config() {
   curl -fsSL "$url" -o "$tmp" || die "could not download $url"
   grep -q '^services:' "$tmp" || die "$url is not a compose file"
   install -m 0644 "$tmp" "$NOITE_DIR/compose.yaml"
-  # The multi-tenant cgroup grant: referenced only when .env says
-  # NOITE_TENANCY=multi (see compose()). Downloaded always so an install can
-  # switch tenancy with a re-run; single installs never reference it.
+  # The multi-tenant cgroup grant: referenced when .env says
+  # NOITE_TENANCY=multi or cloud (see compose()). Downloaded always so an
+  # install can switch tenancy with a re-run; single installs never reference it.
   url="https://raw.githubusercontent.com/$NOITE_REPO/$NOITE_REF/docker/compose.multi.yaml"
   curl -fsSL "$url" -o "$tmp" || die "could not download $url"
   grep -q 'apparmor' "$tmp" || die "$url is not the multi override"
@@ -596,9 +596,9 @@ write_config() {
 # certificates. The RustFS keys guard the bundled bucket's data.
 #
 # Multi-tenant installs (letting other people push code) need
-# NOITE_TENANCY=multi plus the cgroup grant: re-run this installer after
-# setting it and the installer layers compose.multi.yaml on (single installs
-# need nothing). Without the grant a multi install stays at 503 on /ready.
+# NOITE_TENANCY=multi (or cloud) plus the cgroup grant: re-run this installer
+# after setting it and the installer layers compose.multi.yaml on (single
+# installs need nothing). Without the grant a multi/cloud install stays at 503 on /ready.
 #NOITE_TENANCY=single
 
 EOF

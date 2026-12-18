@@ -1,4 +1,4 @@
-//! Farol v2 SSE streams: the project event feed, the project/target log
+//! Farol SSE streams: the project event feed, the project/target log
 //! tail, and one deployment-scoped build stream. Mounted by the parent
 //! `farol` router behind its grant middleware: handlers consume the
 //! middleware's `Extension<Access>` at open (scope before existence), capture
@@ -33,7 +33,7 @@ use crate::db;
 use crate::service;
 use crate::AppState;
 
-/// Mount contract for the parent's combined v2 router: three GET stream
+/// Mount contract for the parent's combined router: three GET stream
 /// routes, no middleware of their own.
 pub fn router() -> Router<AppState> {
     use super::farol::FarolRouteExt;
@@ -51,7 +51,7 @@ pub fn router() -> Router<AppState> {
 const REPLAY_LIMIT: i64 = 200;
 /// OpenAPI surface of this module: the three SSE stream routes. The body
 /// is the raw event stream (`text/event-stream`); the parent merges this
-/// into the combined v2 document and supplies the shared security scheme.
+/// into the combined OpenAPI document and supplies the shared security scheme.
 #[derive(utoipa::OpenApi)]
 #[openapi(
     paths(events_stream, events_handler, logs_stream, deployment_stream),
@@ -83,8 +83,8 @@ struct EventsStreamQuery {
 #[serde(rename_all = "camelCase")]
 struct LogsStreamQuery {
     /// Absent is production; a given id must be this project's target, else
-    /// 404. Resolves through the current environment scope until the v2
-    /// Target table lands — never across projects.
+    /// 404. Resolves through the current environment scope against the
+    /// target table — never across projects.
     #[serde(default, alias = "target_id")]
     target_id: Option<String>,
 }
@@ -989,7 +989,7 @@ mod tests {
         }
     }
 
-    /// The real combined v2 router: the parent's grant middleware manages the
+    /// The real combined router: the parent's grant middleware manages the
     /// `Extension<Access>`, so these tests exercise the production auth path.
     fn combined(state: &AppState) -> axum::Router {
         super::super::farol::router(state, Default::default()).with_state(state.clone())

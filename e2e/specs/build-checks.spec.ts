@@ -7,7 +7,7 @@ import { createApp, deleteApp, grantToken, runnerApi } from "./helpers";
 // without deploying it. The lane proves the two outcomes the contract sells —
 // a clean tree succeeds and a broken build fails — and that neither creates a
 // host, a fleet, an environment, a deploy row or a serving SHA. Runs on the
-// hosted tenancy lane (`@isolation`), where the per-project uid drop and the
+// cloud tenancy lane (`@isolation`), where the per-project uid drop and the
 // capped build cgroup are real.
 const apiBase = process.env.E2E_API_BASE ?? "http://localhost:8080";
 

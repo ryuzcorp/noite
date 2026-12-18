@@ -1,4 +1,4 @@
-//! v2 ops reads and settings (Farol stack spec §4.3 dashboard parity).
+//! Ops reads and settings (Farol stack spec §4.3 dashboard parity).
 //!
 //! Thin typed adapters over the same services the `/v1` routes use
 //! (`service::observe`, `service::errors`, `service::env`,
@@ -15,7 +15,7 @@
 //!   control worker's `redactEnv` applies, so values never reach a
 //!   browser. List needs `project:read`; set/delete need
 //!   `project:deploy`. There is deliberately no full-value export: the
-//!   `.dev.vars` pull stays out of v2 entirely. Every env route takes an
+//!   `.dev.vars` pull stays out of the API entirely. Every env route takes an
 //!   optional `?target=`: absent (or the production target) addresses the
 //!   project-level rows; naming a preview target addresses that preview's
 //!   own overrides only (stack spec §4.2 — previews never inherit production
@@ -38,7 +38,7 @@
 //! (`ok`, `failed`, `denied`). A grant holding only `project:preview` —
 //! without `project:read` — sees none of this API surface except its own
 //! preview's env rows via `?target=`, so preview grants never reach
-//! production secrets through v2; other target-scoped grants stay
+//! production secrets through the API; other target-scoped grants stay
 //! project-external here and read as 403 on every other route.
 
 use axum::{
@@ -96,7 +96,7 @@ impl DeploymentListQuery {
     }
 }
 
-/// One routable target as the v2 API serves it: the committed pointers
+/// One routable target as the API serves it: the committed pointers
 /// plus the newest attempt's outcome, so the dashboard can render
 /// production + preview branches with status in one fetch.
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
@@ -136,7 +136,7 @@ pub struct TargetSummary {
     pub updated_at: String,
 }
 
-/// One env row as v2 serves it: the name always travels, the value only
+/// One env row as the API serves it: the name always travels, the value only
 /// when it is not a secret. Masked rows carry `value: ""` with
 /// `secret: true`, so a missing value and a redacted one read the same.
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
@@ -205,7 +205,7 @@ pub struct SettingsLimits {
     pub backups_keep: Option<i64>,
 }
 
-/// Project settings as v2 serves them: safe identity fields plus the
+/// Project settings as the API serves them: safe identity fields plus the
 /// domains and limits the settings panel edits. Buckets, prefixes, ports,
 /// keys, configs, and import sources are never projected.
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
@@ -368,7 +368,7 @@ pub struct ErrorListQuery {
     pub source: Option<String>,
 }
 
-/// v2 route table for this module. The parent merges it into the combined
+/// Route table for this module. The parent merges it into the combined
 /// `/api/v1` router; it carries no auth of its own — the runner's scoped-grant
 /// middleware places [`Access`] in `Extension` before these run.
 pub fn router() -> Router<AppState> {
@@ -444,7 +444,7 @@ pub fn router() -> Router<AppState> {
 }
 
 /// OpenAPI surface of this module: REST paths plus the schemas they serve.
-/// The parent merges it into the combined v2 document and supplies the
+/// The parent merges it into the combined OpenAPI document and supplies the
 /// shared security scheme and error responses. (Query shapes and raw-JSON
 /// service payloads stay out of the schema components.)
 #[derive(utoipa::OpenApi)]

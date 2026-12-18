@@ -30,7 +30,7 @@ Void manifest v10 worker settings and the matching Wrangler/Cello config keys ar
 
 ## Fleet bounds
 
-Every app is its own Cello fleet on one host, each in its own cgroup with its own `memory.max`. The bounds stop one account — or one busy app — from owning the machine. A fleet that hits its cap is OOM-killed inside its own group and restarted, and the kill records a tenant-visible `fleet` event and fleet log line (`fleet restarted: memory limit … MiB exceeded (Settings → Limits)`). The cgroups need the multi-only grant (`docker/compose.multi.yaml`); without it fleets share the container cgroup and `multi` stays at 503.
+Every app is its own Cello fleet on one host, each in its own cgroup with its own `memory.max`. The bounds stop one account — or one busy app — from owning the machine. A fleet that hits its cap is OOM-killed inside its own group and restarted, and the kill records a tenant-visible `fleet` event and fleet log line (`fleet restarted: memory limit … MiB exceeded (Settings → Limits)`). The cgroups need the multi/cloud grant (`docker/compose.multi.yaml`); without it fleets share the container cgroup and `multi`/`cloud` stays at 503.
 
 :::warning
 `RUNNER_FLEET_MAX_RSS_MB` is a container-wide shed threshold, never a per-fleet cap: Cello measures the greater of its own RSS and the container-scale cgroup working set, so a per-fleet-sized value closes every fleet's admission gate as soon as the container as a whole passes it. With per-fleet cgroups, leave `0` for Cello's default (80% of the fleet's own `memory.max`). Without them every fleet shares the container cgroup, so `0` now means a runner-derived container-wide threshold (75% of the detected memory, clamped 256–8192 MiB) — Cello answers `503` + `Retry-After` before the kernel OOM-killer acts. An explicit value always wins. Per-fleet containment comes from the kernel's `memory.max`, not from this knob.
@@ -99,7 +99,7 @@ Each fleet leaf carries `memory.max`, `cpu.max` and `pids.max`; a project can lo
 
 | Field | Range | Default | Effect |
 | --- | --- | --- | --- |
-| Fleet memory (`memoryMb`) | `64`–ceiling | `RUNNER_FLEET_MEMORY_MB` | `memory.max` in MiB. In `multi`/`hosted` the ceiling is `RUNNER_FLEET_MEMORY_MAX_MB`; single installs accept up to `1048576` |
+| Fleet memory (`memoryMb`) | `64`–ceiling | `RUNNER_FLEET_MEMORY_MB` | `memory.max` in MiB. In `multi`/`cloud` the ceiling is `RUNNER_FLEET_MEMORY_MAX_MB`; single installs accept up to `1048576` |
 | CPU (`cpuMaxPercent`) | `1`–ceiling | install `RUNNER_FLEET_CPU_MAX` | `cpu.max` quota as percent of one core (`100` = one core, `250` = 2.5 cores), rendered on the install's period. The ceiling is the install quota (`50000 100000` → `50`). A project can only lower it; `null` restores the install value |
 | pids (`pidsMax`) | `64`–`4096` | `4096` (`FLEET_PIDS_MAX`) | `pids.max` processes and threads. The ceiling is the install cap; a project can only lower it |
 

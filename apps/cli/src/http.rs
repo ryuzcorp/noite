@@ -7,11 +7,11 @@ use std::time::Duration;
 use serde_json::Value;
 use url::Url;
 
-/// The runner bounds request handling at 15 s, so a v2 read fails well before
+/// The runner bounds request handling at 15 s, so an API read fails well before
 /// a CI step's own patience runs out.
 pub const V2_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// One resolved v2 connection: the runner origin plus the grant bearer. The
+/// One resolved API connection: the runner origin plus the grant bearer. The
 /// bearer only ever leaves this shape into the `Authorization` header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct V2Connection {
@@ -242,13 +242,13 @@ fn v2_finish(
     serde_json::from_str(&response.body).map_err(|_| format!("runner answered non-JSON on {path}"))
 }
 
-/// One bounded v2 GET as the grant bearer.
+/// One bounded API GET as the grant bearer.
 pub fn v2_get(connection: &V2Connection, path: &str) -> Result<Value, String> {
     let response = raw_request(connection, "GET", path, None, false)?;
     v2_finish(connection, path, response)
 }
 
-/// One bounded v2 DELETE as the grant bearer.
+/// One bounded API DELETE as the grant bearer.
 pub fn v2_delete(connection: &V2Connection, path: &str) -> Result<Value, String> {
     let response = raw_request(connection, "DELETE", path, None, false)?;
     if (300..400).contains(&response.status) {
@@ -267,7 +267,7 @@ pub fn v2_delete(connection: &V2Connection, path: &str) -> Result<Value, String>
     serde_json::from_str(&response.body).map_err(|_| format!("runner answered non-JSON on {path}"))
 }
 
-/// One bounded v2 POST with a JSON body as the grant bearer.
+/// One bounded API POST with a JSON body as the grant bearer.
 pub fn v2_post(connection: &V2Connection, path: &str, payload: &Value) -> Result<Value, String> {
     let body = serde_json::to_string(payload)
         .map_err(|e| format!("could not serialize request body: {e}"))?;
@@ -275,7 +275,7 @@ pub fn v2_post(connection: &V2Connection, path: &str, payload: &Value) -> Result
     v2_finish(connection, path, response)
 }
 
-/// One bounded v2 POST with a JSON body using the CI workflow error mapping.
+/// One bounded API POST with a JSON body using the CI workflow error mapping.
 pub fn v2_post_ci_json(
     connection: &V2Connection,
     path: &str,

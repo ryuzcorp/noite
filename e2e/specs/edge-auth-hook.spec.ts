@@ -18,7 +18,7 @@ import {
 } from "./helpers";
 
 // Real edge-auth hook lane: `E2E_EDGE_AUTH=1 docker/e2e-local.sh` boots the
-// hosted Compose stack with `docker/compose.edge-auth.yaml`, starts the
+// cloud Compose stack with `docker/compose.edge-auth.yaml`, starts the
 // fixture authority on a 0700 host directory bind-mounted at
 // `/run/noite-auth`, and points the runner at its Unix socket. Every
 // assertion below is a wire contract from `apps/website/docs/reference/
@@ -27,7 +27,7 @@ import {
 // refusal.
 //
 // The spec is untagged so the ordinary release suite skips it; only the
-// hosted hook lane exports E2E_EDGE_AUTH=1.
+// cloud hook lane exports E2E_EDGE_AUTH=1.
 const hookLane = process.env.E2E_EDGE_AUTH === "1";
 
 test.skip(!hookLane, "edge-auth hook fixture lane only");

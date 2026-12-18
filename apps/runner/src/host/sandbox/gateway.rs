@@ -73,6 +73,21 @@ const TCP_ESTABLISHED_MASK: u32 = 1 << 1;
 #[cfg(target_os = "linux")]
 const DIAG_RECV_LEN: usize = 65536;
 
+/// Which client identities the gateway redirects and may attribute.
+/// Built explicitly by `main.rs` from the tenancy config so the gateway
+/// never guesses which uids tenant fleets run as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceMatch {
+    /// Cloud tenancy: one uid per project in `[base, base + range)`.
+    AppRange { base: u32, range: u32 },
+    /// Single/multi tenancy: the shared fleet uid/gid.
+    Fleet { uid: u32, gid: u32 },
+    /// Dev: fleets run as the runner's own user; redirect every dial.
+    Any,
+    /// Cloud misconfiguration: never redirect or attribute (fail closed).
+    Deny,
+}
+
 /// The pre-redirect destination of an accepted connection, via
 /// `getsockopt(SOL_IP, SO_ORIGINAL_DST)`. `None` when the socket was not
 /// redirected through conntrack (or the call fails).
@@ -367,6 +382,46 @@ fn sockets_in_cgroup(_cgroup_id: u64) -> Option<Vec<(SocketAddrV4, SocketAddrV4)
     None
 }
 
+/// How the pid-fd fallback may run for one source descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FdScan {
+    /// Scan as the runner's own filesystem ids (dev fleets run as the runner).
+    SelfIds,
+    /// Scan with the shared fleet fsuid/fsgid (single/multi).
+    FleetIds(u32, u32),
+    /// Cloud attribution is cgroup-only; never fall back to the shared uid.
+    Denied,
+}
+
+/// The pid-fd fallback rule for a source descriptor. Cloud fleets each run
+/// as their own project uid, so taking the shared fleet fsuid would query
+/// the wrong identity space: there the cgroup query is authoritative and a
+/// kernel that cannot answer `sock_diag` fails closed.
+fn fd_scan_for(source: SourceMatch) -> FdScan {
+    match source {
+        SourceMatch::Fleet { uid, gid } => FdScan::FleetIds(uid, gid),
+        SourceMatch::Any => FdScan::SelfIds,
+        SourceMatch::AppRange { .. } | SourceMatch::Deny => FdScan::Denied,
+    }
+}
+
+/// Attribute a connection through the pid-fd fallback, when the source
+/// descriptor permits it.
+async fn fleet_of_fallback(
+    peer: SocketAddrV4,
+    dst: SocketAddrV4,
+    source: SourceMatch,
+) -> Option<String> {
+    let ids = match fd_scan_for(source) {
+        FdScan::Denied => return None,
+        FdScan::SelfIds => None,
+        FdScan::FleetIds(uid, gid) => Some((uid, gid)),
+    };
+    let tcp = std::fs::read_to_string("/proc/net/tcp").unwrap_or_default();
+    let inode = find_client_inode(&tcp, peer, dst)?;
+    fleet_of_inode(inode, super::registry::fleet_pids(), ids).await
+}
+
 /// The live fleet whose cgroup holds the client socket (`peer` → `dst`),
 /// from per-fleet socket sets. Two fleets matching one socket is impossible
 /// (cgroups are disjoint) and reads as no match — fail closed. Pure so the
@@ -422,13 +477,20 @@ async fn fleet_of_cgroup(peer: SocketAddrV4, dst: SocketAddrV4) -> Option<String
     .flatten()
 }
 
+/// Whether the degraded unattributed-allow path is available at all: only
+/// single tenancy without per-fleet cgroups may take it. Multi and cloud
+/// always refuse an unattributed dial.
+fn degraded_allowed(single: bool, has_cgroup_anchor: bool) -> bool {
+    single && !has_cgroup_anchor
+}
+
 /// The ownership decision: allow only when the connecting process is a known
 /// fleet's and that same fleet owns the destination container's IP — or,
 /// when `degraded`, when no client could be attributed but the destination
 /// is a known fleet's. The caller sets `degraded` only for single tenancy
 /// without per-fleet cgroups (attribution impossible by construction; one
-/// trust domain, surfaced in `isolation::self_check`): multi never takes
-/// that path. An unowned destination stays refused either way.
+/// trust domain, surfaced in `isolation::self_check`): multi and cloud
+/// never take that path. An unowned destination stays refused either way.
 pub fn authorized(client_fleet: Option<&str>, owner: Option<&str>, degraded: bool) -> bool {
     match (client_fleet, owner) {
         (Some(c), Some(o)) => c == o,
@@ -505,10 +567,11 @@ fn trigger_relay_ensure() {
 }
 
 /// Serve one gateway connection: original destination, ownership, splice
-/// through the relay. `single` is the tenancy: only single tenancy without
-/// per-fleet cgroups may take the degraded path (unknown client, owned
-/// destination); multi refuses unknown attribution outright.
-async fn handle(mut stream: tokio::net::TcpStream, fleet_ids: Option<(u32, u32)>, single: bool) {
+/// through the relay. `source` is the explicit client-identity descriptor;
+/// `single` is the tenancy: only single tenancy without per-fleet cgroups
+/// may take the degraded path (unknown client, owned destination); multi
+/// and cloud refuse unknown attribution outright.
+async fn handle(mut stream: tokio::net::TcpStream, source: SourceMatch, single: bool) {
     let peer = stream.peer_addr().ok().and_then(|a| match a {
         std::net::SocketAddr::V4(v4) => Some(v4),
         _ => None,
@@ -519,30 +582,24 @@ async fn handle(mut stream: tokio::net::TcpStream, fleet_ids: Option<(u32, u32)>
     };
     // The installed table's own subnets: exactly what nft redirects here,
     // and kept through a probe that briefly saw no engine.
-    if !in_subnets(*dst.ip(), &applied()) {
+    if !in_subnets(*dst.ip(), &applied_subnets()) {
         return;
     }
-    // Authoritative where per-fleet cgroups exist (multi always; single when
-    // the grant is present): the client socket's cgroup. Then the
-    // dumpable-era pid-fd scan (dead on non-dumpable Cello, where it just
-    // yields nothing and falls through).
+    // Authoritative where per-fleet cgroups exist (multi/cloud always;
+    // single when the grant is present): the client socket's cgroup. Then
+    // the pid-fd fallback where the source descriptor allows it (dev and
+    // non-cloud shared fleet uid); cloud refuses the fallback rather than
+    // probing with the wrong fsuid.
     let fleet = match fleet_of_cgroup(peer, dst).await {
         some @ Some(_) => some,
-        None => {
-            let tcp = std::fs::read_to_string("/proc/net/tcp").unwrap_or_default();
-            match find_client_inode(&tcp, peer, dst) {
-                Some(inode) => {
-                    fleet_of_inode(inode, super::registry::fleet_pids(), fleet_ids).await
-                }
-                None => None,
-            }
-        }
+        None => fleet_of_fallback(peer, dst, source).await,
     };
     let owner = super::registry::owner_of_ip(*dst.ip());
     // Degraded only when attribution is impossible by construction: single
     // tenancy and the runner never got its cgroup anchor, so no fleet has a
     // leaf to match. Any cgroups at all keep the cgroup verdict authoritative.
-    let degraded = fleet.is_none() && single && crate::host::cgroups::anchor().is_none();
+    let degraded =
+        fleet.is_none() && degraded_allowed(single, crate::host::cgroups::anchor().is_some());
     if !authorized(fleet.as_deref(), owner.as_deref(), degraded) {
         warn_limited(fleet.as_deref().unwrap_or("unknown"), dst);
         return;
@@ -602,7 +659,7 @@ async fn handle(mut stream: tokio::net::TcpStream, fleet_ids: Option<(u32, u32)>
 
 /// Accept loop: binds `127.0.0.1:GATEWAY_PORT`, rebinds after failures (a
 /// lost listener would blackhole every sandbox dial until the next boot).
-async fn accept_loop(fleet_ids: Option<(u32, u32)>, single: bool) {
+async fn accept_loop(source: SourceMatch, single: bool) {
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONNS));
     loop {
         let listener =
@@ -625,7 +682,7 @@ async fn accept_loop(fleet_ids: Option<(u32, u32)>, single: bool) {
             };
             tokio::spawn(async move {
                 let _permit = permit;
-                handle(stream, fleet_ids, single).await;
+                handle(stream, source, single).await;
             });
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -633,61 +690,97 @@ async fn accept_loop(fleet_ids: Option<(u32, u32)>, single: bool) {
 }
 
 /// Spawn the gateway accept loop (idempotent for the boot path: one
-/// listener; the loop itself survives bind failures). `fleet_ids` are the
-/// fleet user's uid/gid (`None` when fleets run as the runner's own user);
-/// `single` is the tenancy, gating the degraded unattributed-allow path.
-pub fn spawn(fleet_ids: Option<(u32, u32)>, single: bool) {
-    tokio::spawn(accept_loop(fleet_ids, single));
+/// listener; the loop itself survives bind failures). `source` is the
+/// explicit client-identity descriptor; `single` is the tenancy, gating the
+/// degraded unattributed-allow path.
+pub fn spawn(source: SourceMatch, single: bool) {
+    tokio::spawn(accept_loop(source, single));
 }
 
 /// The gateway nftables ruleset: fleet TCP toward the Cello bridges is
 /// redirected to the gateway listener. A separate table from the egress
 /// policy, installed in both tenancies; the atomic `table` / `delete table`
-/// / `table {}` replace is the same shape `netisolation` uses. Only the fleet
-/// user's dials are redirected (`None`: fleets run as the runner's own user,
-/// dev only, so every dial is): nothing else on this host dials containers.
-pub fn gateway_ruleset(subnets: &[String], fleet_uid: Option<u32>) -> String {
+/// / `table {}` replace is the same shape `netisolation` uses. The source
+/// descriptor decides which client uids are redirected: the shared fleet
+/// uid in single/multi, the per-project uid range in cloud, or every dial
+/// in dev (`Any`). `Deny` renders no redirect rule (fail closed).
+pub fn gateway_ruleset(subnets: &[String], source: SourceMatch) -> String {
     let valid: Vec<&str> = subnets
         .iter()
         .map(String::as_str)
         .filter(|s| super::plane::valid_cidr(s))
         .collect();
-    let owner = fleet_uid
-        .map(|uid| format!("meta skuid {uid} "))
-        .unwrap_or_default();
+    let target = format!(
+        "ip daddr {{ {} }} meta l4proto tcp redirect to :{}",
+        valid.join(", "),
+        super::GATEWAY_PORT
+    );
+    let rule = match source {
+        SourceMatch::Any => format!("    {target}"),
+        SourceMatch::Fleet { uid, .. } => format!("    meta skuid {uid} {target}"),
+        SourceMatch::AppRange { base, range } if range > 0 => {
+            let skuid = if range <= 1 {
+                base.to_string()
+            } else {
+                format!("{base}-{}", base.saturating_add(range - 1))
+            };
+            format!("    meta skuid {skuid} {target}")
+        }
+        SourceMatch::AppRange { .. } | SourceMatch::Deny => String::new(),
+    };
     format!(
         r#"table inet noite_gateway
 delete table inet noite_gateway
 table inet noite_gateway {{
   chain output {{
     type nat hook output priority -100; policy accept;
-    {}ip daddr {{ {} }} meta l4proto tcp redirect to :{}
+{}
   }}
 }}"#,
-        owner,
-        valid.join(", "),
-        super::GATEWAY_PORT,
+        rule,
     )
 }
 
-static APPLIED_GATEWAY: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The gateway table last installed: its validated subnets and the source
+/// descriptor it was rendered for (a descriptor change must re-render).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AppliedGateway {
+    subnets: Vec<String>,
+    source: SourceMatch,
+}
+
+static APPLIED_GATEWAY: Mutex<Option<AppliedGateway>> = Mutex::new(None);
 static TABLE_OK: Mutex<bool> = Mutex::new(false);
 
-fn applied() -> Vec<String> {
+fn applied() -> Option<AppliedGateway> {
     APPLIED_GATEWAY
         .lock()
-        .map(|applied| applied.clone())
-        .unwrap_or_default()
+        .ok()
+        .and_then(|applied| applied.clone())
+}
+
+fn applied_subnets() -> Vec<String> {
+    applied().map(|applied| applied.subnets).unwrap_or_default()
 }
 
 fn table_ok() -> bool {
     TABLE_OK.lock().map(|ok| *ok).unwrap_or(false)
 }
 
-/// Install the gateway table when the subnets are known and moved. An empty
-/// discovery keeps the applied table (a flapping engine must not cut live
-/// traffic); returns whether the table is currently correct.
-pub async fn ensure_table(subnets: &[String], fleet_uid: Option<u32>) -> bool {
+/// Whether the installed table already matches these subnets and source.
+fn table_current(
+    applied: Option<&AppliedGateway>,
+    subnets: &[String],
+    source: SourceMatch,
+    ok: bool,
+) -> bool {
+    ok && applied.is_some_and(|a| a.subnets == subnets && a.source == source)
+}
+
+/// Install the gateway table when the subnets or source descriptor moved.
+/// An empty discovery keeps the applied table (a flapping engine must not
+/// cut live traffic); returns whether the table is currently correct.
+pub async fn ensure_table(subnets: &[String], source: SourceMatch) -> bool {
     let valid: Vec<String> = subnets
         .iter()
         .filter(|s| super::plane::valid_cidr(s))
@@ -696,17 +789,21 @@ pub async fn ensure_table(subnets: &[String], fleet_uid: Option<u32>) -> bool {
     if valid.is_empty() {
         return table_ok();
     }
-    if table_ok() && applied() == valid {
+    let previous = applied();
+    if table_current(previous.as_ref(), &valid, source, table_ok()) {
         return true;
     }
-    let rules = gateway_ruleset(&valid, fleet_uid);
+    let rules = gateway_ruleset(&valid, source);
     match super::super::netisolation::nft_run(&["-f", "-"], Some(rules.as_str())).await {
         Ok(()) => {
             if let Ok(mut ok) = TABLE_OK.lock() {
                 *ok = true;
             }
             if let Ok(mut applied) = APPLIED_GATEWAY.lock() {
-                *applied = valid;
+                *applied = Some(AppliedGateway {
+                    subnets: valid,
+                    source,
+                });
             }
             tracing::info!("sandbox gateway nft table installed");
             true
@@ -724,8 +821,8 @@ pub async fn ensure_table(subnets: &[String], fleet_uid: Option<u32>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        authorized, find_client_inode, gateway_ruleset, in_subnets, owner_of_socket,
-        parse_hex_sockaddr,
+        authorized, degraded_allowed, fd_scan_for, find_client_inode, gateway_ruleset, in_subnets,
+        owner_of_socket, parse_hex_sockaddr, table_current, AppliedGateway, FdScan, SourceMatch,
     };
     #[cfg(target_os = "linux")]
     use super::{cgroup_id_of, cgroup_query, has_diag_done, parse_diag_response};
@@ -812,7 +909,13 @@ mod tests {
     #[test]
     fn gateway_ruleset_redirects_cello_tcp_to_the_gateway() {
         let subnets = vec!["172.19.0.0/16".to_string(), "bogus".to_string()];
-        let rules = gateway_ruleset(&subnets, Some(10020));
+        let rules = gateway_ruleset(
+            &subnets,
+            SourceMatch::Fleet {
+                uid: 10020,
+                gid: 10020,
+            },
+        );
         assert!(
             rules.starts_with("table inet noite_gateway\ndelete table inet noite_gateway\n"),
             "{rules}"
@@ -831,6 +934,130 @@ mod tests {
             !rules.contains("bogus"),
             "invalid subnets never render: {rules}"
         );
+    }
+
+    #[test]
+    fn gateway_ruleset_redirects_the_cloud_app_uid_range() {
+        let subnets = vec!["172.19.0.0/16".to_string()];
+        let rules = gateway_ruleset(
+            &subnets,
+            SourceMatch::AppRange {
+                base: 200_000,
+                range: 1024,
+            },
+        );
+        assert!(
+            rules.contains(
+                "meta skuid 200000-201023 ip daddr { 172.19.0.0/16 } meta l4proto tcp redirect to :8071"
+            ),
+            "{rules}"
+        );
+        assert!(
+            !rules.contains("skuid 10020"),
+            "cloud fleets must not match the shared fleet uid: {rules}"
+        );
+        // A one-project range degrades to a plain single-uid match.
+        let one = gateway_ruleset(
+            &subnets,
+            SourceMatch::AppRange {
+                base: 200_000,
+                range: 1,
+            },
+        );
+        assert!(
+            one.contains(
+                "meta skuid 200000 ip daddr { 172.19.0.0/16 } meta l4proto tcp redirect to :8071"
+            ),
+            "{one}"
+        );
+        assert!(
+            !one.contains("200000-200000"),
+            "a one-uid range must not be a lo-hi: {one}"
+        );
+    }
+
+    #[test]
+    fn gateway_ruleset_keeps_dev_and_deny_shapes() {
+        let subnets = vec!["172.19.0.0/16".to_string()];
+        let any = gateway_ruleset(&subnets, SourceMatch::Any);
+        assert!(
+            any.contains("    ip daddr { 172.19.0.0/16 } meta l4proto tcp redirect to :8071"),
+            "{any}"
+        );
+        assert!(!any.contains("meta skuid"), "{any}");
+        // Fail-closed cloud misconfiguration renders no redirect at all.
+        let deny = gateway_ruleset(&subnets, SourceMatch::Deny);
+        assert!(!deny.contains("redirect"), "{deny}");
+        let zero = gateway_ruleset(
+            &subnets,
+            SourceMatch::AppRange {
+                base: 200_000,
+                range: 0,
+            },
+        );
+        assert!(!zero.contains("redirect"), "{zero}");
+    }
+
+    #[test]
+    fn cloud_fd_fallback_never_uses_the_shared_fleet_uid() {
+        assert_eq!(
+            fd_scan_for(SourceMatch::AppRange {
+                base: 200_000,
+                range: 1024,
+            }),
+            FdScan::Denied
+        );
+        assert_eq!(fd_scan_for(SourceMatch::Deny), FdScan::Denied);
+        assert_eq!(
+            fd_scan_for(SourceMatch::Fleet {
+                uid: 10020,
+                gid: 10021,
+            }),
+            FdScan::FleetIds(10020, 10021)
+        );
+        assert_eq!(fd_scan_for(SourceMatch::Any), FdScan::SelfIds);
+    }
+
+    #[test]
+    fn cloud_never_takes_the_degraded_attribution_allow() {
+        // Cloud and multi pass single=false: no anchor is still not a licence
+        // to allow an unattributed dial.
+        assert!(!degraded_allowed(false, false));
+        assert!(!degraded_allowed(false, true));
+        // Single without an anchor is the only degraded shape.
+        assert!(degraded_allowed(true, false));
+        // A cgroup anchor keeps attribution authoritative even in single.
+        assert!(!degraded_allowed(true, true));
+    }
+
+    #[test]
+    fn gateway_table_rerenders_when_the_source_descriptor_changes() {
+        let subnets = vec!["172.19.0.0/16".to_string()];
+        let fleet = SourceMatch::Fleet {
+            uid: 10020,
+            gid: 10020,
+        };
+        let cloud = SourceMatch::AppRange {
+            base: 200_000,
+            range: 1024,
+        };
+        let applied = AppliedGateway {
+            subnets: subnets.clone(),
+            source: fleet,
+        };
+        assert!(table_current(Some(&applied), &subnets, fleet, true));
+        assert!(
+            !table_current(Some(&applied), &subnets, cloud, true),
+            "a source descriptor change must force a re-render"
+        );
+        assert!(!table_current(Some(&applied), &subnets, fleet, false));
+        assert!(!table_current(None, &subnets, fleet, true));
+        assert!(!table_current(
+            Some(&applied),
+            &["172.20.0.0/16".to_string()],
+            fleet,
+            true
+        ));
     }
 
     #[test]

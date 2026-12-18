@@ -2197,7 +2197,7 @@ mod tests {
             "migrations applied",
             Some(&ReplaySummary {
                 state: "DiffFound".to_string(),
-                url: "https://runner/v2/replay/r-1".to_string(),
+                url: "https://runner/api/v1/replays/r-1".to_string(),
             }),
         );
         assert!(body.starts_with(STICKY_MARKER));
@@ -2207,7 +2207,7 @@ mod tests {
             SHA_A,
             "migrations applied",
             "DiffFound",
-            "https://runner/v2/replay/r-1",
+            "https://runner/api/v1/replays/r-1",
         ] {
             assert!(body.contains(needle), "body names {needle}");
         }

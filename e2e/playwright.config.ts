@@ -54,16 +54,17 @@ const workers = Number(process.env.E2E_WORKERS ?? 3);
 // rewritten spec first runs on the PR instead of in the merge queue.
 // `@fast` marks the single lane's critical paths (push and deploy, error
 // ingest, rollback, sleep/wake, delete/recreate, CLI and MCP surfaces);
-// `@isolation` marks the multi lane's set, the paths `NOITE_TENANCY=multi`
-// changes (the hostile tenant, a sandboxed deploy, domain verification). A
+// `@isolation` marks the multi and cloud lanes' set, the paths
+// `NOITE_TENANCY=multi` and `cloud` change (the hostile tenant, a sandboxed
+// deploy, domain verification). A
 // tag is opt-in on purpose: a new test joins the release suite, and joining
 // the gate every pull request waits on is a decision. The setup project runs
 // in both suites (every other test needs the grant ceremony).
 const SUITE_TAGS = {
   multi: /@isolation/u,
-  // The hosted lane proves the same isolation set as multi, plus the
+  // The cloud lane proves the same isolation set as multi, plus the
   // per-project uid guarantees: it runs the hostile-tenant specs.
-  hosted: /@isolation/u,
+  cloud: /@isolation/u,
   single: /@fast/u,
 };
 
@@ -75,10 +76,8 @@ if (suite !== "fast" && suite !== "release") {
 
 const tenancy = process.env.E2E_TENANCY ?? "single";
 
-if (tenancy !== "single" && tenancy !== "multi" && tenancy !== "hosted") {
-  throw new Error(
-    `E2E_TENANCY must be single, multi or hosted, not ${tenancy}`
-  );
+if (tenancy !== "single" && tenancy !== "multi" && tenancy !== "cloud") {
+  throw new Error(`E2E_TENANCY must be single, multi or cloud, not ${tenancy}`);
 }
 
 // Parallel lanes (E2E_SLOT, set by docker/e2e-local.sh) keep their Playwright

@@ -140,7 +140,7 @@ pub async fn web_commit(
 
 /// Which refs a commit may resolve its base and precondition against. The v1
 /// browser flow resolves caller-side (reserved namespaces refused, shas only
-/// when visible from a branch or tag); the v2 API additionally understands
+/// when visible from a branch or tag); the API additionally understands
 /// its own `refs/drafts/*` refs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResolveScope {
@@ -182,7 +182,7 @@ async fn commit_into(
     .await
 }
 
-/// Commit through the v2 API onto any publishable ref (a branch or a draft
+/// Commit through the API onto any publishable ref (a branch or a draft
 /// ref): `from_sha` starts a ref that does not exist yet (an existing ref
 /// grows from its own tip; without either, `main`'s tip, else a root
 /// commit), `expected_tip` is the compare-and-swap precondition (a moved ref
@@ -237,7 +237,7 @@ async fn resolve_for(
     }
 }
 
-/// The tip of one v2 draft ref in the local read mirror, or `None` when the
+/// The tip of one draft ref in the local read mirror, or `None` when the
 /// ref is absent. `list_refs` covers only branches and tags (the Git
 /// advertisement's scope), so only a validated draft ref is read here and a
 /// branch keeps coming from `list_refs`.
@@ -303,7 +303,7 @@ async fn commit_inner(
     // ref grows from its own tip (fromSha/main/root on creation).
     //
     // `list_refs` indexes the Git advertisement's scope (branches and tags),
-    // so a v2 draft ref — hidden from that advertisement by design — is
+    // so a draft ref — hidden from that advertisement by design — is
     // never in it. Read a draft's tip straight from the same mirror instead:
     // missing must mean the ref really is absent, never that git failed, or
     // an append would degrade to a create-only CAS and be refused as
@@ -462,7 +462,7 @@ fn validate_inputs<'m>(
     Ok(message)
 }
 
-/// A commit with an already-built tree (the v2 copy-tree shape): the tree of
+/// A commit with an already-built tree (the copy-tree shape): the tree of
 /// another commit, parented on the ref's current tip (or a root commit when
 /// the ref starts empty).
 async fn commit_tree(

@@ -352,7 +352,7 @@ jobs:
       schema: ${{ steps.filter.outputs.schema }}
       voidcompat: ${{ steps.filter.outputs.voidcompat }}
       dashboard: ${{ steps.filter.outputs.dashboard }}
-      hosted: ${{ steps.filter.outputs.hosted }}
+      cloud: ${{ steps.filter.outputs.cloud }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -390,23 +390,23 @@ jobs:
             # The dogfooded dashboard (dashboard-deploy below).
             dashboard:
               - 'apps/dashboard/**'
-            # The hosted tenancy gate (`hosted.yml`, called below): the
+            # The cloud tenancy gate (`cloud.yml`, called below): the
             # runtime/isolation surface plus everything its two lanes build
             # or boot — the Rust workspace (Cargo, schema, host modules),
             # edge module, every compose/script under docker/, the e2e
-            # specs the hosted lane drives, and the gate's own workflow.
-            # Deliberately broader than hosted.yml's old path list so a
+            # specs the cloud lane drives, and the gate's own workflow.
+            # Deliberately broader than cloud.yml's old path list so a
             # Cargo.lock, migration or compose change cannot skip a lane
             # that tests it. Shared with the other lanes only where their
             # own `code`/`schema` filters already say so.
-            hosted:
+            cloud:
               - 'apps/runner/**'
               - 'edge/**'
               - 'docker/**'
               - 'e2e/**'
               - 'Makefile'
               - 'bun.lock'
-              - '.github/workflows/hosted.yml'
+              - '.github/workflows/cloud.yml'
               - '.github/workflows/ci.yml'
 
   # Fast on code pull requests and code pushes to main, release on the `e2e`
@@ -429,23 +429,23 @@ jobs:
       suite: ${{ (github.event_name == 'merge_group' || contains(github.event.pull_request.labels.*.name, 'e2e')) && 'release' || inputs.suite || 'fast' }}
       image_artifact: noite-ci-image
 
-  # Hosted tenancy gate (stack spec §4.4), required under `ci-ok` whenever
-  # the runtime/isolation surface changes (`hosted` filter above): the
-  # `hosted-e2e` lane boots NOITE_TENANCY=hosted with the hostile-tenant
+  # Cloud tenancy gate (stack spec §4.4), required under `ci-ok` whenever
+  # the runtime/isolation surface changes (`cloud` filter above): the
+  # `cloud-e2e` lane boots NOITE_TENANCY=cloud with the hostile-tenant
   # spec and the `privileged` lane runs the contained-build, CPU-spin and
   # ingress probes under sudo against real cgroup/nft enforcement. The
   # merge queue and manual dispatch run it unconditionally like the other
-  # lanes; the nightly drift run stays hosted.yml's own schedule, and the
+  # lanes; the nightly drift run stays cloud.yml's own schedule, and the
   # shared run image replaces its build.
-  hosted:
+  cloud:
     needs: [changes, image]
-    if: always() && needs.image.result == 'success' && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.hosted == 'true')
+    if: always() && needs.image.result == 'success' && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.cloud == 'true')
     # Permission envelope for the called workflow: the lane downloads the
     # shared image artifact.
     permissions:
       contents: read
       actions: read
-    uses: ./.github/workflows/hosted.yml
+    uses: ./.github/workflows/cloud.yml
     with:
       image_artifact: noite-ci-image
 
@@ -688,7 +688,7 @@ jobs:
   # needed job failed or was cancelled. `skipped` is accepted only where the
   # paths-filter legitimately skips: docs-only PRs and docs-only main pushes
   # run no lane, and the `changes` job itself runs on `pull_request` and
-  # `push` only. On `merge_group` and `workflow_dispatch` the e2e and hosted
+  # `push` only. On `merge_group` and `workflow_dispatch` the e2e and cloud
   # lanes must be `success`.
   ci-ok:
     name: ci-ok
@@ -702,7 +702,7 @@ jobs:
         image,
         changes,
         e2e,
-        hosted,
+        cloud,
         upgrade,
         voidcompat,
       ]
@@ -719,7 +719,7 @@ jobs:
           image_result="${{ needs.image.result }}"
           changes_result="${{ needs.changes.result }}"
           e2e_result="${{ needs.e2e.result }}"
-          hosted_result="${{ needs.hosted.result }}"
+          cloud_result="${{ needs.cloud.result }}"
           voidcompat_result="${{ needs.voidcompat.result }}"
           event_name="${{ github.event_name }}"
           fail=0
@@ -753,18 +753,18 @@ jobs:
               *) echo "::error::e2e must be success or skipped, was $e2e_result"; fail=1 ;;
             esac
           fi
-          # The hosted tenancy gate is mandatory whenever the isolation
+          # The cloud tenancy gate is mandatory whenever the isolation
           # surface changed, on the queue and on manual dispatch (exactly
-          # the hosted job's own condition). A docs-only PR or main push
-          # skips it and is accepted; a hosted job skipped, cancelled or
+          # the cloud job's own condition). A docs-only PR or main push
+          # skips it and is accepted; a cloud job skipped, cancelled or
           # failed for any other reason fails the gate.
-          hosted_expected="${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.hosted == 'true' }}"
-          if [ "$hosted_expected" = "true" ]; then
-            require_success hosted "$hosted_result"
+          cloud_expected="${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.cloud == 'true' }}"
+          if [ "$cloud_expected" = "true" ]; then
+            require_success cloud "$cloud_result"
           else
-            case "$hosted_result" in
+            case "$cloud_result" in
               success|skipped) ;;
-              *) echo "::error::hosted must be success or skipped, was $hosted_result"; fail=1 ;;
+              *) echo "::error::cloud must be success or skipped, was $cloud_result"; fail=1 ;;
             esac
           fi
           # The stock-CLI replay runs on the release suite (merge queue,
@@ -795,7 +795,7 @@ jobs:
             echo "| image | ${image_result} |"
             echo "| changes | ${changes_result} |"
             echo "| e2e | ${e2e_result} |"
-            echo "| hosted | ${hosted_result} |"
+            echo "| cloud | ${cloud_result} |"
             echo "| void-compat | ${voidcompat_result} |"
           } >> "${GITHUB_STEP_SUMMARY}"
           if [ "$fail" -ne 0 ]; then

@@ -92,7 +92,7 @@ The full walkthrough is in the [Quickstart](https://noite.now/quickstart/).
 | 🗄️ **Data browser** | Browse each app's D1 tables, R2 objects and Durable Objects from the dashboard. |
 | 🌐 **Domains & TLS** | Automatic `<slug>.<domain>` subdomains and custom domains, with certificates issued on demand. No wildcard certificate or DNS API needed. |
 | 🔐 **Accounts** | Noite ID passkey sign-in for operators, invitations, and revocable scoped grants for teammates and headless clients. |
-| 🛡️ **Tenant sandbox** | In multi-tenant mode, builds and apps run as unprivileged users behind an egress firewall, away from the platform's secrets and internal network ([Tenancy](https://noite.now/self-hosting/tenancy/)). |
+| 🛡️ **Tenant sandbox** | In multi-tenant mode, builds and apps run as unprivileged users behind an egress firewall, away from the platform's secrets and internal network. `cloud` is the full managed-cloud platform profile for mutually hostile tenants, with per-project uids and required scoped credentials ([Tenancy](https://noite.now/self-hosting/tenancy/)). |
 | 🧱 **Edge protection** | Per-client, Git and per-app rate limits, with your own overrides and Cloudflare in front if you want it ([Protection](https://noite.now/self-hosting/protection/)). |
 | 💾 **Operations** | Health checks (`/ready`, `make doctor`), backups and restore, release channels, and a Noite ID recovery link for a lost passkey ([Operations](https://noite.now/self-hosting/operations/)). |
 
@@ -146,7 +146,7 @@ make up       # build the image from the tree and start
 make dev      # cargo-watch runner, sources bind-mounted
 make logs
 make doctor   # codified health checks
-make e2e      # image + doctor + Playwright; make e2e-isolation for multi-tenant
+make e2e      # image + doctor + Playwright; make e2e-isolation for multi-tenant (E2E_TENANCY=cloud make e2e for the cloud profile)
 make help     # everything else: backup, restore, down, nuke
 ```
 

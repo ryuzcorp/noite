@@ -3,7 +3,7 @@ title: Agents (MCP)
 description: Point an MCP client at a Noite install — the endpoint, auth, copyable setup, and the tool list.
 ---
 
-Noite runs a hosted [Model Context Protocol](https://modelcontextprotocol.io/) server on the runner itself, so a coding agent can list projects, follow a deploy, debug it and set variables. The agent runs as the grant its bearer belongs to, with that grant's scopes — project tools take a `projectId`, and every call is scoped exactly like the same route over `/api/v1`.
+Noite runs a [Model Context Protocol](https://modelcontextprotocol.io/) server on the runner itself, so a coding agent can list projects, follow a deploy, debug it and set variables. The agent runs as the grant its bearer belongs to, with that grant's scopes — project tools take a `projectId`, and every call is scoped exactly like the same route over `/api/v1`.
 
 ## Endpoint
 
@@ -26,7 +26,7 @@ Mint a grant for the agent on the server (`noite grant create --principal <id> -
 Every tool takes `projectId` and resolves the grant's scopes on that project exactly as the `/api/v1` routes do. `list_projects` returns only the projects the grant may act on. A revoked grant stops working everywhere at once.
 :::
 
-MCP is unavailable on `NOITE_TENANCY=hosted` installs: `/api/v1/mcp` answers `404` there, and Replay and sandbox tools are likewise refused.
+MCP is available on every tenancy, including `NOITE_TENANCY=cloud` (the full managed-cloud platform profile): `/api/v1/mcp` mounts normally, and tool visibility follows the caller's grant scopes. There is no tenancy-based refusal.
 
 ## Setup
 

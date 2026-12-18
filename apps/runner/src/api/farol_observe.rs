@@ -1,4 +1,4 @@
-//! Typed v2 project observation routes (Farol stack spec §4.3 dashboard parity).
+//! Typed project observation routes (Farol stack spec §4.3 dashboard parity).
 //!
 //! - Analytics (`GET .../analytics`, `PUT .../analytics/settings`) reuse the
 //!   Void-layer visit-analytics report (same bounded queries, host scope,
@@ -652,7 +652,7 @@ pub fn triggers_from_manifest(manifest: &Value) -> TriggersResponse {
     TriggersResponse { crons, queues }
 }
 
-/// v2 route table for the observation endpoints.
+/// Route table for the observation endpoints.
 pub fn router() -> Router<AppState> {
     use super::farol::FarolRouteExt;
     Router::new()

@@ -1,4 +1,4 @@
-//! Typed v2 project and deployment reads (Farol stack spec §4, §10).
+//! Typed project and deployment reads (Farol stack spec §4, §10).
 //!
 //! Four read-only routes over the projects already stored in runner SQLite:
 //! `GET /api/v1/projects`, `GET /api/v1/projects/{project_id}`,
@@ -66,7 +66,7 @@ const MAX_LIMIT: u16 = 100;
 const PROJECT_COLS: &str = "id, slug, name, status, desired_state, \
      last_deploy_sha AS serving_sha, created_at, updated_at";
 
-/// One app row projected to exactly the columns the v2 DTOs serve.
+/// One app row projected to exactly the columns the API DTOs serve.
 #[derive(Debug, Clone, sqlx::FromRow)]
 struct ProjectRow {
     id: String,
@@ -79,7 +79,7 @@ struct ProjectRow {
     updated_at: String,
 }
 
-/// A project as the v2 API serves it: identity plus the actual persisted
+/// A project as the API serves it: identity plus the actual persisted
 /// lifecycle. `serving_sha` is the SHA the production target serves; it is
 /// `None` before the first successful deploy and whenever the app is
 /// stopped (desired or observed) — a stopped app's last SHA is history, not
@@ -110,8 +110,8 @@ pub struct Project {
     pub domains: Vec<String>,
     /// Public clone remote for the project's Git smart-HTTP repository
     /// (`git.<base>/<slug>`). Absent on the wire when Git HTTP is not
-    /// publicly reachable: hosted tenancy, external ingress, a
-    /// tailscale-only tunnel, or a disabled/blank Git public base.
+    /// publicly reachable: a tailscale-only tunnel or a disabled/blank Git
+    /// public base.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_url: Option<String>,
     /// Where the project's source comes from: `git` (imported from GitHub or
@@ -358,7 +358,7 @@ impl PageRequest {
     }
 }
 
-/// v2 route table for this module. The parent merges it into the combined
+/// Route table for this module. The parent merges it into the combined
 /// `/api/v1` router; it carries no auth of its own — the runner's scoped-grant
 /// middleware places [`Access`] in `Extension` before these run.
 pub fn router() -> Router<AppState> {
@@ -407,7 +407,7 @@ pub fn router() -> Router<AppState> {
 }
 
 /// OpenAPI surface of this module: REST paths plus the schemas they serve.
-/// The parent merges it into the combined v2 document and supplies the
+/// The parent merges it into the combined OpenAPI document and supplies the
 /// shared security scheme and error responses. (`PageRequest` is query
 /// params only, so it stays out of the schema components.)
 #[derive(utoipa::OpenApi)]
@@ -2805,14 +2805,12 @@ fn public_git_origin(config: &crate::config::Config) -> String {
 }
 
 /// The public Git smart-HTTP base, or `None` when Git HTTP is not publicly
-/// reachable: hosted tenancy keeps Git off public surfaces, external ingress
-/// and a tailscale-only tunnel answer 404 for the `git.` edge route, and a
-/// blank `GIT_PUBLIC_BASE` disables the remote.
+/// reachable: a tailscale-only tunnel (or external ingress without grants)
+/// answers 404 for the `git.` edge route, and a blank `GIT_PUBLIC_BASE`
+/// disables the remote.
 fn public_git_base(config: &crate::config::Config) -> Option<String> {
-    if config.tenancy.is_hosted()
-        || config.external_ingress
-        || (config.tunnel_ingress
-            && config.tunnel_public_api == crate::host::tunnel::PublicApiMode::TailscaleOnly)
+    if ((config.external_ingress || config.tunnel_ingress)
+        && config.tunnel_public_api == crate::host::tunnel::PublicApiMode::TailscaleOnly)
         || config.git_public_base.trim().is_empty()
     {
         return None;
@@ -3606,7 +3604,7 @@ mod tests {
 
     /// `sourceMode` follows the persisted Void marker, import source and
     /// attempt intents; `gitUrl` follows the install's public Git origin and
-    /// stays absent on hosted installs.
+    /// is absent when Git HTTP is not publicly reachable.
     #[tokio::test]
     async fn project_source_mode_and_git_url_follow_metadata_and_install_publicness() {
         use crate::deployment_target::{advance_desired, ensure_production_target, TargetIntent};
@@ -3657,20 +3655,20 @@ mod tests {
                 project.slug
             );
         }
-        let hosted = Harness::with_config(|cfg| cfg.tenancy = crate::config::Tenancy::Hosted).await;
-        let hosted_access = grant_access(
-            &hosted.state.pool,
-            &[Scope::ProjectRead],
-            Resource::Instance,
-        )
-        .await;
-        let app = seed_app(&hosted.state.pool, "hosted", 30074).await;
-        let project = get_project(&hosted.state, &hosted_access, &app.id)
+        let cloud = Harness::with_config(|cfg| cfg.tenancy = crate::config::Tenancy::Cloud).await;
+        let cloud_access =
+            grant_access(&cloud.state.pool, &[Scope::ProjectRead], Resource::Instance).await;
+        let app = seed_app(&cloud.state.pool, "cloudapp", 30074).await;
+        let project = get_project(&cloud.state, &cloud_access, &app.id)
             .await
-            .expect("hosted project reads");
+            .expect("cloud project reads");
         assert_eq!(project.source_mode, "unlinked");
-        assert_eq!(project.git_url, None, "hosted Git HTTP is non-public");
-        hosted.finish().await;
+        assert_eq!(
+            project.git_url,
+            Some(format!("http://git.localhost:9080/{}", project.slug)),
+            "cloud platform exposes Git HTTP on its public origin"
+        );
+        cloud.finish().await;
         harness.finish().await;
     }
 
@@ -4280,10 +4278,10 @@ mod tests {
         assert_eq!(log.log, stored, "got {:?}", log.log);
     }
 
-    /// Preview v1 rows never widen into the v2 deployment surface, and
+    /// Preview v1 rows never widen into the deployment surface, and
     /// unknown ids stay 404 on both reads.
     #[tokio::test]
-    async fn v2_deployment_reads_reject_preview_and_unknown_v1() {
+    async fn deployment_reads_reject_preview_and_unknown_v1() {
         let harness = Harness::new().await;
         let pool = &harness.state.pool;
         crate::deployment_target::store::apply_schema(pool)
@@ -4594,6 +4592,87 @@ mod tests {
         .await
         .expect("mint service grant");
         bearer
+    }
+
+    /// A linked human operator's `instance:admin` bearer (minted through
+    /// the same grant/principal path OAuth issues for a Noite ID operator).
+    async fn human_admin_bearer(pool: &sqlx::SqlitePool) -> String {
+        let principal = new_id();
+        authority::create_principal(pool, &principal, "operator", "test admin")
+            .await
+            .expect("seed operator principal");
+        authority::operator::link_test_identity(pool, &principal).await;
+        let (_, bearer) = grants::create_grant(
+            pool,
+            &NewGrant {
+                principal_id: principal,
+                label: "console".into(),
+                scopes: vec![Scope::InstanceAdmin],
+                resource: Resource::Instance,
+                expires_at: None,
+            },
+        )
+        .await
+        .expect("mint instance admin grant");
+        bearer
+    }
+
+    /// A cloud instance admin can list every project, including ones created
+    /// with opaque Outer ownership labels.
+    #[tokio::test]
+    async fn cloud_instance_admin_lists_all_projects_with_outer_labels() {
+        let harness = Harness::with_config(|cfg| {
+            cfg.tenancy = crate::config::Tenancy::Cloud;
+        })
+        .await;
+        let pool = &harness.state.pool;
+        let first = seed_app(pool, "outer-one", 30200).await;
+        let second = seed_app(pool, "outer-two", 30202).await;
+        let mut labels = std::collections::BTreeMap::new();
+        labels.insert("outer.owner".to_string(), "user-1".to_string());
+        labels.insert("outer.app".to_string(), "app-1".to_string());
+        project_labels::replace_labels(pool, &first.id, &labels)
+            .await
+            .expect("seed outer labels");
+        let admin = human_admin_bearer(pool).await;
+        let (status, page) = http(
+            &harness,
+            "GET",
+            "/api/v1/projects?limit=100",
+            Some(&admin),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let projects = page
+            .get("projects")
+            .and_then(|v| v.as_array())
+            .expect("projects array");
+        let slugs: Vec<&str> = projects
+            .iter()
+            .filter_map(|p| p.get("slug").and_then(|s| s.as_str()))
+            .collect();
+        assert!(slugs.contains(&first.slug.as_str()), "{slugs:?}");
+        assert!(slugs.contains(&second.slug.as_str()), "{slugs:?}");
+        let listed = projects
+            .iter()
+            .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(first.id.as_str()))
+            .expect("outer-labeled project listed");
+        assert_eq!(
+            listed
+                .get("labels")
+                .and_then(|v| v.get("outer.owner"))
+                .and_then(|v| v.as_str()),
+            Some("user-1")
+        );
+        assert_eq!(
+            listed
+                .get("labels")
+                .and_then(|v| v.get("outer.app"))
+                .and_then(|v| v.as_str()),
+            Some("app-1")
+        );
+        harness.finish().await;
     }
 
     /// The whole project lifecycle over HTTP: create (201), idempotent

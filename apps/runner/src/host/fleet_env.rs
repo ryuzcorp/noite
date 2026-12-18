@@ -423,7 +423,7 @@ pub fn tenant_fleet_env(input: &TenantFleetEnv<'_>) -> Vec<(String, String)> {
         crate::host::credentials::OPERATOR_TOKEN_ENV,
         input.operator_token.to_string(),
     );
-    // Worker egress (SPEC, Egress policy): in `multi` and `hosted` the fleet's
+    // Worker egress (SPEC, Egress policy): in `multi` and `cloud` the fleet's
     // Workers dial public addresses only, with the object store as the one named
     // exception. `single` keeps no egress policy, as before (its one tenant
     // is trusted).
@@ -948,7 +948,7 @@ mod tests {
     /// token and the operator token the internal listener requires.
     #[test]
     fn hostile_fleet_control_is_scoped_and_token_guarded() {
-        let cfg = test_cfg(Tenancy::Hosted);
+        let cfg = test_cfg(Tenancy::Cloud);
         let tenant_env = vec![
             ("APP_KEY".to_string(), "app-value".to_string()),
             ("PORT".to_string(), "9999".to_string()),
@@ -1005,7 +1005,7 @@ mod tests {
         );
         assert_eq!(
             flat["CELLO_EGRESS"], "public",
-            "hosted sets the public-egress policy"
+            "cloud sets the public-egress policy"
         );
     }
 

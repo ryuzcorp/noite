@@ -1,5 +1,5 @@
-# Hosted tenancy gate (stack spec §4.4): the `@hosted` e2e lane boots
-# `NOITE_TENANCY=hosted` with the hostile-tenant spec, and the privileged
+# Cloud tenancy gate (stack spec §4.4): the cloud e2e lane boots
+# `NOITE_TENANCY=cloud` with the hostile-tenant spec, and the privileged
 # lane runs the contained-build / CPU-spin / ingress-allowlist probes
 # (Outer hostile 14–15 equivalents) with real kernel enforcement.
 #
@@ -10,14 +10,14 @@
 # duplicate independent lane beside `ci-ok`, so a failure could not block
 # the merge. Standalone `workflow_dispatch` and the nightly schedule stay
 # for manual and drift runs; schedules only fire from the default branch.
-name: hosted
+name: cloud
 
 on:
   workflow_call:
     inputs:
       image_artifact:
         default: ""
-        description: Run-local artifact holding the lane image (docker save piped to zstd). When set, the hosted lane downloads and loads it instead of building.
+        description: Run-local artifact holding the lane image (docker save piped to zstd). When set, the cloud lane downloads and loads it instead of building.
         required: false
         type: string
   workflow_dispatch:
@@ -28,14 +28,14 @@ permissions:
   contents: read
 
 jobs:
-  # The @hosted lane: the production image booted with NOITE_TENANCY=hosted
+  # The cloud lane: the production image booted with NOITE_TENANCY=cloud
   # (per-project uids plus the multi cgroup grant), driven by the fast
-  # suite — which, for the hosted tenancy, is exactly the @isolation set
+  # suite — which, for the cloud tenancy, is exactly the @isolation set
   # (the hostile tenant, the fork-bomb/OOM fleet specs). Same shape as the
   # e2e.yml lanes: a caller's shared image is loaded, otherwise the image
   # builds once here.
-  hosted-e2e:
-    name: hosted e2e lane
+  cloud-e2e:
+    name: cloud e2e lane
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -82,17 +82,17 @@ jobs:
         if: inputs.image_artifact == ''
         timeout-minutes: 20
         run: docker build --file docker/Dockerfile --target noite --tag noite:e2e .
-      - name: hosted lane
+      - name: cloud lane
         timeout-minutes: 30
         env:
-          E2E_TENANCY: hosted
+          E2E_TENANCY: cloud
           E2E_SUITE: fast
           E2E_IMAGE: ${{ inputs.image_artifact == '' && 'noite:e2e' || 'noite:ci' }}
         run: make e2e
       # The external hook lane reuses the image above and runs only its own
       # spec. `docker/e2e-local.sh` starts the fixture authority on a 0700
       # host directory, mounts it with compose.edge-auth.yaml, and points
-      # the runner at the container socket. It runs even when the hosted
+      # the runner at the container socket. It runs even when the cloud
       # lane failed so a host/hook regression still names itself.
       - name: edge-auth hook lane
         if: always()
@@ -103,14 +103,14 @@ jobs:
           E2E_REPORT_DIR: ${{ github.workspace }}/e2e/playwright-report-edge-auth
           E2E_SPECS: specs/edge-auth-hook.spec.ts
           E2E_SUITE: release
-          E2E_TENANCY: hosted
+          E2E_TENANCY: cloud
           E2E_TEST_DIR: ${{ github.workspace }}/e2e/test-results-edge-auth
         run: sh docker/e2e-local.sh
       - name: upload playwright report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: playwright-report-hosted
+          name: playwright-report-cloud
           path: |
             e2e/playwright-report/
             e2e/playwright-report-edge-auth/

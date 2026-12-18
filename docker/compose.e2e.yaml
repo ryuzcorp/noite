@@ -21,7 +21,7 @@ services:
       NOITE_EDGE_RPM: "0"
       NOITE_EDGE_GIT_RPM: "0"
       NOITE_EDGE_UPLOAD_RPM: "0"
-      # `E2E_TENANCY=multi` runs the isolation lane (hostile tenant spec).
+      # `E2E_TENANCY=multi` or `cloud` runs the isolation lane (hostile tenant spec).
       NOITE_TENANCY: ${E2E_TENANCY:-single}
       # Engine the lane socket belongs to (`E2E_ENGINE=podman` runs the lane
       # against the Podman socket: export DOCKER_HOST and DOCKER_SOCKET at

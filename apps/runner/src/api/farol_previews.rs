@@ -363,7 +363,7 @@ pub async fn create_preview(
     }
     // Native-git tip, manifest-exact: the ref must exist before any row does.
     // A ref nobody pushed is a 404, never an invented SHA. Drafts resolve
-    // through the v2 draft-aware resolver (invalid ids are a 400, never a
+    // through the draft-aware resolver (invalid ids are a 400, never a
     // probe); branches keep the caller-side resolver, which refuses the
     // runner's hidden namespaces.
     let bare = crate::host::forge::read_mirror(state, &app.slug)
@@ -649,7 +649,7 @@ pub async fn delete_preview(
     })
 }
 
-/// v2 route table for this module.
+/// Route table for this module.
 pub fn router() -> Router<AppState> {
     use super::farol::FarolRouteExt;
     Router::new()

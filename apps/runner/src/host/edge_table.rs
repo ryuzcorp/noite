@@ -326,10 +326,10 @@ fn app_zone(slug: &str, scope: &str) -> String {
     format!("app:{slug}:{scope}")
 }
 
-// The project switch controls collection inside a hosted product, not
+// The project switch controls collection inside the cloud platform, not
 // whether an ordinary installation cedes its application paths to us.
 fn telemetry_ingress(cfg: &Config) -> bool {
-    cfg.tenancy.is_hosted() && cfg.external_ingress && cfg.edge_auth.is_some()
+    cfg.tenancy.is_cloud() && cfg.external_ingress && cfg.edge_auth.is_some()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -870,7 +870,7 @@ pub fn build_table_with(
                 // A gate that admits an asleep environment wakes it, so a
                 // gated site needs no separate wake hop (and an
                 // unauthenticated visitor never spawns a fleet).
-                // With the external hook configured, hosted previews use
+                // With the external hook configured, cloud previews use
                 // that authority instead of Noite's (unavailable over
                 // tenant ingress) human passkey gate.
                 let gated = !env.public && cfg.edge_auth.is_none();
@@ -2808,7 +2808,7 @@ mod tests {
     }
 
     /// With the external hook configured, every app route carries its
-    /// project id and hosted previews stop using Noite's passkey gate: the
+    /// project id and cloud previews stop using Noite's passkey gate: the
     /// hook is their authority. Native installs (no hook) are unchanged.
     #[test]
     fn edge_auth_arms_app_routes_and_replaces_the_preview_gate() {
@@ -3072,7 +3072,7 @@ mod tests {
 
     fn telemetry_config() -> Config {
         let mut cfg = config_for_tests();
-        cfg.tenancy = crate::config::Tenancy::Hosted;
+        cfg.tenancy = crate::config::Tenancy::Cloud;
         cfg.external_ingress = true;
         cfg.edge_auth = Some(EdgeAuthConfig {
             socket: "/run/noite-auth/edge.sock".into(),
@@ -3087,7 +3087,7 @@ mod tests {
     }
 
     #[test]
-    fn browser_telemetry_requires_hosted_external_authority() {
+    fn browser_telemetry_requires_cloud_external_authority() {
         let cfg = telemetry_config();
         let active = table(&cfg);
         assert!(active.exact["myapp.localhost"].browser_telemetry);

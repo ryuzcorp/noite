@@ -77,7 +77,7 @@ that raises the baseline never double-counts.
 
 ## Cookie isolation
 
-On shared base domains (`NOITE_COOKIE_ISOLATION=1`, on by default in every multi-tenant install — `multi` and `hosted` — and opt-in in `single`) the edge
+On shared base domains (`NOITE_COOKIE_ISOLATION=1`, on by default in every multi-tenant install — `multi` and `cloud` — and opt-in in `single`) the edge
 host-locks app cookies: on the way out an app cookie `foo` travels as
 `__Host-n.foo` (`NOITE_COOKIE_PREFIX`, default `__Host-n.`), and on the
 way in only the route's own prefixed cookies plus `__Host-` cookies are
@@ -91,14 +91,14 @@ untouched — the shim is never injected into gzip/br bytes — with only
 their `Set-Cookie` headers rewritten. Custom domains are byte-identical:
 isolation never applies to them.
 
-## Hosted browser telemetry
+## Cloud browser telemetry
 
-Only `NOITE_TENANCY=hosted` with `NOITE_INGRESS=external` and the signed
+Only `NOITE_TENANCY=cloud` with `NOITE_INGRESS=external` and the signed
 authorization hook below reserves `GET /_outer/c.js` and `POST /_outer/b`.
 Other installations serve those paths from the application and inject no
 browser telemetry script.
 
-The hosted profile adds the script to eligible HTML navigations by default.
+The cloud profile adds the script to eligible HTML navigations by default.
 It reports browser errors and single-page navigations to the same host.
 The edge signs `beacon: true` only when it has intercepted the POST for
 the runner. The hook must check that claim as well as the method and path
@@ -112,7 +112,7 @@ but their events are discarded.
 
 ## External authorization hook
 
-A hosted install can ask a co-located product service whether one request
+A cloud install can ask a co-located product service whether one request
 may proceed. Set `NOITE_EDGE_AUTH_SOCKET` (an absolute Unix-socket path,
 for example `/run/noite-auth/edge.sock`) and `NOITE_EDGE_AUTH_SECRET`; the
 edge then POSTs to the fixed resource `/v1/edge-auth` on that socket for
@@ -186,24 +186,29 @@ copies written before the hook was enabled.
 
 `NOITE_INGRESS=external` serves the loopback edge only: no public site is
 rendered, nothing is published beyond loopback, and no `cloudflared` is
-supervised. Platform API hosts stay off the public internet while the
-co-located product reaches tenants through the loopback listener. On that
-listener the edge trusts `X-Forwarded-For` / `CF-Connecting-IP` from the
+supervised. The co-located product owns the public tunnel and forwards
+visitor traffic to that loopback listener; `NOITE_TUNNEL_PUBLIC_API` below
+decides whether the platform `api`/`git`/`id` hosts are among the routes it can
+reach. On that listener the edge trusts `X-Forwarded-For` / `CF-Connecting-IP` from the
 loopback peer for client keying (per-client rate zones stay armed), and
 trusts nothing else anywhere: no non-loopback peer can reach the bind.
 
-The co-located product also owns the public tunnel, so Noite cannot audit
-which hosts it publishes. The loopback edge therefore always answers 404
-for the platform `api`/`git` routes, whatever `NOITE_TUNNEL_PUBLIC_API`
-says: tenants reach their apps, never the control plane. `grants` only
-lifts that guard on a Noite-managed `tunnel`, whose ingress Noite renders.
+The co-located product also owns the public tunnel, and `NOITE_TUNNEL_PUBLIC_API`
+governs the platform hosts on the loopback edge in both `external` and
+`tunnel` ingress modes. With the default `tailscale-only` the loopback
+edge answers 404 for the platform `api`/`git`/`id` routes (tenants reach their
+apps, never the control plane). With `grants`, `api.<base>`, `git.<base>`
+and `id.<base>` are served through the same loopback edge as the public
+sites (each route keeps its own grant enforcement); the listener still
+binds loopback only and the external-ingress nft OUTPUT allowlist still
+admits only `NOITE_EXTERNAL_INGRESS_UID` to dial it.
 
 The loopback peer set is not the tenant set. Require
 `NOITE_EXTERNAL_INGRESS_UID` — one uid or a comma-separated list
 (`1001,999`; order preserved, first is primary) of the authorities' uids,
 each outside the `RUNNER_BUILD_UID_BASE` and `RUNNER_APP_UID_BASE` ranges
 and not the fleet uid — and run external ingress only in `multi` or
-`hosted` tenancy: the runner then installs a strict nft OUTPUT allowlist
+`cloud` tenancy: the runner then installs a strict nft OUTPUT allowlist
 for the edge `ip:port` — one `meta skuid <uid> … accept` per trusted uid,
 in list order, followed by a global `… tcp dport <port> reject` for v4 and
 v6. Every tenant/build/fleet uid is rejected before it can reach the

@@ -22,9 +22,9 @@ use crate::{authority, AppState};
 
 use super::{
     farol_alerts, farol_audit, farol_builds, farol_commits, farol_console, farol_data, farol_fence,
-    farol_grants, farol_hosted, farol_kv, farol_mcp, farol_observe, farol_ops, farol_pairing,
-    farol_previews, farol_projects, farol_replay, farol_sandbox, farol_snapshots, farol_streams,
-    farol_transfer, farol_usage, farol_workflows,
+    farol_grants, farol_kv, farol_mcp, farol_observe, farol_ops, farol_pairing, farol_previews,
+    farol_projects, farol_replay, farol_sandbox, farol_snapshots, farol_streams, farol_transfer,
+    farol_usage, farol_workflows,
 };
 
 #[derive(Serialize, ToSchema)]
@@ -319,12 +319,6 @@ pub(crate) fn dashboard_cors(origins: &DashboardOrigins) -> CorsLayer {
 }
 
 pub(super) fn router(state: &AppState, origins: DashboardOrigins) -> Router<AppState> {
-    // Stack spec §4.10: every refused surface keeps its routes mounted but
-    // answers 404 in hosted tenancy (the guard is a no-op otherwise), so
-    // the refusal is mechanical at the router and covered by
-    // `farol_hosted` tests. The guard layers sit inside the scoped-grant
-    // layer, so unauthenticated callers still read 401 first.
-    let refuse = || middleware::from_fn_with_state(state.clone(), farol_hosted::refuse_hosted);
     Router::new()
         .merge(farol_projects::router())
         .merge(farol_console::router())
@@ -335,8 +329,8 @@ pub(super) fn router(state: &AppState, origins: DashboardOrigins) -> Router<AppS
         .merge(farol_grants::router())
         .merge(farol_previews::router())
         .merge(farol_ops::router())
-        .merge(farol_replay::router().route_layer(refuse()))
-        .merge(farol_sandbox::router().route_layer(refuse()))
+        .merge(farol_replay::router())
+        .merge(farol_sandbox::router())
         .merge(farol_snapshots::router())
         .merge(farol_streams::router())
         .merge(farol_transfer::router())
@@ -346,22 +340,14 @@ pub(super) fn router(state: &AppState, origins: DashboardOrigins) -> Router<AppS
         .merge(farol_kv::router())
         .merge(farol_alerts::router())
         .merge(farol_observe::router())
-        .merge(farol_pairing::authenticated_router().route_layer(refuse()))
-        // Invites mint human access: operator-only over loopback on hosted
-        // installs, untouched elsewhere.
-        .merge(super::farol_auth::authenticated_router().route_layer(
-            middleware::from_fn_with_state(state.clone(), farol_hosted::loopback_only),
-        ))
-        .merge(super::farol_oauth::authenticated_router().route_layer(refuse()))
+        .merge(farol_pairing::authenticated_router())
+        .merge(super::farol_auth::authenticated_router())
+        .merge(super::farol_oauth::authenticated_router())
         .merge(crate::identity::admin::router())
-        .merge(
-            Router::new()
-                .farol_route("/mcp", post(farol_mcp::handle))
-                .route_layer(refuse()),
-        )
+        .merge(Router::new().farol_route("/mcp", post(farol_mcp::handle)))
         .route_layer(middleware::from_fn_with_state(state.clone(), grant))
-        .merge(farol_pairing::router().route_layer(refuse()))
-        .merge(farol_replay::public_router().route_layer(refuse()))
+        .merge(farol_pairing::router())
+        .merge(farol_replay::public_router())
         // `/api/v1/me` accepts either a grant bearer or a runner session
         // cookie, so it authenticates inside the handler rather than behind
         // the single-bearer grant layer.
@@ -758,7 +744,6 @@ mod tests {
         let paths = doc["paths"].as_object().expect("paths object");
         assert!(paths.contains_key("/api/v1/projects/{project_id}/data/d1"));
         assert!(paths.keys().any(|k| k.starts_with("/api/v1/")));
-        assert!(!paths.keys().any(|k| k.starts_with("/v2/")));
 
         // /api/v1/mcp advertises RFC 9728 resource_metadata; /api/v1/projects keeps plain realm.
         let res = h
@@ -846,67 +831,6 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(res.status(), StatusCode::UNAUTHORIZED);
-        h.finish().await;
-    }
-
-    #[tokio::test]
-    async fn retired_v2_routes_are_gone() {
-        let h = Harness::new().await;
-        for (method, path) in [
-            ("GET", "/v2/projects"),
-            ("POST", "/v2/mcp"),
-            ("GET", "/v2/openapi.json"),
-            ("POST", "/v2/pairing/token"),
-            ("GET", "/v2/invites"),
-            ("GET", "/v2/oidc-trust"),
-        ] {
-            let res = h
-                .router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method(method)
-                        .uri(path)
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(res.status(), StatusCode::NOT_FOUND, "{method} {path}");
-        }
-        h.finish().await;
-    }
-
-    #[tokio::test]
-    async fn hosted_refusals_apply_identically_on_v1_routes() {
-        let h = Harness::with_config(|config| {
-            config.tenancy = crate::config::Tenancy::Hosted;
-        })
-        .await;
-        let app = h.seed_app("v1-hosted").await;
-        let token = project_reader(&h, &app.id).await;
-        for (method, path) in [
-            ("POST", "/api/v1/mcp"),
-            ("GET", "/api/v1/replays"),
-            ("POST", "/api/v1/pairing/token"),
-            ("POST", "/api/v1/pairing/revoke"),
-            ("GET", "/api/v1/oidc-trust"),
-        ] {
-            let res = h
-                .router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method(method)
-                        .uri(path)
-                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(res.status(), StatusCode::NOT_FOUND, "{method} {path}");
-        }
         h.finish().await;
     }
 }

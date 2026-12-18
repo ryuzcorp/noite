@@ -429,7 +429,7 @@ pub(crate) struct RollbackBody {
 }
 
 /// `POST /projects/:id/rollback {deploymentId}`: resolve the attempt's SHA
-/// and roll the production target back to it through the v2 rollback path
+/// and roll the production target back to it through the rollback path
 /// (pin + reactivate + audit). Only attempts of this project qualify.
 pub async fn rollback_handler(
     State(state): State<AppState>,

@@ -61,7 +61,7 @@ pub fn build_wal(cfg: &Config) -> GitWal {
     // The storage layer still recognizes the retired namespace so the boot
     // sweep can delete the refs an upgrade left (and so a manifest refresh
     // does not lose track of them before that); no writer creates them, pushes
-    // to the namespace are denied, and Git never advertises it. The v2
+    // to the namespace are denied, and Git never advertises it. The
     // commits API's draft namespace is tracked the same way: without it the
     // manifest drops a published draft, and the next compare-and-swap on it
     // (promote, delete, a second commit) sees a foreign tip. Advertisement

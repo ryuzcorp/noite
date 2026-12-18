@@ -24,7 +24,7 @@ On a fresh Ubuntu or Debian server (amd64 or arm64, 2 GB of memory or more, port
    noite up
    ```
 
-   On a fresh server `noite up` needs root: when run from a terminal it re-executes itself through `sudo`; in a non-interactive shell run `sudo "$(command -v noite)" up` (or install the binary with `NOITE_BIN_DIR=/usr/local/bin` as root). It runs the setup installer: installs Docker Engine and the Compose plugin when missing, asks for the base domain, and writes `/opt/noite/compose.yaml` (option A, from the resolved ref), `/opt/noite/compose.multi.yaml` (the multi-tenant cgroup grant, applied only when `.env` says `NOITE_TENANCY=multi`) and `/opt/noite/.env` with generated secrets and the edge on 80/443, then starts Noite and waits until it is ready. On a host under 4 GB with no swap it also creates a `/noite.swap` swapfile (1–2 GB, `vm.swappiness=10`) as a safety net so one transient peak cannot OOM-kill RustFS or Caddy and as the build leaf's bounded overflow (`RUNNER_BUILD_SWAP_MB`): a build larger than the box's spare RAM swaps the difference and finishes instead of dying at its cap, while fleets keep zero swap. Set `NOITE_SWAP=0` to leave the host's swap alone; the uninstaller removes the file. It then opens 80/443 in `ufw` when it is active, starts the stack and waits for `/ready`. Press Enter for the default `<public-ip>.sslip.io`, which needs no DNS and is enough to try Noite out; with no terminal to ask on, it uses that default. For a real domain, point `api.`, `git.`, `id.` and `*.<domain>` at the server first.
+   On a fresh server `noite up` needs root: when run from a terminal it re-executes itself through `sudo`; in a non-interactive shell run `sudo "$(command -v noite)" up` (or install the binary with `NOITE_BIN_DIR=/usr/local/bin` as root). It runs the setup installer: installs Docker Engine and the Compose plugin when missing, asks for the base domain, and writes `/opt/noite/compose.yaml` (option A, from the resolved ref), `/opt/noite/compose.multi.yaml` (the multi-tenant cgroup grant, applied when `.env` says `NOITE_TENANCY=multi` or `cloud`) and `/opt/noite/.env` with generated secrets and the edge on 80/443, then starts Noite and waits until it is ready. On a host under 4 GB with no swap it also creates a `/noite.swap` swapfile (1–2 GB, `vm.swappiness=10`) as a safety net so one transient peak cannot OOM-kill RustFS or Caddy and as the build leaf's bounded overflow (`RUNNER_BUILD_SWAP_MB`): a build larger than the box's spare RAM swaps the difference and finishes instead of dying at its cap, while fleets keep zero swap. Set `NOITE_SWAP=0` to leave the host's swap alone; the uninstaller removes the file. It then opens 80/443 in `ufw` when it is active, starts the stack and waits for `/ready`. Press Enter for the default `<public-ip>.sslip.io`, which needs no DNS and is enough to try Noite out; with no terminal to ask on, it uses that default. For a real domain, point `api.`, `git.`, `id.` and `*.<domain>` at the server first.
 
 ::::warning
 Bootstrap the first operator before anyone else does. The installer mints no identity: after `noite up` prints `Noite is running.`, run `noite init` on the server (see below) and open its one-time Noite ID signup link right away to create the first `instance:admin` passkey. Whoever uses that link first claims the install's operator principal.
@@ -46,7 +46,7 @@ Bootstrap the first operator before anyone else does. The installer mints no ide
 
 `NOITE_*` settings and `--domain` are passed through to setup. The setup installer is embedded in the `noite` binary; it fetches the compose files from the ref's latest commit, so a CDN-cached copy is never stale. `--pre` (on fresh `noite up` or on `noite update`) resolves the newest published release, pre-releases included, and pins `NOITE_REF`/`NOITE_VERSION` to it; an explicit `NOITE_VERSION` or `NOITE_REF` wins over it.
 
-Before you let anyone push, read [Known limits](/self-hosting/known-limits) and choose a tenancy: `single` is just you, `multi` is for semi-trusted tenants, and `hosted` adds the mutually hostile tenant profile ([Tenancy](/self-hosting/tenancy)).
+Before you let anyone push, read [Known limits](/self-hosting/known-limits) and choose a tenancy: `single` is just you, `multi` is for semi-trusted tenants, and `cloud` is the full managed-cloud platform profile for mutually hostile tenants ([Tenancy](/self-hosting/tenancy)).
 
 ## Container engine [#container-engine]
 
@@ -82,9 +82,9 @@ More operators and recovery:
 - `noite-runner admin link --principal <id>` prints a one-time Noite ID link (`https://id.<domain>/signup#nio_…`) that creates or claims a Noite ID user and links it to an existing operator principal, keeping that principal's grants and entitlements. Use it to attach a Noite ID account to an existing install's admin principal (or any unlinked operator principal); the link expires after 30 minutes.
 - `noite-runner admin recover --principal <id>` prints a one-time Noite ID recovery link (`https://id.<domain>/recover#nor_…`) for a linked operator (`admin recover` without `--principal` picks the oldest operator). It adds a passkey to the linked Noite ID user and, following Noite ID's takeover rules, revokes the old passkeys, sessions, OAuth access/refresh families and every non-manual grant; manual grants and entitlements stay, and earlier unused recovery links are invalidated. Recovery links expire after 30 minutes.
 - `noite-runner admin grant create --principal <id> --scope <scope> (--instance | --project <id>) [--label <text>]` mints a narrower grant for headless clients; its bearer prints once. `admin grant list` shows grants without bearers; `admin grant revoke <id>` revokes one.
-- Operator sign-in requires a passkey: Noite ID email-code sessions must verify with a passkey before the hand-off, and linked accounts must verify with a passkey before changing passkeys. Disabling or deleting a Noite ID user also revokes the linked principal's operator sessions, OAuth access/refresh families and every non-manual grant. Human operator principals have no separate runner passkeys. Hosted installs keep human sign-in loopback-only ([Tenancy](/self-hosting/tenancy)).
+- Operator sign-in requires a passkey: Noite ID email-code sessions must verify with a passkey before the hand-off, and linked accounts must verify with a passkey before changing passkeys. Disabling or deleting a Noite ID user also revokes the linked principal's operator sessions, OAuth access/refresh families and every non-manual grant. Human operator principals have no separate runner passkeys. Cloud installs serve human sign-in through the public API like every other tenancy ([Tenancy](/self-hosting/tenancy)).
 
-For your own bucket ([option B](#b-your-own-bucket)) or any other setting, edit `/opt/noite/.env` and run `sudo noite update` (it re-applies the installer and picks up the multi override itself when `.env` says `NOITE_TENANCY=multi`), or run `cd /opt/noite && docker compose up -d` by hand — with `-f compose.yaml -f compose.multi.yaml` on a multi install. Stop serving with `sudo noite down` (data preserved); `sudo noite up` starts it again and waits until ready. The sections below are the same install by hand, for hosts where you'd rather not run setup.
+For your own bucket ([option B](#b-your-own-bucket)) or any other setting, edit `/opt/noite/.env` and run `sudo noite update` (it re-applies the installer and picks up the multi/cloud override itself when `.env` says `NOITE_TENANCY=multi` or `cloud`), or run `cd /opt/noite && docker compose up -d` by hand — with `-f compose.yaml -f compose.multi.yaml` on a multi or cloud install. Stop serving with `sudo noite down` (data preserved); `sudo noite up` starts it again and waits until ready. The sections below are the same install by hand, for hosts where you'd rather not run setup.
 
 ## Uninstall or start over
 
@@ -125,7 +125,7 @@ curl -fsSLO https://raw.githubusercontent.com/ryuzcorp/noite/main/docker/compose
 curl -fsSLO https://raw.githubusercontent.com/ryuzcorp/noite/main/docker/compose.multi.yaml
 # write .env (below), then single installs:
 # docker compose up -d && docker compose logs -f noite
-# multi installs (`NOITE_TENANCY=multi` in .env) layer the cgroup grant:
+# multi/cloud installs (`NOITE_TENANCY=multi` or `cloud` in .env) layer the cgroup grant:
 # docker compose -f compose.yaml -f compose.multi.yaml up -d
 ```
 
@@ -175,7 +175,7 @@ docker compose exec noite curl -s http://127.0.0.1:8080/ready   # {"ok":true,...
 curl https://api.<domain>/health                                 # edge → runner
 ```
 
-`/ready` is the summary: 200 only when the first reconcile ran, the bucket answers, isolation holds (in `multi`) and Caddy accepted its config, and its body names whatever is failing; it is also the container's healthcheck.
+`/ready` is the summary: 200 only when the first reconcile ran, the bucket answers, isolation holds (in `multi` or `cloud`) and Caddy accepted its config, and its body names whatever is failing; it is also the container's healthcheck.
 
 :::note
 Building Noite from source, the dev stack and the e2e lanes are for contributors: see the [repository README](https://github.com/ryuzcorp/noite#readme).

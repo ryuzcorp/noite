@@ -1,9 +1,9 @@
-//! Per-uid egress policy for builds — and, in hosted tenancy, for fleets
+//! Per-uid egress policy for builds — and, in cloud tenancy, for fleets
 //! (SPEC, Egress policy; stack spec §4.4).
 //!
 //! Each app's builds/release commands run as their own uid from the reserved
 //! per-app range (`db::ensure_app_build_uid`, `config::BUILD_UID_BASE`) via
-//! `Command::uid`. In hosted tenancy each project's fleets AND builds share
+//! `Command::uid`. In cloud tenancy each project's fleets AND builds share
 //! that project's own uid from the per-project range (`db::ensure_app_uid`,
 //! `config::APP_UID_BASE`). The runner installs, at boot, an nftables table
 //! that applies to *new* connections from those uids only: no loopback
@@ -12,7 +12,7 @@
 //! loopback/ULA/link-local closed, DNS (53) allowed, everything else
 //! (internet) accepted. Each range is one `skuid lo-hi` match per rule, so
 //! an app allocated any uid in the range is policed. Replies on connections
-//! others opened always pass. The hosted range additionally rejects mail
+//! others opened always pass. The cloud range additionally rejects mail
 //! submission (25/465/587) and allows each fleet's own loopback ports only
 //! to the uid that owns them, ahead of the loopback reject.
 //!
@@ -22,12 +22,15 @@
 //! sees Workers where nft sees only uids — and the operator API the
 //! loopback blocks protected is token-guarded on top. Cello cannot police
 //! non-Worker processes, so the build/release half stays here (NO-15).
-//! Sandbox container dials cross no rule in this chain: fleet TCP toward
-//! Cello's bridges is redirected (nft `nat` output, the `noite_gateway`
-//! table) to the runner's gateway listener on 127.0.0.1:8071, which admits
-//! only dials to containers the connecting fleet owns
-//! (`host::sandbox::gateway`), and those flows pass on the chain's accept
-//! policy.
+//! Sandbox container dials cross no other rule in this chain: fleet TCP
+//! toward Cello's bridges is redirected (nft `nat` output, the
+//! `noite_gateway` table) to the runner's gateway listener on
+//! 127.0.0.1:8071, which admits only dials to containers the connecting
+//! fleet owns (`host::sandbox::gateway`), and those flows pass on the
+//! chain's accept policy. In cloud tenancy the output chain explicitly
+//! allows the app uid range TCP to that exact IPv4 loopback port ahead of
+//! the loopback reject, because the filter hook sees the post-NAT
+//! destination.
 //!
 //! One dynamic allowance punches a scoped hole ahead of the rejects: the
 //! object store's addresses (release commands hold the scope key; builds
@@ -105,7 +108,7 @@ fn record_applied_storage(storage: &Storage) {
     }
 }
 
-/// What one install polices: the per-app build range plus, in hosted
+/// What one install polices: the per-app build range plus, in cloud
 /// tenancy, the per-project range (one uid per project for fleets AND
 /// builds) with per-uid loopback allowances for each fleet's own ports.
 /// The local uids allowed to dial the external-ingress loopback edge, in
@@ -143,7 +146,7 @@ pub fn ingress_edge(uids: &[u32], raw_bind: &str) -> Result<IngressEdge, String>
 pub struct Policy {
     pub build: Option<(u32, u32)>,
     pub app: Option<(u32, u32)>,
-    /// Per-uid loopback allowances `(uid, ports)`: a hosted fleet's own
+    /// Per-uid loopback allowances `(uid, ports)`: a cloud fleet's own
     /// cello dials its own node there (migrations at deploy, the internal
     /// API the runner drives), so exactly those stay reachable for that uid
     /// ahead of the loopback reject; every other fleet's ports stay closed.
@@ -196,7 +199,7 @@ pub async fn current_policy(
     ingress: Option<IngressEdge>,
 ) -> Policy {
     let own_ports = if app.is_some() {
-        hosted_own_ports(pool).await
+        cloud_own_ports(pool).await
     } else {
         Vec::new()
     };
@@ -208,12 +211,12 @@ pub async fn current_policy(
     }
 }
 
-/// Every hosted fleet's own loopback ports, keyed by its project uid: one
+/// Every cloud fleet's own loopback ports, keyed by its project uid: one
 /// entry per uid holding the app fleet's pair plus every preview
 /// environment's pair under the same project. A uid with no live fleet
 /// gets no allowance. Best-effort: a database read failure closes the
 /// allowances (the rejects still hold) rather than failing the refresh.
-pub async fn hosted_own_ports(pool: &sqlx::SqlitePool) -> Vec<(u32, Vec<u16>)> {
+pub async fn cloud_own_ports(pool: &sqlx::SqlitePool) -> Vec<(u32, Vec<u16>)> {
     let uids = crate::db::alloc::app_uid_map(pool)
         .await
         .unwrap_or_default();
@@ -397,7 +400,7 @@ fn ruleset(policy: &Policy, storage: &Storage) -> String {
             ));
         }
     }
-    // A hosted fleet's own cello dials its own node on loopback (migrations
+    // A cloud fleet's own cello dials its own node on loopback (migrations
     // at deploy, the token-guarded internal API), so exactly its own ports
     // stay reachable for its uid ahead of the loopback reject; every other
     // fleet's ports stay closed. Sorted by uid for a stable table.
@@ -419,7 +422,20 @@ fn ruleset(policy: &Policy, storage: &Storage) -> String {
             "    meta skuid {uid} ip6 daddr ::1 tcp dport {{ {list} }} accept"
         ));
     }
-    // No mail submission from hosted tenants: apps send email through an
+    // In cloud tenancy the sandbox gateway's nft output redirect rewrites
+    // fleet dials to Cello's bridges into its loopback listener on
+    // 127.0.0.1:GATEWAY_PORT. The filter hook runs after the nat hook, so
+    // the general loopback reject below would drop legitimate redirected
+    // sandbox dials: allow exactly the gateway's IPv4 loopback port for the
+    // app uid range, ahead of the rejects. The gateway binds IPv4 only, and
+    // no other loopback port opens.
+    if let Some(id) = &app_id {
+        rules.push(format!(
+            "    meta skuid {id} ip daddr 127.0.0.1 tcp dport {} accept",
+            crate::host::sandbox::GATEWAY_PORT
+        ));
+    }
+    // No mail submission from cloud tenants: apps send email through an
     // HTTP API. (The multi build range keeps its current shape.)
     if let Some(id) = &app_id {
         rules.push(format!(
@@ -696,7 +712,7 @@ mod tests {
         }
     }
 
-    fn hosted_policy() -> Policy {
+    fn cloud_policy() -> Policy {
         Policy {
             build: BUILD,
             app: APP,
@@ -832,7 +848,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    #[ignore = "needs root, nft and CAP_NET_ADMIN; runs in the hosted privileged job"]
+    #[ignore = "needs root, nft and CAP_NET_ADMIN; runs in the cloud privileged job"]
     fn hostile_ingress_owner_allowlist_enforced() {
         use std::os::unix::process::CommandExt;
 
@@ -1058,18 +1074,18 @@ mod tests {
         );
     }
 
-    /// Port of Outer hostile test 2: the hosted per-project range closes
+    /// Port of Outer hostile test 2: the cloud per-project range closes
     /// every egress target the fixtures probe — SMTP, loopback, RFC 1918,
     /// link-local/metadata, CGNAT and ULA — and the allowances sort before
     /// the first reject, so a fleet keeps its bucket, its resolver and its
     /// own ports while nothing else is reachable.
     #[test]
-    fn hosted_app_range_blocks_every_fixture_egress_target() {
+    fn cloud_app_range_blocks_every_fixture_egress_target() {
         let storage = Storage {
             addrs: vec!["10.89.0.7".parse().unwrap()],
             port: 9000,
         };
-        let rules = ruleset(&hosted_policy(), &storage);
+        let rules = ruleset(&cloud_policy(), &storage);
         let range = "200000-201023";
         for blocked in [
             format!("meta skuid {range} tcp dport {{ 25, 465, 587 }} reject"),
@@ -1101,13 +1117,13 @@ mod tests {
         }
     }
 
-    /// A hosted fleet reaches its own loopback ports and nothing else there:
+    /// A cloud fleet reaches its own loopback ports and nothing else there:
     /// the per-uid allowance sorts ahead of the range's loopback reject, a
     /// sibling uid's ports stay closed, and the multi shape (no app range)
     /// carries no such allowance.
     #[test]
-    fn hosted_own_ports_accept_before_the_loopback_reject() {
-        let rules = ruleset(&hosted_policy(), &Storage::default());
+    fn cloud_own_ports_accept_before_the_loopback_reject() {
+        let rules = ruleset(&cloud_policy(), &Storage::default());
         let allow_v4 = "meta skuid 200000 ip daddr 127.0.0.1 tcp dport { 30001, 31001 } accept";
         let allow_v6 = "meta skuid 200000 ip6 daddr ::1 tcp dport { 30001, 31001 } accept";
         let allow_at = rules.find(allow_v4).expect("own-ports accept");
@@ -1127,11 +1143,54 @@ mod tests {
         );
     }
 
+    /// Redirected cloud sandbox dials land on the gateway's loopback
+    /// listener after the nat hook; the filter chain must allow exactly the
+    /// gateway port ahead of the loopback reject, and never widen it.
+    #[test]
+    fn cloud_gateway_port_is_allowed_before_the_loopback_reject() {
+        let gateway_port = crate::host::sandbox::GATEWAY_PORT;
+        let policy = Policy {
+            build: BUILD,
+            app: APP,
+            own_ports: Vec::new(),
+            ingress: None,
+        };
+        let rules = ruleset(&policy, &Storage::default());
+        let allow =
+            format!("meta skuid 200000-201023 ip daddr 127.0.0.1 tcp dport {gateway_port} accept");
+        let allow_at = rules.find(&allow).expect("cloud gateway allow");
+        let loopback = rules
+            .find("meta skuid 200000-201023 ip daddr 127.0.0.0/8 reject")
+            .expect("range loopback reject");
+        assert!(allow_at < loopback, "gateway allow sorts before reject");
+        // The only loopback accept for the cloud app range is the exact
+        // gateway port on IPv4 127.0.0.1: no broad or IPv6 ::1 allowance and
+        // no other port.
+        let loopback_accepts: Vec<&str> = rules
+            .lines()
+            .filter(|line| {
+                line.contains("meta skuid 200000-201023")
+                    && line.contains("ip daddr 127.0.0.1")
+                    && line.trim_end().ends_with(" accept")
+            })
+            .map(str::trim)
+            .collect();
+        assert_eq!(loopback_accepts, vec![allow.as_str()], "{rules}");
+        assert!(
+            !rules.contains(&format!("::1 tcp dport {gateway_port}")),
+            "the gateway listens on IPv4 only: {rules}"
+        );
+        // Non-cloud shapes have no app range and no gateway allowance.
+        let multi = ruleset(&multi_policy(), &Storage::default());
+        assert!(!multi.contains(&format!("tcp dport {gateway_port}")));
+        assert!(!multi.contains("meta skuid 200000-201023"));
+    }
+
     /// Fail-before companion: the multi shape polices the build range only —
-    /// no app-range rejects, no SMTP reject, no per-uid allowances. A hosted
+    /// no app-range rejects, no SMTP reject, no per-uid allowances. A cloud
     /// guarantee asserted above is absent here by construction.
     #[test]
-    fn multi_shape_carries_no_hosted_rules() {
+    fn multi_shape_carries_no_cloud_rules() {
         let rules = ruleset(&multi_policy(), &Storage::default());
         assert!(!rules.contains("200000"), "no app range in multi");
         assert!(

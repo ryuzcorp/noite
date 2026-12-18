@@ -1,4 +1,4 @@
-# Optional overlay for the external edge-authorization hook (hosted, SPEC
+# Optional overlay for the external edge-authorization hook (cloud, SPEC
 # §4.4/§4.5): bind the authority's protected directory into the runner.
 # The directory must be a dedicated mount with mode 0700 owned by root, by
 # the runner, or by the authority uid named in NOITE_EDGE_AUTH_OWNER; the

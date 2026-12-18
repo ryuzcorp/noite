@@ -55,7 +55,7 @@ pub struct TenantD1Binding {
 }
 
 /// The sampler's bound on distinct D1 identities per project
-/// (`host::d1_usage::MAX_DATABASES_PER_PROJECT`). Hosted deploys refuse a
+/// (`host::d1_usage::MAX_DATABASES_PER_PROJECT`). Cloud deploys refuse a
 /// config above it, so a tenant cannot stay unmetered by declaring more
 /// databases than the meter reads.
 pub const MAX_D1_IDENTITIES: usize = 16;
@@ -77,7 +77,7 @@ pub struct D1Identity {
 pub enum D1IdentityError {
     /// The `d1_databases` shape is not something Cello can act on.
     Malformed(String),
-    /// More distinct identities than the meter reads. Hosted admission
+    /// More distinct identities than the meter reads. Cloud admission
     /// refuses this; metering would otherwise be permanently unknown.
     TooMany { count: usize, max: usize },
 }
@@ -88,7 +88,7 @@ impl fmt::Display for D1IdentityError {
             Self::Malformed(detail) => write!(f, "invalid `d1_databases`: {detail}"),
             Self::TooMany { count, max } => write!(
                 f,
-                "hosted projects allow at most {max} distinct D1 databases; this config declares {count}"
+                "cloud projects allow at most {max} distinct D1 databases; this config declares {count}"
             ),
         }
     }
@@ -158,11 +158,11 @@ pub fn canonical_d1_identities(
     Ok(by_identity.into_values().collect())
 }
 
-/// Hosted deploy admission: refuse a config above the sampler's bound.
+/// Cloud deploy admission: refuse a config above the sampler's bound.
 /// Standalone/personal installs keep their existing behaviour (no cap), and
 /// a malformed inventory is left to Cello's own refusal rather than guessed.
-pub fn enforce_hosted_d1_identity_cap(cfg: &Config, deploy_root: &Path) -> anyhow::Result<()> {
-    if !cfg.tenancy.is_hosted() {
+pub fn enforce_cloud_d1_identity_cap(cfg: &Config, deploy_root: &Path) -> anyhow::Result<()> {
+    if !cfg.tenancy.is_cloud() {
         return Ok(());
     }
     for name in ["wrangler.jsonc", "wrangler.json"] {
@@ -572,19 +572,19 @@ mod tests {
     }
 
     #[test]
-    fn hosted_admission_caps_identities_and_standalone_does_not() {
+    fn cloud_admission_caps_identities_and_standalone_does_not() {
         let mut entries = Vec::new();
         for i in 0..17 {
             entries.push(format!(r#"{{"database_name":"db{i}"}}"#));
         }
         let config = format!(r#"{{"name":"m","d1_databases":[{}]}}"#, entries.join(","));
         let dir = write_root(&[("wrangler.json", &config)]);
-        let mut hosted = crate::config::config_for_tests();
-        hosted.tenancy = crate::config::Tenancy::Hosted;
-        let err = enforce_hosted_d1_identity_cap(&hosted, dir.path()).unwrap_err();
+        let mut cloud = crate::config::config_for_tests();
+        cloud.tenancy = crate::config::Tenancy::Cloud;
+        let err = enforce_cloud_d1_identity_cap(&cloud, dir.path()).unwrap_err();
         assert!(err.to_string().contains("at most 16"), "{err}");
         let mut single = crate::config::config_for_tests();
         single.tenancy = crate::config::Tenancy::Single;
-        enforce_hosted_d1_identity_cap(&single, dir.path()).expect("standalone keeps the config");
+        enforce_cloud_d1_identity_cap(&single, dir.path()).expect("standalone keeps the config");
     }
 }

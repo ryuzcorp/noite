@@ -58,7 +58,7 @@ There are two independent GitHub paths.
 - A single sticky comment per pull request is posted or patched when App credentials and a binding exist (preview URL, serving SHA, D1 migration status), and builds can report a `Noite build` check run when the App has `checks: write`.
 - A closed pull request detaches its PR metadata from the branch target; the preview target itself is kept until deleted.
 
-Operators can read sync state at `GET /v1/apps/{id}/github-sync` and force a production sync at `POST /v1/apps/{id}/sync-from-github`; a sync that would overwrite Noite commits needs `confirm`, and a stale `expectedTip` answers 409. `hosted` tenancy disables GitHub integration. See [Pull requests](/apps/pull-requests) for the PR workflow and [Deploy](/apps/deploy#deploy-from-ci) for GitHub Actions deployments.
+Operators can read sync state at `GET /v1/apps/{id}/github-sync` and force a production sync at `POST /v1/apps/{id}/sync-from-github`; a sync that would overwrite Noite commits needs `confirm`, and a stale `expectedTip` answers 409. GitHub integration is available on every tenancy, including cloud, when the GitHub App is configured. See [Pull requests](/apps/pull-requests) for the PR workflow and [Deploy](/apps/deploy#deploy-from-ci) for GitHub Actions deployments.
 
 ## Slug rules
 

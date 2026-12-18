@@ -158,7 +158,7 @@ is_multi_tenancy() {
   _tenancy="$(printf '%s' "${NOITE_TENANCY:-}" | tr 'A-Z' 'a-z' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
   case "$_tenancy" in
     single) return 1 ;;
-    multi) return 0 ;;
+    multi | cloud) return 0 ;;
   esac
   _base="$(printf '%s' "${BASE_DOMAIN:-localhost}" | tr 'A-Z' 'a-z' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/\.*$//')"
   case "$_base" in

@@ -27,7 +27,6 @@ mod farol_data;
 pub(crate) mod farol_fence;
 pub(crate) use farol_data::auditable_id;
 pub(crate) mod farol_grants;
-pub(crate) mod farol_hosted;
 pub(crate) mod farol_ingest;
 mod farol_kv;
 mod farol_mcp;

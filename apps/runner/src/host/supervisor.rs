@@ -1473,7 +1473,7 @@ struct FleetSpec {
     /// The tenant scope whose key the fleet holds: the app's own prefix, or
     /// the environment's own when this fleet is a preview.
     scope: crate::host::credentials::Scope,
-    /// The uid/gid the fleet process runs as. In hosted tenancy this is the
+    /// The uid/gid the fleet process runs as. In cloud tenancy this is the
     /// project's own uid from `app_uid` (one uid per project for fleets and
     /// builds); otherwise the install's shared fleet uid.
     uid: Option<u32>,
@@ -1496,20 +1496,20 @@ struct FleetSpec {
     pids_max: u64,
 }
 
-/// The identity a fleet spawns as: in hosted tenancy the project's own uid
+/// The identity a fleet spawns as: in cloud tenancy the project's own uid
 /// from `app_uid` (allocated on first need, stable afterwards), otherwise the
-/// install's shared fleet uid. A hosted app without a uid never spawns —
+/// install's shared fleet uid. A cloud app without a uid never spawns —
 /// running it as the shared fleet uid would merge two tenants' identities.
 async fn fleet_identity(
     pool: &SqlitePool,
     cfg: &Config,
     app_id: &str,
 ) -> anyhow::Result<(Option<u32>, Option<u32>)> {
-    if cfg.tenancy.is_hosted() {
+    if cfg.tenancy.is_cloud() {
         match db::alloc::ensure_app_uid(pool, cfg.app_uid_base, cfg.app_uid_range, app_id).await? {
             Some(uid) => Ok((Some(uid), Some(uid))),
             None => anyhow::bail!(
-                "hosted tenancy needs one uid per project, but app {app_id} has none (see /ready isolation); refusing to spawn uncapped"
+                "cloud tenancy needs one uid per project, but app {app_id} has none (see /ready isolation); refusing to spawn uncapped"
             ),
         }
     } else {
@@ -2330,7 +2330,7 @@ async fn spawn_fleet_inner(
     // supervisor restarts the fleet) instead of every fleet shedding.
     let fleet_cgroup = match crate::host::cgroups::anchor() {
         None => {
-            // `multi` and `hosted` promise every tenant fleet its own cgroup
+            // `multi` and `cloud` promise every tenant fleet its own cgroup
             // leaf. Without an anchor this spawn can only run it in the shared
             // group, so it fails closed rather than silently running uncapped:
             // boot's isolation check already reports the missing anchor
@@ -2354,7 +2354,7 @@ async fn spawn_fleet_inner(
                 Ok(dir) => Some(dir),
                 Err(e) => {
                     // `ensure_fleet_cgroup` already tripped containment
-                    // (`note_limit_failed`). In `multi`/`hosted` a fleet without
+                    // (`note_limit_failed`). In `multi`/`cloud` a fleet without
                     // its own leaf would run uncapped, so the spawn fails closed
                     // instead — the same rule as a refused `cgroup.procs`
                     // move. `single` is one operator's own box: warn and run

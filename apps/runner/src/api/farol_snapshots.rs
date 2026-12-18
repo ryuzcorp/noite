@@ -234,7 +234,7 @@ pub struct SnapshotListQuery {
     pub limit: Option<u16>,
 }
 
-/// v2 route table for this module. The parent merges it into the combined
+/// Route table for this module. The parent merges it into the combined
 /// `/api/v1` router under the scoped-grant middleware, which places [`Access`]
 /// in `Extension` before these run.
 pub fn router() -> Router<AppState> {

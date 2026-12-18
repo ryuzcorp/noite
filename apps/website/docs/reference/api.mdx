@@ -106,7 +106,7 @@ when the edge never counted a request).
 | `POST` | `/api/v1/projects/{id}/deployments`, `…/deployments/{deployment_id}/cancel`, `…/rollback` | `project:deploy` |
 | `POST` | `/api/v1/projects/{id}/commits` | `project:deploy` |
 | `GET` | `/api/v1/projects/{id}/tree`, `…/files/{path}`, `…/search`, `…/history`, `…/commits/{sha}`, `…/diff` | `project:read` |
-| `POST` | `/api/v1/projects/{id}/archives` | `project:read` (legacy `project:deploy` still accepted) |
+| `POST` | `/api/v1/projects/{id}/archives` | `project:read` |
 | `POST` | `/api/v1/projects/{id}/promote` | `project:deploy` |
 | `DELETE` | `/api/v1/projects/{id}/drafts/{draft_id}` | `project:deploy` |
 | `POST` / `GET` / `DELETE` | `/api/v1/projects/{id}/previews`, `…/previews/{target_id}` | `project:preview` (read also `project:read`) |
@@ -230,7 +230,7 @@ Storage and source reads classify the backend failure: a missing object, a missi
 
 ## Commits
 
-Server-side commits without a git client (stack contract §4.6): Outer's stage/check/ship is commit-to-draft → preview build → promote-to-`main`. Writes need `project:deploy`; every read needs `project:read`, and archives accept either `project:read` or legacy `project:deploy` through rollout (scopes never imply each other, and a grant for one project cannot touch another). Drafts stay out of the git advertisement and the push policy refuses them, so they are only reachable here.
+Server-side commits without a git client (stack contract §4.6): Outer's stage/check/ship is commit-to-draft → preview build → promote-to-`main`. Writes need `project:deploy`; every read needs `project:read`, including archives (scopes never imply each other, and a grant for one project cannot touch another). Drafts stay out of the git advertisement and the push policy refuses them, so they are only reachable here.
 
 | Method | Route | Notes |
 | --- | --- | --- |
@@ -243,7 +243,7 @@ Server-side commits without a git client (stack contract §4.6): Outer's stage/c
 | `GET` | `/api/v1/projects/{id}/history?ref=&path=&skip=&limit=` | One page of history (default 50, at most 100 commits, `nextSkip` cursor), optionally for one file |
 | `GET` | `/api/v1/projects/{id}/commits/{sha}` | One commit: metadata, body, per-file stats and the patch against its first parent (or the empty tree) |
 | `GET` | `/api/v1/projects/{id}/diff?base=&head=` | `base..head` commits, the three-dot diff, and whether a squash merge would conflict |
-| `POST` | `/api/v1/projects/{id}/archives` | Zip of `ref` (default `main`'s tip) uploaded to the store, answered as a one-hour presigned URL (`sha`, `sizeBytes`, `url`, `expiresAt`); needs `project:read` (legacy `project:deploy` still accepted). Trees over 64 MiB are refused. Shares a per-principal 60/min budget with commits (`429` past it) |
+| `POST` | `/api/v1/projects/{id}/archives` | Zip of `ref` (default `main`'s tip) uploaded to the store, answered as a one-hour presigned URL (`sha`, `sizeBytes`, `url`, `expiresAt`); needs `project:read` only (`project:deploy` alone is refused). Trees over 64 MiB are refused. Shares a per-principal 60/min budget with commits (`429` past it) |
 
 Compare-and-set everywhere a ref moves: `parent` pins the tip the caller read, and a ref that moved first is refused `409` with code `tip_moved` (retry against the fresh tip, don't re-read the world). Per-file `expectBlob` pins do the same for single files — a stale file fails the whole commit with `409` code `blob_conflict` naming the current blob, while untouched files never conflict. `idempotencyKey` (at most 128 bytes) makes create and promote safe to retry: the same key + principal + body replays the first call's sha (`200`), the same key with a different body is `409`. Commits and archives share a per-principal 60/min mutation budget; past it both answer `429` with `Retry-After`. Paths reject control characters (including newlines) with `400`. Unknown refs read `404`, malformed ones `400`.
 

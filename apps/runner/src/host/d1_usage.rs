@@ -84,7 +84,7 @@ const SIZE_TIMEOUT: Duration = Duration::from_secs(75);
 
 /// One distinct configured database, deduplicated by Cello's identity
 /// (`database_id` when the config names one, else the database name). The
-/// canonical parser lives in `host::tenant_d1`, shared with hosted deploy
+/// canonical parser lives in `host::tenant_d1`, shared with cloud deploy
 /// admission so the sampler bound and the admission cap never disagree.
 pub type DatabaseRef = D1Identity;
 
@@ -178,7 +178,7 @@ pub fn serves(app: &App) -> bool {
 
 /// The shared canonical parser, mapped to "unknown" for metering. Admission
 /// uses the same parser and its typed error; a second parser here would let
-/// the sampler bound and the hosted cap disagree.
+/// the sampler bound and the cloud cap disagree.
 fn databases_of(config: &Value) -> Option<Vec<DatabaseRef>> {
     tenant_d1::canonical_d1_identities(config).ok()
 }

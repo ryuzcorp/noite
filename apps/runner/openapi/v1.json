@@ -435,7 +435,7 @@
             "type": "boolean"
           },
           "blob": {
-            "description": "The blob id (40 hex): the v2 commits API takes it back as a per-file\ncompare-and-swap pin (`expectBlob`).",
+            "description": "The blob id (40 hex): the commits API takes it back as a per-file\ncompare-and-swap pin (`expectBlob`).",
             "type": "string"
           },
           "path": {
@@ -1600,7 +1600,7 @@
         "type": "string"
       },
       "DataError": {
-        "description": "The `{code, message}` shape every data-route denial renders: the v2 edge\npolicy passes JSON error bodies through untouched, so the 403 code below\nsurvives to the dashboard (unlike the generic status-mapped codes).",
+        "description": "The `{code, message}` shape every data-route denial renders: the edge\npolicy passes JSON error bodies through untouched, so the 403 code below\nsurvives to the dashboard (unlike the generic status-mapped codes).",
         "properties": {
           "code": {
             "type": "string"
@@ -1840,7 +1840,7 @@
         "type": "object"
       },
       "EnvVarView": {
-        "description": "One env row as v2 serves it: the name always travels, the value only\nwhen it is not a secret. Masked rows carry `value: \"\"` with\n`secret: true`, so a missing value and a redacted one read the same.",
+        "description": "One env row as the API serves it: the name always travels, the value only\nwhen it is not a secret. Masked rows carry `value: \"\"` with\n`secret: true`, so a missing value and a redacted one read the same.",
         "properties": {
           "name": {
             "type": "string"
@@ -2237,7 +2237,7 @@
             "type": "integer"
           },
           "body": {
-            "description": "The commit message after the subject paragraph (`%b`, `\"\"` for\nmessages with no separate body), capped at 8 KiB on a UTF-8 boundary.\nThe v2 reads need it without a second round-trip; the v1 surfaces\ngain the same additive key.",
+            "description": "The commit message after the subject paragraph (`%b`, `\"\"` for\nmessages with no separate body), capped at 8 KiB on a UTF-8 boundary.\nThe API reads need it without a second round-trip; the v1 surfaces\ngain the same additive key.",
             "type": "string"
           },
           "committedAt": {
@@ -3801,7 +3801,7 @@
         "type": "object"
       },
       "Project": {
-        "description": "A project as the v2 API serves it: identity plus the actual persisted\nlifecycle. `serving_sha` is the SHA the production target serves; it is\n`None` before the first successful deploy and whenever the app is\nstopped (desired or observed) — a stopped app's last SHA is history, not\nwhat serves.",
+        "description": "A project as the API serves it: identity plus the actual persisted\nlifecycle. `serving_sha` is the SHA the production target serves; it is\n`None` before the first successful deploy and whenever the app is\nstopped (desired or observed) — a stopped app's last SHA is history, not\nwhat serves.",
         "properties": {
           "createdAt": {
             "description": "Row creation time (ISO-8601 UTC).",
@@ -3819,7 +3819,7 @@
             "type": "array"
           },
           "gitUrl": {
-            "description": "Public clone remote for the project's Git smart-HTTP repository\n(`git.<base>/<slug>`). Absent on the wire when Git HTTP is not\npublicly reachable: hosted tenancy, external ingress, a\ntailscale-only tunnel, or a disabled/blank Git public base.",
+            "description": "Public clone remote for the project's Git smart-HTTP repository\n(`git.<base>/<slug>`). Absent on the wire when Git HTTP is not\npublicly reachable: a tailscale-only tunnel or a disabled/blank Git\npublic base.",
             "type": [
               "string",
               "null"
@@ -3964,7 +3964,7 @@
         "type": "object"
       },
       "ProjectSettings": {
-        "description": "Project settings as v2 serves them: safe identity fields plus the\ndomains and limits the settings panel edits. Buckets, prefixes, ports,\nkeys, configs, and import sources are never projected.",
+        "description": "Project settings as the API serves them: safe identity fields plus the\ndomains and limits the settings panel edits. Buckets, prefixes, ports,\nkeys, configs, and import sources are never projected.",
         "properties": {
           "browserTelemetry": {
             "description": "Browser-telemetry beacon intake switch: ON unless the project\nexplicitly opted out (its own durable table, absent = ON).",
@@ -6008,7 +6008,7 @@
         "type": "object"
       },
       "TargetSummary": {
-        "description": "One routable target as the v2 API serves it: the committed pointers\nplus the newest attempt's outcome, so the dashboard can render\nproduction + preview branches with status in one fetch.",
+        "description": "One routable target as the API serves it: the committed pointers\nplus the newest attempt's outcome, so the dashboard can render\nproduction + preview branches with status in one fetch.",
         "properties": {
           "createdAt": {
             "type": "string"

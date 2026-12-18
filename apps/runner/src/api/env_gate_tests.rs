@@ -171,30 +171,6 @@ async fn session_cookie_for(harness: &Harness, principal: &str) -> String {
     format!("{}={token}", authority::SESSION_COOKIE)
 }
 
-/// The retired `/v2/preview-auth` alias no longer mounts a route.
-#[tokio::test]
-async fn legacy_v2_preview_auth_alias_is_retired() {
-    let h = Harness::new().await;
-    let res = h
-        .router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/v2/preview-auth?host=feature.test.localhost&return=%2F")
-                .body(Body::empty())
-                .expect("request"),
-        )
-        .await
-        .expect("preview-auth alias");
-    assert_eq!(res.status(), StatusCode::NOT_FOUND);
-    assert!(
-        !location(&res).starts_with("/auth/signin"),
-        "{}",
-        location(&res)
-    );
-    h.finish().await;
-}
-
 /// `GET /api/v1/preview-auth?host=&return=` (`return` pre-encoded by the
 /// caller), optionally carrying the session cookie.
 async fn issue(harness: &Harness, host: &str, ret: &str, cookie: Option<&str>) -> Response {

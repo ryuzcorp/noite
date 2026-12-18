@@ -1,4 +1,4 @@
-//! Runner v2 project commands: project/deployment reads plus production
+//! Runner project commands: project/deployment reads plus production
 //! deploy, rollback and sync-status (grant bearer from NOITE_GRANT).
 
 use serde_json::Value;

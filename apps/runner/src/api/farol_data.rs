@@ -1,4 +1,4 @@
-//! Typed v2 project-data routes (Farol stack spec §§4.2–4.3, §10).
+//! Typed project-data routes (Farol stack spec §§4.2–4.3, §10).
 //!
 //! The dashboard parity list needs D1 browsing/editing, read-only Durable
 //! Object inspection, and R2 browsing/upload/delete directly against the
@@ -419,7 +419,7 @@ pub(crate) const UPLOAD_BUDGET: Duration = Duration::from_secs(60 + 100);
 /// [`UPLOAD_BUDGET`] when the cap is raised.
 pub(crate) const DOWNLOAD_BUDGET: Duration = Duration::from_secs(60 + 64);
 
-/// The `{code, message}` shape every data-route denial renders: the v2 edge
+/// The `{code, message}` shape every data-route denial renders: the edge
 /// policy passes JSON error bodies through untouched, so the 403 code below
 /// survives to the dashboard (unlike the generic status-mapped codes).
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
@@ -510,7 +510,10 @@ pub(crate) fn segment<'a>(value: &'a str, what: &'static str) -> Result<&'a str,
 pub(crate) fn scrub_error(error: ApiError) -> ApiError {
     match error {
         ApiError::Internal(message) => {
-            tracing::warn!(message, "v2 data: backend failure (scrubbed from client)");
+            tracing::warn!(
+                message,
+                "project data: backend failure (scrubbed from client)"
+            );
             ApiError::internal_fixed("data store unavailable")
         }
         other => other,
@@ -556,7 +559,7 @@ fn content_disposition(filename: &str) -> String {
     )
 }
 
-/// v2 route table for this module. The parent merges it into the combined
+/// Route table for this module. The parent merges it into the combined
 /// `/api/v1` router under the scoped-grant middleware, which places [`Access`]
 /// in `Extension` before these run.
 pub fn router() -> Router<AppState> {
@@ -617,7 +620,7 @@ pub fn router() -> Router<AppState> {
 }
 
 /// OpenAPI surface of this module: REST paths plus the schemas they serve.
-/// The parent merges it into the combined v2 document and supplies the
+/// The parent merges it into the combined OpenAPI document and supplies the
 /// shared security scheme and error responses.
 #[derive(utoipa::OpenApi)]
 #[openapi(
@@ -804,7 +807,7 @@ pub(crate) async fn resolve_scope(
 /// Datastore failure mapped for the client: the chain stays in the runner
 /// log, the body stays a generic 500.
 fn datastore(e: sqlx::Error) -> ApiError {
-    tracing::warn!(error = %e, "v2 data: datastore read failed");
+    tracing::warn!(error = %e, "project data: datastore read failed");
     ApiError::internal("data store unavailable")
 }
 
@@ -831,7 +834,7 @@ async fn audit_data(
         outcome: outcome.to_string(),
     };
     if let Err(e) = authority::audit::write_audit(pool, &entry).await {
-        tracing::warn!(%e, action, "v2 data audit write failed");
+        tracing::warn!(%e, action, "project data audit write failed");
     }
 }
 
@@ -2044,7 +2047,7 @@ async fn spool_capped(body: Body, dest: &std::path::Path, cap: usize) -> Result<
 
 /// Write one R2 object (or a folder marker: a key ending in `/` with an
 /// empty body). The body streams to a spool file under the route's own
-/// streaming limit — the v2 router's 64 KiB default never sees it, because
+/// streaming limit — the parent router's 64 KiB default never sees it, because
 /// the handler consumes the [`Body`] directly — then through `cello r2 put`
 /// exactly as a Worker's `env.BUCKET.put()` writes it. Needs
 /// `project:data:write`. The spool, the put, and the whole
@@ -2167,7 +2170,7 @@ async fn upload_inner(
                 .await
                 .map_err(|e| e.into_response())?;
             if let Err(e) = tokio::fs::create_dir_all(&dir).await {
-                tracing::warn!(error = %e, "v2 data: spool dir unavailable");
+                tracing::warn!(error = %e, "project data: spool dir unavailable");
                 return Err(ApiError::internal("data store unavailable").into_response());
             }
             let dest = dir.join(format!("{}-{}", app.slug, uuid::Uuid::new_v4()));

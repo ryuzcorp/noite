@@ -84,7 +84,7 @@ pub enum Scope {
     InstanceProjects,
     /// Per-project limit overrides (`PUT …/limits`).
     InstanceLimits,
-    /// Project lifecycle state (`PUT …/state`). Consumed by the hosted-state
+    /// Project lifecycle state (`PUT …/state`). Consumed by the cloud-state
     /// slice; defined here so the vocabulary stays in one place.
     InstanceState,
     /// Custom-domain claims (`POST`/`DELETE …/domains`).

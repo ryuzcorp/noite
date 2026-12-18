@@ -18,7 +18,7 @@ Runs end in a terminal status `matched`, `diff_found`, `errored`, `cancelled`, o
 ## Requirements and limits
 
 - **Pinned SHAs only.** `baseSha` and `headSha` must be full 40- or 64-character lowercase hex SHAs present in the project's Git mirror; branches, tags, short SHAs, and absent commits are refused. A SHA can be a production or preview commit; both sides deploy from the mirror, never from a live fleet.
-- **Fence required.** Replay checks host egress-fence capability before provisioning; with no fence (`nftables` or user namespaces, depending on install/tenancy) the run fails closed. All non-loopback outbound traffic is blocked. On multi-tenant installs, side provisioning requires scoped storage credentials; `hosted` tenancy disables Replay and MCP.
+- **Fence required.** Replay checks host egress-fence capability before provisioning; with no fence (`nftables` or user namespaces, depending on install/tenancy) the run fails closed. All non-loopback outbound traffic is blocked. On multi-tenant installs, side provisioning requires scoped storage credentials; `cloud` tenancy allows Replay and MCP like `multi` (with its stricter isolation guarantees).
 - **One D1 database per side.** v1 provisions one disposable D1 per side; a project with several databases is refused at prepare.
 - **No registered outbound stubs yet.** The scenario accepts up to 16 declared `stubs`, but they are parsed and displayed only; the executor ignores them and outbound traffic stays hard-blocked. Do not rely on external APIs in a Replay step.
 - **Bounds.** Scenario document at most 64 KiB; up to 32 steps and 32 assertions; timeout `timeout_seconds` 1–600 (default 120); up to 8 fixture bindings, 1 MiB per fixture and 4 MiB total; up to 32 env vars; request paths local (`/…`, no scheme/host/`..`) up to 2048 bytes; up to 24 headers per step and a 64 KiB request body; capture names `[A-Za-z_][A-Za-z0-9_]*` and must be defined by a strictly earlier step; `Cookie`, `Host`, and `Content-Length` request headers are refused because the executor owns them.
@@ -121,7 +121,7 @@ The runner's MCP server exposes the same Replay callbacks:
 - `replay_diff` — args `replayId`; scope `project:replay`.
 - `error_inspect_for_replay` — bundle a captured production error (trace, route, serving SHA, D1 schema, scenario hint) for authoring a scenario; never includes PII or auth headers. Scope `project:read` or `project:replay`.
 
-MCP is disabled on hosted tenancy. The runner's `GET /api/v1/replays/{id}/display` is read-only for report display: it re-parses the stored scenario to list declared stubs and banners, while side-effect totals reflect what was recorded (Replay never applies changes to a live target).
+MCP's Replay tools are available on every tenancy, including cloud, following the caller's grant scopes. The runner's `GET /api/v1/replays/{id}/display` is read-only for report display: it re-parses the stored scenario to list declared stubs and banners, while side-effect totals reflect what was recorded (Replay never applies changes to a live target).
 
 ## Interpret the diff
 

@@ -72,7 +72,7 @@ CREATE TABLE IF NOT EXISTS target_deployment (
   -- written again.
   error TEXT,
   -- The v1 `deploy` row this attempt drives: the pipeline records the row it
-  -- creates or continues, so the v2 log read serves exactly that row's text
+  -- creates or continues, so the API log read serves exactly that row's text
   -- instead of borrowing a same-SHA row from another target or run. NULL
   -- until the driver (or the legacy pipeline under an adopted fence) starts
   -- the run; first writer wins.

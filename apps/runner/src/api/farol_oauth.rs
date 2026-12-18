@@ -1401,17 +1401,7 @@ async fn token_endpoint(
     match form.grant_type.as_deref() {
         Some("authorization_code") => code_exchange(state, form).await,
         Some("refresh_token") => refresh_exchange(state, form).await,
-        Some(oidc::EXCHANGE_GRANT_TYPE) => {
-            // Stack spec §4.10: no GitHub OIDC exchange on hosted installs.
-            if state.config.tenancy.is_hosted() {
-                return token_err(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_grant",
-                    "GitHub OIDC exchange is off with NOITE_TENANCY=hosted",
-                );
-            }
-            oidc_exchange(state, form).await
-        }
+        Some(oidc::EXCHANGE_GRANT_TYPE) => oidc_exchange(state, form).await,
         _ => token_err(
             StatusCode::BAD_REQUEST,
             "unsupported_grant_type",
@@ -3559,38 +3549,15 @@ mod tests {
         assert!(query_param(&loc, "code").is_none());
     }
 
-    /// Hosted tenancy keeps refusing the human OAuth surface (even for the
-    /// first-party console), so enabling console refresh never opens it.
+    /// The cloud platform keeps the human OAuth surface open: the
+    /// first-party console discovers metadata, authorizes, and refreshes.
     #[tokio::test]
-    async fn hosted_tenancy_still_refuses_console_oauth() {
-        let h = Harness::with_config(|c| c.tenancy = crate::config::Tenancy::Hosted).await;
-        let challenge = challenge_for(VERIFIER);
-        let authz = format!(
-            "/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}&code_challenge={}&code_challenge_method=S256&resource={}",
-            enc(oauth::FIRST_PARTY_CLIENT_ID),
-            enc("https://app.noite.now/oauth/callback"),
-            enc("project:read offline_access"),
-            enc("hosted1"),
-            enc(&challenge),
-            enc("noite:instance"),
-        );
-        let (status, headers, _) = req(&h, "GET", &authz, None, None, DASH_ORIGIN).await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert!(headers.get(header::LOCATION).is_none());
-        let (status, _, _) = req(
-            &h,
-            "POST",
-            "/oauth/token",
-            None,
-            Some(&form_body(&[
-                ("grant_type", "refresh_token"),
-                ("refresh_token", "rt_unknown"),
-                ("client_id", oauth::FIRST_PARTY_CLIENT_ID),
-            ])),
-            DASH_ORIGIN,
-        )
-        .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
+    async fn cloud_tenancy_allows_console_oauth() {
+        let h = Harness::with_config(|c| c.tenancy = crate::config::Tenancy::Cloud).await;
+        let (_principal, cookie) = seed_admin(&h).await;
+        let refresh = first_party_offline_refresh_token(&h, &cookie, "cloud1").await;
+        assert!(!refresh.is_empty());
+        h.finish().await;
     }
 
     /// Wrong verifier, wrong client, unknown code: every failure is

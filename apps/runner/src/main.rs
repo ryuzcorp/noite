@@ -204,7 +204,7 @@ async fn main() -> anyhow::Result<()> {
     if argv.first().map(String::as_str) == Some("sandbox-relay") {
         return host::sandbox::relay::run_standalone(&argv[1..]).await;
     }
-    // GitHub outage cutover gate (stack spec §6.2, v2.1): drain the mirror
+    // GitHub outage cutover gate (stack spec §6.2): drain the mirror
     // queue exactly once, run one reconcile tick, and exit with the pass
     // report (0 clean, 1 blocked/parked, 2 internal error). Needs only the
     // runner env (database + master key via Config), never the daemon.
@@ -223,10 +223,10 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let mut config = Arc::new(Config::from_env()?);
-    // Hosted project uids must resolve in /etc/passwd before any tenant build
+    // Cloud project uids must resolve in /etc/passwd before any tenant build
     // or fleet starts (Node's `os.userInfo()` throws without an entry), and
     // before the API reports ready. Root only; a non-root dev runner no-ops.
-    host::hosted_uids::materialize_for_boot(&config)?;
+    host::cloud_uids::materialize_for_boot(&config)?;
     let _volume_lock = schema_version::lock_volume(&config.database_url)?;
     schema_version::check_existing(&config.database_url).await?;
     tokio::fs::create_dir_all(&config.work_dir).await.ok();
@@ -260,13 +260,13 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    // Hosted strangers share base domains, so cookie isolation defaults
-    // on there: reaching boot with it off means an explicit opt-out, and
-    // app cookies cross apps until the flag is back on (`/ready` reports
-    // the opt-out beside the tenancy).
-    if config.tenancy.is_hosted() && !config.cookie_isolation {
+    // Cloud strangers share base domains, so cookie isolation defaults on
+    // there: reaching boot with it off means an explicit opt-out, and app
+    // cookies cross apps until the flag is back on (`/ready` reports the
+    // opt-out beside the tenancy).
+    if config.tenancy.is_cloud() && !config.cookie_isolation {
         tracing::warn!(
-            "NOITE_COOKIE_ISOLATION=0 with NOITE_TENANCY=hosted: app cookies \
+            "NOITE_COOKIE_ISOLATION=0 with NOITE_TENANCY=cloud: app cookies \
              are not isolated on shared base domains; /ready reports the opt-out"
         );
     }
@@ -363,7 +363,7 @@ async fn main() -> anyhow::Result<()> {
     // ownership of its state just because a Farol runner attempted to boot.
     host::state::restore_if_missing(&config).await?;
     let pool = db::connect(&config.database_url).await?;
-    // Farol v2 tables (stack spec §3.1, §6.1), FK order: `schema.sql` (above, in
+    // Farol tables (stack spec §3.1, §6.1), FK order: `schema.sql` (above, in
     // `db::connect`) owns `app`; targets reference it, the delivery log is
     // standalone. Idempotent CREATEs on every boot, like the metrics schema.
     crate::deployment_target::store::apply_schema(&pool).await?;
@@ -391,11 +391,11 @@ async fn main() -> anyhow::Result<()> {
         tenancy = %config.tenancy.as_str(),
         "tenant bucket credentials"
     );
-    // Hosted strangers never hold the store's root keys, so a root fallback
+    // Cloud strangers never hold the store's root keys, so a root fallback
     // refuses the boot instead of warning (stack spec §4.4). This is the
     // post-probe re-check for `auto`: `validate` already refused a provider
     // that was root before the bucket answered.
-    if let Some(refusal) = config.hosted_credentials_refusal() {
+    if let Some(refusal) = config.cloud_credentials_refusal() {
         anyhow::bail!("{refusal}");
     }
     if !config.credentials.is_scoped() && config.tenancy.enforces_isolation() {
@@ -521,11 +521,11 @@ async fn main() -> anyhow::Result<()> {
     // Only in enforcing tenancies: the single tenant is trusted, and the
     // policy would also cut single-tenant release commands off from the
     // bucket. The table covers the build range (Worker egress lives in
-    // Cello) plus, in hosted tenancy, the per-project range with each
+    // Cello) plus, in cloud tenancy, the per-project range with each
     // fleet's own loopback ports; with no range there is nothing to install
     // (builds are refused separately).
     let build_uids = config.build_uid_base.map(|b| (b, config.build_uid_range));
-    let app_uids = (config.tenancy.is_hosted())
+    let app_uids = (config.tenancy.is_cloud())
         .then(|| config.app_uid_base.map(|b| (b, config.app_uid_range)))
         .flatten();
     let ingress = if config.external_ingress {
@@ -569,6 +569,9 @@ async fn main() -> anyhow::Result<()> {
     // engine, #120's fix), and a failure only keeps Sandbox classes
     // unreachable. One refresh task re-ensures networks/relay/table every
     // 30 s, jittered; only the storage allowance refreshes separately.
+    // Remove a replay egress table left by a previous runner process before
+    // any replay worker starts; a missing table is normal.
+    host::replay_egress::reset_on_boot().await;
     // This install's id scopes the sandbox container labels, so the sweeps
     // below never touch another install's containers on a shared engine.
     host::sandbox::set_install(host::credentials::install_tag(
@@ -608,19 +611,33 @@ async fn main() -> anyhow::Result<()> {
             .fleet_uid
             .map(|uid| (uid, config.fleet_gid.unwrap_or(uid)));
         // Only single tenancy without per-fleet cgroups may take the
-        // gateway's degraded unattributed-allow path; multi refuses.
+        // gateway's degraded unattributed-allow path; multi and cloud refuse.
         let single = config.tenancy == crate::config::Tenancy::Single;
+        // Explicit client identity for the gateway: cloud fleets run as
+        // per-project uids from the configured range; single/multi fleets
+        // share the fleet uid; dev fleets run as the runner user.
+        let gateway_source = if config.tenancy.is_cloud() {
+            match config.app_uid_base {
+                Some(base) => host::sandbox::gateway::SourceMatch::AppRange {
+                    base,
+                    range: config.app_uid_range,
+                },
+                None => host::sandbox::gateway::SourceMatch::Deny,
+            }
+        } else {
+            match fleet_ids {
+                Some((uid, gid)) => host::sandbox::gateway::SourceMatch::Fleet { uid, gid },
+                None => host::sandbox::gateway::SourceMatch::Any,
+            }
+        };
         Some(tokio::spawn(async move {
             let first = host::sandbox::plane::ensure_networks().await;
             if first.engine {
                 tracing::info!(subnets = ?first.subnets, "sandbox plane ensured");
                 let relay_ok = host::sandbox::relay::ensure().await;
-                host::sandbox::gateway::spawn(fleet_ids, single);
-                let table_ok = host::sandbox::gateway::ensure_table(
-                    &first.subnets,
-                    fleet_ids.map(|(uid, _)| uid),
-                )
-                .await;
+                host::sandbox::gateway::spawn(gateway_source, single);
+                let table_ok =
+                    host::sandbox::gateway::ensure_table(&first.subnets, gateway_source).await;
                 let relay_healthy = relay_ok && host::sandbox::relay::healthy().await;
                 host::sandbox::plane::record(true, first.subnets, relay_healthy, table_ok);
             } else {
@@ -646,11 +663,8 @@ async fn main() -> anyhow::Result<()> {
                     continue;
                 }
                 let relay_ok = host::sandbox::relay::ensure().await;
-                let table_ok = host::sandbox::gateway::ensure_table(
-                    &nets.subnets,
-                    fleet_ids.map(|(uid, _)| uid),
-                )
-                .await;
+                let table_ok =
+                    host::sandbox::gateway::ensure_table(&nets.subnets, gateway_source).await;
                 let relay_healthy = relay_ok && host::sandbox::relay::healthy().await;
                 host::sandbox::plane::record(true, nets.subnets, relay_healthy, table_ok);
             }
@@ -905,11 +919,9 @@ async fn main() -> anyhow::Result<()> {
     // waker (built here so both the router and the loop share it). Boot
     // requeues claims orphaned by a crash before the first drain; a missing
     // GitHub App config parks the loop with a blocking-sync error instead
-    // of fabricating tokens. Stack spec §4.10: the GitHub App surface is
-    // refused on hosted installs, so the loop never starts there (the
-    // waker still exists because the refused router takes it).
+    // of fabricating tokens.
     let (reconcile_waker, reconcile_rx) = crate::api::github_webhook::ReconcileWaker::new();
-    if !config.tenancy.is_hosted() {
+    {
         let pool = pool.clone();
         let cfg = (*config).clone();
         let shutdown = shutdown.clone();
@@ -917,7 +929,7 @@ async fn main() -> anyhow::Result<()> {
             host::reconcile::run_forever(pool, cfg, reconcile_rx, shutdown).await;
         });
     }
-    // v2 target-deployment driver (stack spec §3.2): queued `target_deployment`
+    // Target-deployment driver (stack spec §3.2): queued `target_deployment`
     // rows the trigger/reconcile paths advance are driven to activation here,
     // reusing the legacy pipeline under an adopted fence. Own cadence (5 s);
     // exits with the process like the replay/CI workers.

@@ -1,5 +1,5 @@
 # Noite multi-tenant cgroup override (SPEC, Tenant isolation). Applied on top
-# of compose.yaml for `NOITE_TENANCY=multi` installs only:
+# of compose.yaml for `NOITE_TENANCY=multi` and `NOITE_TENANCY=cloud` installs:
 #
 #   docker compose -f docker/compose.yaml -f docker/compose.multi.yaml up -d
 #

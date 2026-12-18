@@ -19,7 +19,7 @@
 #                                  and hands it to compose this way)
 #   E2E_TENANCY=multi make e2e     isolation lane: multi-tenant mode and the
 #                                  hostile-tenant spec (E2E_HOSTILE=1)
-#   E2E_TENANCY=hosted make e2e    hosted lane: NOITE_TENANCY=hosted (per-
+#   E2E_TENANCY=cloud make e2e     cloud lane: NOITE_TENANCY=cloud (per-
 #                                  project uids) with the same hostile spec
 #   E2E_KEEP=1 make e2e            leave the stack running afterwards (debug)
 #   E2E_SUITE=fast make e2e       only the pull-request gate: the tagged
@@ -197,7 +197,7 @@ export E2E_BUCKET="$BUCKET"
 export E2E_EDGE_AUTH
 export E2E_EDGE_AUTH_DIR="${E2E_EDGE_AUTH_DIR:-$EDGE_AUTH_DIR}"
 if [ "$E2E_EDGE_AUTH" = 1 ]; then
-  # Hosted hook lane: bind the authority's protected directory into the
+  # Cloud hook lane: bind the authority's protected directory into the
   # runner. The directory is created and populated before `up`; the runner
   # receives only the container path.
   export NOITE_EDGE_AUTH_DIR="$E2E_EDGE_AUTH_DIR"
@@ -214,11 +214,11 @@ if [ -z "$E2E_TENANCY" ]; then
   fi
 fi
 export E2E_TENANCY
-if [ "$E2E_TENANCY" = multi ] || [ "$E2E_TENANCY" = hosted ]; then
+if [ "$E2E_TENANCY" = multi ] || [ "$E2E_TENANCY" = cloud ]; then
   export E2E_HOSTILE=1
-  # The isolation lanes are multi installs: they get the multi cgroup grant,
-  # the same file production multi installs apply. `hosted` enforces the
-  # same isolation plus per-project uids (NOITE_TENANCY=hosted).
+  # The isolation lanes (multi and cloud) get the multi cgroup grant, the
+  # same file production multi/cloud installs apply. `cloud` enforces the
+  # same isolation plus per-project uids (NOITE_TENANCY=cloud).
   FILES="$FILES -f docker/compose.multi.yaml"
 fi
 if [ "$SLOT" != 0 ]; then
@@ -495,7 +495,7 @@ while [ "$attempt" -lt 100 ]; do
       # probe: there are no email accounts since 0.3.
       echo "ok   lane grant minted and used by the suite"
 
-    if [ "$rc" -eq 0 ] && { [ "$E2E_TENANCY" = multi ] || [ "$E2E_TENANCY" = hosted ]; }; then
+    if [ "$rc" -eq 0 ] && { [ "$E2E_TENANCY" = multi ] || [ "$E2E_TENANCY" = cloud ]; }; then
       # The multi lane proves containment end to end, so doctor must name
       # the live cgroups — a parser that never matches the /ready body
       # would pass the boot gate while printing the inactive warning.

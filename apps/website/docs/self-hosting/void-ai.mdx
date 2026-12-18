@@ -19,7 +19,7 @@ NOITE_AI_API_KEY=sk-…
 NOITE_AI_MODELS={"@cf/meta/llama-3.3-70b-instruct-fp8-fast":"gpt-4o-mini"}
 ```
 
-`http://` upstreams are allowed only for loopback hosts. In `NOITE_TENANCY=multi` the proxy runs inside a tenant fleet, whose egress policy cannot reach loopback or private addresses, so such bases fail boot validation naming `NOITE_AI_BASE_URL`. Changes take effect on the next app deploy, like other deploy-time configuration.
+`http://` upstreams are allowed only for loopback hosts. In `NOITE_TENANCY=multi` or `cloud` the proxy runs inside a tenant fleet, whose egress policy cannot reach loopback or private addresses, so such bases fail boot validation naming `NOITE_AI_BASE_URL`. Changes take effect on the next app deploy, like other deploy-time configuration.
 
 When `NOITE_AI_BASE_URL` is unset, discovery and `/capabilities` keep AI off and every `/ai/*` call returns `501`:
 

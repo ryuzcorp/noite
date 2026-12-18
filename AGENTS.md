@@ -22,6 +22,7 @@ This file holds only what every session needs. Everything else is a page, read o
 - Noite is a tiny, self-hostable PaaS for [Cello](https://cello.ryuz.eu/) — user accounts, apps, subdomains, and thin deploy/build logs + status. Spec: [SPEC.md](SPEC.md).
 - Bun monorepo, one image, one service: `tini` → the Rust runner (`apps/runner`) as PID 1, supervising Caddy (edge) and one Cello fleet per tenant app; one S3 bucket holds `git/`, `fleets/`, `envs/`, `runner/state/`. There is no v1 compatibility anywhere: no env aliases, no legacy tables, no migration path.
 - Deploys: tip `.bundle` → bare mirror + worktree → optional build → the app's Cello fleet → reload.
+- Tenancy: `NOITE_TENANCY=cloud` is the full managed-cloud platform profile (per-project fleets/builds uids, fail-closed `/ready`, required scoped bucket credentials) with every Noite platform surface enabled (MCP, Replay, sandboxes, GitHub App, OIDC trust, human sign-in/OAuth/console, pairing, invites). `hosted` is not accepted, and there is no `/v2` API compatibility layer.
 - Layout: [architecture.md](docs/agents/architecture.md). Design: [SPEC.md](SPEC.md).
 
 ## Build and verify BEFORE saying done (mandatory)

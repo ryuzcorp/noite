@@ -966,7 +966,7 @@ async fn complete_approval(
         .collect();
     if scopes.is_empty() {
         // The approver is authenticated but holds none of the CLI's scopes:
-        // record whose grant tried to approve what (v2 records denials the
+        // record whose grant tried to approve what (the runner API records denials the
         // same way).
         audit(
             pool,
@@ -1516,7 +1516,7 @@ pub(crate) async fn mint_project_token_grant(
     Ok((meta, bearer))
 }
 
-/// Refusal audit: denied token operations are recorded, like v2's
+/// Refusal audit: denied token operations are recorded, like the runner API's
 /// `require_mutation` refusals.
 async fn audit_refused(pool: &sqlx::SqlitePool, access: &Access, action: &str, project_id: &str) {
     audit(pool, access, action, Some(project_id), None, "refused").await;

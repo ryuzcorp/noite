@@ -1,6 +1,7 @@
 //! Tenancy mode + isolation self-checks (SPEC, Tenancy mode).
 //!
-//! `NOITE_TENANCY=single|multi` (default multi off localhost). In `multi`,
+//! `NOITE_TENANCY=single|multi|cloud` (default multi off localhost). In
+//! `multi`/`cloud`,
 //! boot runs isolation self-checks (build uid drop works, nft table
 //! installed, fleet uid drop works, per-fleet cgroups set up). Any failure
 //! keeps `/ready` at 503 with the reason; invites/signups are refused while
@@ -62,19 +63,19 @@ pub struct IsolationStatus {
     pub detail: String,
     /// What tenant fleets hold (SPEC, Scoped credentials): `scoped (...)`
     /// or `root (<why>)`. Root is an explicit documented mode in `multi`,
-    /// never in `hosted`: that install refuses to boot with it, and this
+    /// never in `cloud`: that install refuses to boot with it, and this
     /// flag keeps `/ready` blocked if such a process ever asks.
     pub credentials: String,
-    /// Whether fleets hold prefix-scoped keys. `hosted` fails closed on
+    /// Whether fleets hold prefix-scoped keys. `cloud` fails closed on
     /// `false`; `multi` keeps its warned root mode.
     pub credentials_scoped: bool,
 }
 
 impl IsolationStatus {
-    /// Hard failure in multi/hosted (blocks `/ready` and builds). Derived, never
+    /// Hard failure in multi/cloud (blocks `/ready` and builds). Derived, never
     /// stored: the boot warnings plus anything that failed since.
     pub fn blocked(&self) -> bool {
-        matches!(self.tenancy.as_str(), "multi" | "hosted") && !self.failures().is_empty()
+        matches!(self.tenancy.as_str(), "multi" | "cloud") && !self.failures().is_empty()
     }
 
     /// Everything that makes the isolation checks fail right now, as
@@ -83,10 +84,10 @@ impl IsolationStatus {
     /// `make doctor` report, so an install that loses its nft table or has a
     /// fleet's cgroup refused after boot no longer reads healthy.
     ///
-    /// Root bucket keys are a hard failure in `hosted` only: `multi` keeps
+    /// Root bucket keys are a hard failure in `cloud` only: `multi` keeps
     /// them as an explicit, documented mode (`self.detail` records it as a
     /// warning, `credentials` names it on every answer), and blocking there
-    /// would 503 every install on R2, Tigris or plain AWS keys. `hosted`
+    /// would 503 every install on R2, Tigris or plain AWS keys. `cloud`
     /// refuses the boot with them, so this entry exists to keep `/ready`
     /// blocked rather than healthy if a running process ever reports root.
     pub fn failures(&self) -> Vec<String> {
@@ -125,13 +126,13 @@ impl IsolationStatus {
         out
     }
 
-    /// The hosted-only credential failure: strangers never share the store's
-    /// root keys, so a hosted status that reports root keeps `/ready` at 503
+    /// The cloud-only credential failure: strangers never share the store's
+    /// root keys, so a cloud status that reports root keeps `/ready` at 503
     /// even though the install should have refused the boot before serving.
     fn credential_failure(&self) -> Option<String> {
-        (!self.credentials_scoped && self.tenancy == "hosted").then(|| {
+        (!self.credentials_scoped && self.tenancy == "cloud").then(|| {
             format!(
-                "scoped bucket credentials: hosted requires them, tenant fleets would hold the root keys ({})",
+                "scoped bucket credentials: cloud requires them, tenant fleets would hold the root keys ({})",
                 self.credentials
             )
         })
@@ -139,20 +140,20 @@ impl IsolationStatus {
 }
 
 /// The sandbox gateway runs without per-app attribution exactly when the
-/// install is single-tenant (or hosted, whose strangers need attribution
-/// too), sandboxing is on, and no per-fleet cgroup anchor exists to
-/// attribute with. Pure so the table test pins the branches. Multi keeps its
-/// historical shape (a missing anchor fails the spawn closed instead).
+/// install is single-tenant, sandboxing is on, and no per-fleet cgroup anchor
+/// exists to attribute with. Pure so the table test pins the branches. Both
+/// multi and cloud keep their hostile-tenant shape: a missing anchor fails
+/// the spawn closed instead.
 fn sandbox_unattributed(tenancy: &Tenancy, cgroup_anchor: bool, sandbox_disabled: bool) -> bool {
-    matches!(tenancy, Tenancy::Single | Tenancy::Hosted) && !cgroup_anchor && !sandbox_disabled
+    matches!(tenancy, Tenancy::Single) && !cgroup_anchor && !sandbox_disabled
 }
 
 pub async fn self_check(cfg: &Config, nft_installed: bool) -> IsolationStatus {
     // One probe is enough: every uid in the range drops the same way. In
-    // hosted tenancy the project's own uid covers fleets AND builds, so both
+    // cloud tenancy the project's own uid covers fleets AND builds, so both
     // probes target the per-project range; the shared fleet uid is unused.
-    let hosted = cfg.tenancy.is_hosted();
-    let build_base = if hosted {
+    let cloud = cfg.tenancy.is_cloud();
+    let build_base = if cloud {
         cfg.app_uid_base
     } else {
         cfg.build_uid_base
@@ -161,7 +162,7 @@ pub async fn self_check(cfg: &Config, nft_installed: bool) -> IsolationStatus {
         Some(base) => exec::can_drop_uid(base, base),
         None => false,
     };
-    let fleet_uid_ok = if hosted {
+    let fleet_uid_ok = if cloud {
         match cfg.app_uid_base {
             Some(base) => exec::can_drop_uid(base, base),
             None => false,
@@ -200,16 +201,16 @@ pub async fn self_check(cfg: &Config, nft_installed: bool) -> IsolationStatus {
     .into_iter()
     .filter_map(|(name, cap)| cap.failure().map(|why| format!("{name}: {why}")))
     .collect();
-    // Root bucket keys are an explicit, warned mode in multi. Hosted never
+    // Root bucket keys are an explicit, warned mode in multi. Cloud never
     // reaches this point with them (boot refuses), and if it ever did the
     // status's `credentials_scoped` keeps `/ready` blocked.
     let credentials = cfg.credentials.summary();
     let credentials_scoped = cfg.credentials.is_scoped();
     if !credentials_scoped {
-        if cfg.tenancy.is_hosted() {
+        if cfg.tenancy.is_cloud() {
             tracing::error!(
                 credentials = %credentials,
-                "hosted install reports root bucket keys; /ready stays 503"
+                "cloud install reports root bucket keys; /ready stays 503"
             );
         } else if cfg.tenancy.enforces_isolation() {
             tracing::warn!(credentials = %credentials, "multi-tenant install without scoped bucket keys");
@@ -319,6 +320,7 @@ pub fn harden_data_dir(cfg: &Config) {
             work.join("fleets"),
             work.join("envs"),
             work.join("cache"),
+            work.join("replays"),
         ];
         let _ = dirs.iter().try_for_each(std::fs::create_dir_all);
         dirs.push(work.clone());
@@ -330,13 +332,12 @@ pub fn harden_data_dir(cfg: &Config) {
     for dir in &traverse {
         set(dir, 0o755);
     }
-    // Per-slug parents: builds/<slug>/ and envs/<slug>/ are
-    // traversal-only because app leaves live deeper (builds/<slug>/<ts>
-    // and envs/<slug>/<label>). fleets/<slug>/ and cache/<slug>/ are
-    // leaf dirs themselves (fleet state and the bun cache the fleet uid
-    // reads), so they stay owner-only across restarts.
-    for top in ["builds", "envs", "fleets", "cache"] {
-        let mode = if matches!(top, "builds" | "envs") {
+    // Per-slug parents: builds/<slug>/, envs/<slug>/ and replays/<id>/ are
+    // traversal-only because app/side leaves live deeper. fleets/<slug>/ and
+    // cache/<slug>/ are leaf dirs themselves (fleet state and the bun cache
+    // the fleet uid reads), so they stay owner-only across restarts.
+    for top in ["builds", "envs", "replays", "fleets", "cache"] {
+        let mode = if matches!(top, "builds" | "envs" | "replays") {
             0o755
         } else {
             0o700
@@ -380,22 +381,20 @@ mod tests {
     use super::{harden_data_dir, sandbox_unattributed, IsolationStatus, Tenancy};
 
     #[test]
-    fn degraded_attribution_is_single_or_hosted_without_cgroups_only() {
-        // The installs that cannot attribute: single tenancy, and hosted
-        // (whose strangers need attribution too), with no per-fleet cgroup
-        // anchor and sandboxing on.
+    fn degraded_attribution_is_single_without_cgroups_only() {
+        // Single tenancy is the only install that may attribute degraded:
+        // no per-fleet cgroup anchor, with sandboxing on.
         assert!(sandbox_unattributed(&Tenancy::Single, false, false));
-        assert!(sandbox_unattributed(&Tenancy::Hosted, false, false));
         // Any per-fleet cgroups keep the cgroup verdict authoritative.
         assert!(!sandbox_unattributed(&Tenancy::Single, true, false));
-        assert!(!sandbox_unattributed(&Tenancy::Hosted, true, false));
         // Disabled sandboxing attributes nothing because nothing dials.
         assert!(!sandbox_unattributed(&Tenancy::Single, false, true));
-        assert!(!sandbox_unattributed(&Tenancy::Hosted, false, true));
-        // Multi never takes the degraded path: unknown stays refused.
-        assert!(!sandbox_unattributed(&Tenancy::Multi, false, false));
-        assert!(!sandbox_unattributed(&Tenancy::Multi, true, false));
-        assert!(!sandbox_unattributed(&Tenancy::Multi, false, true));
+        // Multi and cloud never take the degraded path: unknown stays refused.
+        for tenancy in [&Tenancy::Multi, &Tenancy::Cloud] {
+            assert!(!sandbox_unattributed(tenancy, false, false));
+            assert!(!sandbox_unattributed(tenancy, true, false));
+            assert!(!sandbox_unattributed(tenancy, false, true));
+        }
     }
     /// Restores the process umask on drop. `harden_data_dir` sets 077
     /// process-wide (production relies on it from boot), but tests share
@@ -557,7 +556,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&root);
         let work = root.join("work");
-        for top in ["builds", "fleets", "envs", "cache"] {
+        for top in ["builds", "fleets", "envs", "cache", "replays"] {
             let dir = work.join(top).join("app");
             std::fs::create_dir_all(&dir).expect("seed slug dir");
         }
@@ -582,7 +581,7 @@ mod tests {
             0o700,
             "cache leaf stays owner-only"
         );
-        for top in ["builds", "envs"] {
+        for top in ["builds", "envs", "replays"] {
             assert_eq!(
                 mode(&work.join(top).join("app")),
                 0o755,
@@ -592,11 +591,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Hosted strangers never share the store's root keys: the isolation
+    /// Cloud strangers never share the store's root keys: the isolation
     /// status turns that mode into a `/ready` failure, while multi keeps the
     /// explicit root mode it documents.
     #[test]
-    fn hosted_status_blocks_on_root_bucket_keys() {
+    fn cloud_status_blocks_on_root_bucket_keys() {
         let status = |tenancy: &str, scoped: bool| IsolationStatus {
             tenancy: tenancy.into(),
             credentials: if scoped {
@@ -607,19 +606,19 @@ mod tests {
             credentials_scoped: scoped,
             ..Default::default()
         };
-        let hosted_root = status("hosted", false);
+        let cloud_root = status("cloud", false);
         assert!(
-            hosted_root
+            cloud_root
                 .credential_failure()
-                .expect("hosted root is a failure")
+                .expect("cloud root is a failure")
                 .contains("scoped bucket credentials"),
             "the failure names the scoped requirement"
         );
-        assert!(hosted_root
+        assert!(cloud_root
             .failures()
             .iter()
             .any(|f| f.starts_with("scoped bucket credentials:")));
-        assert!(status("hosted", true).credential_failure().is_none());
+        assert!(status("cloud", true).credential_failure().is_none());
         // Multi and single keep the documented root mode.
         assert!(status("multi", false).credential_failure().is_none());
         assert!(status("single", false).credential_failure().is_none());

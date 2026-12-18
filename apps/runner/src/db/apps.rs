@@ -328,7 +328,7 @@ pub async fn set_project_state_guarded(
 }
 
 /// One project's browser-telemetry switch; ON when the project never set
-/// one (the hosted default for projects created after this slice and,
+/// one (the cloud default for projects created after this slice and,
 /// deliberately, for older ones too).
 pub async fn get_browser_telemetry(pool: &SqlitePool, app_id: &str) -> sqlx::Result<bool> {
     let row: Option<crate::models::ProjectBrowserTelemetryRow> = sqlx::query_as(

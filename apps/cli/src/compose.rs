@@ -63,14 +63,14 @@ impl Engine {
 pub enum Tenancy {
     Single,
     Multi,
-    Hosted,
+    Cloud,
 }
 impl Tenancy {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Single => "single",
             Self::Multi => "multi",
-            Self::Hosted => "hosted",
+            Self::Cloud => "cloud",
         }
     }
 }
@@ -111,7 +111,7 @@ pub fn resolve_tenancy(
     match raw.trim().to_ascii_lowercase().as_str() {
         "single" => return Ok(Tenancy::Single),
         "multi" => return Ok(Tenancy::Multi),
-        "hosted" => return Ok(Tenancy::Hosted),
+        "cloud" => return Ok(Tenancy::Cloud),
         "" => {}
         other => return Err(format!("invalid NOITE_TENANCY `{other}`")),
     }
@@ -176,7 +176,7 @@ pub fn compose_argv(
         args.extend(["-f".into(), cdir.join(name).to_string_lossy().into()]);
     };
     push_file(&mut args, "compose.yaml");
-    if matches!(tenancy, Tenancy::Multi | Tenancy::Hosted) {
+    if matches!(tenancy, Tenancy::Multi | Tenancy::Cloud) {
         push_file(&mut args, "compose.multi.yaml");
     }
     if cdir.join("compose.tunnel.yaml").exists() {
@@ -205,8 +205,12 @@ mod tests {
             assert_eq!(resolve_tenancy(None, &env).unwrap(), exp, "{d}");
         }
         assert_eq!(
-            resolve_tenancy(Some("hosted"), &env).unwrap(),
-            Tenancy::Hosted
+            resolve_tenancy(Some("cloud"), &env).unwrap(),
+            Tenancy::Cloud
+        );
+        assert!(
+            resolve_tenancy(Some("hosted"), &env).is_err(),
+            "hosted is not a tenancy"
         );
         let ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)

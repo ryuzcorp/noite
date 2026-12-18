@@ -54,7 +54,7 @@ For `noite deploy` details and flags, see [CLI](/reference/cli).
 
 ## GitHub check runs
 
-Builds of a project bound to a GitHub repository through Noite's GitHub App can publish a `Noite build` check run on the built head SHA. The run is created `in_progress` and completed as `success`, `failure`, `cancelled`, or `neutral` (a newer generation superseded it). Reporting is best effort: an App without `checks: write`, a GitHub API error, or a timeout is logged and never fails or delays the deployment. A check run is not enforced by Noite; require `Noite build` in GitHub branch protection if you want it to gate merges. Hosted tenancy disables GitHub integration. See [Create an app](/apps/create#github).
+Builds of a project bound to a GitHub repository through Noite's GitHub App can publish a `Noite build` check run on the built head SHA. The run is created `in_progress` and completed as `success`, `failure`, `cancelled`, or `neutral` (a newer generation superseded it). Reporting is best effort: an App without `checks: write`, a GitHub API error, or a timeout is logged and never fails or delays the deployment. A check run is not enforced by Noite; require `Noite build` in GitHub branch protection if you want it to gate merges. GitHub integration is available on every tenancy, including cloud, when the GitHub App is configured. See [Create an app](/apps/create#github).
 
 ## Deployments, rollback, and previews
 

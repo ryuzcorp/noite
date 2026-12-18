@@ -225,9 +225,9 @@ pub async fn list_environment_ports(
         .await
 }
 
-/// Every row's fleet ports with its owning app: the hosted egress fence
+/// Every row's fleet ports with its owning app: the cloud egress fence
 /// allows each fleet's own loopback ports only to its project uid
-/// (`host::netisolation::hosted_own_ports`), so it needs the app behind
+/// (`host::netisolation::cloud_own_ports`), so it needs the app behind
 /// every pair.
 pub async fn list_environment_ports_scoped(
     pool: &SqlitePool,

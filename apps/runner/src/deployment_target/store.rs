@@ -363,7 +363,7 @@ pub async fn supersede_claim(
 }
 
 /// Remember which v1 `deploy` row drives one attempt: the pipeline records
-/// the row it creates or continues when the run starts, so the v2 log read
+/// the row it creates or continues when the run starts, so the API log read
 /// serves exactly that row's text instead of borrowing a same-SHA row from
 /// another target or run. First writer wins: a retry records the same id,
 /// and a concurrent run for another row can never overwrite the link. The
@@ -438,7 +438,7 @@ pub async fn advance_desired(
 /// superseded. The check runs inside the same `BEGIN IMMEDIATE` transaction
 /// as the bump, so two concurrent POSTs cannot both pass the pre-stage
 /// conflict read and then fork two attempts: the loser names the winner in
-/// [`AdvanceOutcome::RefusedInFlight`]. The v2 trigger/rollback and fence
+/// [`AdvanceOutcome::RefusedInFlight`]. The trigger/rollback and fence
 /// entries keep the superseding entry point — newer upstream SHAs must win
 /// there, and only one legacy run holds the app lock at a time. Rows the
 /// orphan sweep would close (no live token, no progress for the stall

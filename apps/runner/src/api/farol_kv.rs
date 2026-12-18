@@ -1,4 +1,4 @@
-//! Typed v2 KV browse/write routes (Farol stack spec §4.2–4.3).
+//! Typed KV browse/write routes (Farol stack spec §4.2–4.3).
 //!
 //! The dashboard's KV surface talks to the namespace cells through the same
 //! `cello kv` CLI the Void revalidate path uses: bindings come from the
@@ -111,7 +111,7 @@ pub struct KvValueQuery {
     pub key: String,
 }
 
-/// v2 route table for KV data routes. The parent merges it into the combined
+/// Route table for KV data routes. The parent merges it into the combined
 /// `/api/v1` router under the scoped-grant middleware.
 pub fn router() -> Router<AppState> {
     use super::farol::FarolRouteExt;

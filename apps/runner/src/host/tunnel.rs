@@ -16,9 +16,9 @@
 //!   `host::caddy::static_caddyfile`. Untouched; used when
 //!   `NOITE_INGRESS` is not `tunnel`.
 //! * Tailscale — an independent tailnet listener, wired separately. The
-//!   [`PublicApiMode::TailscaleOnly`] default keeps `/api/v1/*`, `/api/v1/mcp` and
-//!   Git off the public tunnel even when the tunnel is up (enforced by the
-//!   Caddy render, which 404s the `api`/`git` routes on the tunnel
+//!   [`PublicApiMode::TailscaleOnly`] default keeps `/api/v1/*`, `/api/v1/mcp`,
+//!   Git and the `id` host off the public tunnel even when the tunnel is up
+//!   (enforced by the Caddy render, which 404s the `api`/`git`/`id` routes on the tunnel
 //!   listener; `grants` lifts that guard).
 //!
 //! Trust boundaries this module enforces (fail closed, never fail open):
@@ -166,7 +166,7 @@ const TUNNEL_GOMEMLIMIT: &str = "128MiB";
 /// exposure, not the most.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PublicApiMode {
-    /// `/api/v1/*`, `/api/v1/mcp` and Git stay off the tunnel; API/MCP/Git are
+    /// `/api/v1/*`, `/api/v1/mcp`, Git and the `id` host stay off the tunnel; API/MCP/Git/ID are
     /// reached over Tailscale (or not at all). The tunnel carries tenant
     /// sites and the signed GitHub webhook receiver only. Default.
     TailscaleOnly,

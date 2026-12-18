@@ -1,4 +1,4 @@
-//! Typed v2 Replay reads and run lifecycle (Farol stack spec §7, §10).
+//! Typed Replay reads and run lifecycle (Farol stack spec §7, §10).
 //!
 //! Thin adapters over [`crate::replay_scenario::service`], the same shared
 //! callbacks the MCP tools call, so HTTP and MCP cannot disagree. Payloads
@@ -23,7 +23,7 @@ use crate::replay_scenario::diff::{StepDiff, TableDiff};
 use crate::replay_scenario::service::{self, DiffView, ReportLink, RunSummary, SchemaDump};
 use crate::AppState;
 
-/// v2 route table for this module. The parent merges it into the combined
+/// Route table for this module. The parent merges it into the combined
 /// `/api/v1` router under the scoped-grant middleware, which places [`Access`]
 /// in `Extension` before these run.
 pub fn router() -> Router<AppState> {
@@ -51,7 +51,7 @@ pub fn public_router() -> Router<AppState> {
 }
 
 /// OpenAPI surface of this module: REST paths plus the schemas they serve.
-/// The parent merges it into the combined v2 document and supplies the
+/// The parent merges it into the combined OpenAPI document and supplies the
 /// shared security scheme and error responses.
 #[derive(utoipa::OpenApi)]
 #[openapi(

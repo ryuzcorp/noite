@@ -1,4 +1,4 @@
-# Noite v0.3 Architecture Specification (Farol + Hosted Profile)
+# Noite v0.3 Architecture Specification (Farol + Cloud Platform Profile)
 
 ## Overview
 
@@ -18,7 +18,11 @@ Noite (`v0.3`) is a single-container, self-hostable Workers-compatible PaaS and 
 ### Tenancy Modes
 
 1. **Single-team self-hosted (`single` / `multi`):** Single trusted team boundary with runner-owned principals, revocable scoped grants, `NOITE_MASTER_KEY` KEK derivation, optional per-fleet cgroup memory caps, and Replay network fencing.
-2. **Hosted multi-tenant profile (`NOITE_TENANCY=hosted`):** Strict fail-closed execution substrate for upstream control planes (such as Outer): refuses self-hosted pairing/MCP/sandbox/replay/GitHub trust surfaces, binds tenant fleets behind signed publish manifests (`publish-gate`) and `edge-auth` hooks, and attributes audit rows to scoped service grants.
+2. **Full managed-cloud platform profile (`NOITE_TENANCY=cloud`):** Strict fail-closed execution substrate for hosted platforms (such as Outer): per-project fleets/builds uids, cgroup caps, egress fencing and required scoped bucket credentials, with every Noite platform surface enabled (MCP, Replay, sandboxes, GitHub App, OIDC trust, human sign-in/OAuth/console, pairing, invites) and tenant fleets bindable behind signed publish manifests (`publish-gate`) and `edge-auth` hooks; audit rows attribute to scoped service grants. The retired `hosted` profile name is rejected, not aliased.
+
+### Cloud platform surfaces
+
+`NOITE_TENANCY=cloud` serves the complete platform, not a reduced service-principal endpoint: all `/api/v1` routes mount, `/ready` reports `tenancy: "cloud"` without any `hosted` block, sandboxes follow `NOITE_SANDBOX` / `NOITE_FAROL_SANDBOX_ENABLE`, and the public platform hosts `api.<base>`, `git.<base>` and `id.<base>` serve through the edge when `NOITE_INGRESS` is `tunnel` or `external` with `NOITE_TUNNEL_PUBLIC_API=grants` (external ingress still renders only its loopback edge and nft OUTPUT allowlist; `tailscale-only` keeps the api/git/id guard). `https://app.noite.now` is already a default dashboard origin and can discover OAuth and connect over the public API; instance admins can list every project regardless of opaque labels such as `outer.owner`.
 
 ### Key Invariants
 

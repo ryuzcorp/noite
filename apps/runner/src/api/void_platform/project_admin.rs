@@ -359,7 +359,7 @@ mod tests {
             .is_some());
 
         // Once created through the Void contract, an instance grant without
-        // `instance:projects` is still refused (v2 parity), and the human
+        // `instance:projects` is still refused (runner API parity), and the human
         // login grant deletes it.
         mark_void(&state, "app_1").await;
         let (status, body) = roundtrip(

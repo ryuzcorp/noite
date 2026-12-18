@@ -1,4 +1,4 @@
-// Narrow hook authority for the hosted edge-auth e2e lane.
+// Narrow hook authority for the cloud edge-auth e2e lane.
 //
 // This is the "co-located product service" side of the wire contract: it
 // listens on the protected Unix socket the runner mounts, verifies the

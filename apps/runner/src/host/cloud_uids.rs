@@ -1,17 +1,17 @@
-//! Hosted per-project uids as resolvable names in `/etc/passwd` and
+//! Cloud per-project uids as resolvable names in `/etc/passwd` and
 //! `/etc/group`, before any tenant build or fleet starts (stack spec §4.4).
 //!
 //! The runner assigns tenant uids numerically and `setuid`/`setgid` need no
 //! passwd entry. Node does: `os.userInfo()` throws for a uid with no entry,
 //! which breaks every Node-based tenant build (VITE/VICE/Astro). The image
-//! bakes only the shared build range (`docker/Dockerfile`); the hosted
+//! bakes only the shared build range (`docker/Dockerfile`); the cloud
 //! per-project range is operator-configured (`RUNNER_APP_UID_BASE` +
 //! `RUNNER_APP_UID_RANGE`) and is materialized here at boot.
 //!
 //! Entries are synthetic and non-login (`/data/runner`, `/bin/sh`), matching
 //! the baked `noite-build-*` shape. Boots are idempotent: an existing uid or
 //! gid is never rewritten, duplicated or reordered, so a restart converges.
-//! Outside hosted tenancy, or without root (local dev, tests), this is a
+//! Outside cloud tenancy, or without root (local dev, tests), this is a
 //! documented no-op.
 
 use std::collections::HashSet;
@@ -27,12 +27,12 @@ use crate::config::{Config, APP_UID_MAX_END, APP_UID_MIN};
 const PASSWD_PATH: &str = "/etc/passwd";
 const GROUP_PATH: &str = "/etc/group";
 
-/// Name prefix for a hosted project uid, mirroring `noite-build-<uid>`.
+/// Name prefix for a cloud project uid, mirroring `noite-build-<uid>`.
 fn name_for(uid: u32) -> String {
-    format!("noite-hosted-{uid}")
+    format!("noite-cloud-{uid}")
 }
 
-/// Materialize the configured hosted range at boot. No-op outside hosted
+/// Materialize the configured cloud range at boot. No-op outside cloud
 /// tenancy and when not running as root; otherwise a failure refuses the
 /// boot (a runner that serves with unresolvable tenant uids would fail every
 /// Node build).
@@ -46,7 +46,7 @@ pub fn materialize_for_boot(config: &Config) -> anyhow::Result<()> {
             added,
             base = config.app_uid_base,
             range = config.app_uid_range,
-            "materialized hosted project uids in /etc/passwd"
+            "materialized cloud project uids in /etc/passwd"
         );
     }
     Ok(())
@@ -60,23 +60,23 @@ fn materialize_for_boot_at(
     passwd: &Path,
     group: &Path,
 ) -> anyhow::Result<usize> {
-    if !config.tenancy.is_hosted() {
+    if !config.tenancy.is_cloud() {
         return Ok(0);
     }
     let base = config.app_uid_base.ok_or_else(|| {
         anyhow::anyhow!(
-            "NOITE_TENANCY=hosted needs RUNNER_APP_UID_BASE to make project uids resolvable"
+            "NOITE_TENANCY=cloud needs RUNNER_APP_UID_BASE to make project uids resolvable"
         )
     })?;
     if euid != 0 {
         // Local dev and tests run unprivileged inside their own user; there is
         // no foreign uid to resolve and no right to edit `/etc`.
-        tracing::debug!("not root: skipping hosted uid /etc/passwd materialization");
+        tracing::debug!("not root: skipping cloud uid /etc/passwd materialization");
         return Ok(0);
     }
     materialize_range(passwd, group, base, config.app_uid_range).with_context(|| {
         format!(
-            "materialize hosted uid range {base}..{} in {passwd:?} and {group:?}",
+            "materialize cloud uid range {base}..{} in {passwd:?} and {group:?}",
             base.saturating_add(config.app_uid_range)
         )
     })
@@ -128,19 +128,19 @@ pub fn materialize_range(passwd: &Path, group: &Path, base: u32, range: u32) -> 
 fn checked_end(base: u32, range: u32) -> io::Result<u32> {
     let invalid = |detail: String| io::Error::new(io::ErrorKind::InvalidInput, detail);
     if range == 0 {
-        return Err(invalid("hosted uid range is empty".into()));
+        return Err(invalid("cloud uid range is empty".into()));
     }
     let end = base
         .checked_add(range)
-        .ok_or_else(|| invalid(format!("hosted uid range {base}+{range} overflows")))?;
+        .ok_or_else(|| invalid(format!("cloud uid range {base}+{range} overflows")))?;
     if base < APP_UID_MIN {
         return Err(invalid(format!(
-            "hosted uid base {base} is below the reserved floor {APP_UID_MIN}"
+            "cloud uid base {base} is below the reserved floor {APP_UID_MIN}"
         )));
     }
     if end > APP_UID_MAX_END {
         return Err(invalid(format!(
-            "hosted uid range {base}..{end} passes the reserved ceiling {APP_UID_MAX_END}"
+            "cloud uid range {base}..{end} passes the reserved ceiling {APP_UID_MAX_END}"
         )));
     }
     Ok(end)
@@ -200,14 +200,14 @@ mod tests {
 
     fn temp_dir() -> std::path::PathBuf {
         let dir =
-            std::env::temp_dir().join(format!("noite-hosted-uids-{}", crate::models::new_id()));
+            std::env::temp_dir().join(format!("noite-cloud-uids-{}", crate::models::new_id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         dir
     }
 
-    fn hosted_cfg(base: Option<u32>, range: u32) -> Config {
+    fn cloud_cfg(base: Option<u32>, range: u32) -> Config {
         let mut cfg = crate::config::config_for_tests();
-        cfg.tenancy = Tenancy::Hosted;
+        cfg.tenancy = Tenancy::Cloud;
         cfg.app_uid_base = base;
         cfg.app_uid_range = range;
         cfg
@@ -224,13 +224,13 @@ mod tests {
             "root:x:0:0:root:/root:/bin/bash\n",
             "fleet:x:10020:10020::/data/runner:/bin/sh\n",
             "noite-build-10030:x:10030:10030::/data/runner:/bin/sh\n",
-            "noite-hosted-300003:x:300003:300003::/data/runner:/bin/sh\n",
+            "noite-cloud-300003:x:300003:300003::/data/runner:/bin/sh\n",
             "real:x:4242:4242::/home/real:/bin/bash\n",
         );
         let original_group = concat!(
             "root:x:0:\n",
             "fleet:x:10020:\n",
-            "noite-hosted-300003:x:300003:\n",
+            "noite-cloud-300003:x:300003:\n",
         );
         std::fs::write(&passwd, original_passwd).unwrap();
         std::fs::write(&group, original_group).unwrap();
@@ -250,23 +250,23 @@ mod tests {
             "existing group bytes must be untouched"
         );
         let expected_passwd = concat!(
-            "noite-hosted-300000:x:300000:300000::/data/runner:/bin/sh\n",
-            "noite-hosted-300001:x:300001:300001::/data/runner:/bin/sh\n",
-            "noite-hosted-300002:x:300002:300002::/data/runner:/bin/sh\n",
+            "noite-cloud-300000:x:300000:300000::/data/runner:/bin/sh\n",
+            "noite-cloud-300001:x:300001:300001::/data/runner:/bin/sh\n",
+            "noite-cloud-300002:x:300002:300002::/data/runner:/bin/sh\n",
         );
         let expected_group = concat!(
-            "noite-hosted-300000:x:300000:\n",
-            "noite-hosted-300001:x:300001:\n",
-            "noite-hosted-300002:x:300002:\n",
+            "noite-cloud-300000:x:300000:\n",
+            "noite-cloud-300001:x:300001:\n",
+            "noite-cloud-300002:x:300002:\n",
         );
         assert!(passwd_text.ends_with(expected_passwd));
         assert!(group_text.ends_with(expected_group));
         assert_eq!(
-            passwd_text.matches("noite-hosted-300003:").count(),
+            passwd_text.matches("noite-cloud-300003:").count(),
             1,
             "present uid is neither duplicated nor rewritten"
         );
-        assert_eq!(group_text.matches("noite-hosted-300003:").count(), 1);
+        assert_eq!(group_text.matches("noite-cloud-300003:").count(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -306,12 +306,12 @@ mod tests {
             std::fs::read_to_string(&passwd).unwrap(),
             concat!(
                 "root:x:0:0:root:/root:/bin/bash\n",
-                "noite-hosted-300000:x:300000:300000::/data/runner:/bin/sh\n",
+                "noite-cloud-300000:x:300000:300000::/data/runner:/bin/sh\n",
             )
         );
         assert_eq!(
             std::fs::read_to_string(&group).unwrap(),
-            "root:x:0:\nnoite-hosted-300000:x:300000:\n"
+            "root:x:0:\nnoite-cloud-300000:x:300000:\n"
         );
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -325,12 +325,12 @@ mod tests {
         // short; it is not a usable record, so the uid must still be added.
         let torn = concat!(
             "root:x:0:0:root:/root:/bin/bash\n",
-            "noite-hosted-300001:x:300001:",
+            "noite-cloud-300001:x:300001:",
         );
         std::fs::write(&passwd, torn).unwrap();
         // The group record is complete (4 fields), so it is not re-added;
         // only the missing second uid is appended there.
-        std::fs::write(&group, "root:x:0:\nnoite-hosted-300001:x:300001:\n").unwrap();
+        std::fs::write(&group, "root:x:0:\nnoite-cloud-300001:x:300001:\n").unwrap();
 
         let added = materialize_range(&passwd, &group, BASE + 1, 2).expect("materialize");
         assert_eq!(added, 2, "torn fragment does not count as present");
@@ -338,18 +338,18 @@ mod tests {
             std::fs::read_to_string(&passwd).unwrap(),
             concat!(
                 "root:x:0:0:root:/root:/bin/bash\n",
-                "noite-hosted-300001:x:300001:\n",
-                "noite-hosted-300001:x:300001:300001::/data/runner:/bin/sh\n",
-                "noite-hosted-300002:x:300002:300002::/data/runner:/bin/sh\n",
+                "noite-cloud-300001:x:300001:\n",
+                "noite-cloud-300001:x:300001:300001::/data/runner:/bin/sh\n",
+                "noite-cloud-300002:x:300002:300002::/data/runner:/bin/sh\n",
             )
         );
         let group_text = std::fs::read_to_string(&group).unwrap();
         assert_eq!(
-            group_text.matches("noite-hosted-300001:").count(),
+            group_text.matches("noite-cloud-300001:").count(),
             1,
             "the complete group record is not duplicated"
         );
-        assert!(group_text.ends_with("noite-hosted-300002:x:300002:\n"));
+        assert!(group_text.ends_with("noite-cloud-300002:x:300002:\n"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -377,7 +377,7 @@ mod tests {
         std::fs::write(&passwd, "root:x:0:0:root:/root:/bin/bash\n").unwrap();
         std::fs::write(&group, "root:x:0:\n").unwrap();
 
-        let cfg = hosted_cfg(Some(BASE), 4);
+        let cfg = cloud_cfg(Some(BASE), 4);
         let added =
             materialize_for_boot_at(&cfg, 1000, &passwd, &group).expect("non-root is a no-op");
         assert_eq!(added, 0);
@@ -397,26 +397,26 @@ mod tests {
         std::fs::write(&passwd, "").unwrap();
         std::fs::write(&group, "").unwrap();
 
-        let cfg = hosted_cfg(Some(BASE), 3);
+        let cfg = cloud_cfg(Some(BASE), 3);
         assert_eq!(
             materialize_for_boot_at(&cfg, 0, &passwd, &group).expect("root materializes"),
             3
         );
         assert!(std::fs::read_to_string(&passwd)
             .unwrap()
-            .contains("noite-hosted-300002:x:300002:300002::/data/runner:/bin/sh"));
+            .contains("noite-cloud-300002:x:300002:300002::/data/runner:/bin/sh"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn non_hosted_boot_path_is_a_no_op() {
+    fn non_cloud_boot_path_is_a_no_op() {
         let dir = temp_dir();
         let passwd = dir.join("passwd");
         let group = dir.join("group");
         std::fs::write(&passwd, "").unwrap();
         std::fs::write(&group, "").unwrap();
 
-        let mut cfg = hosted_cfg(Some(BASE), 3);
+        let mut cfg = cloud_cfg(Some(BASE), 3);
         cfg.tenancy = Tenancy::Multi;
         assert_eq!(
             materialize_for_boot_at(&cfg, 0, &passwd, &group).expect("multi is a no-op"),

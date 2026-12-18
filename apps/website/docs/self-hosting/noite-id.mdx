@@ -7,7 +7,7 @@ description: The per-instance passkey identity provider and OIDC provider at id.
 
 Its jobs span the install:
 
-1. **Sign visitors in** at `id.<base>` with passkeys (and email recovery codes when SMTP is configured), optionally protecting hosted projects with no app configuration.
+1. **Sign visitors in** at `id.<base>` with passkeys (and email recovery codes when SMTP is configured), optionally protecting cloud projects with no app configuration.
 2. **Act as an OIDC provider** so any app — a Void app using Better Auth `genericOAuth`, a Pocket ID client, or any standards OIDC relying party — can sign users in with Noite ID.
 3. **Sign human operators in** to `api.<base>`: operator principals link to Noite ID users and authenticate with Noite ID passkeys.
 
@@ -32,7 +32,7 @@ Human operator principals have no passkeys of their own. Flows on `api.<base>` t
 - **Invitations:** `noite-runner admin invite` and `POST /api/v1/invites` create a Noite ID invitation linked to a new operator principal and its grants. A signed-in Noite ID user can claim a pending invitation instead of creating a new account.
 - **Recovery:** `noite admin recover --principal <id>` (inside the container, `noite-runner admin recover --principal <id>`) prints a one-time `https://id.<base>/recover#nor_…` link that adds a passkey to the linked Noite ID user. Noite ID's takeover rules apply: old passkeys, sessions, OAuth access/refresh families and every non-manual grant are revoked; manual grants and entitlements stay.
 - **Fresh authentication (`max_age`):** authorize requests carrying OIDC `max_age` always pass through the operator hand-off with `max_age` in its signed state. Noite ID requires the session's last passkey assertion to be no older than `max_age` seconds; otherwise it shows the passkey step-up and continues after a fresh assertion. Email-code sessions never satisfy `max_age`, and `max_age=0` always requires a fresh passkey assertion. The hand-off state's `max_age`, start time and `sid` are HMAC-signed and tamper-proof; the runner session carries the passkey assertion time, re-checks it on consent, and returns it as `auth_time` from `/oauth/token`. Refreshed OIDC ID tokens keep the original `auth_time`, and OIDC consent re-checks `max_age`.
-- Hosted mode keeps human sign-in operator-only over loopback.
+- Cloud mode serves human sign-in through the public API like every other tenancy (subject to the configured dashboard origins and OAuth policy).
 
 ## Connect an OIDC app
 

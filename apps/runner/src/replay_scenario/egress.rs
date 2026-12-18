@@ -6,21 +6,30 @@
 //! charge, or corrupt through real webhooks, Stripe, or Resend. This module
 //! owns that fail-closed gate and nothing else:
 //!
-//! - [`select_kind`] is the pure policy: `nft` packet filtering wins when
-//!   present, an unshared network namespace is the fallback. Neither
-//!   available is an explicit [`EgressError::NoFenceAvailable`] refusal —
-//!   never a silent downgrade to unfenced execution.
+//! - [`select_kind`] is the pure probe policy: `nft` packet filtering wins
+//!   when present and an unshared network namespace is reported as the
+//!   probe fallback. The replay provisioner only installs nftables
+//!   (`host::replay_egress`) and refuses a netns receipt. Neither available
+//!   is an explicit [`EgressError::NoFenceAvailable`] refusal — never a
+//!   silent downgrade to unfenced execution.
 //! - [`check_host_capability`] probes the real host without side effects
 //!   (file checks only, no `nft` rules installed, no namespaces created).
 //! - The [`FenceReceipt`] the probe returns travels with the run: the
 //!   executor records which fence each side ran behind, and a side that
 //!   cannot produce one never provisions.
 //!
-//! Applying the fence to a side fleet (installing the `nft` ruleset or
-//! entering the netns) belongs to the provisioner in [`super::run`], which
-//! holds the fleet handles. Enforcement is verified per side, not assumed
-//! from this host check: the executor's first step against each side is a
-//! loopback-only dial, and any outbound success aborts the run as
+//! This module is only the host capability probe and the pure kind policy.
+//! The real per-side fence is installed by the provisioner in
+//! [`crate::host::side_provisioner`] through
+//! [`crate::host::replay_egress`]: a dedicated `inet noite_replay` nftables
+//! table keyed by the side's cgroup v2 id that accepts only loopback, the
+//! configured object store, and DNS to the configured nameservers, and drops
+//! everything else. Provisioning requires a cgroup leaf and a successful
+//! `nft` install in every tenancy — only [`FenceKind::Nftables`] receipts
+//! are accepted; a netns receipt is never recorded as an installed fence.
+//! Enforcement is verified from inside the provisioned side's cgroup (a
+//! spawned probe child dials a public canary), not only from the runner:
+//! any outbound success or probe failure aborts provisioning as
 //! [`super::run::SideError`] with stage `egress-fence`.
 
 use std::fmt::Write as _;

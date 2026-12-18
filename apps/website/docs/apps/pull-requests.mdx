@@ -46,6 +46,6 @@ curl -X POST "https://api.<domain>/api/v1/projects/<projectId>/previews" \
 
 ## Hosting support and limits
 
-GitHub sync, webhooks, the sticky PR comment, and check runs require Noite's GitHub App configuration. `hosted` tenancy deliberately disables GitHub integration, and MCP is also unavailable there; preview targets still work through the scoped HTTP API on supported tenancies. Previews are per-app branches in the same project; there are no forks or cross-project pull requests.
+GitHub sync, webhooks, the sticky PR comment, and check runs require Noite's GitHub App configuration and are available on every tenancy, including cloud, when configured. Preview targets also work through the scoped HTTP API, and MCP stays available on cloud. Previews are per-app branches in the same project; there are no forks or cross-project pull requests.
 
 For reviewing a branch's behavior before merge, use its preview environment and optionally create a [Replay](/apps/replay) comparison between the branch's base and head SHAs. Report links from Replay are minted manually through the Replay API and are not posted to GitHub automatically.

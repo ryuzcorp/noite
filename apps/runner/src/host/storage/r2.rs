@@ -28,7 +28,7 @@ const R2_MAX_KEY_BYTES: usize = 1024;
 pub const R2_PAGE_LIMIT: usize = 100;
 /// One delete call carries at most this many keys (the UI's bulk cap).
 pub const R2_DELETE_LIMIT: usize = 100;
-/// Largest object the raw download serves by default (the v2 data download
+/// Largest object the raw download serves by default (the data download
 /// serves up to the larger of this and the configured upload cap, so an
 /// uploaded object is always downloadable).
 pub const R2_RAW_CAP: i64 = 67_108_864;

@@ -344,9 +344,9 @@ fn route_block(cfg: &Config, tunnel_api_guard: bool) -> Vec<String> {
         "\t\trespond 404".into(),
         "\t}".into(),
     ];
-    // Tailscale-only tunnel: the `api`/`git` routes never serve through the
-    // public tunnel (the runner API, MCP and Git stay on Tailscale or
-    // direct). `grants` mode renders the same table as direct mode.
+    // Tailscale-only tunnel: the `api`/`git`/`id` routes never serve through
+    // the public tunnel (the runner API, MCP, Git and Noite ID stay on
+    // Tailscale or direct). `grants` mode renders the same table as direct mode.
     if tunnel_api_guard {
         out.push("\thandle @tunnel_noapi {".into());
         out.push("\t\trespond 404".into());
@@ -654,21 +654,20 @@ fn static_caddyfile(cfg: &Config) -> String {
     // interface, which the address text alone never does. The forward target
     // is the ingress file / remote config (see `host::tunnel`), and no
     // inbound port is required. With `tailscale-only` (the default) the
-    // `api`/`git` routes answer 404 here, so the runner API, MCP and Git
-    // stay off the public tunnel; `grants` serves the same table as the
-    // public sites, but only on a Noite-managed tunnel whose ingress this
-    // render owns.
+    // `api`/`git`/`id` routes answer 404 here, so the runner API, MCP, Git
+    // and Noite ID stay off the public tunnel; `grants` serves the same
+    // table as the public sites, so a cloud platform exposes its public hosts through
+    // either a managed tunnel or external ingress.
     let edge = parse_edge_bind(Some(&cfg.tunnel_edge_bind))
         .expect("Config::tunnel_edge_bind is validated at boot");
-    // The guard is a property of the loopback edge, not of its `grants`
-    // policy alone. With the tunnel off and no external ingress the
-    // listener is not publicly reachable and keeps the full table. External
-    // ingress (stack spec §4.1) is different: the co-located product owns
-    // the public tunnel and may publish any host it forwards, so `api`/`git`
-    // always answer 404 there — `NOITE_TUNNEL_PUBLIC_API=grants` only lifts
-    // the guard on a Noite-supervised tunnel, whose ingress Noite renders.
-    let tunnel_api_guard = cfg.external_ingress
-        || (cfg.tunnel_ingress && matches!(cfg.tunnel_public_api, PublicApiMode::TailscaleOnly));
+    // The guard is a property of the publicly reachable loopback edge
+    // (`tunnel` or `external` ingress), not of one ingress mode: with both
+    // off the listener is not publicly reachable and keeps the full table.
+    // `tailscale-only` (the default) still 404s the `api`/`git`/`id` routes;
+    // `grants` lifts the guard for both ingress modes, leaving every route's
+    // own grant enforcement in place.
+    let tunnel_api_guard = (cfg.external_ingress || cfg.tunnel_ingress)
+        && matches!(cfg.tunnel_public_api, PublicApiMode::TailscaleOnly);
     lines.push(String::new());
     lines.extend(serving_site(
         &format!("http://:{}", edge.port),
@@ -1237,12 +1236,12 @@ mod tests {
         // Every reverse_proxy overwrites the client-IP header from Caddy's
         // own {client_ip}: a client-sent value never survives to the
         // runner, which keys its login limiter off this header and — in
-        // hosted tenancy — its operator-only gate. Data-driven over proxy
+        // cloud tenancy — its operator-only gate. Data-driven over proxy
         // blocks, not one hardcoded string: a future listener or branch
         // proxying without the overwrite fails here. All four platform
         // shapes: local plain HTTP, direct TLS, behind a terminating
         // proxy, and tunnel ingress (the loopback edge visitors arrive on
-        // in hosted prod). The `{http.reverse_proxy...}` log appends carry
+        // in cloud prod). The `{http.reverse_proxy...}` log appends carry
         // no trailing space, so only real proxy blocks count.
         let mut behind_proxy = prod_config();
         behind_proxy.auto_https = false;
@@ -1372,35 +1371,37 @@ mod tests {
     }
 
     #[test]
-    fn external_ingress_denies_api_and_git_in_every_public_api_mode() {
-        // Stack spec §4.1: in external mode the co-located product owns the
-        // public tunnel, so its ingress is not ours to audit. The loopback
-        // edge therefore denies the control hosts in every
-        // `NOITE_TUNNEL_PUBLIC_API` mode; `grants` only lifts the guard on a
-        // Noite-managed tunnel, whose ingress this render owns.
-        for mode in [PublicApiMode::TailscaleOnly, PublicApiMode::GrantsViaTunnel] {
-            let mut cfg = prod_config();
-            cfg.external_ingress = true;
-            cfg.tunnel_public_api = mode;
-            let out = static_caddyfile(&cfg);
-            for fragment in [
-                "@tunnel_noapi {",
-                "{http.vars.edge_route} == 'api' || {http.vars.edge_route} == 'git'",
-                "\thandle @tunnel_noapi {",
-                "\t\trespond 404",
-            ] {
-                assert!(
-                    out.contains(fragment),
-                    "{mode:?}: {fragment} missing:\n{out}"
-                );
-            }
-            // External mode renders no public listener, so there is no
-            // second site where the control hosts could leak.
-            assert!(!out.contains(":80 {"), "{mode:?}:\n{out}");
-            assert!(!out.contains(":443"), "{mode:?}:\n{out}");
+    fn external_ingress_guard_follows_public_api_mode() {
+        // `tailscale-only` denies the control hosts on the loopback edge;
+        // `grants` serves the platform API/Git hosts through it too (each
+        // route keeps its own grant enforcement). External mode still
+        // renders no public listener.
+        let mut cfg = prod_config();
+        cfg.external_ingress = true;
+        cfg.tunnel_public_api = PublicApiMode::TailscaleOnly;
+        let out = static_caddyfile(&cfg);
+        for fragment in [
+            "@tunnel_noapi {",
+            "{http.vars.edge_route} == 'api' || {http.vars.edge_route} == 'git'",
+            "\thandle @tunnel_noapi {",
+            "\t\trespond 404",
+        ] {
+            assert!(out.contains(fragment), "{fragment} missing:\n{out}");
         }
-        // Standalone (direct/off) and Noite-managed `grants` behavior is
-        // unchanged: no guard is rendered there.
+        assert!(!out.contains(":80 {"), "{out}");
+        assert!(!out.contains(":443"), "{out}");
+
+        cfg.tunnel_public_api = PublicApiMode::GrantsViaTunnel;
+        let out = static_caddyfile(&cfg);
+        assert!(
+            !out.contains("@tunnel_noapi"),
+            "grants must not guard:\n{out}"
+        );
+        assert!(!out.contains(":80 {"), "{out}");
+        assert!(!out.contains(":443"), "{out}");
+
+        // Standalone (direct/off) and managed tunnel grants behavior keep
+        // their existing no-guard shape.
         for cfg in [prod_config(), {
             let mut managed = prod_config();
             managed.tunnel_ingress = true;
@@ -1409,7 +1410,7 @@ mod tests {
         }] {
             assert!(
                 !static_caddyfile(&cfg).contains("@tunnel_noapi"),
-                "guard rendered outside external ingress:\n{cfg:?}"
+                "guard rendered outside public ingress:\n{cfg:?}"
             );
         }
     }
@@ -1681,16 +1682,19 @@ mod tests {
     #[test]
     fn external_ingress_guard_follows_dispatch_and_matches_only_control_routes() {
         // The generated routing outcome, not just the Caddyfile text: on the
-        // loopback server the `edge_routes` dispatch runs first, then a
-        // static-404 guard whose expression names only the `api`/`git`
-        // routes, then the fleet proxy. No Host matcher exists, so app
-        // wildcards and confirmed custom hosts still dispatch through the
-        // table; only the two control routes stop. This holds in both
-        // `NOITE_TUNNEL_PUBLIC_API` modes in external ingress.
+        // loopback server the `edge_routes` dispatch runs first, then (in
+        // `tailscale-only`) a static-404 guard whose expression names only
+        // the `api`/`git` routes, then the fleet proxy. `grants` serves the
+        // control routes through the same dispatch with no guard. No Host
+        // matcher pins the server, so app wildcards and confirmed custom
+        // hosts still dispatch through the table.
         if adapt_gate().is_none() {
             return;
         }
-        for mode in [PublicApiMode::TailscaleOnly, PublicApiMode::GrantsViaTunnel] {
+        for (mode, expect_guard) in [
+            (PublicApiMode::TailscaleOnly, true),
+            (PublicApiMode::GrantsViaTunnel, false),
+        ] {
             let mut cfg = prod_config();
             cfg.external_ingress = true;
             cfg.tunnel_public_api = mode;
@@ -1719,18 +1723,30 @@ mod tests {
                     })
                 })
                 .unwrap_or_else(|| panic!("{mode:?}: no edge_routes dispatch:\n{json:#}"));
-            let guard = routes
-                .iter()
-                .position(|route| {
-                    route["match"].as_array().is_some_and(|matchers| {
-                        matchers.iter().any(|matcher| {
-                            matcher["expression"]
-                                .as_str()
-                                .is_some_and(|expr| expr.contains("'api'"))
-                        })
+            let guard = routes.iter().position(|route| {
+                route["match"].as_array().is_some_and(|matchers| {
+                    matchers.iter().any(|matcher| {
+                        matcher["expression"]
+                            .as_str()
+                            .is_some_and(|expr| expr.contains("'api'"))
                     })
                 })
-                .unwrap_or_else(|| panic!("{mode:?}: no api/git guard route:\n{json:#}"));
+            });
+            if !expect_guard {
+                assert!(
+                    guard.is_none(),
+                    "{mode:?}: grants mode must not render an api/git guard:\n{json:#}"
+                );
+                assert!(
+                    routes
+                        .iter()
+                        .any(|route| json_has_handler(route, "reverse_proxy")),
+                    "{mode:?}: fleet proxy must remain reachable:\n{json:#}"
+                );
+                continue;
+            }
+            let guard =
+                guard.unwrap_or_else(|| panic!("{mode:?}: no api/git guard route:\n{json:#}"));
             assert!(
                 guard > dispatch,
                 "{mode:?}: guard must run after edge_routes sets the route:\n{json:#}"

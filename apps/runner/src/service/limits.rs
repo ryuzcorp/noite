@@ -224,7 +224,7 @@ fn limits_view(
 }
 
 /// Whether a per-app memory override is storable: the shared 64 MiB floor
-/// everywhere, and in `multi`/`hosted` the operator's ceiling (a tenant can
+/// everywhere, and in `multi`/`cloud` the operator's ceiling (a tenant can
 /// only lower its cap, never raise it past this). `None` clears back to the
 /// platform default in both modes.
 fn check_memory_override(
@@ -242,7 +242,7 @@ fn check_memory_override(
     }
     if tenancy.enforces_isolation() && (v as u64) > u64::from(ceiling_mb) {
         return Err(ApiError::bad(format!(
-            "memory must be at most {ceiling_mb} MiB in multi/hosted-tenant mode (operator ceiling RUNNER_FLEET_MEMORY_MAX_MB)"
+            "memory must be at most {ceiling_mb} MiB in multi/cloud-tenant mode (operator ceiling RUNNER_FLEET_MEMORY_MAX_MB)"
         )));
     }
     Ok(())

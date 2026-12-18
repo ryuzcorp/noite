@@ -36,7 +36,7 @@ use crate::service::transfer_verification::{
 };
 use crate::AppState;
 
-/// v2 route table for this module (merged by the parent `/api/v1` router).
+/// Route table for this module (merged by the parent `/api/v1` router).
 pub fn router() -> Router<AppState> {
     use super::farol::FarolRouteExt;
     Router::new()

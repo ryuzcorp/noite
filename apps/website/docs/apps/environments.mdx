@@ -23,7 +23,7 @@ There is no workspace preview or in-browser code mode: the workspace/preview pan
 
 The console lists preview targets and their deploy history in the project's **Overview** and **Deployments** tabs, and addresses one environment by target id in the **Environment** tab and `?env=<targetId>` scope links. It does not expose a separate create-environment form; create targets with the runner API, MCP, or a GitHub pull request.
 
-The v2 preview API takes a branch or draft ref and is idempotent per `(project, sourceRef)`:
+The preview API takes a branch or draft ref and is idempotent per `(project, sourceRef)`:
 
 ```bash
 curl -X POST "https://api.<domain>/api/v1/projects/<projectId>/previews" \

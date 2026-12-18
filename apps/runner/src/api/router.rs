@@ -276,24 +276,20 @@ pub fn router_with_github(
             &state,
             state.config.dashboard_origins.clone(),
         ))
-        // The large-body v2 commits route carries its own middleware stack
+        // The large-body commits route carries its own middleware stack
         // (scoped grant, response policy, dashboard CORS + origin check)
         // with a 25 MiB-decoded body budget instead of the `/api/v1` 64 KiB one.
         .merge(api::farol_commits::commit_router(&state))
         .merge(api::farol_ingest::router().layer(CorsLayer::permissive()))
         // Stock-`void`-CLI compatibility (stack spec §13, spike): Void platform
         // paths live where the CLI expects them, outside the v1 bearer and
-        // the v2 grant middleware — the module enforces runner grants itself.
+        // the grant middleware — the module enforces runner grants itself.
         .merge(api::void_platform::public_router())
         .merge(api::void_platform::router(&state))
         // Signed GitHub deliveries (own HMAC auth) and the public preview-auth
         // browser flow (passkey session + one-time codes): both mount outside
         // the v1 bearer middleware, same posture as the ingest routes.
-        .merge(
-            api::github_webhook::router(webhook_secret, reconcile_waker).route_layer(
-                middleware::from_fn_with_state(state.clone(), api::farol_hosted::refuse_hosted),
-            ),
-        )
+        .merge(api::github_webhook::router(webhook_secret, reconcile_waker))
         .merge(crate::host::preview_auth::router(&state))
         // Human authentication (stack spec §4.4): runner-rendered pages plus
         // the passkey ceremony endpoints. Same-origin by construction (the
@@ -304,22 +300,13 @@ pub fn router_with_github(
         // (browsers send no `Origin` there, or the API origin itself on
         // form POSTs, which is not a dashboard origin), and an origin
         // allowlist would 403 exactly the navigations it should carry.
-        // Stack spec §4.10: operator-only over loopback on hosted installs.
         .merge(
             api::farol_auth::public_router(api::farol_auth::limits_for(&state))
-                .layer(DefaultBodyLimit::max(api::farol_auth::AUTH_BODY_MAX))
-                .route_layer(middleware::from_fn_with_state(
-                    state.clone(),
-                    api::farol_hosted::loopback_only,
-                )),
+                .layer(DefaultBodyLimit::max(api::farol_auth::AUTH_BODY_MAX)),
         )
         .merge(
             api::farol_auth::session_router(&state, api::farol_auth::limits_for(&state))
-                .layer(DefaultBodyLimit::max(api::farol_auth::AUTH_BODY_MAX))
-                .route_layer(middleware::from_fn_with_state(
-                    state.clone(),
-                    api::farol_hosted::loopback_only,
-                )),
+                .layer(DefaultBodyLimit::max(api::farol_auth::AUTH_BODY_MAX)),
         )
         // OAuth 2.1 fetch surface (stack spec §4.4): metadata, registration,
         // token, and revocation are `fetch`ed cross-origin by the browser
@@ -327,8 +314,7 @@ pub fn router_with_github(
         // `check_origin` posture as `/api/v1`. (The invites API already rides
         // it: `authenticated_router` merges inside `farol::router`.) The
         // OAuth session router (authorize/consent navigations) stays
-        // unlayered per above. Stack spec §4.10: operator-only over
-        // loopback on hosted installs.
+        // unlayered per above.
         .merge(
             api::farol_oauth::public_oauth_router(state.clone())
                 .layer(DefaultBodyLimit::max(api::farol_auth::AUTH_BODY_MAX))
@@ -336,19 +322,11 @@ pub fn router_with_github(
                 .layer(middleware::from_fn_with_state(
                     state.config.dashboard_origins.clone(),
                     api::farol::check_origin,
-                ))
-                .route_layer(middleware::from_fn_with_state(
-                    state.clone(),
-                    api::farol_hosted::loopback_only,
                 )),
         )
         .merge(
             api::farol_oauth::oauth_session_router(state.clone())
-                .layer(DefaultBodyLimit::max(api::farol_auth::AUTH_BODY_MAX))
-                .route_layer(middleware::from_fn_with_state(
-                    state.clone(),
-                    api::farol_hosted::loopback_only,
-                )),
+                .layer(DefaultBodyLimit::max(api::farol_auth::AUTH_BODY_MAX)),
         )
         // Operator surfaces answer only on `api.<base>`; identity surfaces
         // only on `id.<base>`.
@@ -356,7 +334,7 @@ pub fn router_with_github(
             state.clone(),
             crate::identity::router::guard_operator_host,
         ))
-        // Noite ID (`id.<base>`): hosted pages, passkey ceremonies and the
+        // Noite ID (`id.<base>`): identity pages, passkey ceremonies and the
         // OIDC provider. Public navigations; the module's own host guard
         // refuses any request whose Host is not the configured identity host.
         .merge(crate::identity::router::router(&state))

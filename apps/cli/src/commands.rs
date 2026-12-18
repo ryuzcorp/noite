@@ -66,7 +66,7 @@ pub fn print_help() {
         "noite {VERSION} — Noite host and API CLI
 
 Host operations:
-  noite up [--domain <domain>] [--tenancy <single|multi|hosted>] [--version <tag>|--pre] [--yes] [--dir <dir>] [--project <name>] [--dry-run]
+  noite up [--domain <domain>] [--tenancy <single|multi|cloud>] [--version <tag>|--pre] [--yes] [--dir <dir>] [--project <name>] [--dry-run]
   noite down
   noite start [--domain <domain>] [--tenancy <mode>]
   noite stop | restart

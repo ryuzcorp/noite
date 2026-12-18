@@ -31,7 +31,7 @@ services:
     stop_grace_period: 35s
     # Tenant isolation (SPEC): dropping to the build/fleet users, handing
     # worktrees over, and the nft egress policy. Without them the runner
-    # serves single-tenant only (NOITE_TENANCY=multi refuses to start builds).
+    # serves single-tenant only (NOITE_TENANCY=multi or cloud refuses to start builds).
     cap_add: [NET_ADMIN, SETUID, SETGID, CHOWN]
     # Per-fleet cgroups (SPEC, Tenant isolation) need a writable cgroupfs
     # mount, which Docker does not grant this file: multi-tenant installs
@@ -119,7 +119,7 @@ services:
       NOITE_EDGE_UPLOAD_RPM: ${NOITE_EDGE_UPLOAD_RPM:-12000}
       NOITE_EDGE_APP_RPM: ${NOITE_EDGE_APP_RPM:-0}
       NOITE_TRUSTED_PROXIES: ${NOITE_TRUSTED_PROXIES:-}
-      # External edge-authorization hook (hosted): absolute Unix socket in a
+      # External edge-authorization hook (cloud): absolute Unix socket in a
       # protected 0700 parent (mount that directory here, e.g. at
       # /run/noite-auth) plus its HMAC secret; unset leaves native routing
       # unchanged. There is no TCP form and no fallback.

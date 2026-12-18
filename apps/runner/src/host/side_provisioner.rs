@@ -24,15 +24,26 @@
 //!   own bare mirror at the recorded revision — never a branch tip, never
 //!   another app's tree. The staged generation is content-addressed, and
 //!   its `worker=version` pair is recorded as the run's artifact pin.
-//! - **Fence:** sides boot loopback-only with the platform egress policy
-//!   forced on in every tenancy (`CELLO_EGRESS=public` plus the store
-//!   exception, which tenant fleets only get in multi). The host capability
-//!   probe runs before any fleet work; without it the run refuses.
-//! - **Teardown:** the fleet child is killed (TERM, then KILL), the side
-//!   prefix is wiped, the ephemeral key is revoked, the state dir and the
-//!   cgroup leaf are removed. Every step is best-effort with a log line —
-//!   teardown never fails the run — and every provision failure path aborts
-//!   whatever it already created.
+//! - **Identity:** in cloud tenancy every side runs as the project's own
+//!   allocated uid/gid from `app_uid` (the same identity as its fleets and
+//!   builds), and the state dir is handed to that uid/gid. Without a project
+//!   uid the side refuses; cloud never falls back to the shared fleet uid or
+//!   root.
+//! - **Fence:** every side has a mandatory cgroup v2 leaf, and a per-side
+//!   `inet noite_replay` nftables table keyed by that leaf's cgroup id
+//!   (`host::replay_egress`) accepts only loopback, the configured store
+//!   endpoint, and DNS to the configured nameservers, then drops the rest.
+//!   Provisioning installs the table and verifies it from inside the side's
+//!   cgroup before returning; a missing anchor/leaf/nft install or a
+//!   successful outbound canary dial fails closed in every tenancy.
+//!   `CELLO_EGRESS=public` plus the store exception stays as defense in
+//!   depth.
+//! - **Teardown:** the fleet child is killed (TERM, then KILL), the side's
+//!   cgroup id is removed from the replay fence table, the side prefix is
+//!   wiped, the ephemeral key is revoked, the state dir and the cgroup leaf
+//!   are removed. Every step is best-effort with a log line — teardown never
+//!   fails the run — and every provision failure path aborts whatever it
+//!   already created.
 //!
 //! v1 scope notes (honest limits, not silent gaps):
 //!
@@ -54,7 +65,7 @@ use std::time::{Duration, Instant};
 use sqlx::SqlitePool;
 
 use crate::config::{Config, Tenancy};
-use crate::replay_scenario::egress::{check_host_capability, FenceReceipt};
+use crate::replay_scenario::egress::{check_host_capability, FenceKind, FenceReceipt};
 use crate::replay_scenario::materialize::materialize;
 use crate::replay_scenario::run::{
     is_pinned_sha, CelloD1, ProvisionedSide, RunError, Side, SideError, SideProvisioner,
@@ -153,6 +164,15 @@ impl CelloSideProvisioner {
             tracing::warn!(replay = %replay_id, side = %side.as_str(), dir = %state_dir.display(), error = %e, "replay side state dir removal failed");
         }
         if let Some(dir) = cgroup_dir {
+            // Drop the side from the replay fence table before removing its
+            // leaf (child is already dead). Best-effort at teardown; a failed
+            // re-render leaves a stale drop keyed by a dead cgroup id that
+            // the next install re-render clears.
+            if let Ok(id) = crate::host::replay_egress::cgroup_id(&dir) {
+                if let Err(e) = crate::host::replay_egress::uninstall(id).await {
+                    tracing::warn!(replay = %replay_id, side = %side.as_str(), error = %e, "replay side egress fence removal failed");
+                }
+            }
             crate::host::cgroups::remove_fleet_cgroup(&dir);
         }
     }
@@ -265,6 +285,55 @@ fn provision_error(side: Option<Side>, stage: &str, what: &str) -> RunError {
     RunError::Side(SideError::new(side, stage, what.to_string()))
 }
 
+/// Pick the uid/gid a replay side fleet runs as. Cloud tenancy uses the
+/// project's own allocated uid for both (one uid per project for fleets and
+/// builds, gid == uid) and never falls back to the shared fleet uid or root;
+/// without a uid it refuses. Other tenancies keep the install's shared fleet
+/// identity, mirroring `supervisor::fleet_identity`.
+fn select_side_identity(
+    tenancy: Tenancy,
+    project_uid: Option<u32>,
+    fleet_uid: Option<u32>,
+    fleet_gid: Option<u32>,
+) -> Result<(Option<u32>, Option<u32>), &'static str> {
+    if tenancy.is_cloud() {
+        match project_uid {
+            Some(uid) if uid != 0 => Ok((Some(uid), Some(uid))),
+            Some(_) => Err("cloud project uid 0 is never a valid replay identity"),
+            None => Err(
+                "cloud project has no allocated uid; refusing to run replay as a shared identity",
+            ),
+        }
+    } else {
+        Ok((fleet_uid, fleet_gid))
+    }
+}
+
+/// Resolve the replay side identity for `project_id`: in cloud tenancy this
+/// allocates the project's uid on first need through `app_uid` (same call as
+/// `supervisor::fleet_identity`) and fails closed when allocation is absent
+/// or exhausted.
+async fn resolve_side_identity(
+    pool: &SqlitePool,
+    config: &Config,
+    project_id: &str,
+) -> Result<(Option<u32>, Option<u32>), String> {
+    let project_uid = if config.tenancy.is_cloud() {
+        db::alloc::ensure_app_uid(pool, config.app_uid_base, config.app_uid_range, project_id)
+            .await
+            .map_err(|e| format!("project uid allocation failed: {e}"))?
+    } else {
+        None
+    };
+    select_side_identity(
+        config.tenancy,
+        project_uid,
+        config.fleet_uid,
+        config.fleet_gid,
+    )
+    .map_err(str::to_string)
+}
+
 #[async_trait::async_trait]
 impl SideProvisioner for CelloSideProvisioner {
     async fn cello_version(&self) -> String {
@@ -343,8 +412,32 @@ impl SideProvisioner for CelloSideProvisioner {
             .await
             .map_err(|reason| provision_error(Some(side), "prepare", &reason))?;
 
+        // Cloud tenancy guarantees one uid per project for fleets AND builds:
+        // resolve it before any fleet work and fail closed when absent or
+        // unallocatable — never fall back to the shared fleet uid or root.
+        let (side_uid, side_gid) =
+            resolve_side_identity(&self.pool, &self.config, &row.project_id)
+                .await
+                .map_err(|reason| {
+                    tracing::warn!(replay = %replay_id, side = %side.as_str(), error = %reason, "replay side identity refused");
+                    provision_error(
+                        Some(side),
+                        "prepare",
+                        "replay project has no isolated uid; refusing to run as a shared identity",
+                    )
+                })?;
+
         // The fence probe runs before any fleet work: no primitive, no replay.
+        // Only the nftables fence is installed by this provisioner (via
+        // host::replay_egress); a netns receipt is never claimed as installed.
         let receipt = check_host_capability().map_err(RunError::Egress)?;
+        if receipt.kind != FenceKind::Nftables {
+            return Err(provision_error(
+                Some(side),
+                "egress-fence",
+                "host nftables fence is unavailable; refusing replay side",
+            ));
+        }
         let fence = FenceReceipt {
             kind: receipt.kind,
             detail: format!("replay {}/{}: {}", replay_id, side.as_str(), receipt.detail),
@@ -554,53 +647,89 @@ impl SideProvisioner for CelloSideProvisioner {
 
         // Boot the side fleet: loopback listeners only, its own state dir,
         // the platform env with the egress policy forced on in every
-        // tenancy, no engine socket, its own cgroup leaf when the host has
-        // an anchor. Tenant settings ride `tenant_env` exactly like a
-        // production spawn (platform wins by construction).
+        // tenancy, no engine socket, and its own mandatory cgroup leaf —
+        // the host nft fence is keyed by that leaf's cgroup v2 id, so no
+        // leaf means no fence and no replay (in every tenancy). Tenant
+        // settings ride `tenant_env` exactly like a production spawn
+        // (platform wins by construction).
         let fleet_key = format!("replay-{replay_id}-{}", side.as_str());
         let (listen_port, internal_port) = allocate_loopback_ports().map_err(|e| {
             tracing::warn!(replay = %replay_id, side = %side.as_str(), error = %e, "replay port allocation failed");
             provision_error(Some(side), "boot", "no loopback ports for the side fleet")
         })?;
-        let cgroup_dir = match crate::host::cgroups::anchor() {
+        let leaf = match crate::host::cgroups::anchor() {
             None => {
-                if self.config.tenancy.enforces_isolation() {
+                abort(None, None, Some(ephemeral_key)).await;
+                return Err(provision_error(
+                    Some(side),
+                    "egress-fence",
+                    "replay side needs a cgroup anchor for its egress fence; refusing unfenced run",
+                ));
+            }
+            Some(anchor) => match crate::host::cgroups::ensure_fleet_cgroup(
+                &anchor,
+                &fleet_key,
+                u64::from(self.config.fleet_memory_mb),
+                &self.config.fleet_cpu_max,
+                crate::host::cgroups::FLEET_PIDS_MAX,
+            ) {
+                Ok(dir) => dir,
+                Err(e) => {
+                    tracing::warn!(replay = %replay_id, side = %side.as_str(), error = %format!("{e:#}"), "replay side cgroup refused");
                     abort(None, None, Some(ephemeral_key)).await;
                     return Err(provision_error(
                         Some(side),
-                        "boot",
-                        "enforcing tenancy needs a cgroup anchor for the side fleet; refusing uncapped",
+                        "egress-fence",
+                        "side fleet cgroup unavailable; refusing unfenced replay side",
                     ));
                 }
-                tracing::warn!(replay = %replay_id, side = %side.as_str(), "replay side runs in the shared cgroup (no anchor)");
-                None
-            }
-            Some(anchor) => {
-                match crate::host::cgroups::ensure_fleet_cgroup(
-                    &anchor,
-                    &fleet_key,
-                    u64::from(self.config.fleet_memory_mb),
-                    &self.config.fleet_cpu_max,
-                    crate::host::cgroups::FLEET_PIDS_MAX,
-                ) {
-                    Ok(dir) => Some(dir),
-                    Err(e) => {
-                        if self.config.tenancy.enforces_isolation() {
-                            tracing::warn!(replay = %replay_id, side = %side.as_str(), error = %format!("{e:#}"), "replay side cgroup refused");
-                            abort(None, None, Some(ephemeral_key)).await;
-                            return Err(provision_error(
-                                Some(side),
-                                "boot",
-                                "side fleet cgroup unavailable in enforcing tenancy; refusing uncapped",
-                            ));
-                        }
-                        tracing::warn!(replay = %replay_id, side = %side.as_str(), error = %format!("{e:#}"), "replay side runs in the shared cgroup");
-                        None
-                    }
-                }
+            },
+        };
+        let cgroup_id = match crate::host::replay_egress::cgroup_id(&leaf) {
+            Ok(id) => id,
+            Err(e) => {
+                tracing::warn!(replay = %replay_id, side = %side.as_str(), error = %e, "replay side cgroup id unreadable");
+                abort(None, Some(leaf), Some(ephemeral_key)).await;
+                return Err(provision_error(
+                    Some(side),
+                    "egress-fence",
+                    "side fleet cgroup id unavailable; refusing unfenced replay side",
+                ));
             }
         };
-        let has_leaf = cgroup_dir.is_some();
+        let storage = crate::host::netisolation::storage_target(&self.config.s3_endpoint).await;
+        if storage.addrs.is_empty() {
+            tracing::warn!(replay = %replay_id, side = %side.as_str(), endpoint = %self.config.s3_endpoint, "replay store endpoint unresolved for egress fence");
+            abort(None, Some(leaf), Some(ephemeral_key)).await;
+            return Err(provision_error(
+                Some(side),
+                "egress-fence",
+                "store endpoint unresolved; refusing to install an incomplete replay egress fence",
+            ));
+        }
+        let nameservers = crate::host::replay_egress::system_nameservers();
+        if let Err(e) = crate::host::replay_egress::install(cgroup_id, &storage, &nameservers).await
+        {
+            tracing::warn!(replay = %replay_id, side = %side.as_str(), cgroup = cgroup_id, error = %e, "replay egress fence install failed");
+            abort(None, Some(leaf), Some(ephemeral_key)).await;
+            return Err(provision_error(
+                Some(side),
+                "egress-fence",
+                "side egress fence could not be installed; refusing replay",
+            ));
+        }
+        if let Err(e) = crate::host::replay_egress::verify_side_fence(&leaf).await {
+            tracing::warn!(replay = %replay_id, side = %side.as_str(), cgroup = cgroup_id, error = %e, "replay egress fence verification failed");
+            abort(None, Some(leaf), Some(ephemeral_key)).await;
+            return Err(provision_error(
+                Some(side),
+                "egress-fence",
+                "side egress fence verification failed; refusing replay",
+            ));
+        }
+        // From here on the leaf is held for teardown/abort cleanup (fence
+        // removal + cgroup removal), so keep it as the original Option.
+        let cgroup_dir = Some(leaf);
 
         let mut tenant_env: Vec<(String, String)> =
             env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
@@ -618,7 +747,7 @@ impl SideProvisioner for CelloSideProvisioner {
                 session_token: ephemeral_session.as_deref(),
                 operator_token: &operator_token,
                 tenant_env: &tenant_env,
-                has_cgroup_leaf: has_leaf,
+                has_cgroup_leaf: true,
                 engine_socket: None,
                 install_tag: &install_tag,
                 inherited: &inherited,
@@ -626,8 +755,9 @@ impl SideProvisioner for CelloSideProvisioner {
         // Replay sides are fenced in every tenancy: the public-egress
         // policy tenant fleets only get in multi, with the store as the one
         // exception so the node keeps reaching its bucket. (Worker fetch to
-        // public hosts stays Cello-policy-limited; the host nft/netns fence
-        // the probe verified is the hard fence.)
+        // public hosts stays Cello-policy-limited; the host nft fence
+        // installed for this side's cgroup, and verified from inside it, is
+        // the hard fence.)
         upsert_env(&mut fleet_env, "CELLO_EGRESS", "public");
         if let Some(allow) = crate::host::fleet_env::egress_allow(&self.config.s3_endpoint) {
             upsert_env(&mut fleet_env, "CELLO_EGRESS_ALLOW", &allow);
@@ -647,9 +777,45 @@ impl SideProvisioner for CelloSideProvisioner {
             abort(None, cgroup_dir, Some(ephemeral_key)).await;
             return Err(provision_error(Some(side), "boot", "side state dir failed"));
         }
+        // `work/replays/` and `work/replays/<id>/` are created under the
+        // runner's umask 077, but the side's uid must traverse them to reach
+        // its own 0700 state dir. Traversal-only 0755 on the two parents,
+        // matching supervisor::spawn_fleet_inner's envs/<slug>/ handling.
         #[cfg(unix)]
-        if let Some(uid) = self.config.fleet_uid {
-            crate::host::exec::lchown_tree(&state_dir, uid, self.config.fleet_gid.unwrap_or(uid));
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let replay_id_dir = state_dir.parent().map(Path::to_path_buf);
+            for dir in [
+                replay_id_dir.as_deref(),
+                replay_id_dir.as_deref().and_then(Path::parent),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Err(e) =
+                    tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).await
+                {
+                    tracing::warn!(replay = %replay_id, side = %side.as_str(), dir = %dir.display(), error = %e, "replay state parent traversal failed");
+                    abort(None, cgroup_dir, Some(ephemeral_key)).await;
+                    return Err(provision_error(
+                        Some(side),
+                        "boot",
+                        "side state dir parent not traversable",
+                    ));
+                }
+            }
+        }
+        #[cfg(unix)]
+        if let Some(uid) = side_uid {
+            if !crate::host::exec::lchown_tree(&state_dir, uid, side_gid.unwrap_or(uid)) {
+                tracing::warn!(replay = %replay_id, side = %side.as_str(), uid, "could not hand replay side state dir to its uid");
+                abort(None, cgroup_dir, Some(ephemeral_key)).await;
+                return Err(provision_error(
+                    Some(side),
+                    "boot",
+                    "side state dir ownership transfer failed",
+                ));
+            }
         }
         let mut cmd = tokio::process::Command::new(&self.config.cello_bin);
         cmd.arg0(crate::host::fleet_orphans::fleet_argv0(&install_tag));
@@ -676,7 +842,7 @@ impl SideProvisioner for CelloSideProvisioner {
         {
             use std::os::unix::process::CommandExt as _;
             cmd.as_std_mut().process_group(0);
-            match (self.config.fleet_uid, self.config.fleet_gid) {
+            match (side_uid, side_gid) {
                 (Some(uid), Some(gid)) => unsafe {
                     cmd.as_std_mut().pre_exec(move || {
                         if libc::geteuid() != 0 {
@@ -688,7 +854,7 @@ impl SideProvisioner for CelloSideProvisioner {
                             ret = libc::setgid(gid as libc::gid_t);
                         }
                         if ret == 0 {
-                            ret = libc::setuid(uid as libc::gid_t);
+                            ret = libc::setuid(uid as libc::uid_t);
                         }
                         if ret != 0 {
                             return Err(std::io::Error::last_os_error());
@@ -725,21 +891,29 @@ impl SideProvisioner for CelloSideProvisioner {
                 ));
             }
         };
-        if has_leaf {
-            if let (Some(pid), Some(dir)) = (child.id(), cgroup_dir.as_deref()) {
-                if let Err(e) = crate::host::cgroups::enter_cgroup(dir, pid) {
-                    if self.config.tenancy.enforces_isolation() {
-                        tracing::warn!(replay = %replay_id, side = %side.as_str(), error = %format!("{e:#}"), "replay side missed its cgroup");
-                        abort(Some(child), cgroup_dir, Some(ephemeral_key)).await;
-                        return Err(provision_error(
-                            Some(side),
-                            "boot",
-                            "side fleet missed its cgroup in enforcing tenancy; refusing uncapped",
-                        ));
-                    }
-                    tracing::warn!(replay = %replay_id, side = %side.as_str(), error = %format!("{e:#}"), "replay side runs outside its cgroup leaf");
-                }
-            }
+        // The fence rule is keyed by this leaf's cgroup v2 id: entering the
+        // leaf is part of fencing, so failure here fails provisioning closed
+        // in every tenancy (never a side outside the fenced cgroup).
+        let Some(pid) = child.id() else {
+            tracing::warn!(replay = %replay_id, side = %side.as_str(), "replay side exited before its cgroup move");
+            abort(Some(child), cgroup_dir, Some(ephemeral_key)).await;
+            return Err(provision_error(
+                Some(side),
+                "egress-fence",
+                "side fleet exited before entering its fenced cgroup; refusing",
+            ));
+        };
+        let dir = cgroup_dir
+            .as_deref()
+            .expect("replay side cgroup leaf is mandatory");
+        if let Err(e) = crate::host::cgroups::enter_cgroup(dir, pid) {
+            tracing::warn!(replay = %replay_id, side = %side.as_str(), error = %format!("{e:#}"), "replay side missed its cgroup");
+            abort(Some(child), cgroup_dir, Some(ephemeral_key)).await;
+            return Err(provision_error(
+                Some(side),
+                "egress-fence",
+                "side fleet missed its fenced cgroup; refusing uncapped and unfenced",
+            ));
         }
         if let Some(err) = child.stderr.take() {
             let tail = stderr_tail.clone();
@@ -943,4 +1117,43 @@ async fn http_replies(port: u16) -> bool {
         .await
         .ok()
         .is_some_and(|r| r.is_ok() && head == *b"HTTP/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cloud_side_identity_uses_project_uid_and_never_falls_back() {
+        // Cloud ignores the shared fleet identity even when it is configured.
+        assert_eq!(
+            select_side_identity(Tenancy::Cloud, Some(200_007), Some(10020), Some(10020)),
+            Ok((Some(200_007), Some(200_007)))
+        );
+        assert_eq!(
+            select_side_identity(Tenancy::Cloud, Some(200_007), None, None),
+            Ok((Some(200_007), Some(200_007)))
+        );
+        // Absent, root, or unallocatable project uid refuses; never falls
+        // back to the shared fleet uid or to root.
+        assert!(select_side_identity(Tenancy::Cloud, None, Some(10020), Some(10020)).is_err());
+        assert!(select_side_identity(Tenancy::Cloud, None, None, None).is_err());
+        assert!(select_side_identity(Tenancy::Cloud, Some(0), Some(10020), Some(10020)).is_err());
+    }
+
+    #[test]
+    fn non_cloud_side_identity_keeps_shared_fleet_identity() {
+        assert_eq!(
+            select_side_identity(Tenancy::Multi, None, Some(10020), Some(10021)),
+            Ok((Some(10020), Some(10021)))
+        );
+        assert_eq!(
+            select_side_identity(Tenancy::Single, Some(200_007), Some(10020), None),
+            Ok((Some(10020), None))
+        );
+        assert_eq!(
+            select_side_identity(Tenancy::Single, None, None, None),
+            Ok((None, None))
+        );
+    }
 }

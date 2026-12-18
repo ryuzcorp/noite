@@ -333,7 +333,7 @@ pub async fn snapshot_claimed(deploying: &Deploying) -> HashSet<String> {
         .clone()
 }
 
-/// Cadence of the v2 target-deployment driver: prompt enough that a queued
+/// Cadence of the target-deployment driver: prompt enough that a queued
 /// trigger serves seconds after queueing (plus the build itself), cheap
 /// enough that an idle install notices nothing — one bounded SELECT per tick
 /// when nothing is queued.
@@ -352,7 +352,7 @@ pub struct DriveReport {
     pub driven: usize,
 }
 
-/// The v2 target-deployment driver (stack spec §3.2): queued `target_deployment`
+/// The target-deployment driver (stack spec §3.2): queued `target_deployment`
 /// rows the trigger/reconcile paths advance are driven to activation here,
 /// reusing the legacy pipeline (`run_pipeline` under an adopted fence) —
 /// never a second pipeline. Exits with the process (shutdown flag), like
@@ -1338,7 +1338,7 @@ pub async fn deploy_app(
 }
 
 /// How a pipeline run enters the generation fence. The legacy paths advance
-/// (or adopt) through `target_fence::enter`; the v2 driver adopts the exact
+/// (or adopt) through `target_fence::enter`; the driver adopts the exact
 /// queued row it claimed, so a concurrent advance can never resurrect a
 /// superseded SHA under it.
 enum EnterMode {
@@ -1393,7 +1393,7 @@ async fn tip_already_live(
 
 /// The deploy pipeline after the app claim: wake, fence entry, row, stages,
 /// failure record, cache prune. Shared by the legacy entry points (tip,
-/// explicit, rollback) and the v2 target driver — one pipeline, decided
+/// explicit, rollback) and the target driver — one pipeline, decided
 /// before the row exists.
 #[allow(clippy::too_many_arguments)] // shared deps threaded by reference; a context struct would only obscure the call sites
 async fn run_pipeline(
@@ -1868,7 +1868,7 @@ async fn run_entered(
     trigger: DeployTrigger,
     fence: super::target_fence::TargetFence,
 ) -> anyhow::Result<()> {
-    // Link this run's v1 row to the attempt it drives, so the v2 log read
+    // Link this run's v1 row to the attempt it drives, so the API log read
     // serves exactly this row. The driver pre-creates and links the row at
     // claim time; the legacy entry links here. Best-effort like the fence
     // close below: a missed link degrades the read, never the deploy.
@@ -2234,26 +2234,26 @@ pub(crate) async fn run_build_stage<L: BuildLog + ?Sized>(
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
 
-    // Tenancy gate (SPEC, Tenancy mode): multi/hosted-tenant builds require the
+    // Tenancy gate (SPEC, Tenancy mode): multi/cloud-tenant builds require the
     // uid drop. Without CAP_SETUID/CAP_SETGID the runner refuses builds rather
     // than running tenant scripts as itself with platform secrets in reach.
     let enforcing = cfg.tenancy.enforces_isolation();
-    let hosted = cfg.tenancy.is_hosted();
-    if enforcing && !hosted && cfg.build_uid_base.is_none() {
+    let cloud = cfg.tenancy.is_cloud();
+    if enforcing && !cloud && cfg.build_uid_base.is_none() {
         anyhow::bail!(
             "build sandbox unavailable (RUNNER_BUILD_UID_BASE=none); refusing build in multi-tenant mode"
         );
     }
-    if hosted && cfg.app_uid_base.is_none() {
+    if cloud && cfg.app_uid_base.is_none() {
         anyhow::bail!(
-            "build sandbox unavailable (RUNNER_APP_UID_BASE=none); refusing build in hosted mode"
+            "build sandbox unavailable (RUNNER_APP_UID_BASE=none); refusing build in cloud mode"
         );
     }
-    // One uid per app (multi: `db::ensure_app_build_uid`; hosted: the
+    // One uid per app (multi: `db::ensure_app_build_uid`; cloud: the
     // project's own `db::ensure_app_uid`, shared with its fleets): builds of
     // two different apps never share an identity, so neither can read the
     // other's worktree or cache. gid mirrors the uid (a group per app).
-    let build_uid = if hosted {
+    let build_uid = if cloud {
         db::alloc::ensure_app_uid(pool, cfg.app_uid_base, cfg.app_uid_range, &app.id).await?
     } else {
         db::alloc::ensure_app_build_uid(pool, cfg.build_uid_base, cfg.build_uid_range, &app.id)
@@ -2770,11 +2770,11 @@ async fn deploy_inner_stages(
         generated_config::write(&src_dir, &app.slug, plan)?;
     }
     let deploy_root = contained_deploy_root(&src_dir, &deploy_root)?;
-    // Hosted deploy admission: refuse more distinct D1 identities than the
+    // Cloud deploy admission: refuse more distinct D1 identities than the
     // usage sampler reads (same canonical parser), so a tenant cannot stay
     // unmetered by declaring 17 databases. Standalone/personal installs keep
     // their existing behaviour.
-    tenant_d1::enforce_hosted_d1_identity_cap(cfg, &deploy_root)?;
+    tenant_d1::enforce_cloud_d1_identity_cap(cfg, &deploy_root)?;
     // `release` and `build` are keys the runner consumes: cello deploy
     // refuses any config key it does not know, so drop them once they ran.
     // Cloudflare-only keys Cello refuses are translated away too, and named
@@ -2850,7 +2850,7 @@ async fn deploy_inner_stages(
     // moderation/quota) is consulted synchronously after the build and
     // before anything stages. A refusal fails the deploy here — like the
     // required-checks gate above, the live version is untouched. Unset
-    // means no hook: the consultation is a no-op. Hosted tenancy sends
+    // means no hook: the consultation is a no-op. Cloud tenancy sends
     // the complete manifest and fails closed over its caps (the error
     // below propagates before staging); other tenancies keep the
     // sampled manifest.
@@ -10880,7 +10880,7 @@ mod tests {
         assert!(keys.is_empty(), "no partial snapshot left behind: {keys:?}");
     }
 
-    /// The v2 driver, standing in where the real Cello would run: a fake
+    /// The target driver, standing in where the real Cello would run: a fake
     /// [`AttemptExecutor`] that walks the generation fence exactly like the
     /// legacy stages do (Checking → Staging → Migrating → Activating, then
     /// the guarded activation), so trigger → queued → driven → serving is

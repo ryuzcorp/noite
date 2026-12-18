@@ -83,7 +83,7 @@ pub fn check_push_policy(role: &str, cmds: &[PushCommand]) -> PolicyDecision {
             "rule push-policy: refs/previews/* is retired and may not be written".into(),
         );
     }
-    // The draft namespace moves only through the v2 commits API
+    // The draft namespace moves only through the commits API
     // (compare-and-swap, idempotency, audit): a git-protocol write would
     // bypass all three, so every role is refused, admins included.
     if cmds.iter().any(|cmd| {
@@ -91,7 +91,7 @@ pub fn check_push_policy(role: &str, cmds: &[PushCommand]) -> PolicyDecision {
             .starts_with(crate::host::git_http::DRAFT_REF_PREFIX)
     }) {
         return PolicyDecision::Deny(
-            "rule push-policy: refs/drafts/* moves only through the v2 commits API".into(),
+            "rule push-policy: refs/drafts/* moves only through the /api/v1 commits API".into(),
         );
     }
     // A branch literally named `refs/…` would land as `refs/heads/refs/…`,

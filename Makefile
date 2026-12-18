@@ -46,7 +46,7 @@ COMPOSE_FILES := -f docker/compose.yaml
 # pi-lens-ignore: shellcheck-14-1073
 # pi-lens-ignore: shellcheck-14-1050
 # pi-lens-ignore: shellcheck-14-1072
-# Multi installs layer the cgroup grant onto every compose invocation the
+# Multi and cloud installs layer the cgroup grant onto every compose invocation the
 # same way production does (single installs need nothing). The decision
 # mirrors the runner's parse_tenancy through docker/lib.sh (make cannot
 # source shell, so this runs one probe subshell): explicit NOITE_TENANCY

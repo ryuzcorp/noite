@@ -4,7 +4,7 @@
 //!
 //! End users are a directory separate from operator `principal` rows. The
 //! module owns its schema tables (`identity_*`), its own host-only
-//! `__Host-noite_id_session` cookie, the public OIDC endpoints, the hosted
+//! `__Host-noite_id_session` cookie, the public OIDC endpoints, the
 //! sign-in/sign-up/account pages, and the `/api/v1/identity/*` admin API.
 
 pub mod admin;

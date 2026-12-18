@@ -55,7 +55,7 @@ pub struct GitCommitSummary {
     pub subject: String,
     /// The commit message after the subject paragraph (`%b`, `""` for
     /// messages with no separate body), capped at 8 KiB on a UTF-8 boundary.
-    /// The v2 reads need it without a second round-trip; the v1 surfaces
+    /// The API reads need it without a second round-trip; the v1 surfaces
     /// gain the same additive key.
     pub body: String,
 }
@@ -518,7 +518,7 @@ pub async fn publish_refname(
     Ok(())
 }
 
-/// A draft id the v2 commits API will write: 1..=64 chars over
+/// A draft id the commits API will write: 1..=64 chars over
 /// `[A-Za-z0-9._-]`, never starting with `.` or `-` (git's own rules plus
 /// CLI-flag safety), never ending with `.`, no `..`, no `.lock` tail — the
 /// branch-name shape minus `/`, so one id can never name two refs.
@@ -552,10 +552,10 @@ pub fn is_draft_ref(reference: &str) -> bool {
         .is_some_and(valid_draft_id)
 }
 
-/// Resolve a v2 API ref: a draft ref resolves internally (validated first,
+/// Resolve an API ref: a draft ref resolves internally (validated first,
 /// so an invalid id is a 400, never a resolve probe), anything else goes
 /// through the caller-side resolver (reserved namespaces refused, shas only
-/// when visible from a branch or tag). Only the v2 commits/reads and preview
+/// when visible from a branch or tag). Only the commits/reads API and preview
 /// paths use this; the v1 surfaces keep `resolve_user_ref` and never see
 /// drafts.
 pub async fn resolve_api_ref(bare: &Path, reference: &str) -> anyhow::Result<String> {
@@ -925,7 +925,7 @@ pub async fn log(
     log_at(bare, &start, path, skip, limit).await
 }
 
-/// One page of history from an already-resolved commit sha. The v2 reads use
+/// One page of history from an already-resolved commit sha. The API reads use
 /// this after draft-aware resolution (`resolve_api_ref`); `log` keeps the
 /// caller-side resolver for the v1 surfaces.
 pub async fn log_at(
@@ -972,7 +972,7 @@ pub async fn commit_detail(bare: &Path, reference: &str) -> anyhow::Result<GitCo
     commit_detail_at(bare, &sha).await
 }
 
-/// One commit with its files and patch from an already-resolved sha. The v2
+/// One commit with its files and patch from an already-resolved sha. The API
 /// reads use this after draft-aware resolution (`resolve_api_ref`).
 pub async fn commit_detail_at(bare: &Path, sha: &str) -> anyhow::Result<GitCommitDetail> {
     let summary = git_out(
@@ -1018,7 +1018,7 @@ pub async fn compare(
 }
 
 /// `base..head` from already-resolved shas, echoing the caller's labels. The
-/// v2 diff uses this after draft-aware resolution (`resolve_api_ref`); the
+/// diff API uses this after draft-aware resolution (`resolve_api_ref`); the
 /// merge check still runs `merge-tree` on the resolved pair. With `two_dot`,
 /// the commits list is the literal `base..head` log and the files/patch are
 /// `git diff base head` (reversed ranges show the removal); otherwise both

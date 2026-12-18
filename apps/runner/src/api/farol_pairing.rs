@@ -1,11 +1,11 @@
 //! Browser-direct OAuth 2.0 pairing (stack spec §4.3).
 //!
-//! The optional hosted dashboard (`app.noite.now`) never proxies runner
+//! The optional cloud dashboard (`app.noite.now`) never proxies runner
 //! traffic: its browser talks straight to the runner's public API. Pairing
 //! hands that browser a revocable, user-scoped grant without ever giving the
-//! hosted side a standing credential, a user secret, or application data.
+//! platform side a standing credential, a user secret, or application data.
 //!
-//! ## Local approval UX (no hosted proxy, no fake redirects)
+//! ## Local approval UX (no platform proxy, no fake redirects)
 //!
 //! 1. The browser generates a PKCE verifier (`verifier`, 43..=128 RFC 7636
 //!    chars), its S256 `code_challenge`, and a random `state` it keeps for
