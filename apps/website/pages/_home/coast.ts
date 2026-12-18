@@ -1,8 +1,10 @@
 import { parallax } from "./parallax";
 
-// The atlas stacks three 800 × 380 planes: sky and sea, islands, lighthouse.
+// Three 800 × 380 planes (sky and sea, islands, lighthouse), then the
+// stars' light on black so they can drift without moving the moon.
 const width = 800;
 const height = 380;
+const starHeight = 230;
 const horizon = 268;
 
 const flock = [
@@ -95,7 +97,25 @@ const animate = (
 
   const draw = (): void => {
     const time = (performance.now() - start) / 1000;
-    back.drawImage(image, 290, 130, 510, 100, 290, 130, 510, 100);
+    const drift = (time / 3) % width;
+    back.drawImage(image, 0, 0, width, starHeight, 0, 0, width, starHeight);
+    back.globalCompositeOperation = "lighter";
+
+    for (let x = -drift; x < width; x += width) {
+      back.drawImage(
+        image,
+        0,
+        3 * height,
+        width,
+        starHeight,
+        x,
+        0,
+        width,
+        starHeight
+      );
+    }
+
+    back.globalCompositeOperation = "source-over";
     birds(back, time);
     water(back, image, time);
   };
@@ -127,7 +147,7 @@ export const coast = (hero: HTMLElement): (() => void) => {
     }
 
     if (!image.src) {
-      image.src = "/farol-planes.webp";
+      image.src = "/farol-sky.webp";
     } else if (image.naturalWidth && image.complete) {
       stop ??= animate(hero, image, canvases);
     }
