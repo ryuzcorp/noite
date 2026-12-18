@@ -1,5 +1,6 @@
 import { mount } from "ilha";
 
+import { coast } from "./coast";
 import { Workflow } from "./workflow";
 
 const initCopy = (button: HTMLButtonElement, command: HTMLElement): void => {
@@ -27,6 +28,12 @@ document.addEventListener("astro:page-load", () => {
 
   if (!host) {
     return;
+  }
+
+  const hero = document.querySelector<HTMLElement>(".farol .hero");
+
+  if (hero) {
+    document.addEventListener("astro:before-swap", coast(hero), { once: true });
   }
 
   const dispose = mount(host, Workflow, { hydrate: true });

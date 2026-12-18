@@ -68,15 +68,48 @@
   overflow: hidden;
 }
 
-.farol .hero img {
+.farol .coast {
+  --anchor: 70%;
+  container-type: size;
   position: absolute;
+  inset: auto 0 0;
   z-index: -1;
+  height: 100%;
+  overflow: hidden;
+  pointer-events: none;
+  mask-image: linear-gradient(black 88%, transparent);
+}
+
+.farol .coast img {
   width: 100%;
   height: 100%;
   object-fit: cover;
-  object-position: 70% center;
+  object-position: var(--anchor) center;
   image-rendering: pixelated;
-  mask-image: linear-gradient(black 88%, transparent);
+}
+
+/* Mirror the still's cover crop without clipping each moving plane. */
+.farol .planes {
+  display: none;
+  position: absolute;
+  left: var(--anchor);
+  top: 50%;
+  translate: calc(-1 * var(--anchor)) -50%;
+  width: max(100%, 100cqh * 800 / 380);
+  aspect-ratio: 800 / 380;
+}
+
+.farol .planes canvas {
+  position: absolute;
+  inset: 0 auto auto 0;
+  height: 100%;
+  width: auto;
+  max-width: none;
+  image-rendering: pixelated;
+}
+
+.farol [data-playing] .planes {
+  display: block;
 }
 
 .farol .release {
@@ -356,8 +389,8 @@ footer.farol nav a:hover {
   footer.farol .wrap {
     grid-template-columns: repeat(2, 1fr);
   }
-  .farol .hero img {
-    object-position: 64% center;
+  .farol .coast {
+    --anchor: 64%;
   }
   .farol .walkthrough {
     gap: 5%;
@@ -370,10 +403,9 @@ footer.farol nav a:hover {
     text-align: center;
     padding: 7rem 0 clamp(18.5rem, 76vw, 28rem);
   }
-  .farol .hero img {
-    bottom: 0;
+  .farol .coast {
+    --anchor: 94%;
     height: clamp(21rem, 87vw, 32rem);
-    object-position: 94% bottom;
     mask-image: linear-gradient(transparent, black 24%, black 92%, transparent);
   }
   .farol h1 {

@@ -55,7 +55,14 @@ const night = themeStyle({
   <div class="farol">
     <div class:list={[theme("dark"), "night"]} style={night}>
       <section class="hero">
-        <img src="/farol.png" alt="" width="800" height="380" fetchpriority="high" />
+        <div class="coast" aria-hidden="true">
+          <img src="/farol.png" alt="" width="800" height="380" fetchpriority="high" />
+          <div class="planes">
+            <canvas width="800" height="380"></canvas>
+            <canvas width="824" height="380"></canvas>
+            <canvas width="824" height="380"></canvas>
+          </div>
+        </div>
         <div class="wrap">
           <a class="release" href={`${GITHUB_URL}/releases`}>
             <span>Noite 0.3</span> Farol beta <span aria-hidden="true">↗</span>
