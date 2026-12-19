@@ -1206,6 +1206,134 @@ mod tests {
         assert_eq!(rows, 0, "pruned deployment metadata removed");
     }
 
+    /// Original-sources rows and blobs follow their deployment: a live
+    /// deployment keeps its sources while one that left `target_deployment`
+    /// has its row pruned and the blob released past retention.
+    #[tokio::test]
+    async fn gc_original_sources_released_when_deployment_leaves_target() {
+        let (pool, cfg, objects) = test_env().await;
+        seed_app(&pool, "app_1", "void-one").await;
+        seed_target_and_deployment(&pool, "app_1", "tgt_1", "dep_live", 1).await;
+        seed_target_and_deployment(&pool, "app_1", "tgt_1", "dep_old", 2).await;
+        // Post-308 marker: this attempt recorded its references.
+        record_blob(&pool, "dep_live", "app_1", "").await;
+        let live_digest = "12".repeat(32);
+        let old_digest = "34".repeat(32);
+        let live_key = worker_key("app_1", &live_digest);
+        let old_key = worker_key("app_1", &old_digest);
+        seed_object(&objects, &live_key, "live-sources", &old_time());
+        seed_object(&objects, &old_key, "old-sources", &old_time());
+        for (deployment, digest, size) in [
+            ("dep_live", &live_digest, "live-sources".len() as i64),
+            ("dep_old", &old_digest, "old-sources".len() as i64),
+        ] {
+            sqlx::query(
+                "INSERT INTO void_original_sources (deployment_id, sha256, size, created_at) \
+                 VALUES (?, ?, ?, ?)",
+            )
+            .bind(deployment)
+            .bind(digest)
+            .bind(size)
+            .bind(now_iso())
+            .execute(&pool)
+            .await
+            .expect("original sources row");
+        }
+
+        let report = sweep(&pool, &cfg).await.expect("sweep live rows");
+        assert_eq!(report.deleted_blobs, 0, "{report:?}");
+        assert!(has(&objects, &live_key));
+        assert!(has(&objects, &old_key));
+
+        sqlx::query("DELETE FROM target_deployment WHERE id = 'dep_old'")
+            .execute(&pool)
+            .await
+            .expect("delete rolled-out deployment");
+        let report = sweep(&pool, &cfg).await.expect("sweep after rollout");
+        assert_eq!(report.deleted_blobs, 1, "{report:?}");
+        assert!(has(&objects, &live_key), "live deployment sources survive");
+        assert!(!has(&objects, &old_key), "rolled-out sources deleted");
+        let live_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM void_original_sources WHERE deployment_id = 'dep_live'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("live original row");
+        let old_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM void_original_sources WHERE deployment_id = 'dep_old'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("old original row");
+        assert_eq!((live_rows, old_rows), (1, 0));
+    }
+
+    /// Project isolation: the same digest in two projects lives under
+    /// different keys, so a live reference in one project neither protects
+    /// an orphan in the other nor is released by it.
+    #[tokio::test]
+    async fn gc_project_isolation_deletes_only_unreferenced_project_blob() {
+        let (pool, cfg, objects) = test_env().await;
+        seed_app(&pool, "app_1", "void-one").await;
+        seed_app(&pool, "app_2", "void-two").await;
+        seed_target_and_deployment(&pool, "app_1", "tgt_1", "dep_live", 1).await;
+        let digest = "ab".repeat(32);
+        let live_key = worker_key("app_1", &digest);
+        let orphan_key = worker_key("app_2", &digest);
+        seed_object(&objects, &live_key, "live", &old_time());
+        seed_object(&objects, &orphan_key, "orphan", &old_time());
+        record_blob(&pool, "dep_live", "app_1", &live_key).await;
+
+        let report = sweep(&pool, &cfg).await.expect("sweep");
+        assert_eq!(report.deleted_blobs, 1, "{report:?}");
+        assert!(has(&objects, &live_key), "live project blob survives");
+        assert!(
+            !has(&objects, &orphan_key),
+            "other project's orphan deleted"
+        );
+        let usage: Vec<(String, i64)> =
+            sqlx::query_as("SELECT project_id, blobs FROM void_cas_usage ORDER BY project_id")
+                .fetch_all(&pool)
+                .await
+                .expect("usage rows");
+        assert_eq!(
+            usage,
+            vec![("app_1".to_string(), 1), ("app_2".to_string(), 0)]
+        );
+    }
+
+    /// An expired upload row neither protects its staged blob nor survives
+    /// the sweep: past its 30-minute TTL an old staged blob is collected.
+    #[tokio::test]
+    async fn gc_collects_blob_after_staged_upload_expires() {
+        let (pool, cfg, objects) = test_env().await;
+        seed_app(&pool, "app_1", "void-one").await;
+        let digest = "56".repeat(32);
+        let key = worker_key("app_1", &digest);
+        seed_object(&objects, &key, "expired", &old_time());
+        let expired = rfc(Utc::now() - chrono::Duration::seconds(60));
+        sqlx::query(
+            "INSERT INTO void_upload \
+             (token_digest, project_id, kind, store, staging_id, name, md5, sha256, size, created_at, expires_at) \
+             VALUES ('tok_expired', 'app_1', 'worker', 1, 'stg', 'index.js', 'md5', ?, 7, ?, ?)",
+        )
+        .bind(&digest)
+        .bind(now_iso())
+        .bind(&expired)
+        .execute(&pool)
+        .await
+        .expect("expired upload row");
+
+        let report = sweep(&pool, &cfg).await.expect("sweep");
+        assert_eq!(report.deleted_blobs, 1, "{report:?}");
+        assert!(!has(&objects, &key));
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM void_upload")
+            .fetch_one(&pool)
+            .await
+            .expect("upload rows");
+        assert_eq!(rows, 0, "expired upload row pruned");
+    }
+
     /// A backlog larger than the batch drains across ticks, never more than
     /// the configured batch per pass.
     #[tokio::test]

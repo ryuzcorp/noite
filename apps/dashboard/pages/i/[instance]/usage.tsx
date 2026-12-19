@@ -429,6 +429,7 @@ function UsageBody({ instance, runnerUrl }: { instance: InstanceSummary; runnerU
                 <Kpi label="D1 storage" value={bytes(latestKind(rows, "d1_bytes"))} />
                 <Kpi label="R2 storage" value={bytes(latestKind(rows, "r2_bytes"))} />
                 <Kpi label="Durable storage" value={bytes(latestKind(rows, "durable_bytes"))} />
+                <Kpi label="Void CAS storage" value={bytes(latestKind(rows, "void_cas_bytes"))} />
                 <Kpi label="Log bytes" value={bytes(sumKind(rows, "log_bytes"))} />
               </KpiStrip>
             )}
