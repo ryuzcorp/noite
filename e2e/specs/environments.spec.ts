@@ -136,14 +136,25 @@ test(
       const envId = env?.id ?? "";
       expect(envId).not.toBe("");
 
-      // The create starts the environment's own deploy: wait for success.
+      // The create starts the environment's own deploy. `waitForDeploy`
+      // reads production's history only, so poll the environment's own rows
+      // instead of asserting once while its deploy is still in flight
+      // (nightly 47652591430: production finished first, env row had not).
       const first = await waitForDeploy(request, appId, 8 * 60_000);
       expect(first.status, first.log).toBe("success");
 
+      await expect
+        .poll(
+          async () => {
+            const rows = await envDeploys(request, appId, envId);
+
+            return rows.some((row) => row.status === "success" && !!row.sha);
+          },
+          { timeout: 8 * 60_000 }
+        )
+        .toBe(true);
+
       const firstRows = await envDeploys(request, appId, envId);
-      expect(
-        firstRows.some((row) => row.status === "success" && !!row.sha)
-      ).toBe(true);
 
       // --- variables round-trip on the environment -------------------------
       const setVar = await runnerCall(
