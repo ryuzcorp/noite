@@ -3569,8 +3569,10 @@ mod tests {
         );
         // A loaded runner may answer before the detached delete work is done
         // (202): the work's own end, not the answer, is the signal that the
-        // app's rows are gone.
+        // app's rows and archives are gone. The archive wipe is its own
+        // detached purge task spawned before the delete's end signal fires.
         let freed = crate::service::detached::finished(&format!("app:{}", app.id));
+        let purged = crate::service::detached::finished(&format!("purge:{}", app.slug));
         let (status, _) = h
             .rest("DELETE", &format!("/v1/apps/{}", app.id), None)
             .await;
@@ -3578,9 +3580,12 @@ mod tests {
             matches!(status, StatusCode::NO_CONTENT | StatusCode::ACCEPTED),
             "delete answered {status}"
         );
-        tokio::time::timeout(Duration::from_secs(120), freed.notified())
-            .await
-            .expect("the delete never finished");
+        tokio::time::timeout(Duration::from_secs(120), async {
+            freed.notified().await;
+            purged.notified().await;
+        })
+        .await
+        .expect("the delete never finished");
         let rows: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM commit_idempotency WHERE project_id = ?")
                 .bind(&app.id)
@@ -3588,22 +3593,51 @@ mod tests {
                 .await
                 .expect("receipt rows after delete");
         assert_eq!(rows, 0, "idempotency rows go with the app");
-        // The wipe runs as a detached task after the 204: poll with plain
-        // yields (no wall-clock sleep), like the fleet-hold tests.
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while h
-            .s3_objects
-            .lock()
-            .unwrap()
-            .keys()
-            .any(|k| k.starts_with(&prefix))
-        {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "archive zips still in the store 30 s after delete"
-            );
-            tokio::task::yield_now().await;
-        }
+        assert!(
+            h.s3_objects
+                .lock()
+                .unwrap()
+                .keys()
+                .all(|k| !k.starts_with(&prefix)),
+            "archive zips go with the app"
+        );
+        h.finish().await;
+    }
+
+    /// A delete that cannot finish within `DELETE_ANSWER_WITHIN` (here a
+    /// deploy holds the claim) answers 202 with the running marker on the
+    /// `/api/v1/apps` route, hides the app from reads immediately, and its
+    /// detached work finishes once the claim frees.
+    #[tokio::test]
+    async fn delete_app_beyond_answer_budget_answers_202_and_finishes() {
+        let h = Harness::new().await;
+        let app = h.seed_app("busy-del-app").await;
+        let claim = crate::host::deploy::claim_owned(&h.state.deploying, &app.id)
+            .await
+            .expect("fake deploy takes the claim");
+        let freed = crate::service::detached::finished(&format!("app:{}", app.id));
+        let purged = crate::service::detached::finished(&format!("purge:{}", app.slug));
+        let (status, body) = h
+            .rest("DELETE", &format!("/v1/apps/{}", app.id), None)
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "slow delete answers 202");
+        assert_eq!(body["deleting"], json!(true));
+        let (status, _) = h.rest("GET", &format!("/v1/apps/{}", app.id), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "a deleting app is hidden");
+        drop(claim);
+        tokio::time::timeout(Duration::from_secs(120), async {
+            freed.notified().await;
+            purged.notified().await;
+        })
+        .await
+        .expect("the delete never finished");
+        assert!(
+            crate::db::get_app(&h.state.pool, &app.id)
+                .await
+                .expect("lookup")
+                .is_none(),
+            "the row is gone once the delete finishes"
+        );
         h.finish().await;
     }
     /// History summaries and the detail view carry the commit body (the
