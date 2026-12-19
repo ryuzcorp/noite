@@ -10,6 +10,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 <!-- Pending release notes live in ## [Unreleased] directly; new notes go in changelog.d/<topic>.md and the release PR assembles both with `bun docker/changelog-release.ts`. -->
 
+## [0.3.0-beta.18] - 2026-12-19
+
+### Operator action required
+
+- None.
+
+### Changed
+
+- The bundled Cello runtime is now **0.5.2** (`ghcr.io/ryuzcorp/cello:0.5.2@sha256:0312599fb8e1dade71bf8abffac78c2f83c345effb7e73756ef21fabc9dec352`), the image published by `publish.yml` for tag `v0.5.2`.
+
 ## [0.3.0-beta.17] - 2026-12-18
 
 ### Operator action required
