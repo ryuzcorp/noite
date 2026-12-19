@@ -16,7 +16,7 @@ vi.mock("@stylexjs/stylex", async (importOriginal) => {
 });
 
 test("void D1 bindings carry a string database_id for deploy-time prerender", () => {
-  // Void 1.17 boots Miniflare over the built worker before uploading and
+  // Void 1.18 boots Miniflare over the built worker before uploading and
   // passes each D1 binding's database_id straight into its options; a
   // missing id makes the deploy fail before it reaches the platform.
   const databases = voidConfig.cloudflare?.d1_databases ?? [];

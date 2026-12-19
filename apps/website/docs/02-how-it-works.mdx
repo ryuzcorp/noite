@@ -66,7 +66,7 @@ receive-pack writes the tip as `refs/heads/main/<sha>.bundle` plus the `MANIFEST
 
 ### Stock Void CLI
 
-Noite implements the Void 1.17 platform contract: `https://api.<domain>/.well-known/void-platform` advertises its login method and capabilities. `void@1.17.1` is the pinned, tested CLI.
+Noite implements the Void 1.18 platform contract: `https://api.<domain>/.well-known/void-platform` advertises its login method and capabilities. `void@1.18.1` is the pinned, tested CLI.
 
 `void connect https://api.<domain>` logs the CLI in through the browser: the runner's approval page sends the operator through Noite ID's passkey sign-in (or a headless client approves with a grant minted elsewhere), then hands the CLI a one-time code exchanged for a 30-day login grant. `void deploy` then talks directly to the runner, uploading assets and Worker modules to content-addressed upload URLs and finalizing a manifest. The runner stages the upload as a Void build tree at an immutable SHA and drives it through the same pipeline as a Git push. `void deploy --preview <branch>` targets a preview environment. See [Void CLI login](/reference/cli#void-cli-login) and [Create with the Void CLI](/apps/create#create-with-void-cli).
 

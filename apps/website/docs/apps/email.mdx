@@ -3,7 +3,7 @@ title: Email (Void compatible)
 description: Send transactional email from Void apps through the operator's SMTP relay.
 ---
 
-Void apps built with the Void runtime use `import { sendEmail } from 'void/email'`. Noite implements the Void 1.17.1 platform email API and send path: the app's `noite-void-proxy` forwards sends to the runner, which owns the operator SMTP relay, verified destinations, quotas, metadata logs and 30-day idempotency records. Sharing one SMTP relay across every app means the operator configures SMTP once.
+Void apps built with the Void runtime use `import { sendEmail } from 'void/email'`. Noite implements the Void 1.18.1 platform email API and send path: the app's `noite-void-proxy` forwards sends to the runner, which owns the operator SMTP relay, verified destinations, quotas, metadata logs and 30-day idempotency records. Sharing one SMTP relay across every app means the operator configures SMTP once.
 
 ```ts
 import { sendEmail } from "void/email";
@@ -70,7 +70,7 @@ Apps that author a Wrangler config (or send a manifest carrying the field) can a
 
 Noite maps each entry to Cello's native `send_email` binding with `service: "noite-void-proxy"`, so the Worker sends raw MIME through `cloudflare:email`'s `EmailMessage` (`env.EMAIL.send(new EmailMessage(from, to, raw))`) without the JS edge wrapper. Cello checks the entry's `allowed_sender_addresses` / `destination_address` / `allowed_destination_addresses` locally and posts the message to the cohosted proxy, which applies the same platform policy as `void/email`: sender domain and reserved `noreply` rules, verified-destination or `any` recipient policy, monthly and per-minute quotas, size limits and MIME hardening. Failures reject the binding call with the runner's `error` code as `code` and its `message`, and keep the HTTP status (refused sender `403`, unverified destination `403`, quota `429`, oversize `413`).
 
-The native binding delivers one raw message per call and has no idempotency key; `void/email`'s `sendEmail` with `idempotencyKey` remains the platform-proxy path (and uses that path unless a `SEND_EMAIL` binding is present). Note that `void@1.17.1` refuses `cloudflare.send_email` in `void.config.ts` on managed platforms, so declare the binding in a Wrangler config or a Void manifest. A `send_email` entry naming a different `service` is refused because the proxy is platform-owned. Inbound `email/` handlers are not implemented.
+The native binding delivers one raw message per call and has no idempotency key; `void/email`'s `sendEmail` with `idempotencyKey` remains the platform-proxy path (and uses that path unless a `SEND_EMAIL` binding is present). Note that `void@1.18.1` refuses `cloudflare.send_email` in `void.config.ts` on managed platforms, so declare the binding in a Wrangler config or a Void manifest. A `send_email` entry naming a different `service` is refused because the proxy is platform-owned. Inbound `email/` handlers are not implemented.
 
 ## Known limitations
 

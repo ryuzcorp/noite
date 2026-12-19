@@ -8,6 +8,6 @@
   },
   "devDependencies": {
     "@types/bun": "^1.4.4",
-    "vite-plus": "^1.10.0"
+    "vite-plus": "^1.11.1"
   }
 }

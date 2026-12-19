@@ -2,8 +2,8 @@
 // path-TTL resolution, request bypass rules, response admission rules,
 // Pages-protocol JSON handling and @void/isr-compatible cache keys.
 //
-// Ported from Void's platform dispatch and @void/isr (MIT, void 1.17.1 at
-// c2e9ad3): platform/packages/dispatch/src/isr.ts and the ISR sections of
+// Ported from Void's platform dispatch and @void/isr (MIT, void 1.18.1):
+// platform/packages/dispatch/src/isr.ts and the ISR sections of
 // index.ts, packages/isr/src/core.ts and packages/isr/src/index.ts. See
 // SPEC.md "Void ISR edge cache".
 package edge

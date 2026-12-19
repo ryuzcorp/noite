@@ -275,9 +275,9 @@
     }
   ],
   "source": {
-    "integrity": "sha512-tuqTauD7Z9NYjVNE/AUHYzNQJhWEhh3VbREx012sBVQsGLT9k8ES0refnW0e31o4KF1RD+ly7XkilR/SXISfZA==",
+    "integrity": "sha512-yFt+C/l88HuHde+00MuXcjLsF4AhOndtLs6PdDx3/T7F5emUOfLiAy30YE9l1sYjBhaIYyI5erm+JLVl9aSf4g==",
     "package": "@void/isr",
-    "version": "1.17.1"
+    "version": "1.18.1"
   },
   "splitIsrCacheKey": [
     {

@@ -76,7 +76,7 @@ export default defineConfig({
 });
 ```
 
-On a team platform, Void 1.17 sends manifest v10 with `bindings.workersAi: "AI"` (and `bindings.ai: true` when `void/ai` is used). Noite validates the binding name, requires AI to be enabled, and emits Cello's native `ai` binding pointing at the cohosted proxy:
+On a team platform, Void 1.18 sends manifest v10 with `bindings.workersAi: "AI"` (and `bindings.ai: true` when `void/ai` is used). Noite validates the binding name, requires AI to be enabled, and emits Cello's native `ai` binding pointing at the cohosted proxy:
 
 ```json
 { "ai": { "binding": "AI", "service": "noite-void-proxy" } }

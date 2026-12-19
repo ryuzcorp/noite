@@ -484,6 +484,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - void_version: "1.18.1"
+            advisory: false
           - void_version: "1.17.1"
             advisory: false
           - void_version: "1.13.1"

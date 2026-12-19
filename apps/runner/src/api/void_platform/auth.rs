@@ -4161,7 +4161,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(disc["platformVersion"], "1.17.0", "{disc}");
+        assert_eq!(disc["platformVersion"], "1.18.1", "{disc}");
         assert_eq!(disc["workerModuleStore"], true, "{disc}");
         assert_eq!(disc["capabilities"]["images"], false, "{disc}");
         let (status, caps, _) = roundtrip(

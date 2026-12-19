@@ -17,11 +17,11 @@ use crate::AppState;
 
 /// The stock `void` CLI contract this platform tracks. Discovery's
 /// `platformVersion` must clear every supported CLI's `MIN_PLATFORM_VERSION`
-/// (1.17.0 for `void@1.17.1`); older CLIs (1.13.x–1.15.x) accept a newer
-/// platform and keep their own wire paths. `workerModuleStore` advertises the
+/// (1.18.1 for `void@1.18.1`; earlier 1.17.1 and 1.13.1 CLIs accept a newer
+/// platform and keep their own wire paths). `workerModuleStore` advertises the
 /// 1.15 content-addressed module store used for unchanged-module reuse and
 /// original sources.
-pub const PLATFORM_VERSION: &str = "1.17.0";
+pub const PLATFORM_VERSION: &str = "1.18.1";
 
 /// `customDomains` is on: the domain routes are backed by Noite's
 /// `app_domain`/`domain_cf` service. Every capability Cello-backed Noite
@@ -257,7 +257,7 @@ mod tests {
             .split('.')
             .map(|p| p.parse().expect("semver"))
             .collect();
-        assert_eq!(parts, vec![1, 17, 0]);
+        assert_eq!(parts, vec![1, 18, 1]);
     }
 
     #[test]

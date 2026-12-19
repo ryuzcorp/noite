@@ -802,21 +802,23 @@ curl -s "$WF_URL/wfcheck" | grep -q 'cron: cron-done' || { echo "FAIL: cron neve
 echo "cron run fired: ok"
 
 log "8c. Slice D: --dir static deploy + --spa fallback"
-# Deterministic static roots (no build output to depend on).
-mkdir -p "$WORK/staticroot"
-cat > "$WORK/staticroot/index.html" <<'HTML'
+# Deterministic static roots (no build output to depend on). Void 1.18
+# refuses the project root as a static site (it would publish the source tree
+# and .void), so keep the site files in their own subdirectory.
+mkdir -p "$WORK/staticroot/site"
+cat > "$WORK/staticroot/site/index.html" <<'HTML'
 <!doctype html><html><body><h1>static-root</h1></body></html>
 HTML
 STATICAPP="$APP-static"
 SPAAPP="$APP-spa"
-(cd "$WORK/staticroot" && "$VOID_BIN" deploy --dir . --platform void --project "$STATICAPP" </dev/null >"$WORK/staticdeploy.log" 2>&1 | tail -3)
+(cd "$WORK/staticroot" && "$VOID_BIN" deploy --dir site --platform void --project "$STATICAPP" </dev/null >"$WORK/staticdeploy.log" 2>&1 | tail -3)
 STATICAPP_ID="$(proj_slug_field "$STATICAPP" id)"
 STATIC_URL="$(proj_slug_field "$STATICAPP" url)"
 curl -s "$STATIC_URL/" | grep -q 'static-root' || { echo "FAIL: static home wrong"; exit 1; }
 echo "static home: ok"
 [ "$(curl -s -o /dev/null -w "%{http_code}" "$STATIC_URL/no/such/page")" = 404 ] || { echo "FAIL: plain static dir serves deep paths"; exit 1; }
 echo "plain static deep path 404: ok"
-(cd "$WORK/staticroot" && "$VOID_BIN" deploy --dir . --spa --platform void --project "$SPAAPP" </dev/null >"$WORK/spadeploy.log" 2>&1 | tail -3)
+(cd "$WORK/staticroot" && "$VOID_BIN" deploy --dir site --spa --platform void --project "$SPAAPP" </dev/null >"$WORK/spadeploy.log" 2>&1 | tail -3)
 SPA_URL="$(proj_slug_field "$SPAAPP" url)"
 curl -s "$SPA_URL/no/such/page" | grep -q 'static-root' || { echo "FAIL: spa fallback missed"; exit 1; }
 echo "spa fallback serves index: ok"
@@ -871,12 +873,18 @@ curl -s "$MAP_URL/d1check" | grep -q 'seed: d1-live' \
 
 log "8e. Slice D: cancel an in-flight deploy (answer Yes on stdin)"
 mkdir -p "$WORK/scratch"
-(cd "$WORK/scratch" && "$VOID_BIN" project link "$STATICAPP" >/dev/null 2>&1)
-(cd "$WORK/$APP" && "$VOID_BIN" deploy --platform void --project "$STATICAPP" </dev/null >"$WORK/canceldeploy.log" 2>&1 &)
+# A fresh project keeps the pre-migration window open while its first fleet
+# spawns, instead of racing a subsecond pipeline against a warm fleet.
+CANCELAPP="$APP-cancel"
+CANCELAPP_ID=$(curl -fsS -X POST "$RUNNER/projects" \
+  -H "Authorization: Bearer $APPROVE_TOKEN" -H 'Content-Type: application/json' \
+  -d "{\"slug\":\"$CANCELAPP\"}" | python3 -c "import json,sys; print(json.load(sys.stdin)['id'])")
+(cd "$WORK/scratch" && "$VOID_BIN" project link "$CANCELAPP" >/dev/null 2>&1)
+(cd "$WORK/$APP" && "$VOID_BIN" deploy --platform void --project "$CANCELAPP" </dev/null >"$WORK/canceldeploy.log" 2>&1 &)
 CANCEL_ID=""
 i=0
 while [ "$i" -lt 300 ]; do
-  CANDIDATES="$(curl -s "$RUNNER/projects/$STATICAPP_ID/deployments" -H "Authorization: Bearer $APPROVE_TOKEN" | python3 -c "
+  CANDIDATES="$(curl -s "$RUNNER/projects/$CANCELAPP_ID/deployments" -H "Authorization: Bearer $APPROVE_TOKEN" | python3 -c "
 import json,sys
 d = json.load(sys.stdin)
 act = d.get('activeDeploymentId')
@@ -888,7 +896,7 @@ print(open_rows[-1] if open_rows else '')")"
 done
 [ -n "$CANCEL_ID" ] || { echo "FAIL: no in-flight deploy to cancel"; exit 1; }
 (cd "$WORK/scratch" && printf 'Yes\n' | "$VOID_BIN" project cancel "$CANCEL_ID" 2>&1 | tail -2)
-curl -s "$RUNNER/projects/$STATICAPP_ID/deployments" -H "Authorization: Bearer $APPROVE_TOKEN" | python3 -c "
+curl -s "$RUNNER/projects/$CANCELAPP_ID/deployments" -H "Authorization: Bearer $APPROVE_TOKEN" | python3 -c "
 import json,sys
 d = json.load(sys.stdin)
 row = next(x for x in d['deployments'] if x['id'] == '$CANCEL_ID')
@@ -900,6 +908,7 @@ LIVE_ID="$(curl -s "$RUNNER/projects/$STATICAPP_ID/deployments" -H "Authorizatio
 import json,sys
 d = json.load(sys.stdin)
 print([x['id'] for x in d['deployments'] if x.get('status') == 'live'][0])")"
+(cd "$WORK/scratch" && rm -rf .void && "$VOID_BIN" project link "$STATICAPP" >/dev/null 2>&1)
 (cd "$WORK/scratch" && printf 'Yes\n' | "$VOID_BIN" project cancel "$LIVE_ID" 2>&1 | tail -1 | grep -q "already 'live'") \
   || { echo "FAIL: cancel of completed deploy missed the 409 wording"; exit 1; }
 echo "cancel of completed deploy refused: ok"
@@ -922,7 +931,7 @@ exit(0 if any(x['id'] != act and x.get('status') not in ('live', 'canceled', 'fa
       i=$((i + 1))
     fi
   done
-  (cd "$WORK/staticroot" && "$VOID_BIN" deploy --dir . --platform void --project "$STATICAPP" </dev/null >"$WORK/conflictB-$attempt.log" 2>&1 || true)
+  (cd "$WORK/staticroot" && "$VOID_BIN" deploy --dir site --platform void --project "$STATICAPP" </dev/null >"$WORK/conflictB-$attempt.log" 2>&1 || true)
   if grep -q "deploy in progress" "$WORK/conflictB-$attempt.log"; then CONFLICT_OK=1; break; fi
   if grep -q "Deploy refused: another deploy is running" "$WORK/conflictB-$attempt.log" \
     && grep -q "void project cancel" "$WORK/conflictB-$attempt.log"; then
@@ -1258,7 +1267,7 @@ log "12c. sandbox (stack spec §14 slice 2: stock void deploy of a getSandbox ap
 # controller entry the CLI strips from the staged config (F3), builds the
 # pinned default recipe instead of the CLI package's Dockerfile path (F4),
 # and the live route proves exec + file roundtrip over HTTP. Runs once per
-# CLI in the void-compat matrix (1.13.1 and 1.17.1/latest).
+# CLI in the void-compat matrix (1.13.1, 1.17.1, 1.18.1/latest).
 SBX="$APP-sbx"
 rm -rf "$WORK/$SBX" && cp -r "$WORK/$APP" "$WORK/$SBX"
 # Explicit platformImage passes the CLI's local-image gate
