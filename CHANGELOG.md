@@ -10,6 +10,22 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 <!-- Pending release notes live in ## [Unreleased] directly; new notes go in changelog.d/<topic>.md and the release PR assembles both with `bun docker/changelog-release.ts`. -->
 
+## [0.3.0-beta.20] - 2026-12-19
+
+### Operator action required
+
+- None.
+
+### Changed
+
+- The bundled Cello runtime is now **0.5.3** (`ghcr.io/ryuzcorp/cello:0.5.3@sha256:1548ab617a4dcfe674a7f36ce2707f2fb08d9ae65bd1387564f45fbd626f1017`), the image published by `publish.yml` for tag `v0.5.3`.
+- The runner build stage follows Docker's re-push of `rust:1-bookworm` (`sha256:06c6f058ead65e977c85a8efe6896e543d0785db44c185831733b58ec74084cd`). The tag and Rust 1.100.1 are unchanged; only the base-OS layers moved.
+- The console Usage summary shows the project's Void upload CAS storage (`void_cas_bytes`) beside the D1, R2 and durable gauges, and the API reference documents the `void_cas_bytes`, `void_cas_blobs`, `void_cas_gc_bytes` and `void_cas_gc_blobs` metering kinds.
+
+### Fixed
+
+- Void deploy `compatibilityDate` validation now matches workerd: a date after today's UTC date is refused with a 400 naming `compatibilityDate` (previously UTC tomorrow was also accepted). An omitted date still defaults to the UTC deploy day, and the manifest date and user `compatibilityFlags` pass through to the deployed Worker config.
+
 ## [0.3.0-beta.19] - 2026-12-19
 
 ### Operator action required
