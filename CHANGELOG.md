@@ -10,6 +10,18 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 <!-- Pending release notes live in ## [Unreleased] directly; new notes go in changelog.d/<topic>.md and the release PR assembles both with `bun docker/changelog-release.ts`. -->
 
+## [0.3.0-beta.19] - 2026-12-19
+
+### Operator action required
+
+- None.
+
+### Changed
+
+- Vite+ is now **1.11.1** (`@voidzero-dev/vite-plus-core` **8.4.4001**) across the root workspace, dashboard and sandbox controller lockfiles.
+- Noite's Void platform contract is now 1.18.1: `/.well-known/void-platform` advertises `platformVersion` `1.18.1`, so the stock `void@1.18.1` (and `void@latest`) CLI connects and deploys while the pinned `void@1.17.1` and `void@1.13.1` lanes stay supported.
+- The pinned edge dispatch slice and ISR key vectors now track `@void/edge` and `@void/isr` 1.18.1, the void-compat matrix adds a pinned 1.18.1 lane, and the dashboard pins `void` 1.18.1. Static conformance deploys publish from a dedicated `site/` directory because Void 1.18 refuses to deploy the project root.
+
 ## [0.3.0-beta.18] - 2026-12-19
 
 ### Operator action required
