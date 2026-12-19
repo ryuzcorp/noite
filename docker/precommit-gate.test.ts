@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import {
   chmodSync,
   copyFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -296,6 +297,28 @@ describe("staged candidate", () => {
       expect(readFileSync(path.join(repo, "note.txt"), "utf-8")).toBe(
         "worktree v3\n"
       );
+    } finally {
+      rmSync(tmp, { force: true, recursive: true });
+    }
+  });
+
+  test("omits gitignored generated files from the candidate", () => {
+    const repo = makeRepo();
+    stage(repo, ".gitignore", ".void/\n");
+    git(repo, ["commit", "-qm", "ignore .void"]);
+    stage(repo, "apps/dashboard/pages/index.tsx", "export default 1;\n");
+    const generated = path.join(repo, "apps/dashboard/.void/tsconfig.json");
+    mkdirSync(path.dirname(generated), { recursive: true });
+    writeFileSync(generated, "{}\n");
+
+    const tmp = mkdtempSync(path.join(tmpdir(), "noite-precommit-assert-"));
+
+    try {
+      materializeCandidate(repo, tmp);
+      verifyCandidate(repo, tmp, stagedEntries(repo));
+      expect(
+        existsSync(path.join(tmp, "apps/dashboard/.void/tsconfig.json"))
+      ).toBe(false);
     } finally {
       rmSync(tmp, { force: true, recursive: true });
     }
@@ -623,6 +646,78 @@ describe("runGate", () => {
     expect(report.outcomes.some(({ name }) => name === "cli cargo test")).toBe(
       false
     );
+  });
+
+  test("prepares dashboard codegen in the candidate before tests", () => {
+    const repo = makeRepo();
+    commitFixtures(repo);
+    stage(repo, "apps/dashboard/pages/index.tsx", "export default 1;\n");
+
+    const record = path.join(dir, "dashboard-record.log");
+    const { cargo, docker, sqlite3 } = passFakes();
+
+    const bun = writeFake(
+      "bun",
+      `echo "bun|$PWD|$*" >> "${record}"
+if [ "$1" = "run" ] && [ "$2" = "test" ] && [ "$(basename "$PWD")" = "dashboard" ]; then
+  if [ ! -f .void/tsconfig.json ]; then echo "missing .void/tsconfig.json"; exit 1; fi
+fi
+exit 0`
+    );
+
+    const bunx = writeFake(
+      "bunx",
+      `echo "bunx|$PWD|$*" >> "${record}"
+if [ "$1" = "void" ] && [ "$2" = "prepare" ]; then
+  mkdir -p .void && printf '{}\\n' > .void/tsconfig.json
+fi
+exit 0`
+    );
+
+    const report = runGate({
+      pathPrefix: fakeBin,
+      root: repo,
+      targetDir: targetDir(),
+      tools: { bun, bunx, cargo, docker, sqlite3 },
+    });
+
+    expect(report.code).toBe(0);
+
+    for (const name of [
+      "dashboard prepare",
+      "dashboard build",
+      "dashboard test",
+      "dashboard typecheck",
+    ]) {
+      expect(
+        report.outcomes.some(
+          (outcome) => outcome.name === name && outcome.status === "pass"
+        )
+      ).toBe(true);
+    }
+
+    const lines = readFileSync(record, "utf-8").trim().split("\n");
+
+    const prepareIndex = lines.findIndex(
+      (line) =>
+        line.includes("|void prepare") && line.includes("/apps/dashboard|")
+    );
+
+    const testIndex = lines.findIndex(
+      (line) => line.includes("|run test") && line.includes("/apps/dashboard|")
+    );
+
+    expect(prepareIndex).toBeGreaterThanOrEqual(0);
+    expect(testIndex).toBeGreaterThan(prepareIndex);
+
+    for (const line of lines.filter((entry) =>
+      entry.includes("/apps/dashboard|")
+    )) {
+      // Generated code lands in the isolated candidate, never the worktree.
+      expect(line.startsWith(`bun|${repo}/`)).toBe(false);
+      expect(line.startsWith(`bunx|${repo}/`)).toBe(false);
+      expect(line).toMatch(/noite-precommit-/u);
+    }
   });
 
   test("runs script unit tests only when script files are staged", () => {

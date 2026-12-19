@@ -1070,8 +1070,12 @@ const runDashboardGates = (ctx: SectionContext): void => {
       [sh, installer, "--cwd", "apps/dashboard"],
       tmp,
     ],
-    // Void generates `.void/tsconfig.json` during the build; tests load
-    // that tsconfig via test-setup.ts, so the build must run first.
+    // The candidate only holds tracked staged files: gitignored `.void/`
+    // codegen (including the tsconfig `apps/dashboard/tsconfig.json`
+    // extends) never materializes, so generate it the canonical Void way
+    // before tests or the build read it. `vp build` can also emit it, but
+    // relying on a side effect of the build is fragile.
+    ["dashboard prepare", [bunx, "void", "prepare"], dashboard],
     ["dashboard build", [tools.bun, "run", "build"], dashboard],
     ["dashboard test", [tools.bun, "run", "test"], dashboard],
     ["dashboard typecheck", [bunx, "tsc", "--noEmit"], dashboard],
