@@ -70,22 +70,20 @@ fn parse_compat_date(value: &str) -> Option<chrono::NaiveDate> {
 }
 
 /// Validate a manifest `compatibilityDate`: a strict `YYYY-MM-DD` calendar
-/// date no later than UTC tomorrow. Workerd refuses dates in the future;
-/// allowing one day of slack avoids refusing users east of UTC whose local
-/// today is already UTC tomorrow. No upper ceiling is imposed: Cello enables
-/// every known date-gated flag for dates past its latest threshold.
+/// date no later than today in UTC. Workerd refuses dates after today's UTC
+/// date (`Can't set compatibility date in the future`). No upper ceiling is
+/// imposed: Cello enables every known date-gated flag for dates past its
+/// latest threshold.
 fn validate_compat_date(value: &str, today: chrono::NaiveDate) -> Result<(), String> {
     let Some(date) = parse_compat_date(value) else {
         return Err(format!(
             "compatibilityDate must be a valid YYYY-MM-DD date (got {value:?})"
         ));
     };
-    let last_allowed = today + chrono::Duration::days(1);
-    if date > last_allowed {
+    if date > today {
         return Err(format!(
-            "compatibilityDate {value} is in the future (today is {} UTC; dates up to {} are accepted)",
-            today.format("%Y-%m-%d"),
-            last_allowed.format("%Y-%m-%d")
+            "compatibilityDate {value} is in the future (today is {} UTC)",
+            today.format("%Y-%m-%d")
         ));
     }
     Ok(())
@@ -3130,65 +3128,14 @@ mod tests {
     }
 
     #[test]
-    fn compatibility_date_allows_utc_tomorrow_and_refuses_later_dates() {
+    fn compatibility_date_refuses_dates_after_utc_today() {
         let today = parse_compat_date("2026-12-15").unwrap();
         assert!(validate_compat_date("2026-12-15", today).is_ok());
-        assert!(validate_compat_date("2026-12-16", today).is_ok());
-        let err = validate_compat_date("2026-12-17", today).unwrap_err();
+        let err = validate_compat_date("2026-12-16", today).unwrap_err();
         assert!(err.contains("compatibilityDate"), "{err}");
         assert!(err.contains("in the future"), "{err}");
+        assert!(err.contains("2026-12-15 UTC"), "{err}");
 
-        // One day of UTC tolerance: tomorrow is accepted and carried through.
-        // Retry if UTC midnight passes while validate_manifest reads the clock.
-        loop {
-            let today = chrono::Utc::now().date_naive();
-            let tomorrow = (today + chrono::Duration::days(1))
-                .format("%Y-%m-%d")
-                .to_string();
-            let validated = validate_manifest(
-                &json!({ "version": 7, "bindings": {}, "compatibilityDate": tomorrow }),
-                false,
-                true,
-            )
-            .unwrap();
-            if chrono::Utc::now().date_naive() != today {
-                continue;
-            }
-            let config = cello_config("my-app", &validated, "index.js");
-            assert_eq!(
-                config.get("compatibility_date"),
-                Some(&Value::String(tomorrow))
-            );
-            break;
-        }
-        // Anything later than tomorrow is refused with a 4xx naming the field.
-        // Retry if UTC midnight passes while validate_manifest reads the clock.
-        loop {
-            let today = chrono::Utc::now().date_naive();
-            let day_after = (today + chrono::Duration::days(2))
-                .format("%Y-%m-%d")
-                .to_string();
-            let result = validate_manifest(
-                &json!({ "version": 7, "bindings": {}, "compatibilityDate": day_after }),
-                false,
-                true,
-            );
-            if chrono::Utc::now().date_naive() != today {
-                continue;
-            }
-            let err = result.unwrap_err();
-            assert_eq!(err.status().as_u16(), 400, "{day_after}");
-            let body = err.body();
-            assert_eq!(body["error"], "invalid_manifest", "{body}");
-            assert!(
-                body["message"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .contains("compatibilityDate"),
-                "{body}"
-            );
-            break;
-        }
         let err = validate_manifest(
             &json!({ "version": 7, "bindings": {}, "compatibilityDate": "2999-12-31" }),
             false,
@@ -3196,12 +3143,15 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.status().as_u16(), 400);
-        assert!(err
-            .body()
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .contains("compatibilityDate"));
+        let body = err.body();
+        assert_eq!(body["error"], "invalid_manifest", "{body}");
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("compatibilityDate"),
+            "{body}"
+        );
     }
 
     #[test]

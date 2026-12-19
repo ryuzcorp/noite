@@ -355,6 +355,48 @@ export default function D1Check({ rows, seed }: Props) {
 TSX
   echo "added d1check page + migration"
 fi
+# Pin the manifest's worker compatibility date and prove it reaches the
+# deployed runtime: 2026-11-01 is before the Temporal gate (2026-12-01), so
+# `Temporal` must stay absent even though the deploy day exposes it.
+python3 - "$WORK/$APP/void.config.ts" <<'PYEOF'
+import re, sys
+path = sys.argv[1]
+text = open(path).read()
+patched, count = re.subn(
+    r'(compatibility_date:\s*")[0-9]{4}-[0-9]{2}-[0-9]{2}(")',
+    r'\g<1>2026-11-01\g<2>',
+    text,
+    count=1,
+)
+assert count == 1, "void.config.ts has no worker compatibility_date"
+open(path, "w").write(patched)
+print("compatibility_date pinned to 2026-11-01")
+PYEOF
+cat > "$WORK/$APP/pages/temporalcheck.server.ts" <<'TS'
+import { defineHandler, defineHead } from "void";
+
+export interface Props {
+  temporal: string;
+}
+
+export const loader = defineHandler(async (): Promise<Props> => ({
+  temporal: typeof (globalThis as { Temporal?: unknown }).Temporal,
+}));
+
+export const head = defineHead(() => ({ title: "Temporal check" }));
+TS
+cat > "$WORK/$APP/pages/temporalcheck.tsx" <<'TSX'
+import type { Props } from "./temporalcheck.server.ts";
+
+export default function TemporalCheck({ temporal }: Props) {
+  return (
+    <main>
+      <h1>temporalcheck</h1>
+      <p data-testid="temporal">temporal: {temporal}</p>
+    </main>
+  );
+}
+TSX
 cd "$WORK/$APP"
 # The pinned 1.17.1 CLI sends manifest v10 worker settings and the
 # `cloudflare.ai` binding; older CLIs in the matrix do not understand those
@@ -472,6 +514,10 @@ PROJ_URL=$(proj_field url)
 echo "project url: $PROJ_URL"
 curl -s -o /dev/null -w "home: %{http_code}\n" "$PROJ_URL/"
 curl -s "$PROJ_URL/d1check" | grep -q 'seed: d1-live' && echo "d1check serves real D1 rows: ok" || { echo "FAIL: d1check D1 rows"; exit 1; }
+TEMPORAL_HTML=$(curl -s "$PROJ_URL/temporalcheck")
+printf '%s\n' "$TEMPORAL_HTML" | grep -qF 'temporal: undefined' \
+  && echo "manifest compatibilityDate reaches the Worker runtime: ok" \
+  || { echo "FAIL: compatibilityDate runtime (want Temporal undefined for 2026-11-01)"; printf '%s\n' "$TEMPORAL_HTML"; exit 1; }
 if [ "$HAVE_V10" = 1 ]; then
   ACTIVE_ID=$(curl -s "$RUNNER/projects/$APP_ID/deployments" -H "Authorization: Bearer $APPROVE_TOKEN" | python3 -c "
 import json,sys
