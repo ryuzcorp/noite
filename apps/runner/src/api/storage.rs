@@ -13,7 +13,6 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::api_error::ApiError;
-use crate::host::exec;
 use crate::host::storage;
 use crate::service;
 use crate::AppState;
@@ -117,7 +116,7 @@ pub async fn app_r2(
     Path((id, bucket)): Path<(String, String)>,
     Query(q): Query<R2ListQuery>,
 ) -> impl IntoResponse {
-    let limit = q.limit.unwrap_or(storage::r2::R2_PAGE_LIMIT);
+    let limit = q.limit.unwrap_or(service::data::r2::LIST_PAGE_LIMIT);
     service::data::r2::r2_list(
         &state,
         &id,
@@ -205,7 +204,7 @@ pub async fn app_r2_put(
     if let Err(e) = service::fence::require_writable(&state.pool, &app.id).await {
         return e.into_response();
     }
-    if !storage::r2::r2_key_ok(&q.key) {
+    if !service::data::r2::key_ok(&q.key) {
         return ApiError::bad("invalid key").into_response();
     }
     let content_type = request
@@ -214,11 +213,11 @@ pub async fn app_r2_put(
         .and_then(|value| value.to_str().ok())
         .map(|value| value.to_string());
     if let Some(value) = content_type.as_deref() {
-        if !storage::r2::r2_header_ok(value) {
+        if !service::data::r2::header_ok(value) {
             return ApiError::bad("invalid content type").into_response();
         }
     }
-    let dir = exec::work_root(&state.config).join("r2-upload");
+    let dir = service::data::r2::spool_dir(&state);
     if let Err(e) = tokio::fs::create_dir_all(&dir).await {
         return ApiError::internal(format!("{e:#}")).into_response();
     }
@@ -245,20 +244,17 @@ pub async fn app_r2_put(
         let _mutation = crate::service::mutation_gate::acquire(&task_state.pool, &task_app.id)
             .await
             .map_err(|e| e.into_response())?;
-        storage::r2_put(
-            &task_state.config,
-            &task_state.pool,
-            storage::TargetStore {
-                app: &task_app,
-                env: None,
-            },
+        service::data::r2::put_object(
+            &task_state,
+            &task_app.id,
+            None,
             &task_bucket,
             &task_key,
             content_type.as_deref(),
             &task_dest,
         )
         .await
-        .map_err(|e| service::data::error(e).into_response())
+        .map_err(|e| e.into_response())
     })
     .await;
     match result {
@@ -300,7 +296,7 @@ pub async fn app_r2_raw(
         None,
         &bucket,
         &q.key,
-        storage::r2::R2_RAW_CAP,
+        service::data::r2::RAW_CAP,
     )
     .await
     {

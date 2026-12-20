@@ -28,12 +28,14 @@ pub mod mutation_gate;
 pub mod observe;
 pub(crate) mod project_lock;
 pub mod projects;
+pub mod sandbox;
 pub mod source;
 pub mod telemetry;
 /// Per-app move (stack spec §7): export, artifact verification, import
 /// (parse/plan, apply, resume) and the read-only verification projection.
 pub mod transfer;
 pub mod update_check;
+pub mod usage;
 
 #[cfg(test)]
 mod queue_tests;

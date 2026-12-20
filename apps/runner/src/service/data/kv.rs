@@ -22,6 +22,13 @@ fn kv_error(error: anyhow::Error) -> ApiError {
     }
 }
 
+/// Pure KV key validation, owned by the backend: the REST layer calls this
+/// instead of reaching into host. The message is already tenant-safe (it
+/// names the key rule, never internals).
+pub fn valid_key(key: &str) -> Result<(), &'static str> {
+    crate::host::storage::kv::valid_key(key)
+}
+
 /// KV namespaces bound in the target's deployed config.
 pub async fn kv_namespaces(
     state: &AppState,

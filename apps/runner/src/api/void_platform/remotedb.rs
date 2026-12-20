@@ -57,14 +57,15 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::{
-    api::farol_data,
     authority::{Access, Scope},
     host::{
         deploy, s3,
         storage::{self as host_storage},
         void_migrate,
     },
-    models, AppState,
+    models,
+    service::data::d1,
+    AppState,
 };
 
 use super::projects::app_scoped;
@@ -337,8 +338,8 @@ async fn first_d1_database(state: &AppState, app: &models::App) -> Option<String
 /// One D1 call's gate for this module: production target, caller-chosen
 /// scope and audit action. Keeps the per-route contracts (read status,
 /// deploy-gated writes, write-scoped proxy) next to the routes.
-fn gate<'a>(project: &'a str, scope: Scope, action: &'static str) -> farol_data::D1Access<'a> {
-    farol_data::D1Access {
+fn gate<'a>(project: &'a str, scope: Scope, action: &'static str) -> d1::D1Access<'a> {
+    d1::D1Access {
         project,
         target: None,
         scope,
@@ -357,7 +358,7 @@ async fn read_tracking_table(
     database: &str,
     table: &str,
 ) -> Result<Vec<(String, String)>, crate::api_error::ApiError> {
-    let master = farol_data::d1_raw(
+    let master = d1::d1_raw(
         state,
         access,
         gate(&app.id, Scope::ProjectRead, "data.d1.migrations"),
@@ -378,7 +379,7 @@ async fn read_tracking_table(
     let mut out = Vec::new();
     let mut after: Option<String> = None;
     loop {
-        let page = farol_data::d1_raw(
+        let page = d1::d1_raw(
             state,
             access,
             gate(&app.id, Scope::ProjectRead, "data.d1.migrations"),
@@ -541,7 +542,7 @@ async fn ensure_tracking_table(
     let mut stmts = vec![
         "CREATE TABLE IF NOT EXISTS _void_migrations (name TEXT PRIMARY KEY, applied_at TEXT NOT NULL)".to_string(),
     ];
-    let master = farol_data::d1_raw(
+    let master = d1::d1_raw(
         state,
         access,
         gate(&app.id, Scope::ProjectDeploy, "data.d1.migrate"),
@@ -556,7 +557,7 @@ async fn ensure_tracking_table(
         );
         stmts.push("DROP TABLE _migrations".to_string());
     }
-    farol_data::d1_batch(
+    d1::d1_batch(
         state,
         access,
         gate(&app.id, Scope::ProjectDeploy, "data.d1.migrate"),
@@ -566,7 +567,7 @@ async fn ensure_tracking_table(
     .await
     // The statements here are runner-authored (tracking DDL), so any
     // failure is infra: the scrubbed store error, never a quoted line.
-    .map_err(farol_data::D1WriteError::into_api)
+    .map_err(d1::D1WriteError::into_api)
 }
 
 /// Export the production D1 to the pre-apply snapshot dir and prune past
@@ -594,7 +595,7 @@ async fn snapshot_before_apply(
         tokio::fs::create_dir_all(&tmp)
             .await
             .map_err(|e| format!("snapshot spool: {e:#}"))?;
-        farol_data::d1_export_snapshot(
+        d1::d1_export_snapshot(
             state,
             access,
             gate(&app.id, Scope::ProjectDeploy, "data.d1.migrate"),
@@ -821,7 +822,7 @@ pub async fn apply_handler(
         };
         let outcome = match batch {
             MigrationBatch::Atomic(batch) => {
-                farol_data::d1_batch(
+                d1::d1_batch(
                     &state,
                     &access,
                     gate(&app.id, Scope::ProjectDeploy, "data.d1.migrate"),
@@ -831,7 +832,7 @@ pub async fn apply_handler(
                 .await
             }
             MigrationBatch::WholeFile { sql, record } => {
-                let outcome = farol_data::d1_exec(
+                let outcome = d1::d1_exec(
                     &state,
                     &access,
                     gate(&app.id, Scope::ProjectDeploy, "data.d1.migrate"),
@@ -844,7 +845,7 @@ pub async fn apply_handler(
                     // write mapping: any failure there is infra (the scrubbed
                     // store error), never a quoted engine line.
                     Ok(()) => {
-                        farol_data::d1_batch(
+                        d1::d1_batch(
                             &state,
                             &access,
                             gate(&app.id, Scope::ProjectDeploy, "data.d1.migrate"),
@@ -863,8 +864,8 @@ pub async fn apply_handler(
             // keep the scrubbed store error. Either way the chain — argv,
             // buckets, S3 status — stays in the runner log.
             let message = match &error {
-                farol_data::D1WriteError::Sql(line) => line.clone(),
-                farol_data::D1WriteError::Api(api) => error_message(api),
+                d1::D1WriteError::Sql(line) => line.clone(),
+                d1::D1WriteError::Api(api) => error_message(api),
             };
             tracing::warn!(project = %app.id, migration = %name, error = %message, "remote apply failed");
             return (
@@ -1024,7 +1025,7 @@ pub async fn rename_handler(
     }
     let mut committed = Vec::new();
     for (from, to) in &work {
-        let updated = farol_data::d1_raw(
+        let updated = d1::d1_raw(
             &state,
             &access,
             gate(&app.id, Scope::ProjectDeploy, "data.d1.migrate"),
@@ -1156,7 +1157,7 @@ pub async fn d1_query_proxy_handler(
         )
             .into_response();
     }
-    let page = match farol_data::d1_raw_unwrapped(
+    let page = match d1::d1_raw_unwrapped(
         &state,
         &access,
         gate(&app.id, Scope::ProjectDataWrite, "data.d1.query"),

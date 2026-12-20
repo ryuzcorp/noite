@@ -22,7 +22,7 @@ use crate::{authority, AppState};
 
 use super::{
     farol_alerts, farol_audit, farol_builds, farol_commits, farol_console, farol_data, farol_fence,
-    farol_grants, farol_kv, farol_mcp, farol_observe, farol_ops, farol_pairing, farol_previews,
+    farol_grants, farol_mcp, farol_observe, farol_ops, farol_pairing, farol_previews,
     farol_projects, farol_replay, farol_sandbox, farol_snapshots, farol_streams, farol_transfer,
     farol_usage, farol_workflows,
 };
@@ -269,7 +269,7 @@ fn build_openapi() -> utoipa::openapi::OpenApi {
     api.merge(farol_usage::UsageApi::openapi());
     api.merge(farol_workflows::WorkflowsApi::openapi());
     api.merge(farol_data::DataApi::openapi());
-    api.merge(farol_kv::KvApi::openapi());
+    api.merge(farol_data::kv::KvApi::openapi());
     api.merge(farol_observe::ObserveApi::openapi());
     api.merge(super::farol_auth::AuthApi::openapi());
     api.merge(super::farol_oauth::OAuthApi::openapi());
@@ -337,7 +337,7 @@ pub(super) fn router(state: &AppState, origins: DashboardOrigins) -> Router<AppS
         .merge(farol_usage::router())
         .merge(farol_workflows::router())
         .merge(farol_data::router())
-        .merge(farol_kv::router())
+        .merge(farol_data::kv::router())
         .merge(farol_alerts::router())
         .merge(farol_observe::router())
         .merge(farol_pairing::authenticated_router())

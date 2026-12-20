@@ -23,11 +23,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::api_error::ApiError;
 use crate::authority::{Access, Scope};
-use crate::host::storage as host_storage;
 use crate::service::data::kv as svc;
+use crate::service::data::scope::resolve_scope;
+use crate::service::data::{run_mutation, scrub_error, segment};
 use crate::AppState;
 
-use super::farol_data::{resolve_scope, run_mutation, scrub_error, segment, TargetQuery};
+use super::TargetQuery;
 
 /// Read/write cap for one KV value through the dashboard (1 MiB, matching
 /// Cello's inline-value threshold and the other dashboard preview caps).
@@ -114,7 +115,7 @@ pub struct KvValueQuery {
 /// Route table for KV data routes. The parent merges it into the combined
 /// `/api/v1` router under the scoped-grant middleware.
 pub fn router() -> Router<AppState> {
-    use super::farol::FarolRouteExt;
+    use crate::api::farol::FarolRouteExt;
     Router::new()
         .farol_route("/projects/{project_id}/data/kv", get(list_kv_handler))
         .farol_route(
@@ -141,10 +142,10 @@ pub fn router() -> Router<AppState> {
     ),
     components(schemas(KvNamespaceView, KvKeyView, KvKeysPage, KvPutResult, KvDeleteResult))
 )]
-pub(super) struct KvApi;
+pub(crate) struct KvApi;
 
 fn validate_key(key: &str) -> Result<(), KvError> {
-    host_storage::kv::valid_key(key).map_err(KvError::InvalidKey)
+    svc::valid_key(key).map_err(KvError::InvalidKey)
 }
 
 fn validate_list_input(value: &str, what: &'static str) -> Result<(), ApiError> {
@@ -547,7 +548,7 @@ async fn put_value_handler(
 ) -> Response {
     // Gate before buffering the body, like the R2 upload route: an
     // unauthorized caller learns 403 without making the runner spool bytes.
-    if let Err(error) = super::farol_data::resolve_scope(
+    if let Err(error) = resolve_scope(
         &state,
         &access,
         &project_id,

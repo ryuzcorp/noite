@@ -325,6 +325,9 @@ const runCmd = (command: string[], cwd: string, env?: GateEnv): CmdResult => {
     const proc = spawnSync(command[0], command.slice(1), {
       cwd,
       env: spawnEnv,
+      // The default 1 MiB cap turns a failing `cargo test` (whose output
+      // outgrows it) into a spawn ENOBUFS that hides the real failure.
+      maxBuffer: 256 * 1024 * 1024,
     });
 
     const stdout = Buffer.from(proc.stdout ?? new Uint8Array());

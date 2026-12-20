@@ -16,6 +16,19 @@ pub async fn do_instances(
     env: Option<&Environment>,
     class_name: &str,
 ) -> Result<DoPreview, ApiError> {
+    inspect(state, id, env, class_name)
+        .await
+        .map(|(preview, _)| preview)
+}
+
+/// One class probe with its truncation flag: the data-plane inspection
+/// behind the typed DO route.
+pub async fn inspect(
+    state: &AppState,
+    id: &str,
+    env: Option<&Environment>,
+    class_name: &str,
+) -> Result<(DoPreview, bool), ApiError> {
     let app = app_or_404(state, id).await?;
     let store = crate::host::storage::TargetStore { app: &app, env };
     storage::do_instances(
@@ -26,6 +39,5 @@ pub async fn do_instances(
         storage::durable::DO_PROBE_CAP,
     )
     .await
-    .map(|(preview, _)| preview)
     .map_err(error)
 }
