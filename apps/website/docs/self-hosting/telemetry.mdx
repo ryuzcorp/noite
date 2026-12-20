@@ -67,3 +67,14 @@ docker compose exec -T noite curl -s \
 When an environment variable or a local domain applies, the setting is **locked**: the runner will not send even if the stored preference is on. Removing the override restores the stored preference.
 
 Nothing is sent about the opt-out itself: turning telemetry off is not an event.
+
+## Exporting traces to your own collector (OTLP)
+
+Separate from the heartbeat above: per-app request traces can also flow to an OTLP collector you run (Grafana, Honeycomb, Jaeger), over HTTP/protobuf. It is **opt-in and off by default**, and the bucket sink stays primary: traces go to the collector, while logs keep landing in the bucket Parquet stream that the Errors/Logs tabs and hourly rollups read.
+
+| Way | How |
+| --- | --- |
+| Collector URL | `RUNNER_OTEL_COLLECTOR=https://otel.example:4318` in `/opt/noite/.env`, then `cd /opt/noite && docker compose up -d`. Must be an `http`/`https` base URL with no userinfo, query or fragment — anything else refuses boot with a clear error. |
+| Auth headers | `RUNNER_OTEL_HEADERS="Authorization=Bearer <token>"` (`name=value,...` pairs, passed to fleets as `OTEL_EXPORTER_OTLP_HEADERS`). Needs the collector URL. The value is secret-bearing: it is redacted from runner `Debug` output and never logged. |
+
+Every fleet then runs with `CELLO_OTEL=<your URL>` plus `CELLO_OTEL_LOGS=bucket` (instead of `CELLO_OTEL=1`). A collector outage cannot slow your apps: Cello queues spans on a bounded channel that sheds (counted) instead of blocking, and a failing export retries only its own batch a few times with capped backoff. Tenant env rows can never override the export (`CELLO_*` and `OTEL_*` names are platform-reserved).

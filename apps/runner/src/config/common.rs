@@ -467,6 +467,8 @@ pub(crate) fn with_env_locked(set: &[(&str, &str)], f: impl FnOnce()) {
             // The canary probe path reads a plain string var; a test-set
             // value must not leak into a parallel `from_env` either.
             "RUNNER_DEPLOY_PROBE_PATH",
+            "RUNNER_OTEL_COLLECTOR",
+            "RUNNER_OTEL_HEADERS",
         ])
     {
         saved.push((key, env::var(key).ok()));

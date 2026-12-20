@@ -83,7 +83,7 @@ The loss window on an ungraceful crash is about 22 s of API mutations, as long a
 
 ## Telemetry
 
-Tenant fleets run `CELLO_OTEL=1` with Cello's bucket sink: Parquet under `telemetry/traces/` and `telemetry/logs/` in the fleet bucket, no collector service. The flush interval comes from `RUNNER_OTEL_FLUSH_MS` (30 s by default) and retention from `RUNNER_TELEMETRY_RETENTION_DAYS` (30 days), which also bounds the runner's hourly-counter prune.
+Tenant fleets run `CELLO_OTEL=1` with Cello's bucket sink: Parquet under `telemetry/traces/` and `telemetry/logs/` in the fleet bucket, no collector service — unless `RUNNER_OTEL_COLLECTOR` points traces at the operator's collector, in which case logs still land in the bucket ([telemetry](/self-hosting/telemetry#exporting-traces-to-your-own-collector-otlp)). The flush interval comes from `RUNNER_OTEL_FLUSH_MS` (30 s by default) and retention from `RUNNER_TELEMETRY_RETENTION_DAYS` (30 days), which also bounds the runner's hourly-counter prune.
 
 ### Hourly counters
 

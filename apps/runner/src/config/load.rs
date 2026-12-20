@@ -240,6 +240,27 @@ impl super::Config {
                     None
                 }
             };
+        let otel_collector =
+            match parse_otel_collector(env::var("RUNNER_OTEL_COLLECTOR").ok().as_deref()) {
+                Ok(collector) => collector,
+                Err(problem) => {
+                    env_problems.push(problem);
+                    None
+                }
+            };
+        let otel_headers = match parse_otel_headers(env::var("RUNNER_OTEL_HEADERS").ok().as_deref())
+        {
+            Ok(headers) => headers,
+            Err(problem) => {
+                env_problems.push(problem);
+                OtelHeaders::default()
+            }
+        };
+        if otel_collector.is_none() && !otel_headers.is_empty() {
+            env_problems.push(
+                "RUNNER_OTEL_HEADERS needs RUNNER_OTEL_COLLECTOR (headers ride the collector export, which is off)".into(),
+            );
+        }
         let accepted_config_keys: Vec<String> = match env::var("NOITE_ACCEPTED_CONFIG_KEYS") {
             Ok(raw) if !raw.trim().is_empty() => raw
                 .split(',')
@@ -592,6 +613,8 @@ impl super::Config {
                 "a non-negative integer",
                 &mut env_problems,
             ),
+            otel_collector,
+            otel_headers,
             build_uid_base: env_opt_uid("RUNNER_BUILD_UID_BASE", BUILD_UID_BASE, &mut env_problems),
             build_uid_range: env_num(
                 "RUNNER_BUILD_UID_RANGE",

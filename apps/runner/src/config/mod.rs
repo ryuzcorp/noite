@@ -10,7 +10,7 @@ mod fleet;
 mod load;
 mod sandbox;
 mod storage;
-mod telemetry;
+pub(crate) mod telemetry;
 mod tenancy;
 mod void_proxy;
 
@@ -49,6 +49,7 @@ use common::is_loopback_host;
 use fleet::cpu_max_parts;
 #[cfg(test)]
 use fleet::{API_UPSTREAM, APP_UID_RANGE, BUILD_UID_RANGE, FLEET_CPU_MAX_DEFAULT};
+use telemetry::OtelHeaders;
 #[derive(Clone, Debug)]
 pub struct Config {
     pub bind: String,
@@ -330,6 +331,14 @@ pub struct Config {
     /// ingest tick cadence (spec T3.4). 30 s means ~6x fewer Parquet PUTs and
     /// files than the old 5 s; dashboards lag live traffic by up to ~40 s.
     pub otel_flush_ms: u64,
+    /// Opt-in OTLP collector base URL (`RUNNER_OTEL_COLLECTOR`). `None` keeps
+    /// the bucket sink only; `Some` points every fleet's Cello traces at the
+    /// operator's collector while the bucket logs stay primary.
+    pub otel_collector: Option<String>,
+    /// Opt-in exporter auth headers (`RUNNER_OTEL_HEADERS`, secret-bearing).
+    /// [`OtelHeaders`]'s `Debug` redacts, so this field never leaks through
+    /// the derived `Debug`.
+    pub otel_headers: OtelHeaders,
     /// The per-app build uid range: `[base, base + range)`, allocated
     /// one-to-one to apps (`db::ensure_app_build_uid`). Every app's builds
     /// and release commands run as their own uid in this range, so two
@@ -848,6 +857,8 @@ pub(crate) fn config_for_tests() -> Config {
         ci_docker_bin: "noite-test-no-container-cli".into(),
         telemetry_retention_days: 30,
         otel_flush_ms: 30000,
+        otel_collector: None,
+        otel_headers: OtelHeaders::default(),
         snapshot_max_bytes: 32 * 1024 * 1024,
         build_uid_base: None,
         build_uid_range: BUILD_UID_RANGE,
