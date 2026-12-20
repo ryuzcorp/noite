@@ -10,6 +10,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 <!-- Pending release notes live in ## [Unreleased] directly; new notes go in changelog.d/<topic>.md and the release PR assembles both with `bun docker/changelog-release.ts`. -->
 
+## [0.3.0-beta.21] - 2026-12-20
+
+### Operator action required
+
+- None.
+
+### Changed
+
+- The bundled Cello runtime is now **0.6.0** (`ghcr.io/ryuzcorp/cello:0.6.0@sha256:5d9d116967bcfe97564a2e844b2c79c9dd83587f6a5789f5173ac9d391dd9f53`), the image published by `publish.yml` for tag `v0.6.0`.
+- Two new additive Workers bindings ride along: an `artifacts` binding (Git-backed storage with smart-HTTP push/pull) and `oidc_tokens` / `federated_credentials` bindings (fleet-issued JWTs plus host-side AWS/GCP/Anthropic/OpenAI exchanges). Nothing to configure.
+- Git authorization is now strictly id-based: handlers serve only incarnation ids, unauthenticated requests fail before any bucket I/O, a stale mirror whose record is gone is purged and refused instead of served, and a push racing a delete is refused instead of resurrecting the incarnation.
+- Import SSRF hardening (rejects backslashes/whitespace/control characters, pinned DNS, git 2.37+) and new runtime bounds (capped pre-auth body buffering, 1 MiB declined-WebSocket bodies, 32 MiB zlib / 256 MiB scrypt caps, defensive Worker-SQLite flags).
+
 ## [0.3.0-beta.20] - 2026-12-19
 
 ### Operator action required
