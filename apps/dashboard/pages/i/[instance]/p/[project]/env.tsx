@@ -20,27 +20,37 @@ import {
 import { textarea } from "coatx/textarea";
 import { atom, watch } from "ilha";
 
+import { ENV_NAME, parseDotenv } from "../../../../_project/model.ts";
+
 import {
   Actions,
-  ConfirmDialog,
-  ErrorText,
   Field,
   FieldBox,
   FormGrid,
-  ModalDialog,
   MutedText,
   Pad,
   Stack,
   TightStack,
-} from "../../../../_config-kit.tsx";
-import { Blank, Mono, Panel, Section, TableActionsHead } from "../../../../_kit.tsx";
-import type { EnvVarView, TargetSummary } from "../../../../_lib/api.ts";
-import { hasScope, readSession } from "../../../../_lib/console.ts";
-import { absoluteTime, refLabel, timeAgo } from "../../../../_lib/format.ts";
-import { useConsoleRoute } from "../../../../_lib/route.ts";
-import { deleteEnv, listEnv, listTargets, RunnerError } from "../../../../_lib/runner.ts";
-import { setProjectEnv } from "../../../../_lib/api-config.ts";
-import { LoadingRows, NeedsScope, Note } from "../../../../_ui.tsx";
+} from "../../../../_project/config-ui.tsx";
+import { ConfirmDialog, ErrorText, ModalDialog } from "../../../../_shared/ui/feedback.tsx";
+import {
+  Blank,
+  Mono,
+  Panel,
+  Section,
+  TableActionsHead,
+  LoadingRows,
+  NeedsScope,
+  Note,
+} from "../../../../_shared/ui/ui.tsx";
+import type { EnvVarView, TargetSummary } from "../../../../_shared/runner/api.ts";
+import { hasScope, readSession } from "../../../../_console/console.ts";
+import { absoluteTime, refLabel, timeAgo } from "../../../../_shared/runner/format.ts";
+import { useConsoleRoute } from "../../../../_console/route.ts";
+import { deleteEnv, listEnv } from "../../../../_project/client.ts";
+import { listTargets } from "../../../../_observability/client.ts";
+import { RunnerError } from "../../../../_shared/runner/transport.ts";
+import { setProjectEnv } from "../../../../_project/api-config.ts";
 
 const styles = stylex.create({
   scopeSelect: {
@@ -81,148 +91,6 @@ function failureOf(error: unknown): Failure {
   return error instanceof RunnerError
     ? { code: error.code, message: error.message, status: error.status }
     : { code: "error", message: String(error), status: 0 };
-}
-
-export interface ParsedEnvEntry {
-  name: string;
-  value: string;
-  line: number;
-}
-
-export interface DotenvError {
-  line: number;
-  text: string;
-  message: string;
-}
-
-export interface DotenvParseResult {
-  entries: ParsedEnvEntry[];
-  errors: DotenvError[];
-  duplicates: string[];
-}
-
-const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
-
-/** Parse paste-style `.env` text into entries with line numbers. Supports
- * comments, blank lines, `export` prefixes, single/double quotes (with escapes
- * in double quotes), inline comments on unquoted values, and last-wins
- * duplicate keys. Invalid lines are reported instead of silently dropped. */
-export function parseDotenv(source: string): DotenvParseResult {
-  const entries: ParsedEnvEntry[] = [];
-  const errors: DotenvError[] = [];
-  const duplicates: string[] = [];
-  const lines = source.split(/\r?\n/);
-  for (let index = 0; index < lines.length; index += 1) {
-    const raw = lines[index] ?? "";
-    const line = index + 1;
-    let trimmed = raw.trim();
-    if (trimmed === "" || trimmed.startsWith("#")) {
-      continue;
-    }
-    if (/^export\s+/i.test(trimmed)) {
-      trimmed = trimmed.replace(/^export\s+/i, "");
-    }
-    const eq = trimmed.indexOf("=");
-    if (eq <= 0) {
-      errors.push({ line, message: "Expected KEY=VALUE.", text: raw });
-      continue;
-    }
-    const name = trimmed.slice(0, eq).trim();
-    if (!ENV_NAME.test(name)) {
-      errors.push({
-        line,
-        message: "Names start with a letter or _ and use letters, numbers, and _.",
-        text: raw,
-      });
-      continue;
-    }
-    let rest = trimmed.slice(eq + 1).trim();
-    let value = "";
-    let parsed = true;
-    if (rest.startsWith('"')) {
-      let out = "";
-      let closed = false;
-      let cursor = 1;
-      for (; cursor < rest.length; cursor += 1) {
-        const ch = rest[cursor] ?? "";
-        if (ch === "\\") {
-          const next = rest[cursor + 1];
-          if (next === undefined) {
-            break;
-          }
-          cursor += 1;
-          if (next === "n") {
-            out += "\n";
-          } else if (next === "r") {
-            out += "\r";
-          } else if (next === "t") {
-            out += "\t";
-          } else if (next === '"') {
-            out += '"';
-          } else if (next === "\\") {
-            out += "\\";
-          } else {
-            out += next;
-          }
-        } else if (ch === '"') {
-          closed = true;
-          cursor += 1;
-          break;
-        } else {
-          out += ch;
-        }
-      }
-      if (!closed) {
-        errors.push({ line, message: "Unterminated double-quoted value.", text: raw });
-        parsed = false;
-      } else {
-        const tail = rest.slice(cursor).trim();
-        if (tail !== "" && !tail.startsWith("#")) {
-          errors.push({ line, message: "Unexpected text after quoted value.", text: raw });
-          parsed = false;
-        } else {
-          value = out;
-        }
-      }
-    } else if (rest.startsWith("'")) {
-      const end = rest.indexOf("'", 1);
-      if (end === -1) {
-        errors.push({ line, message: "Unterminated single-quoted value.", text: raw });
-        parsed = false;
-      } else {
-        const tail = rest.slice(end + 1).trim();
-        if (tail !== "" && !tail.startsWith("#")) {
-          errors.push({ line, message: "Unexpected text after quoted value.", text: raw });
-          parsed = false;
-        } else {
-          value = rest.slice(1, end);
-        }
-      }
-    } else {
-      const comment = rest.search(/\s+#/);
-      if (comment !== -1) {
-        rest = rest.slice(0, comment);
-      }
-      value = rest.trimEnd();
-    }
-    if (!parsed) {
-      continue;
-    }
-    if (duplicates.includes(name)) {
-      const previous = entries.findIndex((entry) => entry.name === name);
-      if (previous !== -1) {
-        entries.splice(previous, 1);
-      }
-    } else if (entries.some((entry) => entry.name === name)) {
-      duplicates.push(name);
-      const previous = entries.findIndex((entry) => entry.name === name);
-      if (previous !== -1) {
-        entries.splice(previous, 1);
-      }
-    }
-    entries.push({ line, name, value });
-  }
-  return { duplicates, entries, errors };
 }
 
 function targetOptions(targets: TargetSummary[]): Array<{ id: string; label: string }> {

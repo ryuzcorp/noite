@@ -15,20 +15,31 @@ import {
 import { colors } from "coatx/tokens.stylex";
 import { atom, watch } from "ilha";
 
+import { Actions, Field, FieldBox, TightStack } from "../../_project/config-ui.tsx";
 import {
-  Actions,
   ConfirmDialog,
-  Field,
-  FieldBox,
   ModalDialog,
-  TightStack,
-} from "../../_config-kit.tsx";
-import { RowMenu } from "../../_deploys-kit.tsx";
-import { GroupPicker, IdentityShell, SecretOnceField } from "../../_identity-kit.tsx";
-import { ensureConsole, failureInfo, FailureNote, type FailureInfo } from "../../_instance-kit.tsx";
-import { Blank, Muted, Panel, Section, TableActionsHead } from "../../_kit.tsx";
-import { readConsoleState, type InstanceSummary } from "../../_lib/console.ts";
-import { absoluteTime, timeAgo } from "../../_lib/format.ts";
+  failureOf,
+  FailureNote,
+  type Failure,
+} from "../../_shared/ui/feedback.tsx";
+import { RowMenu } from "../../_deployments/ui.tsx";
+import { GroupPicker, IdentityShell, SecretOnceField } from "../../_identity/ui.tsx";
+import { ensureConsole } from "../../_instance/ui.tsx";
+import {
+  Blank,
+  Muted,
+  Panel,
+  Section,
+  TableActionsHead,
+  LoadingRows,
+  NeedsScope,
+  Note,
+  PageHeader,
+  Unpaired,
+} from "../../_shared/ui/ui.tsx";
+import { readConsoleState, type InstanceSummary } from "../../_console/console.ts";
+import { absoluteTime, timeAgo } from "../../_shared/runner/format.ts";
 import {
   createIdentityInvitation,
   deleteIdentityUser,
@@ -44,9 +55,8 @@ import {
   type IdentityGroup,
   type IdentityInvitation,
   type IdentityUser,
-} from "../../_lib/identity.ts";
-import { useConsoleRoute } from "../../_lib/route.ts";
-import { LoadingRows, NeedsScope, Note, PageHeader, Unpaired } from "../../_ui.tsx";
+} from "../../_identity/identity.ts";
+import { useConsoleRoute } from "../../_console/route.ts";
 
 const styles = stylex.create({
   mono: {
@@ -78,18 +88,6 @@ const styles = stylex.create({
   },
 });
 
-function failureOf(error: unknown): FailureInfo {
-  const info = failureInfo(error);
-  if (info !== null) {
-    return info;
-  }
-  return {
-    status: 0,
-    code: "error",
-    message: error instanceof Error ? error.message : String(error),
-  };
-}
-
 function userLabel(user: IdentityUser): string {
   if (user.name.trim() !== "") {
     return user.name;
@@ -111,7 +109,7 @@ function UsersBody({ instance, runnerUrl }: { instance: InstanceSummary; runnerU
   const loading = atom(true);
   const loadError = atom<unknown | null>(null);
   const notice = atom<string | null>(null);
-  const actionError = atom<FailureInfo | null>(null);
+  const actionError = atom<Failure | null>(null);
   const workingUser = atom<string | null>(null);
   const workingInvite = atom<string | null>(null);
   const confirmDelete = atom<IdentityUser | null>(null);
@@ -121,7 +119,7 @@ function UsersBody({ instance, runnerUrl }: { instance: InstanceSummary; runnerU
   const inviteName = atom("");
   const inviteGroups = atom<string[]>([]);
   const inviteBusy = atom(false);
-  const inviteError = atom<FailureInfo | null>(null);
+  const inviteError = atom<Failure | null>(null);
   const inviteResult = atom<CreatedIdentityInvitation | null>(null);
 
   async function loadUsers(): Promise<IdentityUser[]> {

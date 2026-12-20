@@ -16,28 +16,27 @@ import {
 } from "coatx/table";
 import { atom, watch } from "ilha";
 
+import { Actions, Field, MutedText, Stack, TightStack } from "../../../../_project/config-ui.tsx";
+import { ConfirmDialog, ModalDialog } from "../../../../_shared/ui/feedback.tsx";
 import {
-  Actions,
-  ConfirmDialog,
-  Field,
-  ModalDialog,
-  MutedText,
-  Stack,
-  TightStack,
-} from "../../../../_config-kit.tsx";
-import { Blank, Mono, Panel, Section, Status, TableActionsHead } from "../../../../_kit.tsx";
-import type { SettingsDomain } from "../../../../_lib/api.ts";
-import { hasScope, readSession } from "../../../../_lib/console.ts";
-import { absoluteTime, timeAgo } from "../../../../_lib/format.ts";
-import { useConsoleRoute } from "../../../../_lib/route.ts";
-import {
-  addDomain,
-  listDomains,
-  removeDomain,
-  RunnerError,
-  verifyDomain,
-} from "../../../../_lib/runner.ts";
-import { CopyChip, LoadingRows, NeedsScope, Note } from "../../../../_ui.tsx";
+  Blank,
+  Mono,
+  Panel,
+  Section,
+  Status,
+  TableActionsHead,
+  CopyChip,
+  LoadingRows,
+  NeedsScope,
+  Note,
+} from "../../../../_shared/ui/ui.tsx";
+import type { SettingsDomain } from "../../../../_shared/runner/api.ts";
+import { domainModel, normalizeHostname } from "../../../../_project/model.ts";
+import { hasScope, readSession } from "../../../../_console/console.ts";
+import { absoluteTime, timeAgo } from "../../../../_shared/runner/format.ts";
+import { useConsoleRoute } from "../../../../_console/route.ts";
+import { addDomain, listDomains, removeDomain, verifyDomain } from "../../../../_project/client.ts";
+import { RunnerError } from "../../../../_shared/runner/transport.ts";
 
 const styles = stylex.create({
   valueCell: {
@@ -63,74 +62,6 @@ function failureOf(error: unknown): Failure {
   return error instanceof RunnerError
     ? { code: error.code, message: error.message, status: error.status }
     : { code: "error", message: String(error), status: 0 };
-}
-
-export interface DnsRecordRow {
-  type: "CNAME" | "TXT";
-  name: string;
-  value: string;
-}
-
-export interface DomainModel {
-  hostname: string;
-  status: string;
-  statusLabel: string;
-  tlsActive: boolean;
-  tlsLabel: string;
-  verifiedAt: string | null;
-  records: DnsRecordRow[];
-  hiddenToken: boolean;
-}
-
-/** The DNS rows a pending claim needs: the CNAME target when configured and
- * the TXT challenge token when the grant can see it. */
-export function dnsRecordRows(domain: SettingsDomain): DnsRecordRow[] {
-  const rows: DnsRecordRow[] = [];
-  if (
-    domain.cnameTarget !== null &&
-    domain.cnameTarget !== undefined &&
-    domain.cnameTarget !== ""
-  ) {
-    rows.push({ name: domain.hostname, type: "CNAME", value: domain.cnameTarget });
-  }
-  const pending = domain.status.toLowerCase() !== "verified";
-  if (
-    pending &&
-    domain.verificationToken !== null &&
-    domain.verificationToken !== undefined &&
-    domain.verificationToken !== ""
-  ) {
-    rows.push({
-      name: domain.challengeName || `_noite-challenge.${domain.hostname}`,
-      type: "TXT",
-      value: domain.verificationToken,
-    });
-  }
-  return rows;
-}
-
-/** List-row model: pending/verified plus whether TLS is already served. */
-export function domainModel(domain: SettingsDomain): DomainModel {
-  const status = domain.status.toLowerCase();
-  const verified = status === "verified";
-  return {
-    hiddenToken:
-      !verified &&
-      (domain.verificationToken === null ||
-        domain.verificationToken === undefined ||
-        domain.verificationToken === ""),
-    hostname: domain.hostname,
-    records: dnsRecordRows(domain),
-    status,
-    statusLabel: verified ? "Verified" : status === "pending" ? "Pending" : status,
-    tlsActive: verified,
-    tlsLabel: verified ? "TLS active" : "TLS pending",
-    verifiedAt: domain.verifiedAt ?? null,
-  };
-}
-
-function normalizeHostname(hostname: string): string {
-  return hostname.trim().toLowerCase().replace(/\.+$/, "");
 }
 
 export default function DomainsPage() {

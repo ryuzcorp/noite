@@ -7,19 +7,18 @@ import { atom, watch } from "ilha";
 import {
   ActivityRows,
   ensureConsole,
-  FailureNote,
   loadProjectActivity,
   openDeployEventStreams,
-} from "../../_instance-kit.tsx";
-import { Panel, Section } from "../../_kit.tsx";
+} from "../../_instance/ui.tsx";
+import { FailureNote } from "../../_shared/ui/feedback.tsx";
+import { Panel, Section, LoadingRows, PageHeader, Unpaired } from "../../_shared/ui/ui.tsx";
 import {
   listAllProjects,
   type DeploymentWithProject,
   type ProjectView,
-} from "../../_lib/api-instance.ts";
-import { readConsoleState, type InstanceSummary } from "../../_lib/console.ts";
-import { useConsoleRoute } from "../../_lib/route.ts";
-import { LoadingRows, PageHeader, Unpaired } from "../../_ui.tsx";
+} from "../../_instance/client.ts";
+import { readConsoleState, type InstanceSummary } from "../../_console/console.ts";
+import { useConsoleRoute } from "../../_console/route.ts";
 
 const styles = stylex.create({
   stack: {

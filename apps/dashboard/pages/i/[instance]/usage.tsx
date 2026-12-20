@@ -16,27 +16,33 @@ import {
 import { colors } from "coatx/tokens.stylex";
 import { atom, watch } from "ilha";
 
+import { DetailGrid, ensureConsole, FormField, type DetailItem } from "../../_instance/ui.tsx";
+import { FailureNote } from "../../_shared/ui/feedback.tsx";
 import {
-  DetailGrid,
-  ensureConsole,
-  FailureNote,
-  FormField,
-  type DetailItem,
-} from "../../_instance-kit.tsx";
-import { Blank, Kpi, KpiStrip, Mono, Muted, Panel, Section } from "../../_kit.tsx";
-import { AreaChart, type ChartSeries } from "../../_observe-kit.tsx";
-import type { SettingsLimits } from "../../_lib/api.ts";
+  Blank,
+  Kpi,
+  KpiStrip,
+  Mono,
+  Muted,
+  Panel,
+  Section,
+  LoadingRows,
+  PageHeader,
+  Row,
+  Unpaired,
+} from "../../_shared/ui/ui.tsx";
+import { AreaChart, type ChartSeries } from "../../_observability/ui.tsx";
+import type { SettingsLimits } from "../../_shared/runner/api.ts";
 import {
   listAllProjects,
   listUsage,
   type ProjectView,
   type UsageRecord,
-} from "../../_lib/api-instance.ts";
-import { readConsoleState, type InstanceSummary } from "../../_lib/console.ts";
-import { bytes, compact, duration } from "../../_lib/format.ts";
-import { useConsoleRoute } from "../../_lib/route.ts";
-import { getLimits } from "../../_lib/runner.ts";
-import { LoadingRows, PageHeader, Row, Unpaired } from "../../_ui.tsx";
+} from "../../_instance/client.ts";
+import { readConsoleState, type InstanceSummary } from "../../_console/console.ts";
+import { bytes, compact, duration } from "../../_shared/runner/format.ts";
+import { useConsoleRoute } from "../../_console/route.ts";
+import { getLimits } from "../../_project/client.ts";
 
 const styles = stylex.create({
   stack: {

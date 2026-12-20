@@ -11,7 +11,6 @@ import { atom, watch } from "ilha";
 import {
   ActivityRows,
   ensureConsole,
-  FailureNote,
   NewProjectDialog,
   PanelPad,
   ProjectCard,
@@ -20,19 +19,27 @@ import {
   openDeployEventStreams,
   uptimeLabel,
   useInstanceInfo,
-} from "../../_instance-kit.tsx";
-import { Panel, Section, Status } from "../../_kit.tsx";
-import type { AppMetric } from "../../_lib/api.ts";
+} from "../../_instance/ui.tsx";
+import { FailureNote } from "../../_shared/ui/feedback.tsx";
+import {
+  Panel,
+  Section,
+  Status,
+  LoadingRows,
+  PageHeader,
+  Row,
+  Unpaired,
+} from "../../_shared/ui/ui.tsx";
+import type { AppMetric } from "../../_shared/runner/api.ts";
 import {
   listAllProjects,
-  projectCardModels,
+  projectCardModel,
   type DeploymentWithProject,
   type ProjectView,
-} from "../../_lib/api-instance.ts";
-import { readConsoleState, type InstanceSummary } from "../../_lib/console.ts";
-import { instanceHref, useConsoleRoute } from "../../_lib/route.ts";
-import { getMetrics } from "../../_lib/runner.ts";
-import { LoadingRows, PageHeader, Row, Unpaired } from "../../_ui.tsx";
+} from "../../_instance/client.ts";
+import { readConsoleState, type InstanceSummary } from "../../_console/console.ts";
+import { instanceHref, useConsoleRoute } from "../../_console/route.ts";
+import { getMetrics } from "../../_observability/client.ts";
 
 const styles = stylex.create({
   stack: {
@@ -82,6 +89,78 @@ const styles = stylex.create({
   },
 });
 
+/** One project card whose 24 h sparkline loads when the card scrolls into view. */
+function LazyProjectCard({
+  project,
+  instanceId,
+  runnerUrl,
+  baseDomain,
+}: {
+  project: ProjectView;
+  instanceId: string;
+  runnerUrl: string;
+  baseDomain: string;
+}) {
+  const rows = atom<AppMetric[] | undefined>(undefined);
+  const loaded = atom(false);
+  let observer: IntersectionObserver | null = null;
+  let started = false;
+
+  function fetchRows(): void {
+    if (started) {
+      return;
+    }
+    started = true;
+    void getMetrics(runnerUrl, project.id, { hours: 24 }).then(
+      (result) => {
+        rows.set(result);
+        loaded.set(true);
+      },
+      () => {
+        loaded.set(true);
+      },
+    );
+  }
+
+  function attach(element: Element | null): void {
+    if (element === null) {
+      observer?.disconnect();
+      observer = null;
+      return;
+    }
+    if (typeof IntersectionObserver === "undefined") {
+      fetchRows();
+      return;
+    }
+    observer?.disconnect();
+    observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          observer?.disconnect();
+          observer = null;
+          fetchRows();
+        }
+      },
+      { rootMargin: "256px" },
+    );
+    observer.observe(element);
+  }
+
+  watch.once(() => () => {
+    observer?.disconnect();
+    observer = null;
+  });
+
+  return (
+    <ProjectCard
+      card={projectCardModel(project, rows(), baseDomain)}
+      instanceId={instanceId}
+      metricsLoaded={loaded()}
+      cardRef={attach}
+    />
+  );
+}
+
 function OverviewBody({
   instance,
   instanceId,
@@ -95,8 +174,6 @@ function OverviewBody({
   const projects = atom<ProjectView[]>([]);
   const projectsLoading = atom(true);
   const projectsError = atom<unknown | null>(null);
-  const metricsByProject = atom<Record<string, AppMetric[] | undefined>>({});
-  const metricsLoaded = atom(false);
   const newOpen = atom(false);
   const activity = atom<DeploymentWithProject[]>([]);
   const activityLoading = atom(true);
@@ -132,20 +209,6 @@ function OverviewBody({
     try {
       const list = await listAllProjects(runnerUrl);
       projects.set(list);
-      const settled = await Promise.allSettled(
-        list.map(async (project) => ({
-          id: project.id,
-          rows: await getMetrics(runnerUrl, project.id, { hours: 24 }),
-        })),
-      );
-      const metrics: Record<string, AppMetric[] | undefined> = {};
-      for (const result of settled) {
-        if (result.status === "fulfilled") {
-          metrics[result.value.id] = result.value.rows;
-        }
-      }
-      metricsByProject.set(metrics);
-      metricsLoaded.set(true);
       await refreshActivity(list);
       stopStreams?.();
       stopStreams = openDeployEventStreams(
@@ -188,7 +251,7 @@ function OverviewBody({
           .filter((part): part is string => part !== null)
           .join(" · ");
 
-  const cards = projectCardModels(projectList, metricsByProject(), info?.baseDomain);
+  const baseDomain = info?.baseDomain ?? "noite.now";
 
   return (
     <div class={stylex.attrs(styles.stack).class}>
@@ -200,12 +263,6 @@ function OverviewBody({
             <button type="button" class={button({ size: "sm" })} onclick={() => newOpen.set(true)}>
               New project
             </button>
-            <Link
-              href={instanceHref(instanceId, "projects")}
-              class={button({ variant: "outline", size: "sm" })}
-            >
-              Projects
-            </Link>
           </Row>
         }
       />
@@ -230,7 +287,7 @@ function OverviewBody({
         ) : projectList.length === 0 ? (
           <Panel>
             <PanelPad>
-              <h3 class={stylex.attrs(styles.firstAppTitle).class}>Deploy your first app</h3>
+              <h3 class={stylex.attrs(styles.firstAppTitle).class}>Deploy your first project</h3>
               <p class={stylex.attrs(styles.firstAppText).class}>
                 Connect from your terminal with the Void CLI or push to your instance's git remote.
               </p>
@@ -239,12 +296,13 @@ function OverviewBody({
           </Panel>
         ) : (
           <div class={stylex.attrs(styles.grid).class}>
-            {cards.map((card) => (
-              <ProjectCard
-                key={card.id}
-                card={card}
+            {projectList.map((project) => (
+              <LazyProjectCard
+                key={project.id}
+                project={project}
                 instanceId={instanceId}
-                metricsLoaded={metricsLoaded()}
+                runnerUrl={runnerUrl}
+                baseDomain={baseDomain}
               />
             ))}
           </div>

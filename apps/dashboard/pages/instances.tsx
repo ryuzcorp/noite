@@ -26,30 +26,36 @@ import {
 import { colors } from "coatx/tokens.stylex";
 import { atom, watch } from "ilha";
 
-import { connectErrorMessage } from "./_lib/connect-errors.ts";
+import { connectErrorMessage } from "./_console/connect-errors.ts";
 
+import { ensureConsole, FormField, PlainInput, ScopeChips } from "./_instance/ui.tsx";
+import { ConfirmDialog } from "./_shared/ui/feedback.tsx";
 import {
-  ConfirmDialog,
   consoleFailure,
   disconnectConsoleInstance,
-  ensureConsole,
-  FormField,
-  PlainInput,
   requestAuthorizeUrl,
-  ScopeChips,
-} from "./_instance-kit.tsx";
-import { Blank, Panel, Section, Status, Truncate } from "./_kit.tsx";
+} from "./_console/registry.ts";
+import {
+  Blank,
+  Panel,
+  Section,
+  Status,
+  Truncate,
+  LoadingRows,
+  Note,
+  PageHeader,
+  Row,
+} from "./_shared/ui/ui.tsx";
 import {
   consoleFetch,
   loadConsole,
   readConsoleState,
   renameInstance,
   type InstanceSummary,
-} from "./_lib/console.ts";
-import { timeAgo } from "./_lib/format.ts";
-import { instanceHref } from "./_lib/route.ts";
-import { beginStepUp } from "./_lib/step-up.ts";
-import { LoadingRows, Note, PageHeader, Row } from "./_ui.tsx";
+} from "./_console/console.ts";
+import { timeAgo } from "./_shared/runner/format.ts";
+import { instanceHref } from "./_console/route.ts";
+import { beginStepUp } from "./_console/step-up.ts";
 
 const styles = stylex.create({
   stack: {
@@ -683,12 +689,8 @@ export default function Instances() {
         }
         confirmLabel={instances.length <= 1 ? "Disconnect and sign out" : "Disconnect"}
         destructive
-        working={working()}
-        onOpenChange={(open) => {
-          if (!open) {
-            confirmDisconnect.set(null);
-          }
-        }}
+        busy={working()}
+        onClose={() => confirmDisconnect.set(null)}
         onConfirm={() => void confirmDisconnectNow()}
       />
     </div>

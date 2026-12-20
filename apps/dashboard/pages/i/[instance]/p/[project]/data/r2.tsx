@@ -39,18 +39,18 @@ import {
   opsFailed,
   opsStarted,
   opsSucceeded,
-  type OpsConfirm,
   UploadFlow,
   uploadFailed,
   uploadStarted,
   uploadSucceeded,
-} from "../../../../../_lib/machines.ts";
+  type OpsConfirm,
+} from "../../../../../_project/machines.ts";
 import {
   R2_MULTI_DELETE_MAX,
   R2_UPLOAD_CAP_BYTES,
   uploadSizeError,
-} from "../../../../../_lib/data.ts";
-import { bytes, timeAgo } from "../../../../../_lib/format.ts";
+} from "../../../../../_data/model.ts";
+import { bytes, timeAgo } from "../../../../../_shared/runner/format.ts";
 import {
   deleteManyObjects,
   deleteObject,
@@ -58,15 +58,19 @@ import {
   listBuckets,
   listObjects,
   objectPreview,
-  RunnerError,
   uploadObject,
-} from "../../../../../_lib/runner.ts";
-import { hasScope, readSession } from "../../../../../_lib/console.ts";
-import type { R2File, R2Preview } from "../../../../../_lib/api.ts";
+} from "../../../../../_data/client.ts";
+import { RunnerError } from "../../../../../_shared/runner/transport.ts";
+import { hasScope, readSession } from "../../../../../_console/console.ts";
+import type { R2File, R2Preview } from "../../../../../_shared/runner/api.ts";
 import {
   ConfirmDialog,
-  DataNav,
   FailureNote,
+  failureOf,
+  type Failure,
+} from "../../../../../_shared/ui/feedback.tsx";
+import {
+  DataNav,
   Field,
   MonoHint,
   MonoText,
@@ -79,12 +83,17 @@ import {
   Toolbar,
   TwoPane,
   useDataTargets,
-  type Failure,
-  failureOf,
-} from "../../../../../_data-kit.tsx";
-import { Blank, Muted, Panel, Section, TableActionsHead } from "../../../../../_kit.tsx";
-import { useConsoleRoute } from "../../../../../_lib/route.ts";
-import { LoadingRows, Note } from "../../../../../_ui.tsx";
+} from "../../../../../_data/ui.tsx";
+import {
+  Blank,
+  Muted,
+  Panel,
+  Section,
+  TableActionsHead,
+  LoadingRows,
+  Note,
+} from "../../../../../_shared/ui/ui.tsx";
+import { useConsoleRoute } from "../../../../../_console/route.ts";
 
 const styles = stylex.create({
   check: {
@@ -210,7 +219,7 @@ export default function R2Page() {
       }
     } catch (error) {
       buckets.set([]);
-      failure.set(failureOf(error, "project:data:read"));
+      failure.set(failureOf(error));
     } finally {
       loading.set(false);
     }
@@ -226,7 +235,6 @@ export default function R2Page() {
       failure.set({
         code: "input",
         message: "Pick a bucket.",
-        scope: "project:data:read",
         status: 0,
       });
       return;
@@ -253,7 +261,7 @@ export default function R2Page() {
       selected.set({});
       closePreview();
     } catch (error) {
-      failure.set(failureOf(error, "project:data:read"));
+      failure.set(failureOf(error));
     } finally {
       working.set(false);
     }
@@ -282,7 +290,7 @@ export default function R2Page() {
         }
       }
     } catch (error) {
-      failure.set(failureOf(error, "project:data:read"));
+      failure.set(failureOf(error));
     } finally {
       if (previewKey() === key) {
         previewLoading.set(false);
@@ -316,7 +324,7 @@ export default function R2Page() {
         anchor.click();
       }
     } catch (error) {
-      failure.set(failureOf(error, "project:data:read"));
+      failure.set(failureOf(error));
     } finally {
       working.set(false);
     }
@@ -398,7 +406,6 @@ export default function R2Page() {
       failure.set({
         code: "input",
         message: `Select at most ${R2_MULTI_DELETE_MAX} keys per call.`,
-        scope: "project:data:write",
         status: 0,
       });
       return;
@@ -469,7 +476,9 @@ export default function R2Page() {
         <TargetSelect targets={targets()} value={targetId()} onChange={choose} />
         {canWrite ? null : <Muted>Read-only grant: upload and delete are hidden.</Muted>}
       </Toolbar>
-      {failureSnapshot === null ? null : <FailureNote failure={failureSnapshot} />}
+      {failureSnapshot === null ? null : (
+        <FailureNote error={failureSnapshot} scope="project:data:read" />
+      )}
       {notice() === null ? null : (
         <Note tone="success" title="Done">
           {notice()}
@@ -868,7 +877,7 @@ export default function R2Page() {
         busy={confirmState._tag === "Sending"}
         error={confirmState._tag === "Failed" ? confirmState.error : null}
         onConfirm={() => void sendDelete()}
-        onCancel={() => {
+        onClose={() => {
           if (confirmState._tag !== "Sending") {
             confirm.set(opsCancelled(confirmState));
           }

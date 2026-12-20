@@ -8,21 +8,27 @@ import { atom, watch } from "ilha";
 
 import {
   DataNav,
-  FailureNote,
   MonoText,
   Pad,
   Stack,
   TargetSelect,
   Toolbar,
   useDataTargets,
-  type Failure,
-  failureOf,
-} from "../../../../_data-kit.tsx";
-import { Blank, Muted, Panel, Rows, RowLink, Section, Truncate } from "../../../../_kit.tsx";
-import { projectHref, useConsoleRoute } from "../../../../_lib/route.ts";
-import { listBuckets, listDatabases, listDoClasses, listTables } from "../../../../_lib/runner.ts";
-import { listKvNamespaces, type KvNamespace } from "../../../../_lib/api-data.ts";
-import { LoadingRows } from "../../../../_ui.tsx";
+} from "../../../../_data/ui.tsx";
+import { FailureNote, failureOf, type Failure } from "../../../../_shared/ui/feedback.tsx";
+import {
+  Blank,
+  Muted,
+  Panel,
+  Rows,
+  RowLink,
+  Section,
+  Truncate,
+  LoadingRows,
+} from "../../../../_shared/ui/ui.tsx";
+import { projectHref, useConsoleRoute } from "../../../../_console/route.ts";
+import { listBuckets, listDatabases, listDoClasses, listTables } from "../../../../_data/client.ts";
+import { listKvNamespaces, type KvNamespace } from "../../../../_data/api-data.ts";
 
 interface D1Detail {
   tables: number;
@@ -92,25 +98,25 @@ export default function DataHubPage() {
     } else {
       d1.set([]);
       d1Details.set({});
-      nextErrors.d1 = failureOf(d1Result.reason, "project:data:read");
+      nextErrors.d1 = failureOf(d1Result.reason);
     }
     if (r2Result.status === "fulfilled") {
       r2.set(r2Result.value.buckets);
     } else {
       r2.set([]);
-      nextErrors.r2 = failureOf(r2Result.reason, "project:data:read");
+      nextErrors.r2 = failureOf(r2Result.reason);
     }
     if (kvResult.status === "fulfilled") {
       kv.set(kvResult.value);
     } else {
       kv.set([]);
-      nextErrors.kv = failureOf(kvResult.reason, "project:data:read");
+      nextErrors.kv = failureOf(kvResult.reason);
     }
     if (doResult.status === "fulfilled") {
       doClasses.set(doResult.value.classes);
     } else {
       doClasses.set([]);
-      nextErrors.do = failureOf(doResult.reason, "project:data:read");
+      nextErrors.do = failureOf(doResult.reason);
     }
     errors.set(nextErrors);
     loading.set(false);
@@ -136,7 +142,7 @@ export default function DataHubPage() {
             </Pad>
           ) : err.d1 !== null ? (
             <Pad>
-              <FailureNote failure={err.d1} />
+              <FailureNote error={err.d1} scope="project:data:read" />
             </Pad>
           ) : d1().length === 0 ? (
             <Pad>
@@ -178,7 +184,7 @@ export default function DataHubPage() {
             </Pad>
           ) : err.r2 !== null ? (
             <Pad>
-              <FailureNote failure={err.r2} />
+              <FailureNote error={err.r2} scope="project:data:read" />
             </Pad>
           ) : r2().length === 0 ? (
             <Pad>
@@ -213,7 +219,7 @@ export default function DataHubPage() {
             </Pad>
           ) : err.kv !== null ? (
             <Pad>
-              <FailureNote failure={err.kv} />
+              <FailureNote error={err.kv} scope="project:data:read" />
             </Pad>
           ) : kv().length === 0 ? (
             <Pad>
@@ -248,7 +254,7 @@ export default function DataHubPage() {
             </Pad>
           ) : err.do !== null ? (
             <Pad>
-              <FailureNote failure={err.do} />
+              <FailureNote error={err.do} scope="project:data:read" />
             </Pad>
           ) : doClasses().length === 0 ? (
             <Pad>

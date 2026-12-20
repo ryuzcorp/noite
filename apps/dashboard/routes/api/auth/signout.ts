@@ -2,15 +2,15 @@
 // the session cookie.
 import { defineHandler } from "void";
 
-import { consoleOriginFor } from "../../../pages/_lib/server/console-origin.ts";
-import { assertSameOriginCsrf } from "../../../pages/_lib/server/csrf.ts";
-import { errorResponse } from "../../../pages/_lib/server/errors.ts";
-import { dbFromContext } from "../../../pages/_lib/server/runtime.ts";
+import { consoleOriginFor } from "../../../pages/_server/console-origin.ts";
+import { assertSameOriginCsrf } from "../../../pages/_server/csrf.ts";
+import { errorResponse } from "../../../pages/_server/errors.ts";
+import { dbFromContext } from "../../../pages/_server/runtime.ts";
 import {
   clearSessionCookie,
   deleteSessionByToken,
   readSessionCookie,
-} from "../../../pages/_lib/server/session.ts";
+} from "../../../pages/_server/session.ts";
 
 export const POST = defineHandler(async (c) => {
   try {

@@ -11,17 +11,18 @@ HttpOnly console session cookie.
 
 ## Start here
 
-- Runner contract: `pages/_lib/api/v1.ts` mirrors `apps/runner/openapi/v1.json`
+- Runner contract: `pages/_shared/runner/api.ts` mirrors `apps/runner/openapi/v1.json`
   (compared by the runner's `openapi_snapshot` test — it never rewrites the
   file; regen with `UPDATE_OPENAPI=1 cargo test --locked openapi_snapshot`).
-  After a runner change, regen the snapshot and update `api.ts` — `api.test.ts` fails otherwise.
-- Server code lives in `pages/_lib/server/` (runtime helpers, vault, connect
+  After a runner change, regen the snapshot and update the mirror —
+  `pages/_shared/runner/api.test.ts` fails otherwise.
+- Server code lives in `pages/_server/` (runtime helpers, vault, connect
   flow, refresh, proxy, session, D1 store) and route handlers in `routes/`.
   Global middleware is in `middleware/` and runs in numeric order.
 - Checks: `bun run check` then `bun run build` before calling anything done.
 - Never use `/v1` or `RUNNER_TOKEN`. No forge/PR/source/web-commit views.
 - Security invariants below are load-bearing; tests pin them in
-  `pages/_lib/server/*.test.ts`.
+  `pages/_server/*.test.ts`.
 
 ## Server-owned auth and tokens
 
@@ -51,7 +52,7 @@ HttpOnly console session cookie.
   and no `requireConsoleAdmin`.
 - **Fresh instance step-up.** Destructive actions require `fresh_auth_at`
   within five minutes and bound to the target instance:
-  `requireFreshAuth(instanceId)` in `pages/_lib/server/session.ts`. Future
+  `requireFreshAuth(instanceId)` in `pages/_server/session.ts`. Future
   `fresh_auth_at` values beyond 60 s of skew are stale. Disconnect and
   destructive runner proxy routes pass their target instance; the Account
   page's Sign-in toggle accepts fresh auth from any instance with
@@ -60,14 +61,14 @@ HttpOnly console session cookie.
   mode; the callback requires token `auth_time >=` pending `created_at`
   seconds, verifies the same console user and principal, sets `fresh_auth_at =
   now` and `fresh_auth_instance_id` to that instance, stores the rotated tokens
-  and returns to `next`. Client `pages/_lib/step-up.ts` does a full-page
+  and returns to `next`. Client `pages/_console/step-up.ts` does a full-page
   navigation targeted at the action's instance; the user re-runs the action on
   return.
 - **CSRF.** Every state-changing `/api/*` request (including proxied non-GET
   and auth POSTs) requires an exact `Origin` matching the console origin plus
   `x-noite-console: 1`. `middleware/02.csrf.ts` and `assertSameOriginCsrf()`
   enforce it; route handlers/proxy also check when called directly. Browser
-  code must go through `consoleFetch()` (`pages/_lib/console.ts`), the single
+  code must go through `consoleFetch()` (`pages/_console/console.ts`), the single
   wrapper that adds the header and same-origin credentials. Never add a new
   raw state-changing fetch.
 
@@ -79,10 +80,10 @@ HttpOnly console session cookie.
   `CONSOLE_VAULT_KEY` (base64 32 bytes) is required in `env.ts`; `CONSOLE_ORIGIN`
   and `CONSOLE_DEV` are optional. Local values go in `apps/dashboard/.env`
   (never commit it).
-- Vault (`pages/_lib/server/vault.ts`): AES-GCM via WebCrypto, key from
+- Vault (`pages/_server/vault.ts`): AES-GCM via WebCrypto, key from
   `CONSOLE_VAULT_KEY`, blob `v1.<iv>.<ciphertext>`, AAD = instance id. AAD
   mismatch/tamper must fail closed. Never store plaintext tokens.
-- Connect (`pages/_lib/server/connect.ts`):
+- Connect (`pages/_server/connect.ts`):
   - Normalize `{url}` (or a bare host such as `noite.now`) to a canonical
     `https://` origin; reject credentials, paths, queries/fragments, and
     non-https except loopback in development
@@ -109,7 +110,7 @@ HttpOnly console session cookie.
     sign-in instance while other instances remain (`last_signin_instance`).
   - Client id is `https://app.noite.now` in production and the pre-known dev
     id `http://localhost` on loopback consoles; redirect is
-    `<console origin>/oauth/callback`. Scopes are all `pages/_lib/scopes.ts`
+    `<console origin>/oauth/callback`. Scopes are all `pages/_identity/scopes.ts`
     entries plus `offline_access`; store the granted scope set from the token
     response.
 - Disconnect (`disconnectInstance`) revokes the refresh token at the
@@ -118,7 +119,7 @@ HttpOnly console session cookie.
   sessions and instances, and signs out. The Account page's sign-in toggle
   requires fresh auth from an already enabled sign-in instance; the last
   sign-in instance cannot be disabled.
-- **Single-flight refresh** (`pages/_lib/server/refresh.ts`): the runner
+- **Single-flight refresh** (`pages/_server/refresh.ts`): the runner
   rotates refresh tokens and kills the family on reuse. Only one isolate may
   refresh: claim the D1 lease (`refresh_lease_until` / `refresh_lease_owner`)
   with a compare-and-swap `UPDATE`, wait briefly and re-read for losers, take
@@ -126,7 +127,7 @@ HttpOnly console session cookie.
   presents a `staleAccessToken`. On `invalid_grant`, non-OK responses, network
   failure/lost response, or unreadable vault data, clear tokens, mark
   `needs_reconnect`, and never retry with the same refresh token.
-- **Proxy** (`pages/_lib/server/proxy.ts` and
+- **Proxy** (`pages/_server/proxy.ts` and
   `routes/api/i/[instanceId]/[...path].ts`): require a console session and
   instance ownership; map `/api/i/:id/X` to `<api origin>/api/v1/X`; strip
   cookies and hop-by-hop headers (also never forward the custom CSRF header);
@@ -137,13 +138,14 @@ HttpOnly console session cookie.
 
 ## Client wiring
 
-- `pages/_lib/console.ts` owns console user/instance state and the current
+- `pages/_console/console.ts` owns console user/instance state and the current
   instance: explicit `?i=<id>` query param, else the server's most recently
-  used instance from `GET /api/me`. All runner calls in `runner.ts` take the
-  session `runnerUrl` (`/api/i/<id>`) and use `consoleFetch()`; keep existing
-  endpoint functions/DTOs in `api.ts`.
+  used instance from `GET /api/me`. All runner calls in each context's
+  `client.ts` take the session `runnerUrl` (`/api/i/<id>`) and use
+  `consoleFetch()`; keep existing endpoint functions/DTOs in `client.ts`
+  and `pages/_shared/runner/api.ts`.
 - Unauthenticated document requests to app pages redirect to `/login`
-  (`middleware/03.auth.ts` + `pages/_lib/auth-paths.ts`; keep the protected
+  (`middleware/03.auth.ts` + `pages/_console/auth-paths.ts`; keep the protected
   page list in sync with new pages). Only `/login` is public (plus the
   `/oauth/callback` route).
 - Functional pages: `/login` (instance sign-in with the verbatim copy),
@@ -177,13 +179,23 @@ must keep `await next()` for streaming responses.
 - `routes/api/me.ts`, `routes/api/auth/*`, `routes/api/instances/*`,
   `routes/oauth/callback.ts`, `routes/api/i/[instanceId]/[...path].ts` —
   server API handlers.
-- `pages/_lib/server/` — vault, origins, store, connect, refresh, proxy,
-  session, rate-limit, runtime, CSRF, typed errors, tests.
-- `pages/_lib/console.ts` — console state + `consoleFetch` + current instance + sign-out.
-- `pages/_lib/step-up.ts` — full-page instance step-up navigation.
-- `pages/_lib/runner.ts` — runner endpoint functions over the proxy.
-- `pages/_lib/api.ts`, `pages/_lib/api/v1.ts` — runner DTOs/contract mirror.
-- `pages/layout.tsx`, `pages/_ui.tsx`, `pages/_nav.ts`, new console pages.
+- `pages/_server/` — vault, origins, store, connect, refresh, proxy,
+  session, rate-limit, runtime, CSRF, typed errors, destructive-routes, tests.
+- `pages/_console/` — console state + `consoleFetch` (console.ts), step-up,
+  store, route helpers, auth paths, connect errors, instance registry client.
+- `pages/_shared/runner/` — runner transport (transport.ts, stream.ts),
+  DTOs/contract mirror (api.ts, checked against the runner snapshot by
+  api.test.ts), formatting (format.ts).
+- `pages/_shared/ui/` — the ONE kit (ui.tsx) plus dialogs and failure
+  mapping (feedback.tsx).
+- `pages/_shell/` — sidebar/nav/breadcrumb/palette chrome (shell.tsx, nav.ts,
+  theme, pwa, brand).
+- `pages/_instance/`, `pages/_identity/`, `pages/_project/`,
+  `pages/_deployments/`, `pages/_observability/`, `pages/_data/` — one
+  directory per bounded context: `client.ts` (runner calls), `ui.tsx` (or a
+  few cohesive files), model/format helpers, tests next to code. Route files
+  stay thin and export nothing other contexts import.
+- `pages/layout.tsx` — document layout; new console pages.
 - `void.config.ts` — Worker name, document head (brand + theme script), D1
   binding, SQLite dialect. Edits take effect on next deploy.
 - `brand.json` — the brand in one place. Edit it to rename/rebrand; never the
@@ -229,7 +241,7 @@ coatx recipes first, StyleX for layout, never Tailwind:
   (`{...stylex.attrs(styles.x)}`, or the recipe's `class` option to merge).
   Palette comes from `coatx/tokens.stylex` (`colors.background`, …) — never
   hardcoded hex outside `brand.json`.
-- Brand tokens: `brandThemeStyle()` in `pages/_theme.ts` scopes the `brand.json`
+- Brand tokens: `brandThemeStyle()` in `pages/_shell/theme.ts` scopes the `brand.json`
   accent to `primary`/`ring`. Dark mode is `theme("dark")` on `<html>`; the
   `light` default bakes into `htmlAttrs` and an inline script restores the
   saved mode before first paint (no flash). `applyThemeMode` keeps it in sync;
@@ -255,7 +267,7 @@ targets and full-width inputs; `100dvh`, not `100vh`.
   `void.config.ts` already appends `| <app name>` through `titleTemplate`.
   Repeating the app name in a page title doubles it in the browser tab.
 - `vite-plugin-pwa` owns the manifest, service worker, and icons, built from
-  the brand icon into `dist/client/`. `pages/_pwa.ts` registers the SW (the
+  the brand icon into `dist/client/`. `pages/_shell/pwa.ts` registers the SW (the
   SSR app has no index.html); `void.config.ts` `head` carries the
   manifest/icon links. Never set `navigateFallback` or precache HTML:
   navigations hit the network so reloads show fresh D1 data.
@@ -278,7 +290,7 @@ Client interactivity stays in Ilha atoms — never `Effect` in components.
 
 No module-scope mutable state across requests; `fetch` handlers only. No
 Workers AI, Vectorize, or Cache bindings. Production outbound fetches to user
-instances must pass the SSRF guard in `pages/_lib/server/origins.ts` —
+instances must pass the SSRF guard in `pages/_server/origins.ts` —
 loopback/private/link-local/metadata addresses are refused in production;
 development loopback is allowed only for the local runner. SMTP ports
 25/465/587 are blocked — never add mail sending here. Stream large responses

@@ -16,13 +16,24 @@ import {
 import { colors } from "coatx/tokens.stylex";
 import { atom, watch } from "ilha";
 
-import { ensureConsole, FailureNote, ScopeChips, useProjects } from "../../_instance-kit.tsx";
-import { Blank, Mono, Muted, Panel, Section, Status, Truncate } from "../../_kit.tsx";
-import { filterAuditEntries, listAudit, type AuditEntry } from "../../_lib/api-instance.ts";
-import { readConsoleState, type InstanceSummary } from "../../_lib/console.ts";
-import { absoluteTime, shortSha, timeAgo } from "../../_lib/format.ts";
-import { useConsoleRoute } from "../../_lib/route.ts";
-import { LoadingRows, PageHeader, Unpaired } from "../../_ui.tsx";
+import { ensureConsole, ScopeChips, useProjects } from "../../_instance/ui.tsx";
+import { FailureNote } from "../../_shared/ui/feedback.tsx";
+import {
+  Blank,
+  Mono,
+  Muted,
+  Panel,
+  Section,
+  Status,
+  Truncate,
+  LoadingRows,
+  PageHeader,
+  Unpaired,
+} from "../../_shared/ui/ui.tsx";
+import { filterAuditEntries, listAudit, type AuditEntry } from "../../_instance/client.ts";
+import { readConsoleState, type InstanceSummary } from "../../_console/console.ts";
+import { absoluteTime, shortSha, timeAgo } from "../../_shared/runner/format.ts";
+import { useConsoleRoute } from "../../_console/route.ts";
 
 const styles = stylex.create({
   stack: {

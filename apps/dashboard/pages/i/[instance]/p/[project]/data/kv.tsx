@@ -30,9 +30,9 @@ import {
   type KvPaging,
   type KvRenderResult,
   type KvValue,
-} from "../../../../../_lib/api-data.ts";
-import { hasScope, readSession } from "../../../../../_lib/console.ts";
-import { bytes } from "../../../../../_lib/format.ts";
+} from "../../../../../_data/api-data.ts";
+import { hasScope, readSession } from "../../../../../_console/console.ts";
+import { bytes } from "../../../../../_shared/runner/format.ts";
 import {
   opsCancelled,
   opsConfirmed,
@@ -41,13 +41,17 @@ import {
   opsStarted,
   opsSucceeded,
   type OpsConfirm,
-} from "../../../../../_lib/machines.ts";
-import { RunnerError } from "../../../../../_lib/runner.ts";
-import { useConsoleRoute } from "../../../../../_lib/route.ts";
+} from "../../../../../_project/machines.ts";
+import { RunnerError } from "../../../../../_shared/runner/transport.ts";
+import { useConsoleRoute } from "../../../../../_console/route.ts";
 import {
   ConfirmDialog,
-  DataNav,
   FailureNote,
+  failureOf,
+  type Failure,
+} from "../../../../../_shared/ui/feedback.tsx";
+import {
+  DataNav,
   MonoHint,
   MonoText,
   Pad,
@@ -59,11 +63,8 @@ import {
   Toolbar,
   TwoPane,
   useDataTargets,
-  type Failure,
-  failureOf,
-} from "../../../../../_data-kit.tsx";
-import { Blank, Muted, Panel, Section } from "../../../../../_kit.tsx";
-import { LoadingRows, Note } from "../../../../../_ui.tsx";
+} from "../../../../../_data/ui.tsx";
+import { Blank, Muted, Panel, Section, LoadingRows, Note } from "../../../../../_shared/ui/ui.tsx";
 
 const styles = stylex.create({
   namespaceBox: {
@@ -195,7 +196,7 @@ export default function KvPage() {
         await loadKeys(first, "", kvResetPaging(), target);
       }
     } catch (error) {
-      failure.set(failureOf(error, "project:data:read"));
+      failure.set(failureOf(error));
     } finally {
       loadingNamespaces.set(false);
     }
@@ -231,7 +232,7 @@ export default function KvPage() {
     } catch (error) {
       keys.set([]);
       nextCursor.set(null);
-      failure.set(failureOf(error, "project:data:read"));
+      failure.set(failureOf(error));
     } finally {
       loadingKeys.set(false);
     }
@@ -278,7 +279,7 @@ export default function KvPage() {
       );
     } catch (error) {
       if (valueKey() === key) {
-        failure.set(failureOf(error, "project:data:read"));
+        failure.set(failureOf(error));
       }
     } finally {
       if (valueKey() === key) {
@@ -370,7 +371,9 @@ export default function KvPage() {
         <TargetSelect targets={targets()} value={targetId()} onChange={choose} />
         {canWrite ? null : <Muted>Read-only grant: edit and delete are hidden.</Muted>}
       </Toolbar>
-      {failureSnapshot === null ? null : <FailureNote failure={failureSnapshot} />}
+      {failureSnapshot === null ? null : (
+        <FailureNote error={failureSnapshot} scope="project:data:read" />
+      )}
       {notice() === null ? null : (
         <Note tone="success" title="Done">
           {notice()}
@@ -650,7 +653,7 @@ export default function KvPage() {
         busy={confirmState._tag === "Sending"}
         error={confirmState._tag === "Failed" ? confirmState.error : null}
         onConfirm={() => void sendDelete()}
-        onCancel={() => {
+        onClose={() => {
           if (confirmState._tag !== "Sending") {
             confirm.set(opsCancelled(confirmState));
           }

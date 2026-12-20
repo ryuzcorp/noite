@@ -18,25 +18,30 @@ import {
 import { colors } from "coatx/tokens.stylex";
 import { atom, watch } from "ilha";
 
+import { Actions, Field, FieldBox, TightStack } from "../../../../_project/config-ui.tsx";
 import {
-  Actions,
   ConfirmDialog,
   ErrorText,
-  Field,
-  FieldBox,
   ModalDialog,
-  TightStack,
-} from "../../../../_config-kit.tsx";
-import { createNotifier, ToastRegion } from "../../../../_deploys-kit.tsx";
-import {
-  failureInfo,
+  failureOf,
   FailureNote,
-  PanelPad,
-  useInstanceInfo,
-  type FailureInfo,
-} from "../../../../_instance-kit.tsx";
-import { Blank, Mono, Muted, Panel, Section, Status, TableActionsHead } from "../../../../_kit.tsx";
-import { hasScope } from "../../../../_lib/console.ts";
+  type Failure,
+} from "../../../../_shared/ui/feedback.tsx";
+import { createNotifier, ToastRegion } from "../../../../_deployments/ui.tsx";
+import { PanelPad, useInstanceInfo } from "../../../../_instance/ui.tsx";
+import {
+  Blank,
+  Mono,
+  Muted,
+  Panel,
+  Section,
+  Status,
+  TableActionsHead,
+  CopyChip,
+  LoadingRows,
+  NeedsScope,
+} from "../../../../_shared/ui/ui.tsx";
+import { hasScope } from "../../../../_console/console.ts";
 import {
   addEmailDestination,
   addEmailDomain,
@@ -62,11 +67,10 @@ import {
   type EmailLog,
   type EmailSettings,
   type EmailUsage,
-} from "../../../../_lib/email.ts";
-import { absoluteTime, timeAgo } from "../../../../_lib/format.ts";
-import { useConsoleRoute } from "../../../../_lib/route.ts";
-import { SettingsSubNav } from "../../../../_project-kit.tsx";
-import { CopyChip, LoadingRows, NeedsScope } from "../../../../_ui.tsx";
+} from "../../../../_project/email.ts";
+import { absoluteTime, timeAgo } from "../../../../_shared/runner/format.ts";
+import { useConsoleRoute } from "../../../../_console/route.ts";
+import { SettingsSubNav } from "../../../../_project/ui.tsx";
 
 const styles = stylex.create({
   stack: {
@@ -139,21 +143,9 @@ const styles = stylex.create({
   },
 });
 
-function failureOf(error: unknown): FailureInfo {
-  const info = failureInfo(error);
-  if (info !== null) {
-    return info;
-  }
-  return {
-    status: 0,
-    code: "error",
-    message: error instanceof Error ? error.message : String(error),
-  };
-}
-
 function unsupported(error: unknown): boolean {
   const info = failureOf(error);
-  return info.status === 501 || info.code === "capability_unavailable";
+  return info !== null && (info.status === 501 || info.code === "capability_unavailable");
 }
 
 export default function ProjectEmailPage() {
@@ -167,7 +159,7 @@ export default function ProjectEmailPage() {
   const notifier = createNotifier();
   const loading = atom(true);
   const loadError = atom<unknown | null>(null);
-  const actionError = atom<FailureInfo | null>(null);
+  const actionError = atom<Failure | null>(null);
 
   const settings = atom<EmailSettings | null>(null);
   const usage = atom<EmailUsage | null>(null);
@@ -181,15 +173,15 @@ export default function ProjectEmailPage() {
   const addRecipientOpen = atom(false);
   const recipientInput = atom("");
   const recipientBusy = atom(false);
-  const recipientError = atom<FailureInfo | null>(null);
+  const recipientError = atom<Failure | null>(null);
   const workingDestination = atom<string | null>(null);
 
   const addDomainOpen = atom(false);
   const domainInput = atom("");
   const domainBusy = atom(false);
-  const domainError = atom<FailureInfo | null>(null);
+  const domainError = atom<Failure | null>(null);
   const verifyDomain = atom<EmailDomain | null>(null);
-  const verifyError = atom<FailureInfo | null>(null);
+  const verifyError = atom<Failure | null>(null);
   const workingDomain = atom<string | null>(null);
   const confirmRemoveDomain = atom<string | null>(null);
   const confirmRemoveDestination = atom<EmailDestination | null>(null);
@@ -445,7 +437,7 @@ export default function ProjectEmailPage() {
         <Panel>
           <div class={stylex.attrs(styles.disabledBox).class}>
             <p class={stylex.attrs(styles.rowValue).class}>
-              Email isn't set up on this instance. An administrator configures SMTP in the instance
+              Email isn't set up on this instance. An administrator configures SMTP in Instance
               settings.
             </p>
             <a
@@ -485,12 +477,7 @@ export default function ProjectEmailPage() {
     <div class={stylex.attrs(styles.stack).class}>
       {subNav}
       {loadError() === null || unsupported(loadError()) ? null : (
-        <NeedsScope
-          status={failureOf(loadError()).status}
-          code={failureOf(loadError()).code}
-          message={failureOf(loadError()).message}
-          scope="project:read"
-        />
+        <FailureNote error={loadError()} scope="project:read" />
       )}
       {actionFailure === null ? null : (
         <NeedsScope
@@ -507,7 +494,7 @@ export default function ProjectEmailPage() {
         <Panel>
           <div class={stylex.attrs(styles.disabledBox).class}>
             <p class={stylex.attrs(styles.rowValue).class}>
-              Email isn't set up on this instance. An administrator configures SMTP in the instance
+              Email isn't set up on this instance. An administrator configures SMTP in Instance
               settings.
             </p>
             <a

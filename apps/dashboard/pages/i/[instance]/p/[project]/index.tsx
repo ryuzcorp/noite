@@ -10,7 +10,16 @@ import { nativeSelect } from "coatx/native-select";
 import { colors } from "coatx/tokens.stylex";
 import { atom, watch } from "ilha";
 
-import { Blank, Kpi, KpiStrip, Muted, Panel, Section, Status } from "../../../../_kit.tsx";
+import {
+  Blank,
+  Kpi,
+  KpiStrip,
+  Muted,
+  Panel,
+  Section,
+  Status,
+  LoadingRows,
+} from "../../../../_shared/ui/ui.tsx";
 import {
   deploymentRow,
   deploymentTarget,
@@ -24,8 +33,8 @@ import {
   type DeploymentRow,
   type PreviewDetail,
   type ProjectDeployView,
-} from "../../../../_lib/api-deploys.ts";
-import { hasScope, readSession } from "../../../../_lib/console.ts";
+} from "../../../../_deployments/api-deploys.ts";
+import { hasScope, readSession } from "../../../../_console/console.ts";
 import {
   absoluteTime,
   compact,
@@ -33,19 +42,16 @@ import {
   percent,
   shortSha,
   timeAgo,
-} from "../../../../_lib/format.ts";
+} from "../../../../_shared/runner/format.ts";
+import { getMetrics, listTargets } from "../../../../_observability/client.ts";
 import {
-  getMetrics,
-  listBuckets,
-  listDatabases,
   listDeployments,
-  listDoClasses,
-  listTargets,
   newIdempotencyKey,
   rollbackTarget,
   triggerDeployment,
-} from "../../../../_lib/runner.ts";
-import { projectHref, useConsoleRoute } from "../../../../_lib/route.ts";
+} from "../../../../_deployments/client.ts";
+import { listBuckets, listDatabases, listDoClasses } from "../../../../_data/client.ts";
+import { projectHref, useConsoleRoute } from "../../../../_console/route.ts";
 import {
   opsCancelled,
   opsConfirmed,
@@ -54,20 +60,21 @@ import {
   opsStarted,
   opsSucceeded,
   OpsConfirm,
-} from "../../../../_lib/machines.ts";
-import { LoadingRows, Subtle } from "../../../../_ui.tsx";
+} from "../../../../_project/machines.ts";
 import {
   ConfirmDialog,
-  createNotifier,
-  DeploymentList,
   FailureNote,
   failureOf,
-  ToastRegion,
   type Failure,
+} from "../../../../_shared/ui/feedback.tsx";
+import {
+  createNotifier,
+  DeploymentList,
+  ToastRegion,
   type RowMenuAction,
-} from "../../../../_deploys-kit.tsx";
-import type { AppMetric, TargetSummary } from "../../../../_lib/api.ts";
-import { RepoOriginBar } from "../../../../_project-kit.tsx";
+} from "../../../../_deployments/ui.tsx";
+import type { AppMetric, TargetSummary } from "../../../../_shared/runner/api.ts";
+import { RepoOriginBar } from "../../../../_project/ui.tsx";
 
 const styles = stylex.create({
   stack: {
@@ -280,7 +287,7 @@ interface PendingAction {
 
 const SERVICE_LINKS: readonly { label: string; tab: string }[] = [
   { label: "Data", tab: "data" },
-  { label: "Access", tab: "access" },
+  { label: "Project sign-in", tab: "access" },
   { label: "Email", tab: "email" },
   { label: "Triggers", tab: "triggers" },
   { label: "CI", tab: "ci" },
@@ -591,7 +598,7 @@ export default function ProjectOverviewPage() {
       pending.set(null);
       void load();
     } catch (error) {
-      const problem = failureOf(error);
+      const problem = failureOf(error) ?? { status: 0, code: "error", message: String(error) };
       confirm.set(opsFailed(sending, `${problem.code}: ${problem.message}`));
     }
   }
@@ -623,7 +630,7 @@ export default function ProjectOverviewPage() {
       notifier.notify(`Rollback to ${shortSha(sha)} queued.`);
       void load();
     } catch (error) {
-      const problem = failureOf(error);
+      const problem = failureOf(error) ?? { status: 0, code: "error", message: String(error) };
       rollbackError.set(`${problem.code}: ${problem.message}`);
     } finally {
       rollbackBusy.set(false);
@@ -664,7 +671,7 @@ export default function ProjectOverviewPage() {
 
   return (
     <div class={stylex.attrs(styles.stack).class}>
-      <FailureNote failure={failure()} scope="project:read" title="Project read failed" />
+      <FailureNote error={failure()} scope="project:read" title="Project read failed" />
 
       {loading() && detail === null ? (
         <LoadingRows count={3} />
@@ -881,11 +888,11 @@ export default function ProjectOverviewPage() {
             <Panel>
               {resourceState.state === "scope" ? (
                 <div class={stylex.attrs(styles.resourceMessage).class}>
-                  <Subtle>Reading resource counts needs project:data:read.</Subtle>
+                  <Muted>Reading resource counts needs project:data:read.</Muted>
                 </div>
               ) : resourceState.state === "loading" ? (
                 <div class={stylex.attrs(styles.resourceMessage).class}>
-                  <Subtle>Reading resources…</Subtle>
+                  <Muted>Reading resources…</Muted>
                 </div>
               ) : (
                 <div class={stylex.attrs(styles.resources).class}>

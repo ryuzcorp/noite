@@ -112,7 +112,7 @@ Browser --HttpOnly cookie + x-noite-console--> app.noite.now (Void Worker)
   `x-noite-console: 1` or `Sec-Fetch-Site: same-origin`. When `CONSOLE_ORIGIN`
   is set, that pinned origin replaces `request.url` for these checks and for
   OAuth redirect URIs/nonce cookies. The browser uses the single
-  `consoleFetch()` wrapper (`pages/_lib/console.ts`), which adds the header and
+  `consoleFetch()` wrapper (`pages/_console/console.ts`), which adds the header and
   same-origin credentials.
 
 ## OAuth contract
@@ -121,7 +121,7 @@ Browser --HttpOnly cookie + x-noite-console--> app.noite.now (Void Worker)
   `https://app.noite.now/oauth/callback`.
 - Local development uses the runner's pre-known `http://localhost` dev client
   with a loopback redirect (`http://localhost:<port>/oauth/callback`).
-- Requested scope: every scope in `pages/_lib/scopes.ts` plus `offline_access`;
+- Requested scope: every scope in `pages/_identity/scopes.ts` plus `offline_access`;
   `resource=noite:instance`; authorization code flow with PKCE `S256`.
 - Step-up authorize requests add `prompt=login&max_age=0`.
 - The runner may narrow the granted scopes; the granted set from the token
@@ -218,8 +218,8 @@ committed migrations; callback tests mock the runner's `/oauth/token` and
 
 ## Runner API contract
 
-`pages/_lib/api/v1.ts` mirrors `apps/runner/openapi/v1.json` (compared by the
+`pages/_shared/runner/api.ts` mirrors `apps/runner/openapi/v1.json` (compared by the
 runner's `openapi_snapshot` test; it never rewrites the file — regenerate with
-`UPDATE_OPENAPI=1 cargo test --locked openapi_snapshot`). `pages/_lib/runner.ts`
-keeps the existing endpoint functions and DTOs but calls the same-origin proxy
-base `/api/i/<instanceId>` with the console session cookie.
+`UPDATE_OPENAPI=1 cargo test --locked openapi_snapshot`). Each context's
+`client.ts` keeps the existing endpoint functions and DTOs but calls the
+same-origin proxy base `/api/i/<instanceId>` with the console session cookie.

@@ -11,10 +11,10 @@ vi.mock("@ilha/void", async (importOriginal) => {
 
 import { render, renderHtml } from "ilha/test";
 
-import { appBrand } from "./_brand.ts";
-import type { Project } from "./_lib/api.ts";
-import type { InstanceSummary } from "./_lib/console.ts";
-import { CommandPalette, InstanceSwitcher, Sidebar } from "./_shell.tsx";
+import { appBrand } from "./_shell/brand.ts";
+import type { Project } from "./_shared/runner/api.ts";
+import type { InstanceSummary } from "./_console/console.ts";
+import { CommandPalette, InstanceSwitcher, Sidebar } from "./_shell/shell.tsx";
 import Layout from "./layout.tsx";
 
 function instance(id: string, name: string, scopes: string[] = []): InstanceSummary {
@@ -126,9 +126,9 @@ test("the sidebar groups navigation and never double-highlights projects", async
   );
   expect(projectHtml).toContain("Noite ID");
   expect(projectHtml).toContain("Operators");
-  expect(projectHtml).toContain("OIDC Apps");
-  expect(projectHtml).toContain("CI Trust &amp; Tokens");
-  expect(projectHtml).toContain("ID Settings");
+  expect(projectHtml).toContain("OIDC clients");
+  expect(projectHtml).toContain("Instance trust");
+  expect(projectHtml).toContain("ID settings");
   expect(projectHtml).toContain("Audit log");
   expect(projectHtml).toContain("Light");
   expect(projectHtml).toContain("Dark");

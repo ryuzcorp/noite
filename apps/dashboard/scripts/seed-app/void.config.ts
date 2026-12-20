@@ -6,6 +6,7 @@ export default defineConfig({
   },
   database: { dialect: "sqlite" },
   inference: {
+    build: "vp build",
     bindings: {
       db: true,
       storage: "FILES",

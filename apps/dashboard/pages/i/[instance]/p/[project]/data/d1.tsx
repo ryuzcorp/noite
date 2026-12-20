@@ -29,10 +29,10 @@ import {
   getSnapshotDownload,
   listSnapshots,
   restoreSnapshot,
+  classifySql,
   type RestoreResult,
   type SnapshotView,
-  classifySql,
-} from "../../../../../_lib/api-data.ts";
+} from "../../../../../_data/api-data.ts";
 import {
   formatCell,
   insertDrafts,
@@ -40,7 +40,7 @@ import {
   isBlobText,
   rowKey,
   type FieldDraft,
-} from "../../../../../_lib/data.ts";
+} from "../../../../../_data/model.ts";
 import {
   opsCancelled,
   opsConfirmed,
@@ -56,31 +56,35 @@ import {
   rowEditSucceeded,
   type OpsConfirm,
   type RowEdit,
-} from "../../../../../_lib/machines.ts";
-import { hasScope, readSession } from "../../../../../_lib/console.ts";
-import { absoluteTime, bytes, timeAgo } from "../../../../../_lib/format.ts";
-import { useConsoleRoute } from "../../../../../_lib/route.ts";
+} from "../../../../../_project/machines.ts";
+import { hasScope, readSession } from "../../../../../_console/console.ts";
+import { absoluteTime, bytes, timeAgo } from "../../../../../_shared/runner/format.ts";
+import { useConsoleRoute } from "../../../../../_console/route.ts";
 import {
   d1DeleteRows,
   d1Query,
   d1Write,
   listDatabases,
   listTables,
-  RunnerError,
   tableRows,
   tableSchema,
-} from "../../../../../_lib/runner.ts";
+} from "../../../../../_data/client.ts";
+import { RunnerError } from "../../../../../_shared/runner/transport.ts";
 import type {
   D1Column,
   D1Rows,
   D1TableInfo,
   D1TableSchema,
   RawQueryResult,
-} from "../../../../../_lib/api.ts";
+} from "../../../../../_shared/runner/api.ts";
 import {
   ConfirmDialog,
-  DataNav,
   FailureNote,
+  failureOf,
+  type Failure,
+} from "../../../../../_shared/ui/feedback.tsx";
+import {
+  DataNav,
   Field,
   MonoText,
   Pad,
@@ -92,11 +96,16 @@ import {
   Toolbar,
   TwoPane,
   useDataTargets,
-  type Failure,
-  failureOf,
-} from "../../../../../_data-kit.tsx";
-import { Blank, Muted, Panel, Section, TableActionsHead } from "../../../../../_kit.tsx";
-import { LoadingRows, Note } from "../../../../../_ui.tsx";
+} from "../../../../../_data/ui.tsx";
+import {
+  Blank,
+  Muted,
+  Panel,
+  Section,
+  TableActionsHead,
+  LoadingRows,
+  Note,
+} from "../../../../../_shared/ui/ui.tsx";
 
 const styles = stylex.create({
   monoArea: {
@@ -383,7 +392,7 @@ export default function D1Page() {
         }
       }
     } catch (error) {
-      failure.set(failureOf(error, "project:data:read"));
+      failure.set(failureOf(error));
     } finally {
       loadingDatabases.set(false);
     }
@@ -417,7 +426,7 @@ export default function D1Page() {
         await loadRows(0, targetOverride);
       }
     } catch (error) {
-      failure.set(failureOf(error, "project:data:read"));
+      failure.set(failureOf(error));
     } finally {
       loadingTables.set(false);
     }
@@ -479,7 +488,7 @@ export default function D1Page() {
         sortColumn.set("");
       }
     } catch (error) {
-      failure.set(failureOf(error, "project:data:read"));
+      failure.set(failureOf(error));
     } finally {
       rowsLoading.set(false);
     }
@@ -681,7 +690,7 @@ export default function D1Page() {
       }
       await loadRows(rowPage);
     } catch (error) {
-      failure.set(failureOf(error, "project:data:read"));
+      failure.set(failureOf(error));
     }
   }
 
@@ -734,7 +743,6 @@ export default function D1Page() {
       queryFailure.set({
         code: "input",
         message: "Pick a database.",
-        scope: "project:data:write",
         status: 0,
       });
       return;
@@ -743,7 +751,6 @@ export default function D1Page() {
       queryFailure.set({
         code: "input",
         message: "Enter one SQL statement.",
-        scope: "project:data:write",
         status: 0,
       });
       return;
@@ -764,7 +771,7 @@ export default function D1Page() {
         ),
       );
     } catch (error) {
-      queryFailure.set(failureOf(error, "project:data:write"));
+      queryFailure.set(failureOf(error));
     } finally {
       queryRunning.set(false);
     }
@@ -798,7 +805,7 @@ export default function D1Page() {
     } catch (error) {
       snapshots.set([]);
       snapshotNextCursor.set(null);
-      snapshotFailure.set(failureOf(error, "project:data:read"));
+      snapshotFailure.set(failureOf(error));
     } finally {
       snapshotsLoading.set(false);
     }
@@ -840,7 +847,7 @@ export default function D1Page() {
       }
       notice.set(`Download opened for snapshot ${snap.id}; the link expires in one hour.`);
     } catch (error) {
-      snapshotFailure.set(failureOf(error, "project:data:read"));
+      snapshotFailure.set(failureOf(error));
     } finally {
       snapshotDownloadingId.set(null);
     }
@@ -928,7 +935,9 @@ export default function D1Page() {
         <TargetSelect targets={targets()} value={targetId()} onChange={choose} />
         {canWrite ? null : <Muted>Read-only grant: writes and raw SQL are hidden.</Muted>}
       </Toolbar>
-      {failureSnapshot === null ? null : <FailureNote failure={failureSnapshot} />}
+      {failureSnapshot === null ? null : (
+        <FailureNote error={failureSnapshot} scope="project:data:read" />
+      )}
       {noticeSnapshot === null ? null : (
         <Note tone="success" title="Done">
           {noticeSnapshot}
@@ -1111,7 +1120,9 @@ export default function D1Page() {
                           This statement can change data in {database()}. Raw queries are audited.
                         </Note>
                       ) : null}
-                      {queryFailure() === null ? null : <FailureNote failure={queryFailure()} />}
+                      {queryFailure() === null ? null : (
+                        <FailureNote error={queryFailure()} scope="project:data:write" />
+                      )}
                     </Stack>
                   </Pad>
                 </Panel>
@@ -1224,7 +1235,9 @@ export default function D1Page() {
                       </Pad>
                     </Panel>
                   )}
-                  {snapshotFailure() === null ? null : <FailureNote failure={snapshotFailure()} />}
+                  {snapshotFailure() === null ? null : (
+                    <FailureNote error={snapshotFailure()} scope="project:data:read" />
+                  )}
                   {snapshotsLoading() && snapshotList.length === 0 ? (
                     <LoadingRows count={3} />
                   ) : snapshotList.length === 0 ? (
@@ -1668,7 +1681,7 @@ export default function D1Page() {
         busy={confirmState._tag === "Sending"}
         error={confirmState._tag === "Failed" ? confirmState.error : null}
         onConfirm={() => void sendDelete()}
-        onCancel={() => {
+        onClose={() => {
           if (confirmState._tag !== "Sending") {
             confirm.set(opsCancelled(confirmState));
           }
@@ -1688,7 +1701,7 @@ export default function D1Page() {
         busy={snapshotWorking()}
         error={snapshotError()}
         onConfirm={() => void runSnapshotAction()}
-        onCancel={() => {
+        onClose={() => {
           if (!snapshotWorking()) {
             snapshotAction.set(null);
             snapshotError.set(null);
