@@ -71,6 +71,10 @@ pub async fn run(conn: &mut SqliteConnection, from: i64, latest: i64) -> anyhow:
                 step_309_to_310(conn).await?;
                 version = 310;
             }
+            310 => {
+                step_310_to_311(conn).await?;
+                version = 311;
+            }
             other => bail!("no migration step from schema version {other}"),
         }
     }
@@ -612,6 +616,44 @@ pub(crate) async fn step_309_to_310(conn: &mut SqliteConnection) -> anyhow::Resu
         add_column_if_missing_309_to_310(conn, table, column, definition).await?;
     }
     tracing::info!("migrated to schema 310 (auth_time freshness columns, operator state_digest)");
+    Ok(())
+}
+
+/// 310 → 311: stamp the workload identity on `deploy` — the Cello account
+/// issuer, federated issuer and worker subject a successful OIDC deploy
+/// serves (see `deploy::oidc_identity`). Nullable, preserving existing
+/// rows (older and non-OIDC deploys read NULL); rerunnable.
+pub(crate) async fn step_310_to_311(conn: &mut SqliteConnection) -> anyhow::Result<()> {
+    for column in [
+        "workload_issuer",
+        "workload_federated_issuer",
+        "workload_subject",
+    ] {
+        let present: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM main.sqlite_master WHERE type = 'table' AND name = 'deploy'",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .with_context(|| "probe deploy before the additive step")?;
+        if present == 0 {
+            continue;
+        }
+        let exists: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM pragma_table_info('deploy') WHERE name = '{column}'"
+        )))
+        .fetch_one(&mut *conn)
+        .await
+        .with_context(|| format!("probe deploy.{column}"))?;
+        if exists == 0 {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "ALTER TABLE deploy ADD COLUMN {column} TEXT"
+            )))
+            .execute(&mut *conn)
+            .await
+            .with_context(|| format!("add deploy.{column}"))?;
+        }
+    }
+    tracing::info!("migrated deploy to schema 311 (workload identity columns)");
     Ok(())
 }
 
@@ -1215,6 +1257,46 @@ mod tests {
                 .await
                 .expect("legacy row keeps default");
         assert_eq!(store, 0, "existing upload rows remain legacy (store=0)");
+    }
+
+    #[tokio::test]
+    async fn migrate_310_to_311_adds_workload_identity_columns_and_is_rerunnable() {
+        let mut conn = memory_300().await;
+        sqlx::raw_sql(
+            "CREATE TABLE deploy (
+               id TEXT PRIMARY KEY NOT NULL,
+               created_at TEXT NOT NULL
+             );
+             INSERT INTO deploy (id, created_at) VALUES ('dep-1', '2026-01-01T00:00:00.000Z');
+             PRAGMA main.user_version = 310;",
+        )
+        .execute(&mut conn)
+        .await
+        .expect("310 deploy fixture");
+        step_310_to_311(&mut conn).await.expect("first step");
+        step_310_to_311(&mut conn)
+            .await
+            .expect("re-run after a crash before the stamp");
+        for column in [
+            "workload_issuer",
+            "workload_federated_issuer",
+            "workload_subject",
+        ] {
+            let columns: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT name FROM pragma_table_info('deploy') WHERE name = '{column}'"
+            )))
+            .fetch_all(&mut conn)
+            .await
+            .expect("column");
+            assert_eq!(columns, vec![column.to_string()], "{column}");
+            let value: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT {column} FROM deploy WHERE id = 'dep-1'"
+            )))
+            .fetch_one(&mut conn)
+            .await
+            .expect("row kept");
+            assert_eq!(value, None, "an older deploy records no identity");
+        }
     }
 
     #[tokio::test]

@@ -1356,6 +1356,8 @@ pub async fn create_preview(
         commit_author: None,
         actor: None,
         finished_at: None,
+        // A just-created attempt drives nothing yet: no deploy row, no identity.
+        workload_identity: None,
     };
     let mut attempts = [deployment];
     super::deployments::enrich_attempts(state, &app, access, &mut attempts).await?;

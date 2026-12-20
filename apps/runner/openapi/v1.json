@@ -5992,6 +5992,17 @@
           "updatedAt": {
             "description": "Last row update (ISO-8601 UTC).",
             "type": "string"
+          },
+          "workloadIdentity": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/WorkloadIdentity",
+                "description": "Workload identity the served generation publishes: the Cello\naccount issuer, federated issuer and worker subject recorded when\nthe deploy carrying OIDC bindings succeeded (the dashboard trust\nsnippets and the authority's workload-token exchange read it\nback). Absent for non-OIDC deploys — and for attempt rows, which\nnever join the v1 row that carries it."
+              }
+            ]
           }
         },
         "required": [
@@ -7367,6 +7378,29 @@
           "status",
           "createdAt",
           "updatedAt"
+        ],
+        "type": "object"
+      },
+      "WorkloadIdentity": {
+        "description": "Workload identity of one OIDC deployment: the Cello account issuer the\nfleet publishes, the federated issuer, and the worker subject it mints\ntokens for.",
+        "properties": {
+          "federatedIssuer": {
+            "description": "The federated issuer (`<issuer>/federated`).",
+            "type": "string"
+          },
+          "issuer": {
+            "description": "The account issuer (`<origin>/_cello/oidc/accounts/<id>`).",
+            "type": "string"
+          },
+          "subject": {
+            "description": "The worker subject Cello mints (`worker:<id>`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "issuer",
+          "federatedIssuer",
+          "subject"
         ],
         "type": "object"
       },

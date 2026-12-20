@@ -448,6 +448,14 @@ pub struct Deploy {
     pub error: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// Workload identity the successful deploy serves (see
+    /// `deploy::oidc_identity`): the Cello account issuer, federated
+    /// issuer and worker subject stamped on success when the activated
+    /// config carries OIDC bindings. `None` for older rows and non-OIDC
+    /// deploys.
+    pub workload_issuer: Option<String>,
+    pub workload_federated_issuer: Option<String>,
+    pub workload_subject: Option<String>,
 }
 
 /// Why one deploy row exists: its trigger, not its outcome. Stored as TEXT

@@ -46,7 +46,7 @@ use super::environments::{mark_environment_deployed, write_environment_status};
 
 /// Columns every `deploy` query selects, in [`Deploy`] order.
 const DEPLOY_COLS: &str = "id, app_id, environment_id, sha, status, intent, actor, log, error, \
-     created_at, updated_at";
+     created_at, updated_at, workload_issuer, workload_federated_issuer, workload_subject";
 
 /// The target's `last_error` when the sweep, not the run, closed a deploy.
 const STALLED_SUMMARY: &str = "deploy stalled (host interrupted or timed out)";
@@ -149,7 +149,8 @@ pub async fn list_deploys_lean(
     let sql = format!(
         r#"SELECT id, app_id, environment_id, sha, status, intent, actor,
                   CASE WHEN rn = 1 AND status IN ('building', 'deploying') THEN log ELSE '' END AS log,
-                  error, created_at, updated_at
+                  error, created_at, updated_at, workload_issuer, workload_federated_issuer,
+                  workload_subject
            FROM (SELECT d.*, ROW_NUMBER() OVER (ORDER BY created_at DESC) AS rn
                  FROM deploy d WHERE d.app_id = ? AND d.{TARGET_CLAUSE}
                  ORDER BY created_at DESC LIMIT 20)
@@ -293,6 +294,29 @@ pub async fn set_deploy_build_stage_ms(pool: &SqlitePool, id: &str, ms: i64) -> 
          WHERE id = ? AND status IN ('queued', 'building', 'deploying')",
     )
     .bind(ms)
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Stamp the workload identity a successful deploy serves: the Cello
+/// account issuer, federated issuer and worker subject derived from the
+/// activated config (see `deploy::oidc_identity`). Only a success-path
+/// writer calls this — after the deploy row is terminal, so no status
+/// guard: the row a deploy just completed is the row stamped.
+pub async fn record_workload_identity(
+    pool: &SqlitePool,
+    id: &str,
+    identity: &crate::deploy::oidc_identity::WorkloadIdentity,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE deploy SET workload_issuer = ?, workload_federated_issuer = ?, workload_subject = ? \
+         WHERE id = ?",
+    )
+    .bind(&identity.issuer)
+    .bind(&identity.federated_issuer)
+    .bind(&identity.subject)
     .bind(id)
     .execute(pool)
     .await?;

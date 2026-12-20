@@ -750,6 +750,9 @@ impl SideProvisioner for CelloSideProvisioner {
                 engine_socket: None,
                 install_tag: &install_tag,
                 inherited: &inherited,
+                // Replay sides are never served on a public host: no issuer
+                // origin, so the fleet falls back to its loopback issuer.
+                public_origin: None,
             });
         // Replay sides are fenced in every tenancy: the public-egress
         // policy tenant fleets only get in multi, with the store as the one

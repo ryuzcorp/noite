@@ -93,6 +93,46 @@ pub struct TargetAttempt {
     /// Close time of a terminal attempt (absent while in flight).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<String>,
+    /// Workload identity the served generation publishes: the Cello
+    /// account issuer, federated issuer and worker subject recorded when
+    /// the deploy carrying OIDC bindings succeeded (the dashboard trust
+    /// snippets and the authority's workload-token exchange read it
+    /// back). Absent for non-OIDC deploys — and for attempt rows, which
+    /// never join the v1 row that carries it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workload_identity: Option<WorkloadIdentity>,
+}
+
+/// Build the served identity from a v1 row's stamped columns: all three
+/// present means the successful deploy recorded one; anything else (older
+/// rows, non-OIDC deploys) serves none.
+fn workload_identity_of(
+    issuer: Option<String>,
+    federated_issuer: Option<String>,
+    subject: Option<String>,
+) -> Option<WorkloadIdentity> {
+    match (issuer, federated_issuer, subject) {
+        (Some(issuer), Some(federated_issuer), Some(subject)) => Some(WorkloadIdentity {
+            issuer,
+            federated_issuer,
+            subject,
+        }),
+        _ => None,
+    }
+}
+
+/// Workload identity of one OIDC deployment: the Cello account issuer the
+/// fleet publishes, the federated issuer, and the worker subject it mints
+/// tokens for.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkloadIdentity {
+    /// The account issuer (`<origin>/_cello/oidc/accounts/<id>`).
+    pub issuer: String,
+    /// The federated issuer (`<issuer>/federated`).
+    pub federated_issuer: String,
+    /// The worker subject Cello mints (`worker:<id>`).
+    pub subject: String,
 }
 
 /// `POST /api/v1/projects/{id}/deployments` body: which commit to drive on
@@ -181,6 +221,17 @@ pub async fn deployment_status(
         ResolvedDeployment::Attempt(attempt) => attempt,
         ResolvedDeployment::V1(row) => attempt_from_v1(&state.pool, &app.id, &row).await?,
     };
+    // An attempt row carries no identity itself: join the v1 row it drove
+    // (when one exists) so the detail serves what the generation publishes.
+    if attempt.workload_identity.is_none() {
+        if let Some(row) = correlated_row_for_attempt(&state.pool, &app.id, &attempt).await? {
+            attempt.workload_identity = workload_identity_of(
+                row.workload_issuer,
+                row.workload_federated_issuer,
+                row.workload_subject,
+            );
+        }
+    }
     let mut attempts = [attempt];
     enrich_attempts(state, &app, access, &mut attempts).await?;
     attempt = attempts.into_iter().next().expect("single attempt");
@@ -368,6 +419,11 @@ async fn attempt_from_v1(
             None => (None, 0),
         },
     };
+    let workload_identity = workload_identity_of(
+        row.workload_issuer.clone(),
+        row.workload_federated_issuer.clone(),
+        row.workload_subject.clone(),
+    );
     Ok(TargetAttempt {
         id: row.id.clone(),
         project_id: project_id.to_string(),
@@ -384,6 +440,7 @@ async fn attempt_from_v1(
         commit_author: None,
         actor: None,
         finished_at: None,
+        workload_identity,
     })
 }
 
@@ -482,6 +539,7 @@ pub(crate) fn attempt_from_row(
         commit_author: None,
         actor: None,
         finished_at: None,
+        workload_identity: None,
     }
 }
 
@@ -1085,6 +1143,9 @@ struct DeploymentHistoryRow {
     created_at: String,
     updated_at: String,
     source_ref: String,
+    workload_issuer: Option<String>,
+    workload_federated_issuer: Option<String>,
+    workload_subject: Option<String>,
 }
 
 impl DeploymentHistoryRow {
@@ -1105,6 +1166,11 @@ impl DeploymentHistoryRow {
             commit_author: None,
             actor: None,
             finished_at: None,
+            workload_identity: workload_identity_of(
+                self.workload_issuer.clone(),
+                self.workload_federated_issuer.clone(),
+                self.workload_subject.clone(),
+            ),
         }
     }
 }
@@ -1171,8 +1237,10 @@ pub async fn list_deployments(
     // still positions lexicographically.
     let rows: Vec<DeploymentHistoryRow> = sqlx::query_as(
         "SELECT d.id, d.target_id, d.generation, d.sha, d.intent, d.status, \
-         d.error, d.created_at, d.updated_at, t.source_ref \
+         d.error, d.created_at, d.updated_at, t.source_ref, \
+         v.workload_issuer, v.workload_federated_issuer, v.workload_subject \
          FROM target_deployment d JOIN deployment_target t ON t.id = d.target_id \
+         LEFT JOIN deploy v ON v.id = d.deploy_id \
          WHERE t.app_id = ? \
          AND (? IS NULL OR t.id = ?) \
          AND (? IS NULL OR d.status = ?) \

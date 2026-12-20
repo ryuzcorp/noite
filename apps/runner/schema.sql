@@ -241,7 +241,16 @@ CREATE TABLE IF NOT EXISTS deploy (
   -- row was already terminal. A measured sub-millisecond stage is `0`; an
   -- unknown one is never `0`. Schema version 303 added it (ALTER, preserving
   -- existing rows).
-  build_stage_ms INTEGER
+  build_stage_ms INTEGER,
+  -- Workload identity the successful deploy serves (see
+  -- `deploy::oidc_identity`): the Cello account issuer and federated
+  -- issuer the fleet publishes, and the worker subject it mints tokens
+  -- for. Stamped on success when the activated config carries OIDC
+  -- bindings; NULL otherwise (older rows, non-OIDC deploys). Schema
+  -- version 311 added them (ALTER, preserving existing rows).
+  workload_issuer TEXT,
+  workload_federated_issuer TEXT,
+  workload_subject TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_deploy_app ON deploy(app_id);

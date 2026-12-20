@@ -1574,6 +1574,42 @@ pub(crate) async fn deploy_inner_stages(
     progress
         .log(DeployStatus::Success, "deploy complete\n")
         .await?;
+    // Workload identity the new generation serves (see
+    // `deploy::oidc_identity`): when the activated config carries OIDC
+    // bindings, stamp the deploy row with the issuer pair and subject the
+    // fleet publishes — the dashboard trust snippets and the authority's
+    // workload-token exchange read them back. Best-effort like the
+    // sourcemaps above: the deploy already succeeded, so a failure is a
+    // log line, never a failed deploy. The config is re-read from the
+    // staged deploy root (the trusted deploy data, never the app row),
+    // the same source the success above recorded as the deployed config.
+    {
+        let (fleet_bucket, origin) = match target.environment() {
+            Some(env) => (
+                env.fleet_bucket.as_str(),
+                crate::deploy::oidc_identity::origin_for_env(cfg, env),
+            ),
+            None => (
+                app.fleet_bucket.as_str(),
+                crate::deploy::oidc_identity::origin_for_app(cfg, app),
+            ),
+        };
+        if let Some(deploy_id) = progress.id.clone() {
+            let activated = crate::deploy::build::effective_config(&deploy_root).await;
+            if let Err(e) = crate::deploy::oidc_identity::record_if_oidc(
+                pool,
+                &deploy_id,
+                &origin,
+                fleet_bucket,
+                &app.slug,
+                activated.as_deref(),
+            )
+            .await
+            {
+                tracing::warn!(deploy_id = %deploy_id, error = format!("{e:#}"), "workload identity not recorded");
+            }
+        }
+    }
     tracing::info!(fleet = %fleet, sha = %&commit_sha[..12.min(commit_sha.len())], "deploy ok");
     // It is live: status, fleet and reload are all done above, so the
     // worktree wipe runs detached. Nothing that waits on this deploy — the app
