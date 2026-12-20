@@ -148,7 +148,7 @@ test("TOP_TABS exposes the seven project tabs in order", () => {
     "Data",
     "Environment",
     "Domains",
-    "Settings",
+    "Project settings",
   ]);
 });
 
@@ -181,7 +181,7 @@ test("all project routes map to one of the seven tabs", () => {
   expect(tabForRoute("deployments").label).toBe("Deployments");
   expect(tabForRoute("analytics").label).toBe("Observability");
   expect(tabForRoute("data/d1").label).toBe("Data");
-  expect(tabForRoute("access").label).toBe("Settings");
+  expect(tabForRoute("access").label).toBe("Project settings");
 });
 
 test("ProjectTabs renders seven links with the active one marked current", async () => {
@@ -195,7 +195,7 @@ test("ProjectTabs renders seven links with the active one marked current", async
   expect(html).toContain("Data");
   expect(html).toContain("Environment");
   expect(html).toContain("Domains");
-  expect(html).toContain("Settings");
+  expect(html).toContain("Project settings");
   expect(html).toContain('href="/i/inst/p/proj"');
   expect(html).toContain('href="/i/inst/p/proj/data"');
   expect(html).toContain('href="/i/inst/p/proj/settings"');
@@ -227,10 +227,10 @@ test("sub-navs link to section routes and mark the active section", async () => 
     { markers: false, snapshot: false },
   );
   expect(settings).toContain("General &amp; Git");
-  expect(settings).toContain("Access (Noite ID)");
+  expect(settings).toContain("Project sign-in");
   expect(settings).toContain("Email");
   expect(settings).toContain("Triggers");
-  expect(settings).toContain("Limits &amp; Tokens");
+  expect(settings).toContain("Project tokens");
   expect(settings).toContain('href="/i/inst/p/proj/settings#deploy-tokens"');
 });
 

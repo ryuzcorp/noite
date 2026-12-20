@@ -238,12 +238,6 @@ export default function Account() {
                 device.
               </p>
             )}
-            <p class={stylex.attrs(styles.hint).class}>
-              Install metadata:{" "}
-              <Link href="/manifest.webmanifest" reloadDocument>
-                manifest.webmanifest
-              </Link>
-            </p>
           </div>
         </Panel>
       </Section>

@@ -93,7 +93,7 @@ const styles = stylex.create({
   },
 });
 
-export type IdentityTab = "users" | "groups" | "apps" | "settings";
+export type IdentityTab = "users" | "groups" | "clients" | "settings";
 
 export const IDENTITY_TABS: readonly {
   key: IdentityTab;
@@ -102,8 +102,8 @@ export const IDENTITY_TABS: readonly {
 }[] = [
   { key: "users", label: "Users", segment: "identity" },
   { key: "groups", label: "Groups", segment: "identity/groups" },
-  { key: "apps", label: "Apps", segment: "identity/apps" },
-  { key: "settings", label: "Settings", segment: "identity/settings" },
+  { key: "clients", label: "OIDC clients", segment: "identity/clients" },
+  { key: "settings", label: "ID settings", segment: "identity/settings" },
 ];
 
 function IdentityNav({ instanceId, active }: { instanceId: string; active: IdentityTab }) {
@@ -147,7 +147,7 @@ export function IdentityShell({
     <div class={stylex.attrs(styles.stack).class}>
       <PageHeader
         title="Noite ID"
-        description="Passkey sign-in for the apps on this instance."
+        description="Passkey sign-in for the projects on this instance."
         actions={
           issuer === "" ? undefined : (
             <>

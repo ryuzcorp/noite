@@ -437,7 +437,7 @@ export default function ProjectEmailPage() {
         <Panel>
           <div class={stylex.attrs(styles.disabledBox).class}>
             <p class={stylex.attrs(styles.rowValue).class}>
-              Email isn't set up on this instance. An administrator configures SMTP in the instance
+              Email isn't set up on this instance. An administrator configures SMTP in Instance
               settings.
             </p>
             <a
@@ -494,7 +494,7 @@ export default function ProjectEmailPage() {
         <Panel>
           <div class={stylex.attrs(styles.disabledBox).class}>
             <p class={stylex.attrs(styles.rowValue).class}>
-              Email isn't set up on this instance. An administrator configures SMTP in the instance
+              Email isn't set up on this instance. An administrator configures SMTP in Instance
               settings.
             </p>
             <a

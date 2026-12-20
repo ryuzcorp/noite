@@ -6,12 +6,12 @@ import {
   AppWindow,
   Database,
   Fingerprint,
-  FlaskConical,
   Gauge,
   Globe,
   KeyRound,
   LayoutDashboard,
   LayoutGrid,
+  Network,
   Rocket,
   ScrollText,
   Server,
@@ -40,12 +40,12 @@ export const INSTANCE_NAV: readonly NavItem[] = [
 export const NOITE_ID_NAV: readonly NavItem[] = [
   { segment: "identity", label: "Users", icon: Fingerprint, scope: "instance:admin" },
   { segment: "members", label: "Operators", icon: Users, scope: "instance:admin" },
-  { segment: "identity/groups", label: "Groups", icon: Users, scope: "instance:admin" },
-  { segment: "identity/apps", label: "OIDC Apps", icon: AppWindow, scope: "instance:admin" },
-  { segment: "tokens", label: "CI Trust & Tokens", icon: ShieldCheck, scope: "instance:admin" },
+  { segment: "identity/groups", label: "Groups", icon: Network, scope: "instance:admin" },
+  { segment: "identity/clients", label: "OIDC clients", icon: AppWindow, scope: "instance:admin" },
+  { segment: "tokens", label: "Instance trust", icon: ShieldCheck, scope: "instance:admin" },
   {
     segment: "identity/settings",
-    label: "ID Settings",
+    label: "ID settings",
     icon: SlidersHorizontal,
     scope: "instance:admin",
   },
@@ -53,7 +53,7 @@ export const NOITE_ID_NAV: readonly NavItem[] = [
 
 export const INSTANCE_ADMIN_NAV: readonly NavItem[] = [
   { segment: "audit", label: "Audit log", icon: ScrollText },
-  { segment: "settings", label: "Settings", icon: Server },
+  { segment: "settings", label: "Instance settings", icon: Server },
 ];
 
 export const PROJECT_TABS: readonly NavItem[] = [
@@ -63,11 +63,7 @@ export const PROJECT_TABS: readonly NavItem[] = [
   { segment: "data", label: "Data", icon: Database },
   { segment: "env", label: "Environment", icon: KeyRound },
   { segment: "domains", label: "Domains", icon: Globe },
-  { segment: "settings", label: "Settings", icon: SlidersHorizontal },
-];
-
-export const PROJECT_LABS: readonly NavItem[] = [
-  { segment: "labs/replay", label: "Replay", icon: FlaskConical },
+  { segment: "settings", label: "Project settings", icon: SlidersHorizontal },
 ];
 
 export const ACCOUNT_NAV: readonly NavItem[] = [

@@ -55,7 +55,6 @@ import {
   INSTANCE_ADMIN_NAV,
   INSTANCE_NAV,
   NOITE_ID_NAV,
-  PROJECT_LABS,
   PROJECT_TABS,
   type NavItem,
 } from "./nav.ts";
@@ -671,7 +670,6 @@ export function crumbsFor(
     const page: Record<string, string> = {
       instances: "Instances",
       account: "Account",
-      settings: "Settings",
       "": "Console",
     };
     return [{ label: page[parsed.section] ?? "Console" }];
@@ -688,21 +686,24 @@ export function crumbsFor(
       href: projectHref(parsed.instanceId, parsed.projectRef),
     });
     const tab = PROJECT_TABS.find((item) => item.segment === parsed.section);
-    const lab = PROJECT_LABS.find((item) => item.segment === parsed.section);
     if (tab !== undefined && tab.segment !== "") {
       crumbs.push({ label: tab.label });
-    } else if (lab !== undefined) {
-      crumbs.push({ label: lab.label });
-    } else if (parsed.section === "labs") {
-      crumbs.push({ label: "Labs" });
+    } else if (parsed.section === "labs" || parsed.section.startsWith("labs/")) {
+      // Project subpaths truncate to their first segment (`labs`), and Replay
+      // is the only page below it.
+      crumbs.push({
+        label: "Deployments",
+        href: projectHref(parsed.instanceId, parsed.projectRef, "deployments"),
+      });
+      crumbs.push({ label: "Replay" });
     }
   } else if (parsed.section === "identity" || parsed.section.startsWith("identity/")) {
     crumbs.push({ label: "Noite ID", href: instanceHref(parsed.instanceId, "identity") });
     const child = parsed.section === "identity" ? "" : parsed.section.slice("identity/".length);
     const labels: Record<string, string> = {
       groups: "Groups",
-      apps: "OIDC Apps",
-      settings: "Settings",
+      clients: "OIDC clients",
+      settings: "ID settings",
     };
     if (child !== "") {
       const nested = NOITE_ID_NAV.find((entry) => entry.segment === parsed.section);
@@ -840,13 +841,12 @@ export function paletteEntries(
           group: "This project",
         });
       }
-      for (const lab of PROJECT_LABS) {
-        entries.push({
-          value: projectHref(current.id, projectRef, lab.segment),
-          label: lab.label,
-          group: "This project",
-        });
-      }
+      entries.push({
+        value: projectHref(current.id, projectRef, "labs/replay"),
+        label: "Replay",
+        group: "This project",
+        keywords: ["replay", "diff", "d1", "regression"],
+      });
     }
     const addNav = (items: readonly NavItem[], group: string): void => {
       for (const item of items) {

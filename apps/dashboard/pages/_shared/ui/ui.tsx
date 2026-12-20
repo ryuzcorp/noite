@@ -226,9 +226,12 @@ const styles = stylex.create({
     color: colors.mutedForeground,
   },
   truncate: {
+    display: "inline-block",
+    maxWidth: "100%",
     overflow: "hidden",
     textOverflow: "ellipsis",
     whiteSpace: "nowrap",
+    verticalAlign: "bottom",
     minWidth: 0,
   },
   blank: {

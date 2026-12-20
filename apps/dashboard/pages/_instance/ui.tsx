@@ -59,6 +59,11 @@ const styles = stylex.create({
     color: colors.foreground,
     textDecoration: "none",
     minWidth: 0,
+    flex: "1 1 auto",
+  },
+  cardWrap: {
+    display: "flex",
+    minWidth: 0,
   },
   cardHead: {
     display: "flex",
@@ -609,52 +614,56 @@ export function ProjectCard({
   card,
   instanceId,
   metricsLoaded,
+  cardRef,
 }: {
   card: ProjectCardModel;
   instanceId: string;
   metricsLoaded: boolean;
+  cardRef?: (element: Element | null) => void;
 }) {
   const series = card.requests.length >= 2 ? card.requests : [0, 0];
   const hasTraffic = card.requestTotal > 0;
   return (
-    <Link
-      href={projectHref(instanceId, card.id)}
-      class={`${cardRecipe()} ${stylex.attrs(styles.projectCard).class}`}
-    >
-      <div class={stylex.attrs(styles.cardHead).class}>
-        <span class={stylex.attrs(styles.cardName).class}>{card.name}</span>
-        <Status status={card.status} />
-      </div>
-      <span class={stylex.attrs(styles.cardUrl).class} title={card.url}>
-        {card.url}
-      </span>
-      <div class={stylex.attrs(styles.cardMeta).class}>
-        {card.lastDeploy === null ? (
-          <span>No deploy yet</span>
-        ) : (
-          <span class={stylex.attrs(styles.cardMetaRow).class}>
-            <span title={card.lastDeploy.sha}>{card.lastDeploy.shortSha}</span>
-            <span>{timeAgo(card.lastDeploy.at)}</span>
-            {card.lastDeploy.message === "" ? null : (
-              <Truncate title={card.lastDeploy.message}>{card.lastDeploy.message}</Truncate>
-            )}
-          </span>
-        )}
-      </div>
-      <span
-        class={
-          stylex.attrs(styles.cardSpark, metricsLoaded && !hasTraffic && styles.cardSparkMuted)
-            .class
-        }
+    <div ref={cardRef} class={stylex.attrs(styles.cardWrap).class}>
+      <Link
+        href={projectHref(instanceId, card.id)}
+        class={`${cardRecipe()} ${stylex.attrs(styles.projectCard).class}`}
       >
-        <Sparkline values={series} height={24} />
-      </span>
-      <span class={stylex.attrs(styles.sparkTotal).class}>
-        {metricsLoaded
-          ? `${card.requestTotal.toLocaleString()} requests · 24 h`
-          : "Loading requests…"}
-      </span>
-    </Link>
+        <div class={stylex.attrs(styles.cardHead).class}>
+          <span class={stylex.attrs(styles.cardName).class}>{card.name}</span>
+          <Status status={card.status} />
+        </div>
+        <span class={stylex.attrs(styles.cardUrl).class} title={card.url}>
+          {card.url}
+        </span>
+        <div class={stylex.attrs(styles.cardMeta).class}>
+          {card.lastDeploy === null ? (
+            <span>No deploy yet</span>
+          ) : (
+            <span class={stylex.attrs(styles.cardMetaRow).class}>
+              <span title={card.lastDeploy.sha}>{card.lastDeploy.shortSha}</span>
+              <span>{timeAgo(card.lastDeploy.at)}</span>
+              {card.lastDeploy.message === "" ? null : (
+                <Truncate title={card.lastDeploy.message}>{card.lastDeploy.message}</Truncate>
+              )}
+            </span>
+          )}
+        </div>
+        <span
+          class={
+            stylex.attrs(styles.cardSpark, metricsLoaded && !hasTraffic && styles.cardSparkMuted)
+              .class
+          }
+        >
+          <Sparkline values={series} height={24} />
+        </span>
+        <span class={stylex.attrs(styles.sparkTotal).class}>
+          {metricsLoaded
+            ? `${card.requestTotal.toLocaleString()} requests · 24 h`
+            : "Loading requests…"}
+        </span>
+      </Link>
+    </div>
   );
 }
 

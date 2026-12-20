@@ -75,9 +75,9 @@ test("breadcrumbs name the instance, project and tab; the last crumb is not a li
   ]);
   expect(crumbsFor("/i/prod/settings", prod, null)).toEqual([
     { label: "Production", href: "/i/prod" },
-    { label: "Settings" },
+    { label: "Instance settings" },
   ]);
-  expect(crumbsFor("/settings", null, null)).toEqual([{ label: "Settings" }]);
+  expect(crumbsFor("/settings", null, null)).toEqual([{ label: "Console" }]);
 });
 
 test("Noite ID breadcrumbs group nested pages under Noite ID", () => {
@@ -91,15 +91,15 @@ test("Noite ID breadcrumbs group nested pages under Noite ID", () => {
     { label: "Noite ID", href: "/i/prod/identity" },
     { label: "Groups" },
   ]);
-  expect(crumbsFor("/i/prod/identity/apps", prod, null)).toEqual([
+  expect(crumbsFor("/i/prod/identity/clients", prod, null)).toEqual([
     { label: "Production", href: "/i/prod" },
     { label: "Noite ID", href: "/i/prod/identity" },
-    { label: "OIDC Apps" },
+    { label: "OIDC clients" },
   ]);
   expect(crumbsFor("/i/prod/identity/settings", prod, null)).toEqual([
     { label: "Production", href: "/i/prod" },
     { label: "Noite ID", href: "/i/prod/identity" },
-    { label: "Settings" },
+    { label: "ID settings" },
   ]);
   expect(crumbsFor("/i/prod/members", prod, null)).toEqual([
     { label: "Production", href: "/i/prod" },
@@ -109,7 +109,7 @@ test("Noite ID breadcrumbs group nested pages under Noite ID", () => {
   expect(crumbsFor("/i/prod/tokens", prod, null)).toEqual([
     { label: "Production", href: "/i/prod" },
     { label: "Noite ID", href: "/i/prod/identity" },
-    { label: "CI Trust & Tokens" },
+    { label: "Instance trust" },
   ]);
 });
 
@@ -148,7 +148,7 @@ test("the palette offers projects, project tabs, scoped instance pages and other
   expect(adminValues).toContain("/i/staging/members");
   expect(adminValues).toContain("/i/staging/identity");
   expect(adminValues).toContain("/i/staging/identity/groups");
-  expect(adminValues).toContain("/i/staging/identity/apps");
+  expect(adminValues).toContain("/i/staging/identity/clients");
   expect(adminValues).toContain("/i/staging/tokens");
   expect(adminValues).toContain("/i/staging/identity/settings");
   const noiteIdGroup = adminEntries
@@ -158,9 +158,9 @@ test("the palette offers projects, project tabs, scoped instance pages and other
     "Users",
     "Operators",
     "Groups",
-    "OIDC Apps",
-    "CI Trust & Tokens",
-    "ID Settings",
+    "OIDC clients",
+    "Instance trust",
+    "ID settings",
   ]);
   expect(adminValues).toContain("theme:light");
   expect(adminValues).toContain("theme:dark");

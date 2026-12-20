@@ -287,7 +287,7 @@ function TokensBody({
     return (
       <div class={stylex.attrs(styles.stack).class}>
         <PageHeader
-          title="Noite ID · CI Trust & Tokens"
+          title="Noite ID · Instance trust"
           description="OIDC trust policies and deploy tokens."
         />
         <NeedsScope
@@ -307,7 +307,7 @@ function TokensBody({
   return (
     <div class={stylex.attrs(styles.stack).class}>
       <PageHeader
-        title="Noite ID · CI Trust & Tokens"
+        title="Noite ID · Instance trust"
         description={`OIDC trust policies for GitHub Actions on ${instance.displayName}.`}
         actions={
           <button
@@ -599,7 +599,7 @@ export default function InstanceTokens() {
     return (
       <div class={stylex.attrs(styles.stack).class}>
         <PageHeader
-          title="Noite ID · CI Trust & Tokens"
+          title="Noite ID · Instance trust"
           description="OIDC trust policies and deploy tokens."
         />
         {state.status === "ready" ? <Unpaired what="Instance tokens" /> : <LoadingRows count={4} />}

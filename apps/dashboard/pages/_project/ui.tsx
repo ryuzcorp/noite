@@ -25,6 +25,7 @@ import {
 import { atom } from "ilha";
 
 import { projectHref } from "../_console/route.ts";
+import { PROJECT_TABS } from "../_shell/nav.ts";
 import { CopyChip } from "../_shared/ui/ui.tsx";
 
 export type SourceMode = "git" | "void" | "unlinked";
@@ -42,16 +43,11 @@ export interface TopTab {
   label: string;
 }
 
-/** The seven project top-level tabs; each groups several underlying routes. */
-export const TOP_TABS: readonly TopTab[] = [
-  { segment: "", label: "Overview" },
-  { segment: "deployments", label: "Deployments" },
-  { segment: "logs", label: "Observability" },
-  { segment: "data", label: "Data" },
-  { segment: "env", label: "Environment" },
-  { segment: "domains", label: "Domains" },
-  { segment: "settings", label: "Settings" },
-];
+/** The seven project top-level tabs; labels stay single-sourced in `_shell/nav.ts`. */
+export const TOP_TABS: readonly TopTab[] = PROJECT_TABS.map((item) => ({
+  segment: item.segment as TopTabSegment,
+  label: item.label,
+}));
 
 const API_PREFIX = /^api\./;
 const CONTROL_CHARS = /[\u0000-\u001F\u007F]/;
@@ -588,7 +584,7 @@ export function SettingsSubNav({
     },
     {
       key: "access",
-      label: "Access (Noite ID)",
+      label: "Project sign-in",
       href: projectHref(instanceId, projectRef, "access"),
       active: clean === "access" || clean.startsWith("access/"),
     },
@@ -606,7 +602,7 @@ export function SettingsSubNav({
     },
     {
       key: "tokens",
-      label: "Limits & Tokens",
+      label: "Project tokens",
       href: `${projectHref(instanceId, projectRef, "settings")}#deploy-tokens`,
       active: false,
     },

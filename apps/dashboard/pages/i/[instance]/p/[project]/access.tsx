@@ -219,8 +219,8 @@ export default function ProjectAccessPage() {
                     <Muted>{draftProtected() ? "On" : "Off"}</Muted>
                   </div>
                   <p class={stylex.attrs(styles.hint).class}>
-                    Visitors sign in with a passkey before they reach the app. Apps using Void Auth
-                    get the signed-in user automatically.
+                    Visitors sign in with a passkey before they reach the project. Projects using
+                    Void Auth get the signed-in user automatically.
                   </p>
                 </div>
 
@@ -282,7 +282,7 @@ export default function ProjectAccessPage() {
 
                 <ul class={stylex.attrs(styles.explainer).class}>
                   <li class={stylex.attrs(styles.hint).class}>
-                    Your app receives{" "}
+                    Your project receives{" "}
                     <span class={stylex.attrs(styles.inlineCode).class}>Void-Access-Email</span>,{" "}
                     <span class={stylex.attrs(styles.inlineCode).class}>Void-Access-Name</span> and{" "}
                     <span class={stylex.attrs(styles.inlineCode).class}>Void-Access-Sub</span>.
@@ -326,7 +326,7 @@ export default function ProjectAccessPage() {
       <ConfirmDialog
         open={confirmOff()}
         title="Turn off protection?"
-        description="Anyone with the link can open this app."
+        description="Anyone with the link can open this project."
         confirmLabel="Turn off protection"
         destructive
         busy={saving()}

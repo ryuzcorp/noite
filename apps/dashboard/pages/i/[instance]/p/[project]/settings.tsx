@@ -121,7 +121,7 @@ function failureOf(error: unknown): Failure {
 
 const LIMIT_FIELDS = [
   { key: "clientRpm", label: "Client requests per minute" },
-  { key: "appRpm", label: "App requests per minute" },
+  { key: "appRpm", label: "Project requests per minute" },
   { key: "memoryMb", label: "Memory limit (MB)" },
   { key: "cpuMaxPercent", label: "CPU quota (% of one core)" },
   { key: "pidsMax", label: "Max processes and threads" },

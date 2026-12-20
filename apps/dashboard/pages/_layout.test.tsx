@@ -126,9 +126,9 @@ test("the sidebar groups navigation and never double-highlights projects", async
   );
   expect(projectHtml).toContain("Noite ID");
   expect(projectHtml).toContain("Operators");
-  expect(projectHtml).toContain("OIDC Apps");
-  expect(projectHtml).toContain("CI Trust &amp; Tokens");
-  expect(projectHtml).toContain("ID Settings");
+  expect(projectHtml).toContain("OIDC clients");
+  expect(projectHtml).toContain("Instance trust");
+  expect(projectHtml).toContain("ID settings");
   expect(projectHtml).toContain("Audit log");
   expect(projectHtml).toContain("Light");
   expect(projectHtml).toContain("Dark");

@@ -381,37 +381,46 @@ export interface ProjectCardModel {
   requestTotal: number;
 }
 
+/** Card model for one project; `rows` may be undefined while metrics load. */
+export function projectCardModel(
+  project: ProjectView,
+  rows: readonly AppMetric[] | undefined,
+  baseDomain = "noite.now",
+): ProjectCardModel {
+  const series = requestSparkSeries(rows, 24);
+  const last = project.lastDeployment ?? null;
+  return {
+    id: project.id,
+    slug: project.slug,
+    name: project.name.trim() === "" ? project.slug : project.name,
+    status: project.status,
+    desiredState: project.desiredState,
+    url: formatProjectUrl(project, baseDomain),
+    updatedAt: project.updatedAt,
+    lastDeploy:
+      last === null
+        ? null
+        : {
+            id: last.id,
+            sha: last.sha,
+            shortSha: shortSha(last.sha),
+            status: last.status,
+            at: last.createdAt,
+            message: last.commitMessage ?? "",
+          },
+    requests: series,
+    requestTotal: series.reduce((sum, value) => sum + value, 0),
+  };
+}
+
 export function projectCardModels(
   projects: readonly ProjectView[],
   metricsByProject: Readonly<Record<string, readonly AppMetric[] | undefined>>,
   baseDomain = "noite.now",
 ): ProjectCardModel[] {
-  return projects.map((project) => {
-    const series = requestSparkSeries(metricsByProject[project.id], 24);
-    const last = project.lastDeployment ?? null;
-    return {
-      id: project.id,
-      slug: project.slug,
-      name: project.name.trim() === "" ? project.slug : project.name,
-      status: project.status,
-      desiredState: project.desiredState,
-      url: formatProjectUrl(project, baseDomain),
-      updatedAt: project.updatedAt,
-      lastDeploy:
-        last === null
-          ? null
-          : {
-              id: last.id,
-              sha: last.sha,
-              shortSha: shortSha(last.sha),
-              status: last.status,
-              at: last.createdAt,
-              message: last.commitMessage ?? "",
-            },
-      requests: series,
-      requestTotal: series.reduce((sum, value) => sum + value, 0),
-    };
-  });
+  return projects.map((project) =>
+    projectCardModel(project, metricsByProject[project.id], baseDomain),
+  );
 }
 
 export interface ProjectFilter {

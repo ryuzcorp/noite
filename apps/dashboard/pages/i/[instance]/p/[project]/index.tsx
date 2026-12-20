@@ -287,7 +287,7 @@ interface PendingAction {
 
 const SERVICE_LINKS: readonly { label: string; tab: string }[] = [
   { label: "Data", tab: "data" },
-  { label: "Access", tab: "access" },
+  { label: "Project sign-in", tab: "access" },
   { label: "Email", tab: "email" },
   { label: "Triggers", tab: "triggers" },
   { label: "CI", tab: "ci" },

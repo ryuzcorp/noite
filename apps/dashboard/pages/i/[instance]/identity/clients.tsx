@@ -1,5 +1,5 @@
-// Instance Identity: OIDC apps (clients), one-time secrets and connection
-// snippets for Void apps.
+// Instance Identity: OIDC clients, one-time secrets and connection snippets
+// for Void projects.
 
 import * as stylex from "@stylexjs/stylex";
 import { button } from "coatx/button";
@@ -233,7 +233,7 @@ function AppsBody({ instance, runnerUrl }: { instance: InstanceSummary; runnerUr
     const trimmedName = name().trim();
     const redirectUris = parseRedirectUris(redirectText());
     if (trimmedName === "") {
-      formError.set({ status: 0, code: "input", message: "Enter an app name." });
+      formError.set({ status: 0, code: "input", message: "Enter a client name." });
       return;
     }
     if (redirectUris.length === 0) {
@@ -345,7 +345,7 @@ function AppsBody({ instance, runnerUrl }: { instance: InstanceSummary; runnerUr
         });
 
   return (
-    <IdentityShell instanceId={instance.id} runnerUrl={runnerUrl} tab="apps" canAdmin={canAdmin}>
+    <IdentityShell instanceId={instance.id} runnerUrl={runnerUrl} tab="clients" canAdmin={canAdmin}>
       <FailureNote error={loadError()} scope="instance:admin" />
       {notice() === null ? null : (
         <Note tone="success" title="Done">
@@ -363,7 +363,7 @@ function AppsBody({ instance, runnerUrl }: { instance: InstanceSummary; runnerUr
 
       {currentOneTime === null ? null : currentOneTime.kind === "created" ? (
         <Section
-          title="Connect a Void app"
+          title="Connect a Void project"
           aside={
             <button
               type="button"
@@ -413,11 +413,11 @@ function AppsBody({ instance, runnerUrl }: { instance: InstanceSummary; runnerUr
       )}
 
       <Section
-        title="Apps"
+        title="OIDC clients"
         aside={
           clientRows !== null && clientRows.length > 0 ? (
             <button type="button" class={button()} onclick={openCreate}>
-              New app
+              New client
             </button>
           ) : undefined
         }
@@ -427,10 +427,10 @@ function AppsBody({ instance, runnerUrl }: { instance: InstanceSummary; runnerUr
         ) : clientRows === null ? null : clientRows.length === 0 ? (
           <Panel>
             <Blank
-              text="No apps yet."
+              text="No clients yet."
               action={
                 <button type="button" class={button()} onclick={openCreate}>
-                  New app
+                  New client
                 </button>
               }
             />
@@ -503,15 +503,15 @@ function AppsBody({ instance, runnerUrl }: { instance: InstanceSummary; runnerUr
           </Panel>
         )}
         <MutedText>
-          Apps on this instance don't need an app here: turn on Access in a project to sign its
-          visitors in with Noite ID.
+          Projects on this instance don't need a client here: turn on Project sign-in in a project
+          to sign its visitors in with Noite ID.
         </MutedText>
       </Section>
 
       <ModalDialog
         open={dialogOpen()}
-        title={editing === null ? "New app" : "Edit app"}
-        description="Connect an OIDC app to Noite ID."
+        title={editing === null ? "New client" : "Edit client"}
+        description="Connect an OIDC client to Noite ID."
         size="lg"
         dismissible={!saving()}
         onClose={() => {
@@ -526,7 +526,7 @@ function AppsBody({ instance, runnerUrl }: { instance: InstanceSummary; runnerUr
               class={input()}
               type="text"
               autocomplete="off"
-              placeholder="My app"
+              placeholder="My client"
               value={name()}
               oninput={(event) => name.set((event.target as HTMLInputElement).value)}
             />
@@ -541,7 +541,7 @@ function AppsBody({ instance, runnerUrl }: { instance: InstanceSummary; runnerUr
               rows={3}
               autocomplete="off"
               spellcheck={false}
-              placeholder={`https://app.example.com${NOITE_ID_CALLBACK_PATH}`}
+              placeholder={`https://client.example.com${NOITE_ID_CALLBACK_PATH}`}
               value={redirectText()}
               oninput={(event) => redirectText.set((event.target as HTMLTextAreaElement).value)}
             />
@@ -550,9 +550,9 @@ function AppsBody({ instance, runnerUrl }: { instance: InstanceSummary; runnerUr
               <span class={stylex.attrs(styles.inlineCode).class}>
                 https://*.example.com/callback
               </span>{" "}
-              are allowed. Void apps use{" "}
+              are allowed. Void projects use{" "}
               <span class={stylex.attrs(styles.inlineCode).class}>
-                {`https://<app host>${NOITE_ID_CALLBACK_PATH}`}
+                {`https://<project host>${NOITE_ID_CALLBACK_PATH}`}
               </span>
               .
             </MutedText>
@@ -617,7 +617,7 @@ function AppsBody({ instance, runnerUrl }: { instance: InstanceSummary; runnerUr
               rows={2}
               autocomplete="off"
               spellcheck={false}
-              placeholder="https://app.example.com/"
+              placeholder="https://client.example.com/"
               value={logoutText()}
               oninput={(event) => logoutText.set((event.target as HTMLTextAreaElement).value)}
             />
@@ -639,7 +639,7 @@ function AppsBody({ instance, runnerUrl }: { instance: InstanceSummary; runnerUr
               disabled={saving()}
               onclick={() => void saveClient()}
             >
-              {saving() ? "Saving…" : editing === null ? "Create app" : "Save changes"}
+              {saving() ? "Saving…" : editing === null ? "Create client" : "Save changes"}
             </button>
             <button
               type="button"
@@ -655,13 +655,13 @@ function AppsBody({ instance, runnerUrl }: { instance: InstanceSummary; runnerUr
 
       <ConfirmDialog
         open={pendingDelete !== null}
-        title="Delete app?"
+        title="Delete client?"
         description={
           pendingDelete === null
             ? ""
-            : `Delete ${pendingDelete.name}? Apps using this client ID can no longer sign in with Noite ID.`
+            : `Delete ${pendingDelete.name}? Projects using this client ID can no longer sign in with Noite ID.`
         }
-        confirmLabel="Delete app"
+        confirmLabel="Delete client"
         destructive
         busy={deleting()}
         onConfirm={() => void removeClient()}

@@ -49,7 +49,7 @@ export function parseConsolePath(pathname: string): ParsedPath {
   }
   const section = parts[2] ?? "";
   // Noite ID sub-pages live below `/identity/*`; preserve the full subpath so
-  // navigation and breadcrumbs can tell users, groups, apps and settings apart.
+  // navigation and breadcrumbs can tell users, groups, clients and settings apart.
   if (section === "identity" && parts[3] !== undefined && parts[3] !== "") {
     return {
       instanceId,
