@@ -1122,7 +1122,7 @@ pub async fn put_worker_handler(
 // ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
-#[allow(dead_code)]
+#[allow(dead_code)] // frozen wire body: the deploy POST sends these fields; the resolver reads a subset
 pub(crate) struct DeployPayload {
     manifest: Option<Value>,
     #[serde(rename = "assetManifest")]

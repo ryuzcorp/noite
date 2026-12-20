@@ -15,7 +15,6 @@ use serde_json::{json, Value};
 
 use crate::{
     authority::{Access, Scope},
-    models::now_iso,
     AppState,
 };
 
@@ -145,9 +144,4 @@ pub async fn last_seq(pool: &sqlx::SqlitePool, deployment_id: &str) -> i64 {
     .unwrap_or(None)
     .map(|(n,)| n)
     .unwrap_or(0)
-}
-
-#[allow(dead_code)]
-pub fn _now() -> String {
-    now_iso()
 }

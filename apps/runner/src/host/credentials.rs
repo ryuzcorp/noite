@@ -1509,7 +1509,6 @@ async fn ensure_operator_token_row(
 // REMAINDER (Authority): consumed by the operator reissue command (admin
 // socket / CLI), which is parent-owned; until then this is exercised by
 // tests, not by a running install.
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReissueReport {
     /// Sealed scoped rows that no longer opened, now marked `revoking` (the
@@ -1529,7 +1528,6 @@ pub struct ReissueReport {
 /// (operator tokens), so the next normal call mints fresh under the current
 /// key. Rows that still open are left untouched.
 // REMAINDER (Authority): see [`ReissueReport`].
-#[allow(dead_code)]
 pub async fn reissue_undecryptable(
     pool: &sqlx::SqlitePool,
     cfg: &Config,

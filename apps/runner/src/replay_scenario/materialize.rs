@@ -70,8 +70,6 @@ pub enum MaterializeError {
     FixtureNotUtf8 { binding: String },
     #[error("fixture for binding {binding:?} contains NUL bytes and is not seed text")]
     FixtureNotText { binding: String },
-    #[error("step {step:?}: template error: {message}")]
-    Template { step: String, message: String },
 }
 
 /// Verify fixture bytes and pin the deterministic inputs. `fixtures` maps
@@ -317,10 +315,7 @@ impl CookieJar {
         Self::default()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.cookies.is_empty()
-    }
-
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.cookies.len()
     }

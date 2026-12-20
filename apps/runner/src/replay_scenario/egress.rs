@@ -54,6 +54,7 @@ impl FenceKind {
     }
 
     /// Parse a stored wire name. Unknown names are refused, never defaulted.
+    #[cfg(test)]
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
             "nftables" => Some(Self::Nftables),

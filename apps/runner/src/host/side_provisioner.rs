@@ -401,7 +401,6 @@ impl SideProvisioner for CelloSideProvisioner {
         // the enqueue-time digests before anything expensive or trusted.
         let claim_like = ReplayClaim {
             replay_id: replay_id.clone(),
-            project_id: row.project_id.clone(),
             base_sha: row.base_sha.clone(),
             head_sha: row.head_sha.clone(),
             scenario_text: row.scenario_text.clone(),

@@ -620,7 +620,7 @@ fn command_of(plan: &SpawnPlan) -> tokio::process::Command {
 /// (the file [`write_ingress_file`] returned) and ignored for token mode.
 // Covered by unit tests; the supervised spawn path uses `command_of`
 // directly. Kept as the inspectable constructor for the tunnel child.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn build_command(
     cfg: &TunnelConfig,
     ingress_path: Option<&Path>,

@@ -88,7 +88,7 @@ impl TargetDeployStatus {
     /// the idempotent self-rewrite its own predecessor entry allows.
     // REMAINDER (Delivery): read by the activation publisher + reconciler
     // loop, not yet landed.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn is_terminal(self) -> bool {
         !self.is_in_flight()
     }

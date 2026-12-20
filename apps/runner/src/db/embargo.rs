@@ -89,7 +89,7 @@ const RETURNING: &str =
 /// Admit destination writes after a staged artifact. Only `staged` at the
 /// exact artifact sha can become `preparing`; from here an abort is no longer
 /// available and reverse is required.
-#[allow(dead_code)] // wired by the inbound release slice
+#[cfg(test)] // wired by the inbound release slice; only the tests below drive it so far
 pub(crate) async fn begin_prepare(
     pool: &SqlitePool,
     app_id: &str,

@@ -30,8 +30,6 @@
 //!   created idempotently by [`store::ReplayStore::ensure_schema`], and
 //!   digests travel inside the executor-owned `replay_run` row.
 
-#![allow(dead_code)]
-
 pub mod diff;
 pub mod egress;
 pub mod fixtures;

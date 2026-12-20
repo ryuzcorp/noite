@@ -50,8 +50,6 @@
 
 // The phase-4 importer is this module's consumer; the interface lands before
 // that wiring so the migration slice can review the contract first.
-#![allow(dead_code)]
-
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -1420,7 +1418,6 @@ struct ScratchNode {
     child: Option<Child>,
     internal_port: u16,
     operator_token: String,
-    log: Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
 }
 
 impl ScratchNode {
@@ -1550,7 +1547,6 @@ impl ScratchNode {
                         child: Some(child),
                         internal_port: internal,
                         operator_token: token,
-                        log,
                     });
                 }
             }

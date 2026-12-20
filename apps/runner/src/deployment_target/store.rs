@@ -669,14 +669,6 @@ pub enum TransitionOutcome {
     },
 }
 
-impl TransitionOutcome {
-    // REMAINDER (Delivery): outcome predicate for the activation publisher.
-    #[allow(dead_code)]
-    pub fn is_applied(&self) -> bool {
-        matches!(self, Self::Applied)
-    }
-}
-
 /// Record one pipeline step's completion. The caller passes the generation it
 /// started under; anything behind the target's `current_generation` is
 /// refused before the transition table is even consulted. A migration failure

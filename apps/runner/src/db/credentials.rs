@@ -484,7 +484,6 @@ pub async fn operator_token_scopes_for_app(
 /// instance master key and marks whatever no longer opens `revoking`.
 // REMAINDER (Authority): consumed only by the reissue path above until the
 // operator command lands (see `host::credentials::ReissueReport`).
-#[allow(dead_code)]
 pub async fn live_scoped_credentials(pool: &SqlitePool) -> sqlx::Result<Vec<ScopedCredential>> {
     sqlx::query_as(
         "SELECT scope, app_id, handle, prefix, store, state, nonce, ciphertext \
@@ -499,7 +498,6 @@ pub async fn live_scoped_credentials(pool: &SqlitePool) -> sqlx::Result<Vec<Scop
 /// [`live_scoped_credentials`]: rows that no longer open are dropped (the
 /// process cache eviction is the caller's job).
 // REMAINDER (Authority): see [`live_scoped_credentials`].
-#[allow(dead_code)]
 pub async fn all_operator_tokens(
     pool: &SqlitePool,
 ) -> sqlx::Result<Vec<(String, String, Vec<u8>, Vec<u8>)>> {

@@ -107,7 +107,7 @@ fn deploying_remove(deploying: &Deploying, app_id: &str) {
 // REMAINDER (Replay): the queued worker claims `Replay` (and control flows
 // claim `Control`/`Background`) once the worker spawn lands; `Production`
 // and `Preview` are live via `for_target`.
-#[allow(dead_code)]
+#[allow(dead_code)] // Control/Replay/Background lanes land with the queued worker spawn
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum HeavyPriority {
     Production = 0,
@@ -175,7 +175,7 @@ impl HeavyGate {
 
     /// Queue depth, for tests and `/ready`: how many heavy jobs are waiting.
     // REMAINDER (Delivery): surfaced on `/ready` with the reconciler loop.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn queued(&self) -> usize {
         self.state
             .lock()

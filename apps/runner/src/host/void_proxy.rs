@@ -144,6 +144,7 @@ pub struct ProxyRenderCtx<'a> {
     pub environment_id: Option<&'a str>,
     pub operator: &'a VoidProxyConfig,
     #[allow(dead_code)]
+    // seam for per-app proxy credentials; the render reads operator config today
     pub settings: &'a ProxySettings,
 }
 

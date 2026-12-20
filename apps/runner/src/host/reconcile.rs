@@ -192,7 +192,7 @@ pub async fn load_app(pool: &SqlitePool, master: &MasterKey) -> anyhow::Result<O
 /// (manifest handshake), which owns the verses and lives outside this loop.
 /// Present so the storage contract is reviewable before that flow lands; no
 /// caller seals App credentials yet.
-#[allow(dead_code)]
+#[cfg(test)]
 pub async fn save_app(
     pool: &SqlitePool,
     master: &MasterKey,
@@ -235,7 +235,7 @@ pub struct ProjectBinding {
 /// also owns the production-ref/branch mapping verses. Read by the loop;
 /// nothing else writes bindings.
 // REMAINDER (Setup): written by the `project attach-github` owner flow.
-#[allow(dead_code)]
+#[cfg(test)]
 pub async fn bind_project(
     pool: &SqlitePool,
     app_id: &str,

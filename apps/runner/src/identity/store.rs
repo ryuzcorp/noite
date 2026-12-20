@@ -31,9 +31,7 @@ pub const EMAIL_CODE_TTL_SECS: i64 = 600;
 pub const EMAIL_CODE_MAX_FAILURES: i64 = 5;
 pub const EMAIL_USER_FAIL_WINDOW_SECS: i64 = 15 * 60;
 pub const EDGE_CODE_TTL_SECS: i64 = 60;
-#[allow(dead_code)]
 pub const EDGE_SESSION_IDLE_SECS: i64 = 24 * 3600;
-#[allow(dead_code)]
 pub const EDGE_SESSION_ABSOLUTE_SECS: i64 = 30 * 86400;
 
 pub const SCOPE_OPENID: &str = "openid";
@@ -2081,7 +2079,6 @@ pub async fn insert_edge_code(
     Ok(())
 }
 
-#[allow(dead_code)]
 pub async fn insert_edge_session(
     pool: &SqlitePool,
     token_digest: &str,

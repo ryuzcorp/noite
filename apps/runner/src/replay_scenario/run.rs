@@ -42,7 +42,9 @@
 //! [egress]: super::egress::FenceReceipt
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -412,13 +414,15 @@ fn parse_response_body(bytes: &[u8]) -> serde_json::Value {
 }
 
 /// File-backed D1 transport: one read-only pool for assertions, one
-/// read-write pool the executor holds only during Preparing. Used by tests
-/// and local runs; fleet-backed sides use [`CelloD1`].
+/// read-write pool the executor holds only during Preparing. Test-only;
+/// fleet-backed sides use [`CelloD1`].
+#[cfg(test)]
 pub struct SqliteD1 {
     pool: sqlx::SqlitePool,
     read_only: bool,
 }
 
+#[cfg(test)]
 impl SqliteD1 {
     /// Open a read-write handle (seeding + migrations, Preparing only).
     pub async fn open_write(path: &Path) -> Result<Self, RunError> {
@@ -443,6 +447,7 @@ impl SqliteD1 {
     }
 }
 
+#[cfg(test)]
 #[async_trait::async_trait]
 impl D1Read for SqliteD1 {
     async fn query(&self, sql: &str) -> Result<Vec<BTreeMap<String, serde_json::Value>>, RunError> {
@@ -472,6 +477,7 @@ impl D1Read for SqliteD1 {
 }
 
 #[async_trait::async_trait]
+#[cfg(test)]
 impl D1Write for SqliteD1 {
     async fn exec_batch(&self, statements: &[String]) -> Result<(), RunError> {
         if self.read_only {
@@ -500,6 +506,7 @@ impl D1Write for SqliteD1 {
 /// never depends on the class — and number-aware capture masking (see
 /// [`execute_side`]) keeps volatile ids masked whatever class they land
 /// in. Large integers keep full precision because integers try first.
+#[cfg(test)]
 fn decode_row(row: &sqlx::sqlite::SqliteRow) -> BTreeMap<String, serde_json::Value> {
     use sqlx::{Column as _, Row as _};
     let mut map = BTreeMap::new();
@@ -532,16 +539,6 @@ fn decode_row(row: &sqlx::sqlite::SqliteRow) -> BTreeMap<String, serde_json::Val
         map.insert(name, value);
     }
     map
-}
-
-fn hex_bytes(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    out
 }
 
 /// Fleet-backed D1 transport shelling the same `cello d1 execute` contract
@@ -925,7 +922,6 @@ pub fn run_fingerprint_hex(
 /// One full run's inputs, validated and pinned before any fleet work.
 pub struct RunRequest {
     pub replay_id: String,
-    pub project_id: String,
     pub scenario: Scenario,
     pub fixtures: BTreeMap<String, Vec<u8>>,
     pub base_sha: String,
@@ -943,57 +939,8 @@ pub struct CompletedRun {
     pub fence: String,
 }
 
-/// Execute one replay end to end: fingerprint → fence probe → provision
-/// both sides → seed → migrate → steps → assertions → compare. Status
-/// transitions go through [`ReplayStore`] (terminal states immutable,
-/// cancellation honored between phases); both sides tear down on every
-/// exit path. `admission` is the runner's heavy-job semaphore, shared
-/// with builds: one dual-fleet run holds one permit.
-pub async fn run_replay(
-    store: &ReplayStore,
-    provisioner: &dyn SideProvisioner,
-    sender: &dyn StepSender,
-    admission: Arc<tokio::sync::Semaphore>,
-    request: RunRequest,
-) -> Result<CompletedRun, RunError> {
-    for sha in [&request.base_sha, &request.head_sha] {
-        if !is_pinned_sha(sha) {
-            return Err(RunError::BadSha { sha: sha.clone() });
-        }
-    }
-    let materialized = materialize(&request.scenario, &request.fixtures)?;
-    let cello_version = provisioner.cello_version().await;
-    let fingerprint = run_fingerprint_hex(
-        &materialized,
-        &request.base_sha,
-        &request.head_sha,
-        env!("CARGO_PKG_VERSION"),
-        &cello_version,
-    );
-    let scenario_text = String::from_utf8_lossy(&request.scenario.canonical_json()).into_owned();
-    let fixtures_text = fixtures_json(&request.fixtures);
-    let env_text = serde_json::to_string(&request.env).unwrap_or_else(|_| "{}".to_string());
-    store
-        .create_run(
-            &request.replay_id,
-            &request.project_id,
-            &request.base_sha.to_lowercase(),
-            &request.head_sha.to_lowercase(),
-            &materialized,
-            &fingerprint,
-            &cello_version,
-            &scenario_text,
-            &fixtures_text,
-            &env_text,
-        )
-        .await?;
-    let outcome = run_guarded(store, provisioner, sender, admission, &request).await;
-    finalize_run(store, &request.replay_id, outcome).await
-}
-
 /// Finalize one execution: verdict rows for completed comparisons,
-/// terminal states for failures. Shared by the direct path and the queue
-/// worker so both report identically.
+/// terminal states for failures. Every exit path reports identically.
 async fn finalize_run(
     store: &ReplayStore,
     replay_id: &str,
@@ -1078,7 +1025,6 @@ pub async fn run_claimed(
         .await?;
     let request = RunRequest {
         replay_id: claim.replay_id.clone(),
-        project_id: claim.project_id.clone(),
         scenario,
         fixtures,
         base_sha: claim.base_sha.clone(),

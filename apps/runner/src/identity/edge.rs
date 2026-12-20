@@ -9,8 +9,6 @@
 //! digests are stored. `host` is the lowercase project hostname without port
 //! (both sides normalize defensively with [`normalize_binding_host`]).
 
-#![allow(dead_code)] // consumed by the IdentityEdge slice; used in tests here
-
 use sqlx::SqlitePool;
 
 use crate::models::now_iso;
@@ -265,7 +263,7 @@ pub async fn revoke_session(pool: &SqlitePool, token: &str) -> Result<(), sqlx::
 
 /// Group names of one active user, sorted (the edge checks a project's
 /// allowed groups against this).
-#[allow(dead_code)]
+#[cfg(test)]
 pub async fn user_groups(pool: &SqlitePool, user_id: &str) -> Result<Vec<String>, sqlx::Error> {
     user_group_names(pool, user_id).await
 }

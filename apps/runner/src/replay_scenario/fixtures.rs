@@ -15,24 +15,14 @@
 //!   whole files, so they need a real splitter, not a shape check).
 //! - [`plan_migrations`]: deterministic ordering for `migrations_dir`
 //!   files (`NNNN_name.sql`, lexicographic = chronological).
-//! - [`render_schema_dump`] / [`read_schema_dump`]: `sqlite_master` DDL
-//!   plus `d1_migrations` applied names, zero user rows — the exact text
-//!   `noite fixture dump-schema` prints and the error→replay bridge
-//!   attaches, so upgrade fixtures start accurate without hand-writing DDL.
-//! - Preview auto-seeding ([`find_seed_file`]): fresh preview environments
-//!   stay isolated from production data but may declare one synthetic seed
-//!   file (`noite.seed.sql`, or a configured `seed_sql` path) applied after
-//!   migrations on preview creation. The delivery owner calls
-//!   [`find_seed_file`] from the preview-create path; the seed applies
-//!   through the same per-file transaction the deploy migrator uses.
+//! - [`render_schema_dump`]: `sqlite_master` DDL plus `d1_migrations`
+//!   applied names, zero user rows — the exact text `noite fixture
+//!   dump-schema` prints and the error→replay bridge attaches, so upgrade
+//!   fixtures start accurate without hand-writing DDL.
 
 use std::collections::BTreeSet;
-use std::path::{Component, Path, PathBuf};
-
-/// The default synthetic seed file a repo may declare for previews.
-/// Production data never seeds a preview; this file is the only exception,
-/// and it is synthetic by convention (reviewed in the repo like code).
-pub const PREVIEW_SEED_FILENAME: &str = "noite.seed.sql";
+#[cfg(test)]
+use std::path::{Component, Path};
 
 /// Largest seed file the splitter accepts, in bytes. Matches the loader's
 /// per-fixture bound so a file that materialized always splits.
@@ -54,10 +44,6 @@ pub enum FixtureError {
     Unterminated { what: &'static str },
     #[error("migration list names {name:?} twice")]
     DuplicateMigration { name: String },
-    #[error("seed SQL text is empty")]
-    EmptySeed,
-    #[error("schema dump failed: {message}")]
-    DumpFailed { message: String },
 }
 
 /// Split seed SQL into individual statements on `;` outside string
@@ -212,63 +198,10 @@ pub fn render_schema_dump(tables: &[(String, String)], migrations: &[String]) ->
     out
 }
 
-/// Read a schema dump from an open SQLite pool: `sqlite_master` `CREATE`
-/// statements for real tables (no `sqlite_%` internals) plus the applied
-/// `d1_migrations` names when that table exists. Runs on a read-only
-/// connection in production use; the SQL text here is fixed, never caller
-/// input.
-pub async fn read_schema_dump(pool: &sqlx::SqlitePool) -> Result<String, FixtureError> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND sql IS NOT NULL ORDER BY name",
-    )
-    .fetch_all(pool)
-    .await
-    .map_err(|e| FixtureError::DumpFailed {
-        message: format!("read sqlite_master: {e}"),
-    })?;
-    let migrations: Vec<String> =
-        sqlx::query_scalar("SELECT name FROM d1_migrations ORDER BY name")
-            .fetch_all(pool)
-            .await
-            .unwrap_or_default();
-    Ok(render_schema_dump(&rows, &migrations))
-}
-
-/// Locate the preview seed file inside a checked-out worktree: the
-/// configured `seed_sql` path when set, else [`PREVIEW_SEED_FILENAME`].
-/// Returns `None` when the repo declares no seed (previews then start
-/// empty — still isolated, just rowless). Paths are confined to the
-/// worktree: absolute paths, `..` escapes, backslashes, and `:` shapes are
-/// refused exactly like scenario fixture paths.
-pub fn find_seed_file(worktree: &Path, configured: Option<&str>) -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(path) = configured {
-        if !path.trim().is_empty() {
-            candidates.push(path.trim().to_string());
-        }
-    }
-    candidates.push(PREVIEW_SEED_FILENAME.to_string());
-    for candidate in candidates {
-        if !is_safe_rel_path(&candidate) {
-            continue;
-        }
-        let joined = worktree.join(&candidate);
-        if joined.is_file() {
-            return Some(joined);
-        }
-        // A configured path that exists nowhere is not silently skipped to
-        // the default: the operator named it, so a missing file is their
-        // error to hear about from the caller, not a quiet empty preview.
-        if configured.is_some_and(|path| path.trim() == candidate) {
-            return None;
-        }
-    }
-    None
-}
-
 /// Safe relative path: the same confinement the scenario loader enforces
 /// for fixture inputs (no absolute, no `..`/`.`, no backslash, no drive or
 /// `scheme:` shapes, no control characters, no empty segments).
+#[cfg(test)]
 fn is_safe_rel_path(raw: &str) -> bool {
     if raw.is_empty() || raw.len() > 512 || raw.as_bytes().iter().any(|b| *b < 0x20 || *b == b'\\')
     {

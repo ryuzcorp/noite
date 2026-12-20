@@ -20,6 +20,7 @@ use super::run::{CompletedRun, ReplayStatus, SideError};
 /// verdict and redacted diff live in `replay_report`, linked by
 /// `report_id`; operational failures live inline in `side_error` JSON.
 #[derive(Debug, Clone, sqlx::FromRow)]
+#[allow(dead_code)] // frozen replay_run row: hydrated wholesale by FromRow; callers read a subset
 pub struct ReplayRunRow {
     pub id: String,
     pub project_id: String,
@@ -46,6 +47,7 @@ pub struct ReplayRunRow {
 /// One immutable comparison outcome: the verdict plus the redacted,
 /// capped diff payloads from [`super::diff`]. Never updated after insert.
 #[derive(Debug, Clone, sqlx::FromRow)]
+#[allow(dead_code)] // frozen replay_report row: hydrated wholesale by FromRow; callers read a subset
 pub struct ReplayReportRow {
     pub id: String,
     pub replay_id: String,
@@ -62,6 +64,7 @@ pub struct ReplayReportRow {
 /// dump is not a credential dump. Checked for revocation and expiry on
 /// every read; nothing about the link widens the grant that created it.
 #[derive(Debug, Clone, sqlx::FromRow)]
+#[allow(dead_code)] // frozen replay_report_link row: hydrated wholesale by FromRow; callers read a subset
 pub struct ReplayLinkRow {
     pub id: String,
     pub replay_id: String,
@@ -101,7 +104,6 @@ pub struct ReplayStore {
 #[derive(Debug, Clone)]
 pub struct ReplayClaim {
     pub replay_id: String,
-    pub project_id: String,
     pub base_sha: String,
     pub head_sha: String,
     pub scenario_text: String,
@@ -233,27 +235,17 @@ impl ReplayStore {
     /// flips it to Preparing and returns its inputs, so two workers never
     /// execute the same replay. Returns `None` when the queue is empty.
     pub async fn claim_queued(&self) -> Result<Option<ReplayClaim>, sqlx::Error> {
-        let claimed: Option<(String, String, String, String, String, String, String)> =
-            sqlx::query_as(
-                "UPDATE replay_run SET status = 'preparing', updated_at = ? WHERE id = (SELECT id \
+        let claimed: Option<(String, String, String, String, String, String)> = sqlx::query_as(
+            "UPDATE replay_run SET status = 'preparing', updated_at = ? WHERE id = (SELECT id \
                  FROM replay_run WHERE status = 'queued' ORDER BY created_at LIMIT 1) \
-                 RETURNING id, project_id, base_sha, head_sha, scenario_text, fixtures_text, env_text",
-            )
-            .bind(crate::models::now_iso())
-            .fetch_optional(&self.pool)
-            .await?;
+                 RETURNING id, base_sha, head_sha, scenario_text, fixtures_text, env_text",
+        )
+        .bind(crate::models::now_iso())
+        .fetch_optional(&self.pool)
+        .await?;
         Ok(claimed.map(
-            |(
+            |(replay_id, base_sha, head_sha, scenario_text, fixtures_text, env_text)| ReplayClaim {
                 replay_id,
-                project_id,
-                base_sha,
-                head_sha,
-                scenario_text,
-                fixtures_text,
-                env_text,
-            )| ReplayClaim {
-                replay_id,
-                project_id,
                 base_sha,
                 head_sha,
                 scenario_text,
@@ -451,20 +443,6 @@ impl ReplayStore {
         Ok(outcome.rows_affected() == 1)
     }
 
-    /// Age out old verdicts: Matched/DiffFound past `cutoff_iso` become
-    /// Expired (artifact pruned, summary kept). Returns pruned run count.
-    pub async fn expire_runs(&self, cutoff_iso: &str) -> Result<u64, sqlx::Error> {
-        let outcome = sqlx::query(
-            "UPDATE replay_run SET status = 'expired', updated_at = ? WHERE status IN \
-             ('matched', 'diff_found') AND created_at < ?",
-        )
-        .bind(crate::models::now_iso())
-        .bind(cutoff_iso)
-        .execute(&self.pool)
-        .await?;
-        Ok(outcome.rows_affected())
-    }
-
     /// Load one immutable report by run id, or `None` when the run has no
     /// verdict yet (or does not exist).
     pub async fn get_report(
@@ -501,6 +479,7 @@ impl ReplayStore {
 
     /// Revoke a report link by id. Idempotent: revoking twice still reads
     /// as revoked.
+    #[cfg(test)]
     pub async fn revoke_link(&self, link_id: &str) -> Result<bool, sqlx::Error> {
         let outcome = sqlx::query(
             "UPDATE replay_report_link SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",

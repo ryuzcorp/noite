@@ -353,6 +353,7 @@ pub enum ScenarioError {
 
 impl Scenario {
     /// Parse the inline JSON twin (MCP/API).
+    #[cfg(test)]
     pub fn parse_json(text: &str) -> Result<Self, ScenarioError> {
         if text.len() > MAX_SCENARIO_BYTES {
             return Err(ScenarioError::TooLarge { bytes: text.len() });
@@ -759,6 +760,7 @@ impl Scenario {
 /// module offers no `is_read_only()` predicate on purpose. The only SQL
 /// shape enforced here is [`check_single_statement`]: one statement per
 /// assertion, which is a determinism/UX rule, not a security boundary.
+#[cfg(test)]
 pub fn requires_readonly_enforcement(_sql: &str) -> bool {
     true
 }

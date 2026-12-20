@@ -5,7 +5,6 @@
 //! and group restrictions; first use per client shows a consent screen.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use axum::{
     extract::{Query, State},
@@ -18,7 +17,6 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
-use crate::config::Config;
 use crate::AppState;
 
 use super::jwt;
@@ -1854,6 +1852,3 @@ async fn end_session_post(
 ) -> Response {
     end_session_common(&state, headers, &params, true).await
 }
-
-#[allow(dead_code)]
-fn _unused(_: Arc<()>, _: &Config) {}

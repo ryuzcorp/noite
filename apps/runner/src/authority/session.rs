@@ -7,7 +7,7 @@
 
 use sqlx::{SqliteConnection, SqlitePool};
 
-use super::{bearer_digest, write_audit, AuditEntry, GrantMeta};
+use super::{bearer_digest, write_audit, AuditEntry};
 use crate::models::{new_id, now_iso};
 
 /// Idle expiry: 12 h without a session-authorized request.
@@ -55,8 +55,6 @@ pub struct SessionInfo {
 /// A principal's standing, for the consent page.
 #[derive(Debug, Clone)]
 pub struct PrincipalInfo {
-    #[allow(dead_code)]
-    pub id: String,
     pub disabled: bool,
 }
 
@@ -191,13 +189,12 @@ pub async fn principal_info(
     pool: &SqlitePool,
     principal_id: &str,
 ) -> Result<Option<PrincipalInfo>, sqlx::Error> {
-    let row: Option<(String, Option<String>)> =
-        sqlx::query_as("SELECT id, disabled_at FROM principal WHERE id = ?")
+    let row: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT disabled_at FROM principal WHERE id = ?")
             .bind(principal_id)
             .fetch_optional(pool)
             .await?;
-    Ok(row.map(|(id, disabled_at)| PrincipalInfo {
-        id,
+    Ok(row.map(|(disabled_at,)| PrincipalInfo {
         disabled: disabled_at.is_some(),
     }))
 }
@@ -278,16 +275,6 @@ pub async fn enable_principal(
     )
     .await?;
     Ok(true)
-}
-
-/// Every live grant of a principal (unrevoked, unexpired), without digests:
-/// the consent page intersects the OAuth request against these.
-#[allow(dead_code)]
-pub async fn live_grants_for_principal(
-    pool: &SqlitePool,
-    principal_id: &str,
-) -> Result<Vec<GrantMeta>, sqlx::Error> {
-    super::grants::list_grants(pool, Some(principal_id)).await
 }
 
 #[cfg(test)]
