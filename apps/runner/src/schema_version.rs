@@ -43,9 +43,10 @@ use sqlx::{sqlite::SqliteConnectOptions, ConnectOptions, SqliteConnection};
 /// operator hand-off, runner session, OAuth code/refresh-family and Noite ID
 /// refresh-token tables plus the hand-off state digest on operator codes,
 /// and 311 adds the workload identity columns (`workload_issuer`,
-/// `workload_federated_issuer`, `workload_subject`) to `deploy`
-/// (see `migrate.rs`).
-pub const SCHEMA_VERSION: i64 = 311;
+/// `workload_federated_issuer`, `workload_subject`) to `deploy`, and 312
+/// adds the `workload` principal kind plus the workload trust tables
+/// (`workload_policies`, `workload_jti`) (see `migrate.rs`).
+pub const SCHEMA_VERSION: i64 = 312;
 
 /// The first stamp with a forward step: anything populated at or above it
 /// (but below this build) migrates; anything populated below it is pre-0.3

@@ -86,6 +86,12 @@ describe("routes the dashboard calls", () => {
     expectMethod("/api/v1/invites/{id}", "delete");
   });
 
+  test("workload trust: register, list, remove (instance:admin)", () => {
+    expectMethod("/api/v1/workload-trust", "post");
+    expectMethod("/api/v1/workload-trust", "get");
+    expectMethod("/api/v1/workload-trust/{id}", "delete");
+  });
+
   test("projects, sync status, and production deploys", () => {
     for (const path of [
       "/api/v1/projects",
@@ -216,7 +222,24 @@ describe("schemas the dashboard reads", () => {
   test("project and deploy DTOs", () => {
     expectFields("Project", ["id", "slug", "status", "desiredState", "servingSha", "createdAt"]);
     expectFields("ProjectPage", ["projects", "nextCursor"]);
-    expectFields("TargetAttempt", ["id", "projectId", "sha", "status", "sourceRef", "generation"]);
+    expectFields("TargetAttempt", [
+      "id",
+      "projectId",
+      "sha",
+      "status",
+      "sourceRef",
+      "generation",
+      "workloadIdentity",
+    ]);
+    expectFields("WorkloadIdentity", ["issuer", "federatedIssuer", "subject"]);
+    expectFields("WorkloadPolicyRequest", ["project_id", "scopes"]);
+    expectFields("WorkloadPolicyResponse", [
+      "id",
+      "principal_id",
+      "project_id",
+      "scopes",
+      "created_at",
+    ]);
     expectFields("DeploymentLog", ["projectId", "deploymentId", "status", "log"]);
     expectFields("ProjectSyncStatus", ["projectId", "mirrorLagS", "pendingDeliveries"]);
   });

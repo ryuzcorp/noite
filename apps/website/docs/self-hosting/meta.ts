@@ -13,6 +13,7 @@ export default defineMeta({
     "noite-id",
     "void-access",
     "ci-oidc",
+    "workload-identity",
     "operations",
     "void-ai",
     "transfer-export",

@@ -99,6 +99,11 @@ pub(crate) fn authenticated_router() -> Router<AppState> {
             post(create_trust_policy).get(list_trust_policies),
         )
         .v1_route("/oidc-trust/{id}", delete(delete_trust_policy))
+        .v1_route(
+            "/workload-trust",
+            post(create_workload_policy).get(list_workload_policies),
+        )
+        .v1_route("/workload-trust/{id}", delete(delete_workload_policy))
 }
 
 /// The session behind the cookie, if it is live. Unknown, revoked, expired,
@@ -146,7 +151,10 @@ async fn backstop(
         revoke_endpoint,
         create_trust_policy,
         list_trust_policies,
-        delete_trust_policy
+        delete_trust_policy,
+        create_workload_policy,
+        list_workload_policies,
+        delete_workload_policy
     ),
     components(schemas(
         AuthError,
@@ -155,7 +163,9 @@ async fn backstop(
         TokenOk,
         RevokeForm,
         TrustPolicyRequest,
-        TrustPolicyResponse
+        TrustPolicyResponse,
+        WorkloadPolicyRequest,
+        WorkloadPolicyResponse
     ))
 )]
 pub struct OAuthApi;
@@ -1967,17 +1977,99 @@ fn exchange_err() -> Response {
     )
 }
 
-/// `POST /oauth/token` with the RFC 8693 token-exchange grant: verify a
-/// GitHub ID token and mint a grant of at most 1 hour on the matched
-/// policy's resource. Nothing long-lived is stored in GitHub.
+/// `POST /oauth/token` with the RFC 8693 token-exchange grant: the
+/// unverified `iss` decides the trust root — GitHub's issuer takes the
+/// GitHub policy path, any other issuer takes the recorded workload
+/// identity path. Both verify fully before minting, and every failure on
+/// either path reads as the same generic `invalid_grant`.
 async fn oidc_exchange(state: AppState, form: TokenForm) -> Response {
-    oidc_exchange_with_issuer(
-        state,
-        form.subject_token,
-        form.subject_token_type,
-        oidc::GITHUB_ISSUER,
+    let token = form.subject_token.unwrap_or_default();
+    if !matches!(
+        form.subject_token_type.as_deref(),
+        Some(oidc::ID_TOKEN_TYPE) | Some(oidc::JWT_TOKEN_TYPE)
+    ) || token.is_empty()
+        || token.len() > oidc::MAX_TOKEN_BYTES
+    {
+        return exchange_err();
+    }
+    match oidc::peek_issuer(&token).as_deref() {
+        Some(issuer) if issuer == oidc::GITHUB_ISSUER => {
+            oidc_exchange_with_issuer(
+                state,
+                Some(token),
+                form.subject_token_type,
+                oidc::GITHUB_ISSUER,
+            )
+            .await
+        }
+        _ => workload_exchange(state, token).await,
+    }
+}
+
+/// The workload leg of the token exchange: verify a Cello worker JWT
+/// against the issuing project's recorded identity (see
+/// `authority::oidc`) and mint a project-scoped grant of at most
+/// `min(token remaining, 1 hour)`. The `jti` lands in the same
+/// transaction, so a replayed token loses the race to the first mint.
+async fn workload_exchange(state: AppState, token: String) -> Response {
+    let audience = state.config.public_api_origin();
+    let now_unix = chrono::Utc::now().timestamp();
+    let (policy, claims, app_id, ttl) =
+        match oidc::run_workload_exchange(&state.pool, &token, &audience, now_unix).await {
+            Ok(found) => found,
+            Err(()) => return exchange_err(),
+        };
+    // Verify → insert `jti` → mint + audit in one `BEGIN IMMEDIATE`
+    // transaction: a replay racing the first mint blocks on the write
+    // lock, then violates the primary key and refuses.
+    let mut tx = match begin_immediate(&state.pool).await {
+        Err(_) => return exchange_err(),
+        Ok(tx) => tx,
+    };
+    if let Err(e) = oidc::insert_workload_jti(&mut *tx, &claims.jti, claims.exp).await {
+        tracing::warn!(error = format!("{e:#}"), "workload jti insert refused");
+        let _ = tx.rollback().await;
+        return exchange_err();
+    }
+    let (meta, bearer) = match oidc::mint_workload_grant(&mut *tx, &policy, ttl).await {
+        Ok(pair) => pair,
+        Err(_) => return exchange_err(),
+    };
+    let _ = write_audit(
+        &mut *tx,
+        &AuditEntry {
+            actor_id: format!("workload:{app_id}"),
+            grant_id: meta.id.clone(),
+            action: "oauth.token".to_string(),
+            project_id: Some(app_id),
+            target_id: None,
+            sha: None,
+            scopes: policy.scopes.clone(),
+            outcome: oidc::audit_workload_outcome_for(&claims),
+        },
     )
-    .await
+    .await;
+    if tx.commit().await.is_err() {
+        return exchange_err();
+    }
+    state.state_sync.mark_dirty();
+    let scope = policy
+        .scopes
+        .iter()
+        .map(|s| s.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    no_store(
+        Json(TokenOk {
+            access_token: bearer,
+            token_type: "Bearer".to_string(),
+            expires_in: ttl,
+            scope,
+            refresh_token: None,
+            auth_time: None,
+        })
+        .into_response(),
+    )
 }
 
 /// The exchange against an explicit issuer: production passes
@@ -2349,6 +2441,293 @@ async fn delete_trust_policy(
             actor_id: access.principal_id.clone(),
             grant_id: access.grant_id.clone(),
             action: "oidc-trust.remove".to_string(),
+            project_id: None,
+            target_id: None,
+            sha: None,
+            scopes: Vec::new(),
+            outcome: "ok".to_string(),
+        },
+    )
+    .await;
+    if tx.commit().await.is_err() {
+        return db_unavailable();
+    }
+    state.state_sync.mark_dirty();
+    no_store(Json(serde_json::json!({ "removed": id })).into_response())
+}
+
+// ---------------------------------------------------------------------------
+// Workload trust policies (`instance:admin` bearer grants)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+struct WorkloadPolicyRequest {
+    project_id: String,
+    scopes: Vec<String>,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+struct WorkloadPolicyResponse {
+    id: String,
+    principal_id: String,
+    project_id: String,
+    scopes: Vec<String>,
+    created_at: String,
+}
+
+fn workload_response(policy: &oidc::WorkloadPolicy) -> WorkloadPolicyResponse {
+    WorkloadPolicyResponse {
+        id: policy.id.clone(),
+        principal_id: policy.principal_id.clone(),
+        project_id: policy.project_id.clone(),
+        scopes: policy
+            .scopes
+            .iter()
+            .map(|s| s.as_str().to_string())
+            .collect(),
+        created_at: policy.created_at.clone(),
+    }
+}
+
+/// `POST /api/v1/workload-trust`: register (or replace) the project policy
+/// that lets the project's Cello workers exchange their JWTs for
+/// short-lived project grants (`instance:admin` only). No row is the
+/// default, and the default refuses — a project exchanges nothing until an
+/// operator registers it. The policy's scopes must sit inside what the
+/// creating admin holds on the project — an admin cannot delegate what
+/// they do not hold.
+#[utoipa::path(
+    post,
+    path = "/api/v1/workload-trust",
+    request_body = WorkloadPolicyRequest,
+    responses(
+        (status = 201, description = "Workload policy registered (created or replaced)", body = WorkloadPolicyResponse),
+        (status = 400, description = "Malformed project, scope, or unknown project", body = AuthError),
+        (status = 401, description = "No live grant", body = AuthError),
+        (status = 403, description = "Caller is not an instance admin or the policy exceeds their grant", body = AuthError),
+        (status = 503, description = "Runner authority unavailable", body = AuthError)
+    ),
+    security(("grant" = []))
+)]
+async fn create_workload_policy(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Json(body): Json<WorkloadPolicyRequest>,
+) -> Response {
+    // The creating admin's held union (entitlements + live bearers) decides
+    // the ceiling — never just the bearer that authorized this call.
+    let held_admin = match held_access(&state.pool, &access.principal_id).await {
+        Err(e) => {
+            tracing::error!(
+                error = format!("{e:#}"),
+                "workload trust holds lookup unavailable"
+            );
+            return db_unavailable();
+        }
+        Ok(held) => held,
+    };
+    if !held_admin
+        .iter()
+        .any(|a| a.allows(Scope::InstanceAdmin, None, None))
+    {
+        return deny(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Workload policies require an instance admin grant",
+            None,
+        );
+    }
+    let project_id = body.project_id.trim().to_string();
+    if project_id.is_empty() || project_id.len() > 128 {
+        return deny(
+            StatusCode::BAD_REQUEST,
+            "invalid_trust",
+            "project_id must be 1-128 characters",
+            None,
+        );
+    }
+    if crate::db::get_app(&state.pool, &project_id)
+        .await
+        .map(|app| app.is_none())
+        .unwrap_or(true)
+    {
+        return deny(
+            StatusCode::BAD_REQUEST,
+            "invalid_trust",
+            "Unknown project",
+            None,
+        );
+    }
+    let scopes = match parse_scope_list(&body.scopes) {
+        Err(()) => {
+            return deny(
+                StatusCode::BAD_REQUEST,
+                "invalid_trust",
+                "Unknown scope; valid scopes are project:read, project:preview, project:replay, project:deploy, project:data:read, project:data:write, project:sandbox",
+                None,
+            );
+        }
+        Ok(scopes) => scopes,
+    };
+    let resource = Resource::Project {
+        project_id: project_id.clone(),
+    };
+    let candidate = oidc::NewWorkloadPolicy {
+        project_id: project_id.clone(),
+        scopes,
+    };
+    if let Err(reason) = oidc::validate_new_workload_policy(&candidate) {
+        return deny(StatusCode::BAD_REQUEST, "invalid_trust", reason, None);
+    }
+    // Exactness invariant: every policy scope must be allowed by what the
+    // creating admin holds on the project.
+    if !oidc::scopes_within_held(&candidate.scopes, &resource, &held_admin) {
+        return deny(
+            StatusCode::FORBIDDEN,
+            "trust_exceeds_grant",
+            "A policy cannot grant more than the creating admin holds",
+            None,
+        );
+    }
+    let mut tx = match begin_immediate(&state.pool).await {
+        Err(e) => {
+            tracing::error!(
+                error = format!("{e:#}"),
+                "workload trust create unavailable"
+            );
+            return db_unavailable();
+        }
+        Ok(tx) => tx,
+    };
+    let principal_id = match oidc::ensure_workload_principal(&mut tx, &project_id).await {
+        Err(e) => {
+            tracing::error!(
+                error = format!("{e:#}"),
+                "workload trust principal unavailable"
+            );
+            return db_unavailable();
+        }
+        Ok(id) => id,
+    };
+    let created = match oidc::upsert_workload_policy(&mut tx, &candidate, &principal_id).await {
+        Err(e) => {
+            tracing::error!(
+                error = format!("{e:#}"),
+                "workload trust create unavailable"
+            );
+            return db_unavailable();
+        }
+        Ok(created) => created,
+    };
+    let _ = write_audit(
+        &mut *tx,
+        &AuditEntry {
+            actor_id: access.principal_id.clone(),
+            grant_id: access.grant_id.clone(),
+            action: "workload-trust.create".to_string(),
+            project_id: Some(project_id),
+            target_id: None,
+            sha: None,
+            scopes: created.scopes.clone(),
+            outcome: "ok".to_string(),
+        },
+    )
+    .await;
+    if tx.commit().await.is_err() {
+        return db_unavailable();
+    }
+    state.state_sync.mark_dirty();
+    no_store((StatusCode::CREATED, Json(workload_response(&created))).into_response())
+}
+
+/// `GET /api/v1/workload-trust`: every registered project policy, newest
+/// first (`instance:admin` bearer). Policies hold no secrets.
+#[utoipa::path(
+    get,
+    path = "/api/v1/workload-trust",
+    responses(
+        (status = 200, description = "Workload policy list, newest first", body = Vec<WorkloadPolicyResponse>),
+        (status = 401, description = "No live grant", body = AuthError),
+        (status = 403, description = "Caller is not an instance admin", body = AuthError),
+        (status = 503, description = "Runner authority unavailable", body = AuthError)
+    ),
+    security(("grant" = []))
+)]
+async fn list_workload_policies(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+) -> Response {
+    if !access.allows(Scope::InstanceAdmin, None, None) {
+        return deny(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Workload policies require an instance admin grant",
+            None,
+        );
+    }
+    let policies = match oidc::list_workload_policies(&state.pool).await {
+        Err(e) => {
+            tracing::error!(error = format!("{e:#}"), "workload trust list unavailable");
+            return db_unavailable();
+        }
+        Ok(policies) => policies,
+    };
+    no_store(Json(policies.iter().map(workload_response).collect::<Vec<_>>()).into_response())
+}
+
+/// `DELETE /api/v1/workload-trust/{id}`: drop a project policy
+/// (`instance:admin` bearer). In-flight exchanges that already matched
+/// still mint; new exchanges resolve no policy and read as
+/// `invalid_grant`.
+#[utoipa::path(
+    delete,
+    path = "/api/v1/workload-trust/{id}",
+    params(("id" = String, Path, description = "Workload policy id")),
+    responses(
+        (status = 200, description = "Workload policy removed", body = AuthError),
+        (status = 401, description = "No live grant", body = AuthError),
+        (status = 403, description = "Caller is not an instance admin", body = AuthError),
+        (status = 404, description = "Unknown policy", body = AuthError),
+        (status = 503, description = "Runner authority unavailable", body = AuthError)
+    ),
+    security(("grant" = []))
+)]
+async fn delete_workload_policy(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(id): Path<String>,
+) -> Response {
+    if !access.allows(Scope::InstanceAdmin, None, None) {
+        return deny(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Workload policies require an instance admin grant",
+            None,
+        );
+    }
+    if id.is_empty() || id.len() > 128 {
+        return deny(StatusCode::NOT_FOUND, "not_found", "Unknown policy", None);
+    }
+    let mut tx = match begin_immediate(&state.pool).await {
+        Err(e) => {
+            tracing::error!(
+                error = format!("{e:#}"),
+                "workload trust remove unavailable"
+            );
+            return db_unavailable();
+        }
+        Ok(tx) => tx,
+    };
+    if !matches!(oidc::delete_workload_policy(&mut tx, &id).await, Ok(true)) {
+        let _ = tx.rollback().await;
+        return deny(StatusCode::NOT_FOUND, "not_found", "Unknown policy", None);
+    }
+    let _ = write_audit(
+        &mut *tx,
+        &AuditEntry {
+            actor_id: access.principal_id.clone(),
+            grant_id: access.grant_id.clone(),
+            action: "workload-trust.remove".to_string(),
             project_id: None,
             target_id: None,
             sha: None,
@@ -5206,6 +5585,377 @@ mod tests {
             location(&ref_headers).starts_with("http://id.localhost:9080/operator/authorize?"),
             "stale assertion must trigger a fresh hand-off"
         );
+        h.finish().await;
+    }
+
+    fn workload_body(project_id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "project_id": project_id,
+            "scopes": ["project:deploy"],
+        })
+    }
+
+    /// A Cello-shaped fleet stub on loopback: account + federated discovery
+    /// plus JWKS, with the recorded issuer derived from the bound port.
+    async fn spawn_workload_fleet(
+        account: &str,
+        jwks: serde_json::Value,
+    ) -> (u16, String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let port = listener.local_addr().expect("addr").port();
+        let issuer = format!("http://127.0.0.1:{port}/_cello/oidc/accounts/{account}");
+        let federated = format!("{issuer}/federated");
+        let account_path = format!("/_cello/oidc/accounts/{account}");
+        let serve_issuer = issuer.clone();
+        let serve_federated = federated.clone();
+        let app = axum::Router::new()
+            .route(
+                &format!("{account_path}/.well-known/openid-configuration"),
+                axum::routing::get(move || {
+                    let issuer = serve_issuer.clone();
+                    async move {
+                        axum::Json(serde_json::json!({
+                            "issuer": issuer,
+                            "jwks_uri": "https://public.example.test/jwks.json",
+                        }))
+                    }
+                }),
+            )
+            .route(
+                &format!("{account_path}/federated/.well-known/openid-configuration"),
+                axum::routing::get(move || {
+                    let issuer = serve_federated.clone();
+                    async move {
+                        axum::Json(serde_json::json!({
+                            "issuer": issuer,
+                            "jwks_uri": "https://public.example.test/jwks.json",
+                        }))
+                    }
+                }),
+            )
+            .route(
+                &format!("{account_path}/.well-known/jwks.json"),
+                axum::routing::get(move || {
+                    let jwks = jwks.clone();
+                    async move { axum::Json(jwks) }
+                }),
+            );
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (port, issuer, handle)
+    }
+
+    /// A live project whose production deploy recorded `issuer`/`subject`.
+    async fn seed_workload_project(
+        h: &Harness,
+        slug: &str,
+        port: u16,
+        issuer: &str,
+        subject: &str,
+    ) -> String {
+        let app = h.seed_app(slug).await;
+        sqlx::query("UPDATE app SET listen_port = ? WHERE id = ?")
+            .bind(i64::from(port))
+            .bind(&app.id)
+            .execute(&h.state.pool)
+            .await
+            .expect("fleet port");
+        let deploy = crate::db::upsert_deploy(
+            &h.state.pool,
+            None,
+            &app.id,
+            None,
+            crate::models::DeployStatus::Deploying,
+            Some("abc1234"),
+            "deploying\n",
+        )
+        .await
+        .expect("deploying");
+        crate::db::upsert_deploy(
+            &h.state.pool,
+            Some(&deploy.id),
+            &app.id,
+            None,
+            crate::models::DeployStatus::Success,
+            Some("abc1234"),
+            "deploy complete\n",
+        )
+        .await
+        .expect("success");
+        sqlx::query(
+            "UPDATE deploy SET workload_issuer = ?, workload_federated_issuer = ?, workload_subject = ? WHERE id = ?",
+        )
+        .bind(issuer)
+        .bind(format!("{issuer}/federated"))
+        .bind(subject)
+        .bind(&deploy.id)
+        .execute(&h.state.pool)
+        .await
+        .expect("stamp");
+        app.id
+    }
+
+    async fn seed_workload_policy(h: &Harness, project_id: &str) {
+        let mut conn = h.state.pool.acquire().await.expect("acquire");
+        let principal = oidc::ensure_workload_principal(&mut conn, project_id)
+            .await
+            .expect("principal");
+        oidc::upsert_workload_policy(
+            &mut conn,
+            &oidc::NewWorkloadPolicy {
+                project_id: project_id.to_string(),
+                scopes: vec![Scope::ProjectDeploy],
+            },
+            &principal,
+        )
+        .await
+        .expect("policy");
+    }
+
+    const WORKLOAD_SUB: &str = "worker:0123456789abcdef0123456789abcdef";
+
+    fn workload_token(issuer: &str, aud: &str, sub: &str) -> String {
+        tk::mint(
+            issuer,
+            aud,
+            None,
+            Some(serde_json::json!({
+                "sub": sub,
+                "jti": format!("jti-{}", crate::models::new_id()),
+            })),
+        )
+    }
+
+    #[tokio::test]
+    async fn workload_trust_crud_gates_and_replaces() {
+        let h = Harness::new().await;
+        let app = h.seed_app("shop").await;
+        // Anonymous and non-admin bearers refuse.
+        let (status, _) = bearer_req(
+            &h,
+            "POST",
+            "/api/v1/workload-trust",
+            None,
+            Some(workload_body(&app.id)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let limited = limited_bearer(&h).await;
+        let (status, _) = bearer_req(
+            &h,
+            "POST",
+            "/api/v1/workload-trust",
+            Some(&limited),
+            Some(workload_body(&app.id)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) =
+            bearer_req(&h, "GET", "/api/v1/workload-trust", Some(&limited), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let admin = admin_bearer(&h).await;
+        // Unknown project, unknown scope, and empty scopes refuse.
+        let mut ghost = workload_body("does-not-exist");
+        ghost["scopes"] = serde_json::json!(["project:deploy"]);
+        let (status, _) = bearer_req(
+            &h,
+            "POST",
+            "/api/v1/workload-trust",
+            Some(&admin),
+            Some(ghost),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let mut bad_scope = workload_body(&app.id);
+        bad_scope["scopes"] = serde_json::json!(["instance:admin"]);
+        let (status, _) = bearer_req(
+            &h,
+            "POST",
+            "/api/v1/workload-trust",
+            Some(&admin),
+            Some(bad_scope),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let mut empty = workload_body(&app.id);
+        empty["scopes"] = serde_json::json!([]);
+        let (status, _) = bearer_req(
+            &h,
+            "POST",
+            "/api/v1/workload-trust",
+            Some(&admin),
+            Some(empty),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // Create, then a second POST replaces instead of stacking.
+        let (status, bytes) = bearer_req(
+            &h,
+            "POST",
+            "/api/v1/workload-trust",
+            Some(&admin),
+            Some(workload_body(&app.id)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let created: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        let id = created
+            .get("id")
+            .and_then(|v| v.as_str())
+            .expect("id")
+            .to_string();
+        assert_eq!(
+            created.get("project_id").and_then(|v| v.as_str()),
+            Some(app.id.as_str())
+        );
+        let mut replaced = workload_body(&app.id);
+        replaced["scopes"] = serde_json::json!(["project:read"]);
+        let (status, bytes) = bearer_req(
+            &h,
+            "POST",
+            "/api/v1/workload-trust",
+            Some(&admin),
+            Some(replaced),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let again: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(again.get("id").and_then(|v| v.as_str()), Some(id.as_str()));
+        assert_eq!(
+            again
+                .get("scopes")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len()),
+            Some(1)
+        );
+        let (status, bytes) =
+            bearer_req(&h, "GET", "/api/v1/workload-trust", Some(&admin), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let listed: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(listed.as_array().map(|a| a.len()), Some(1));
+        // Delete, then delete-again 404s.
+        let (status, _) = bearer_req(
+            &h,
+            "DELETE",
+            &format!("/api/v1/workload-trust/{id}"),
+            Some(&admin),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = bearer_req(
+            &h,
+            "DELETE",
+            &format!("/api/v1/workload-trust/{id}"),
+            Some(&admin),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        h.finish().await;
+    }
+
+    #[tokio::test]
+    async fn workload_exchange_mints_project_grant_and_replay_refuses() {
+        let h = Harness::new().await;
+        let (_port, issuer, _handle) = spawn_workload_fleet("noite-p-work", tk::jwks_value()).await;
+        let port: u16 = issuer
+            .split("127.0.0.1:")
+            .nth(1)
+            .and_then(|rest| rest.split('/').next())
+            .and_then(|p| p.parse().ok())
+            .expect("stub port");
+        let app_id = seed_workload_project(&h, "shop", port, &issuer, WORKLOAD_SUB).await;
+        seed_workload_policy(&h, &app_id).await;
+        let aud = h.state.config.public_api_origin();
+        let token = workload_token(&issuer, &aud, WORKLOAD_SUB);
+        let form = exchange_body(&token, oidc::ID_TOKEN_TYPE);
+        let (status, _, bytes) =
+            req(&h, "POST", "/oauth/token", None, Some(&form), DASH_ORIGIN).await;
+        assert_eq!(status, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(v.get("token_type").and_then(|t| t.as_str()), Some("Bearer"));
+        assert_eq!(
+            v.get("scope").and_then(|s| s.as_str()),
+            Some("project:deploy")
+        );
+        // Capped by the 5-minute token, not the hour.
+        let expires_in = v.get("expires_in").and_then(|e| e.as_i64()).expect("ttl");
+        assert!((290..=300).contains(&expires_in), "ttl {expires_in}");
+        let bearer = v
+            .get("access_token")
+            .and_then(|t| t.as_str())
+            .expect("token");
+        let access = crate::authority::authenticate(&h.state.pool, bearer)
+            .await
+            .expect("db")
+            .expect("live grant");
+        assert!(access.allows(Scope::ProjectDeploy, Some(&app_id), None));
+        assert!(!access.allows(Scope::ProjectDeploy, Some("other"), None));
+        assert!(!access.allows(Scope::InstanceAdmin, None, None));
+        let outcome: String = sqlx::query_scalar(
+            "SELECT outcome FROM audit_log WHERE action = 'oauth.token' ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(&h.state.pool)
+        .await
+        .expect("audit");
+        assert!(
+            outcome.starts_with("ok sub=worker:0123456789abcdef0123456789abcdef jti=jti-"),
+            "{outcome}"
+        );
+        // Replay the same token: the `jti` is spent.
+        let form = exchange_body(&token, oidc::ID_TOKEN_TYPE);
+        let (status, _, bytes) =
+            req(&h, "POST", "/oauth/token", None, Some(&form), DASH_ORIGIN).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        invalid_grant(&bytes);
+        // Wrong subject: same issuer, unrecorded worker.
+        let wrong = workload_token(&issuer, &aud, "worker:ffffffffffffffffffffffffffffffff");
+        let form = exchange_body(&wrong, oidc::ID_TOKEN_TYPE);
+        let (status, _, bytes) =
+            req(&h, "POST", "/oauth/token", None, Some(&form), DASH_ORIGIN).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        invalid_grant(&bytes);
+        h.finish().await;
+    }
+
+    #[tokio::test]
+    async fn workload_exchange_refuses_without_policy_or_identity() {
+        let h = Harness::new().await;
+        let (_port, issuer, _handle) = spawn_workload_fleet("noite-p-work", tk::jwks_value()).await;
+        let port: u16 = issuer
+            .split("127.0.0.1:")
+            .nth(1)
+            .and_then(|rest| rest.split('/').next())
+            .and_then(|p| p.parse().ok())
+            .expect("stub port");
+        let aud = h.state.config.public_api_origin();
+        // Recorded identity but no policy: default refuses.
+        let app_id = seed_workload_project(&h, "shop", port, &issuer, WORKLOAD_SUB).await;
+        let _ = app_id;
+        let form = exchange_body(
+            &workload_token(&issuer, &aud, WORKLOAD_SUB),
+            oidc::ID_TOKEN_TYPE,
+        );
+        let (status, _, bytes) =
+            req(&h, "POST", "/oauth/token", None, Some(&form), DASH_ORIGIN).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        invalid_grant(&bytes);
+        // Policy but a token for an unrecorded issuer: refuses.
+        seed_workload_policy(&h, "ghost-app").await;
+        let ghost = workload_token(
+            "https://ghost.example/_cello/oidc/accounts/noite-p-ghost",
+            &aud,
+            WORKLOAD_SUB,
+        );
+        let form = exchange_body(&ghost, oidc::ID_TOKEN_TYPE);
+        let (status, _, bytes) =
+            req(&h, "POST", "/oauth/token", None, Some(&form), DASH_ORIGIN).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        invalid_grant(&bytes);
         h.finish().await;
     }
 

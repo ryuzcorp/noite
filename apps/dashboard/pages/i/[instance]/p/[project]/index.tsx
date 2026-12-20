@@ -14,12 +14,15 @@ import {
   Blank,
   Kpi,
   KpiStrip,
+  Mono,
   Muted,
   Panel,
   Section,
   Status,
   LoadingRows,
 } from "../../../../_shared/ui/ui.tsx";
+import { CodeBlock } from "../../../../_instance/ui.tsx";
+import type { WorkloadIdentity } from "../../../../_shared/runner/api.ts";
 import {
   deploymentRow,
   deploymentTarget,
@@ -782,6 +785,8 @@ export default function ProjectOverviewPage() {
             </div>
           </Section>
 
+          <WorkloadIdentitySection identity={servingAttempt?.workloadIdentity ?? null} />
+
           <Section title="Last 24 hours">
             <KpiStrip>
               <Kpi
@@ -967,5 +972,114 @@ export default function ProjectOverviewPage() {
 
       <ToastRegion message={notifier.message()} />
     </div>
+  );
+}
+
+function awsSnippet(issuer: string, subject: string): string {
+  const provider = issuer.replace(/^https:\/\//, "");
+  return `{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Principal": { "Federated": "arn:aws:iam::<account-id>:oidc-provider/${provider}" },
+    "Action": "sts:AssumeRoleWithWebIdentity",
+    "Condition": { "StringEquals": {
+      "${provider}:aud": "sts.amazonaws.com",
+      "${provider}:sub": "${subject}"
+    } }
+  }]
+}`;
+}
+
+function gcpSnippet(issuer: string, subject: string): string {
+  return `gcloud iam workload-identity-pools providers create-oidc wl-provider \\
+  --workload-identity-pool=projects/<number>/locations/global/workloadIdentityPools/<pool> \\
+  --issuer-uri="${issuer}/federated" \\
+  --attribute-mapping="google.subject=assertion.sub" \\
+  --attribute-condition="assertion.sub == '${subject}'"`;
+}
+
+function anthropicSnippet(subject: string): string {
+  return `{
+  "organization_id": "<org-uuid>",
+  "federation_rule_id": "<rule-uuid>",
+  "rules": [{ "claim": "sub", "values": ["${subject}"] }]
+}`;
+}
+
+function openaiSnippet(subject: string): string {
+  return `{
+  "identity": "<identity-id>",
+  "service_account_id": "sa_<id>",
+  "rules": [{ "claim": "sub", "values": ["${subject}"] }]
+}`;
+}
+
+function WorkloadIdentitySection({ identity }: { identity?: WorkloadIdentity | null }) {
+  if (!identity) {
+    return (
+      <Section title="Workload identity">
+        <Panel>
+          <Blank
+            text="No OIDC bindings on the serving deployment. Declare oidc_tokens to mint worker JWTs."
+            cli="oidc_tokens"
+          />
+        </Panel>
+      </Section>
+    );
+  }
+  return (
+    <Section title="Workload identity">
+      <Panel>
+        <div class={stylex.attrs(styles.prodGrid).class}>
+          <div class={stylex.attrs(styles.metaCell).class}>
+            <span class={stylex.attrs(styles.metaLabel).class}>Issuer</span>
+            <span class={stylex.attrs(styles.metaValue).class}>
+              <Mono title={identity.issuer}>{identity.issuer}</Mono>
+            </span>
+          </div>
+          <div class={stylex.attrs(styles.metaCell).class}>
+            <span class={stylex.attrs(styles.metaLabel).class}>Federated issuer</span>
+            <span class={stylex.attrs(styles.metaValue).class}>
+              <Mono title={identity.federatedIssuer}>{identity.federatedIssuer}</Mono>
+            </span>
+          </div>
+          <div class={stylex.attrs(styles.metaCell).class}>
+            <span class={stylex.attrs(styles.metaLabel).class}>Subject</span>
+            <span class={stylex.attrs(styles.metaValue).class}>
+              <Mono title={identity.subject}>{identity.subject}</Mono>
+            </span>
+          </div>
+        </div>
+        <div class={stylex.attrs(styles.prodGrid).class}>
+          <div class={stylex.attrs(styles.metaCell).class}>
+            <span class={stylex.attrs(styles.metaLabel).class}>AWS trust policy</span>
+            <CodeBlock
+              label="AWS IAM trust policy"
+              text={awsSnippet(identity.issuer, identity.subject)}
+            />
+          </div>
+          <div class={stylex.attrs(styles.metaCell).class}>
+            <span class={stylex.attrs(styles.metaLabel).class}>GCP provider</span>
+            <CodeBlock
+              label="GCP workload identity provider"
+              text={gcpSnippet(identity.issuer, identity.subject)}
+            />
+          </div>
+          <div class={stylex.attrs(styles.metaCell).class}>
+            <span class={stylex.attrs(styles.metaLabel).class}>Anthropic federation rule</span>
+            <CodeBlock
+              label="Anthropic federation rule"
+              text={anthropicSnippet(identity.subject)}
+            />
+          </div>
+          <div class={stylex.attrs(styles.metaCell).class}>
+            <span class={stylex.attrs(styles.metaLabel).class}>OpenAI identity</span>
+            <CodeBlock label="OpenAI identity" text={openaiSnippet(identity.subject)} />
+          </div>
+        </div>
+        <Muted>Templates: replace the bracketed ids with your own.</Muted>
+      </Panel>
+    </Section>
   );
 }

@@ -50,9 +50,13 @@ import {
 } from "../../_shared/ui/ui.tsx";
 import {
   addOidcTrust,
+  addWorkloadTrust,
   deleteOidcTrust,
+  deleteWorkloadTrust,
   listOidcTrust,
+  listWorkloadTrust,
   type OidcTrustPolicy,
+  type WorkloadTrustPolicy,
 } from "../../_instance/client.ts";
 import { readConsoleState, type InstanceSummary } from "../../_console/console.ts";
 import { absoluteTime, timeAgo } from "../../_shared/runner/format.ts";
@@ -182,21 +186,42 @@ function TokensBody({
   const workflowPattern = atom("");
   const scopes = atom<readonly string[]>(["project:read"]);
 
+  const workloadPolicies = atom<WorkloadTrustPolicy[] | null>(null);
+  const workloadLoading = atom(true);
+  const workloadError = atom<unknown | null>(null);
+  const workloadNotice = atom<string | null>(null);
+  const workloadFormError = atom<string | null>(null);
+  const workloadActionError = atom<string | null>(null);
+  const workloadWorking = atom(false);
+  const workloadConfirmRemove = atom<WorkloadTrustPolicy | null>(null);
+  const workloadProjectId = atom("");
+  const workloadScopes = atom<readonly string[]>(["project:deploy"]);
+
   const { projects, loading: projectsLoading, error: projectsError } = useProjects(runnerUrl);
 
   async function loadPolicies(): Promise<void> {
     if (!canAdmin) {
       loading.set(false);
+      workloadLoading.set(false);
       return;
     }
     loading.set(true);
     loadError.set(null);
+    workloadLoading.set(true);
+    workloadError.set(null);
     try {
       policies.set(await listOidcTrust(runnerUrl));
     } catch (error) {
       loadError.set(error);
     } finally {
       loading.set(false);
+    }
+    try {
+      workloadPolicies.set(await listWorkloadTrust(runnerUrl));
+    } catch (error) {
+      workloadError.set(error);
+    } finally {
+      workloadLoading.set(false);
     }
   }
 
@@ -283,6 +308,53 @@ function TokensBody({
     }
   }
 
+  async function addWorkloadPolicy(): Promise<void> {
+    workloadFormError.set(null);
+    workloadNotice.set(null);
+    workloadActionError.set(null);
+    const project = workloadProjectId().trim();
+    if (project === "") {
+      workloadFormError.set("Enter the project id.");
+      return;
+    }
+    const picked = [...workloadScopes()];
+    if (picked.length === 0) {
+      workloadFormError.set("Pick at least one scope.");
+      return;
+    }
+    workloadWorking.set(true);
+    try {
+      await addWorkloadTrust(runnerUrl, { project_id: project, scopes: picked });
+      workloadNotice.set("Workload policy saved.");
+      workloadProjectId.set("");
+      workloadPolicies.set(await listWorkloadTrust(runnerUrl));
+    } catch (error) {
+      workloadFormError.set(errorText(error));
+    } finally {
+      workloadWorking.set(false);
+    }
+  }
+
+  async function removeWorkloadPolicy(): Promise<void> {
+    const target = workloadConfirmRemove();
+    if (target === null) {
+      return;
+    }
+    workloadWorking.set(true);
+    workloadActionError.set(null);
+    workloadNotice.set(null);
+    try {
+      await deleteWorkloadTrust(runnerUrl, target.id);
+      workloadNotice.set("Workload policy removed.");
+      workloadPolicies.set(await listWorkloadTrust(runnerUrl));
+    } catch (error) {
+      workloadActionError.set(errorText(error));
+    } finally {
+      workloadConfirmRemove.set(null);
+      workloadWorking.set(false);
+    }
+  }
+
   if (!canAdmin) {
     return (
       <div class={stylex.attrs(styles.stack).class}>
@@ -301,8 +373,10 @@ function TokensBody({
   }
 
   const policyRows = policies();
+  const workloadRows = workloadPolicies();
   const scopeOptions = SCOPES.filter((option) => option.scope.startsWith("project:"));
   const pending = confirmRemove();
+  const workloadPending = workloadConfirmRemove();
 
   return (
     <div class={stylex.attrs(styles.stack).class}>
@@ -330,6 +404,16 @@ function TokensBody({
       {actionError() === null ? null : (
         <Note tone="destructive" title="Cannot remove trust policy">
           {actionError()}
+        </Note>
+      )}
+      {workloadNotice() === null ? null : (
+        <Note tone="success" title="Done">
+          {workloadNotice()}
+        </Note>
+      )}
+      {workloadActionError() === null ? null : (
+        <Note tone="destructive" title="Cannot remove workload policy">
+          {workloadActionError()}
         </Note>
       )}
 
@@ -526,6 +610,116 @@ function TokensBody({
         </Panel>
       </Section>
 
+      <Section
+        title="Workload trust policies"
+        aside={<span>{workloadRows === null ? "loading" : `${workloadRows.length} total`}</span>}
+      >
+        {workloadLoading() && workloadRows === null ? (
+          <LoadingRows count={2} />
+        ) : workloadRows === null || workloadRows.length === 0 ? (
+          <Panel>
+            <Blank
+              text="No workload policies yet. Workers exchange nothing until an operator registers their project."
+              cli="POST /api/v1/workload-trust"
+            />
+          </Panel>
+        ) : (
+          <Panel>
+            <div class={tableContainer()}>
+              <table class={table()}>
+                <thead class={tableHeader()}>
+                  <tr class={tableRow()}>
+                    <th class={tableHead()}>Project</th>
+                    <th class={tableHead()}>Scopes</th>
+                    <th class={tableHead()}>Created</th>
+                    <TableActionsHead />
+                  </tr>
+                </thead>
+                <tbody class={tableBody()}>
+                  {workloadRows.map((policy) => (
+                    <tr key={policy.id} class={tableRow()}>
+                      <td class={tableCell()}>
+                        <div class={stylex.attrs(styles.monoCell).class}>
+                          <span class={stylex.attrs(styles.monoSmall).class}>
+                            {policy.project_id}
+                          </span>
+                          <span class={stylex.attrs(styles.monoSmall).class}>{policy.id}</span>
+                        </div>
+                      </td>
+                      <td class={tableCell()}>
+                        <ScopeChips scopes={policy.scopes} />
+                      </td>
+                      <td class={tableCell()}>
+                        <Muted title={absoluteTime(policy.created_at)}>
+                          {timeAgo(policy.created_at)}
+                        </Muted>
+                      </td>
+                      <td class={`${tableCell()} ${stylex.attrs(styles.actions).class}`}>
+                        <button
+                          type="button"
+                          class={button({ variant: "outline", size: "sm" })}
+                          disabled={workloadWorking()}
+                          onclick={() => workloadConfirmRemove.set(policy)}
+                        >
+                          Delete
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </Panel>
+        )}
+      </Section>
+
+      <Section title="Add workload policy">
+        <Panel>
+          <PanelPad>
+            <div class={stylex.attrs(styles.form).class}>
+              <FormGrid>
+                <FormField id="workload-project" labelText="Project id">
+                  <MonoInput
+                    id="workload-project"
+                    value={workloadProjectId()}
+                    placeholder="app"
+                    onInput={(value) => workloadProjectId.set(value)}
+                  />
+                </FormField>
+              </FormGrid>
+              <ScopeCheckList
+                options={scopeOptions}
+                lockedScopes={[]}
+                picked={workloadScopes()}
+                onToggle={(scope, on) => {
+                  const next = workloadScopes().filter((item) => item !== scope);
+                  workloadScopes.set(on ? [...next, scope] : next);
+                }}
+              />
+              <Muted>
+                One policy per project; saving again replaces the scopes. A policy can only grant
+                scopes the creating admin holds.
+              </Muted>
+              {workloadFormError() === null ? null : (
+                <Note tone="destructive" title="Cannot save workload policy">
+                  {workloadFormError()}
+                </Note>
+              )}
+              <Row>
+                <button
+                  type="button"
+                  class={button()}
+                  disabled={workloadWorking()}
+                  onclick={() => void addWorkloadPolicy()}
+                >
+                  {workloadWorking() ? "Saving…" : "Save workload policy"}
+                </button>
+              </Row>
+            </div>
+          </PanelPad>
+        </Panel>
+      </Section>
+
       <Section title="GitHub Actions example">
         <Panel>
           <PanelPad>
@@ -584,6 +778,24 @@ function TokensBody({
           }
         }}
         onConfirm={() => void removePolicy()}
+      />
+      <ConfirmDialog
+        open={workloadPending !== null}
+        title="Delete workload policy?"
+        description={
+          workloadPending === null
+            ? ""
+            : `Workers of project ${workloadPending.project_id} will stop exchanging tokens.`
+        }
+        confirmLabel="Delete policy"
+        destructive
+        busy={workloadWorking()}
+        onClose={() => {
+          if (!workloadWorking()) {
+            workloadConfirmRemove.set(null);
+          }
+        }}
+        onConfirm={() => void removeWorkloadPolicy()}
       />
     </div>
   );

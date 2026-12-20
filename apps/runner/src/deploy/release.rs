@@ -1576,22 +1576,27 @@ pub(crate) async fn deploy_inner_stages(
         .await?;
     // Workload identity the new generation serves (see
     // `deploy::oidc_identity`): when the activated config carries OIDC
-    // bindings, stamp the deploy row with the issuer pair and subject the
-    // fleet publishes — the dashboard trust snippets and the authority's
-    // workload-token exchange read them back. Best-effort like the
-    // sourcemaps above: the deploy already succeeded, so a failure is a
-    // log line, never a failed deploy. The config is re-read from the
-    // staged deploy root (the trusted deploy data, never the app row),
-    // the same source the success above recorded as the deployed config.
+    // bindings, read back what the fleet serves and stamp the deploy row
+    // with the issuer pair and subject — the dashboard trust snippets and
+    // the authority's workload-token exchange read them back. Best-effort
+    // like the sourcemaps above: traffic already routes to the new
+    // generation, so failing the row now would lie about what serves — a
+    // failure is a log line, never a failed deploy, and the exchange fails
+    // closed until the next successful deploy records it. The stamp itself
+    // is a guarded writer (the row must still read `success`), and the
+    // account id is the runner-assigned one the spawn set — never derived.
+    // The config is re-read from the staged deploy root (the trusted
+    // deploy data, never the app row), the same source the success above
+    // recorded as the deployed config.
     {
-        let (fleet_bucket, origin) = match target.environment() {
+        let (account_id, listen_port) = match target.environment() {
             Some(env) => (
-                env.fleet_bucket.as_str(),
-                crate::deploy::oidc_identity::origin_for_env(cfg, env),
+                crate::deploy::oidc_identity::account_id_for_env(&env.id),
+                env.listen_port,
             ),
             None => (
-                app.fleet_bucket.as_str(),
-                crate::deploy::oidc_identity::origin_for_app(cfg, app),
+                crate::deploy::oidc_identity::account_id_for_app(&app.id),
+                app.listen_port,
             ),
         };
         if let Some(deploy_id) = progress.id.clone() {
@@ -1599,8 +1604,8 @@ pub(crate) async fn deploy_inner_stages(
             if let Err(e) = crate::deploy::oidc_identity::record_if_oidc(
                 pool,
                 &deploy_id,
-                &origin,
-                fleet_bucket,
+                &account_id,
+                listen_port,
                 &app.slug,
                 activated.as_deref(),
             )

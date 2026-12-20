@@ -270,6 +270,8 @@ jobs:
           void_project
           void_upload
           void_worker_store_staging
+          workload_jti
+          workload_policies
           EOF
 
   # The e2e harness (specs, helpers, setup) is otherwise only compiled when

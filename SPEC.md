@@ -18,7 +18,7 @@ Noite (`v0.3`) is a single-container, self-hostable Workers-compatible PaaS and 
 ### Tenancy Modes
 
 1. **Single-team self-hosted (`single` / `multi`):** Single trusted team boundary with runner-owned principals, revocable scoped grants, `NOITE_MASTER_KEY` KEK derivation, optional per-fleet cgroup memory caps, and Replay network fencing.
-2. **Full managed-cloud platform profile (`NOITE_TENANCY=cloud`):** Strict fail-closed execution substrate for hosted platforms (such as Outer): per-project fleets/builds uids, cgroup caps, egress fencing and required scoped bucket credentials, with every Noite platform surface enabled (MCP, Replay, sandboxes, GitHub App, OIDC trust, human sign-in/OAuth/console, pairing, invites) and tenant fleets bindable behind signed publish manifests (`publish-gate`) and `edge-auth` hooks; audit rows attribute to scoped service grants. The retired `hosted` profile name is rejected, not aliased.
+2. **Full managed-cloud platform profile (`NOITE_TENANCY=cloud`):** Strict fail-closed execution substrate for hosted platforms (such as Outer): per-project fleets/builds uids, cgroup caps, egress fencing and required scoped bucket credentials, with every Noite platform surface enabled (MCP, Replay, sandboxes, GitHub App, OIDC trust — GitHub Actions and Cello workload identity — human sign-in/OAuth/console, pairing, invites) and tenant fleets bindable behind signed publish manifests (`publish-gate`) and `edge-auth` hooks; audit rows attribute to scoped service grants. The retired `hosted` profile name is rejected, not aliased.
 
 ### Cloud platform surfaces
 

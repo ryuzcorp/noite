@@ -344,14 +344,24 @@ pub struct TenantFleetEnv<'a> {
     pub install_tag: &'a str,
     pub inherited: &'a [(String, String)],
     /// The fleet's public project origin (`https://<slug>.<base>`, or the
-    /// environment host for a preview fleet): Cello derives the account
-    /// OIDC issuer from it (`CELLO_PUBLIC_URL` → `<origin>/_cello/oidc/…`),
+    /// environment host for a preview fleet): Cello publishes the account
+    /// OIDC issuer under it (`CELLO_PUBLIC_URL` → `<origin>/_cello/oidc/…`),
     /// so the fleet's workload-identity endpoints are reachable on the
     /// project's own host. `None` for fleets with no public host (replay
     /// sides): no knob is set and the issuer falls back to the loopback
     /// listen address. Runner-owned like every other `CELLO_*` knob —
     /// tenant env can never override it.
     pub public_origin: Option<&'a str>,
+    /// The fleet's Cello OIDC account id, assigned by the runner
+    /// ([`crate::deploy::oidc_identity::account_id_for_app`] /
+    /// `account_id_for_env`): Cello uses it verbatim instead of hashing
+    /// the bucket identity, so the runner knows the account by
+    /// construction and the identity survives bucket moves. `None` for
+    /// fleets that never record identity (replay sides): nothing is set.
+    /// `db::env_reserved` refuses every `CELLO_*` tenant row one layer up,
+    /// so a tenant can never override it — same posture as
+    /// `CELLO_PUBLIC_URL`.
+    pub oidc_account_id: Option<&'a str>,
 }
 
 /// Full environment for one tenant fleet spawn, in apply order: tenant
@@ -497,6 +507,12 @@ pub fn tenant_fleet_env(input: &TenantFleetEnv<'_>) -> Vec<(String, String)> {
     if let Some(origin) = input.public_origin.filter(|o| !o.trim().is_empty()) {
         put("CELLO_PUBLIC_URL", origin.trim().to_string());
     }
+    // The fleet's explicit OIDC account id (see `oidc_identity`): the
+    // runner assigns it, so the deploy-time record and the exchange-time
+    // lookup know the account without deriving Cello's bucket hash.
+    if let Some(account) = input.oidc_account_id.filter(|a| !a.trim().is_empty()) {
+        put("CELLO_OIDC_ACCOUNT_ID", account.trim().to_string());
+    }
     // The fleet reaches the engine only through its own proxy socket.
     // Without one (sandboxing off, or the socket unservable) the spawn sets
     // a dead socket rather than leaving `DOCKER_HOST` unset: an unset
@@ -564,6 +580,7 @@ mod tests {
             "CELLO_TRUST_FORWARDED_HEADERS",
             "CELLO_OPERATOR_TOKEN",
             "CELLO_PUBLIC_URL",
+            "CELLO_OIDC_ACCOUNT_ID",
             "CELLO_EGRESS",
             "CELLO_EGRESS_ALLOW",
             "CELLO_MEMORY_SCOPE",
@@ -660,6 +677,7 @@ mod tests {
             install_tag: "a1b2c3d4",
             inherited,
             public_origin: None,
+            oidc_account_id: None,
         }
     }
 
@@ -757,6 +775,31 @@ mod tests {
         let mut blank = tenant_input(&cfg, &[], &inherited);
         blank.public_origin = Some("   ");
         assert!(!flattened(&tenant_fleet_env(&blank)).contains_key("CELLO_PUBLIC_URL"));
+    }
+
+    /// The explicit OIDC account id reaches the spawn verbatim, and is
+    /// absent when the scope has none (replay sides) — never smuggled from
+    /// tenant env (every `CELLO_*` row is refused one layer up).
+    #[test]
+    fn explicit_account_id_reaches_the_spawn() {
+        let cfg = test_cfg(Tenancy::Single);
+        let inherited = inherited(hostile_lookup(&[]));
+        let tenant_env = vec![(
+            "CELLO_OIDC_ACCOUNT_ID".to_string(),
+            "noite-p-evil".to_string(),
+        )];
+        let mut input = tenant_input(&cfg, &tenant_env, &inherited);
+        input.oidc_account_id = Some("noite-p-abc");
+        let flat = flattened(&tenant_fleet_env(&input));
+        assert_eq!(flat["CELLO_OIDC_ACCOUNT_ID"], "noite-p-abc");
+        input.oidc_account_id = None;
+        assert!(!flattened(&tenant_fleet_env(&input)).contains_key("CELLO_OIDC_ACCOUNT_ID"));
+        let blank = {
+            let mut blank = tenant_input(&cfg, &[], &inherited);
+            blank.oidc_account_id = Some("   ");
+            blank
+        };
+        assert!(!flattened(&tenant_fleet_env(&blank)).contains_key("CELLO_OIDC_ACCOUNT_ID"));
     }
 
     /// The full spawn contract: nothing outside the allowlist plus the

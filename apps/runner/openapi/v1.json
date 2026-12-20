@@ -7404,6 +7404,54 @@
         ],
         "type": "object"
       },
+      "WorkloadPolicyRequest": {
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "scopes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "project_id",
+          "scopes"
+        ],
+        "type": "object"
+      },
+      "WorkloadPolicyResponse": {
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "principal_id": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "scopes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "principal_id",
+          "project_id",
+          "scopes",
+          "created_at"
+        ],
+        "type": "object"
+      },
       "WriteEmbargoBody": {
         "additionalProperties": false,
         "description": "`POST /api/v1/projects` write-embargo descriptor. Only the generic\ntransfer-destination kind exists while the inbound import/abort path is\nstill local; an unknown kind is refused before any row.",
@@ -15693,6 +15741,210 @@
             "grant": []
           }
         ],
+        "tags": []
+      }
+    },
+    "/api/v1/workload-trust": {
+      "get": {
+        "operationId": "list_workload_policies",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/WorkloadPolicyResponse"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Workload policy list, newest first"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthError"
+                }
+              }
+            },
+            "description": "No live grant"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthError"
+                }
+              }
+            },
+            "description": "Caller is not an instance admin"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthError"
+                }
+              }
+            },
+            "description": "Runner authority unavailable"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "summary": "`GET /api/v1/workload-trust`: every registered project policy, newest\nfirst (`instance:admin` bearer). Policies hold no secrets.",
+        "tags": []
+      },
+      "post": {
+        "operationId": "create_workload_policy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkloadPolicyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkloadPolicyResponse"
+                }
+              }
+            },
+            "description": "Workload policy registered (created or replaced)"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthError"
+                }
+              }
+            },
+            "description": "Malformed project, scope, or unknown project"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthError"
+                }
+              }
+            },
+            "description": "No live grant"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthError"
+                }
+              }
+            },
+            "description": "Caller is not an instance admin or the policy exceeds their grant"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthError"
+                }
+              }
+            },
+            "description": "Runner authority unavailable"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "summary": "`POST /api/v1/workload-trust`: register (or replace) the project policy\nthat lets the project's Cello workers exchange their JWTs for\nshort-lived project grants (`instance:admin` only). No row is the\ndefault, and the default refuses — a project exchanges nothing until an\noperator registers it. The policy's scopes must sit inside what the\ncreating admin holds on the project — an admin cannot delegate what\nthey do not hold.",
+        "tags": []
+      }
+    },
+    "/api/v1/workload-trust/{id}": {
+      "delete": {
+        "operationId": "delete_workload_policy",
+        "parameters": [
+          {
+            "description": "Workload policy id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthError"
+                }
+              }
+            },
+            "description": "Workload policy removed"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthError"
+                }
+              }
+            },
+            "description": "No live grant"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthError"
+                }
+              }
+            },
+            "description": "Caller is not an instance admin"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthError"
+                }
+              }
+            },
+            "description": "Unknown policy"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthError"
+                }
+              }
+            },
+            "description": "Runner authority unavailable"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "summary": "`DELETE /api/v1/workload-trust/{id}`: drop a project policy\n(`instance:admin` bearer). In-flight exchanges that already matched\nstill mint; new exchanges resolve no policy and read as\n`invalid_grant`.",
         "tags": []
       }
     },
