@@ -1,5 +1,6 @@
 //! Storage inventory over the deployed wrangler config, plus the shared
-//! wrangler parsing. Backends live in `d1` / `durable` / `r2`.
+//! wrangler parsing. Backends live in `d1` / `durable` / `kv` / `r2`, all
+//! over the [`admin`] HTTP client to the target fleet's internal listener.
 use anyhow::Context;
 use serde::Serialize;
 use serde_json::Value;
@@ -9,8 +10,11 @@ use crate::credentials::Scope;
 use crate::models::{App, Environment};
 use crate::{deploy::source, git::forge};
 
+pub mod admin;
 pub mod d1;
 pub mod durable;
+#[cfg(test)]
+pub(crate) mod fake_admin;
 pub mod kv;
 pub mod r2;
 
@@ -21,20 +25,13 @@ pub use d1::{
 };
 pub use durable::do_instances;
 pub use r2::{r2_delete_many, r2_get, r2_get_stream, r2_list, r2_put, r2_raw, R2Stream};
-/// Where one storage call reads or writes: production (the app's own fleet
-/// bucket) or one preview environment (its own `envs/<slug>/<label>` bucket
-/// prefix, stack spec §4.2). [`TargetStore::scope`] names the credential scope
-/// for the call; the CLI env is built scoped to that prefix by
-/// [`crate::host::s3::cello_cli_env_scoped`] (same issuance as the release
-/// command), so a preview call carries keys that cannot name the
-/// production prefix even with a crafted bucket — on installs with scoped
-/// credential providers (the bundled RustFS or MinIO). Root-key installs
-/// (single-tenant on root credentials, or `Auto` resolving to AWS/R2) mint
-/// no scoped keys and fall back to root keys (see
-/// [`crate::host::s3::cello_cli_env_scoped`]), exactly like the release
-/// command. The Durable Object probe
-/// ports and the token it presents come from the same side, so a preview
-/// inspection can never touch the production fleet. `Copy` so call sites
+/// Where one storage call reads or writes: production (the app's own fleet)
+/// or one preview environment (its own fleet, stack spec §4.2).
+/// [`TargetStore::scope`] names the credential scope for the call; the
+/// admin client mints that scope's operator token (the same row the fleet
+/// spawn minted, so the same token the node was born with), and the call
+/// dials the target's own [`TargetStore::internal_port`] — so a preview
+/// call can never touch the production fleet. `Copy` so call sites
 /// and tests pass it by value.
 #[derive(Debug, Clone, Copy)]
 pub struct TargetStore<'a> {
@@ -43,14 +40,6 @@ pub struct TargetStore<'a> {
 }
 
 impl<'a> TargetStore<'a> {
-    /// The fleet bucket the call addresses.
-    pub fn bucket(self) -> &'a str {
-        match self.env {
-            Some(env) => env.fleet_bucket.as_str(),
-            None => self.app.fleet_bucket.as_str(),
-        }
-    }
-
     /// The credential scope for the call: [`Scope::environment`] for a
     /// preview (keys minted for the preview's own prefix only, never
     /// production's), [`Scope::app`] for production.
@@ -61,8 +50,8 @@ impl<'a> TargetStore<'a> {
         }
     }
 
-    /// The internal port the Durable Object probe dials: the preview
-    /// fleet's own listener when one is addressed.
+    /// The internal port every data call dials: the fleet's own listener,
+    /// the preview fleet's own listener when one is addressed.
     pub fn internal_port(self) -> Option<i64> {
         match self.env {
             Some(env) => env.internal_port,
