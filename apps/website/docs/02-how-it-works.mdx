@@ -1,6 +1,6 @@
 ---
 title: How it works
-description: The headless runner supervises Caddy and one Cello fleet per app over one S3 bucket; the console proxies /api/v1; deploys arrive by Git, Void CLI or GitHub.
+description: The headless runner supervises Caddy and one Cello fleet per project over one S3 bucket; the console proxies /api/v1; deploys arrive by Git, Void CLI or GitHub.
 ---
 
 Noite is one image, `ghcr.io/ryuzcorp/noite`. Inside it the Rust runner is PID 1 under `tini` and supervises the edge, Cello fleets and build processes. State lives in one S3 bucket (bundled RustFS by default); the `/data` volume is a rebuildable cache. The runner is headless, with no login page or control UI of its own: the optional **Noite Console** at [app.noite.now](https://app.noite.now) — or a self-hosted copy — is a separate Void app that talks to the runner's `/api/v1` API.
@@ -11,8 +11,8 @@ Noite is one image, `ghcr.io/ryuzcorp/noite`. Inside it the Rust runner is PID 1
 tini (PID 1: reaps zombies, forwards signals)
 └── noite-runner                        root; API on 127.0.0.1:8080
     ├── caddy run                      :80/:443 (or Cloudflare Tunnel ingress), admin 127.0.0.1:2019
-    ├── cello tenant fleet × N         uid per app; listener on 127.0.0.1:{p}, internal 127.0.0.1:{p+1}
-    └── bun / node / sh                installs, builds and release, one uid per app, transient
+    ├── cello tenant fleet × N         uid per project; listener on 127.0.0.1:{p}, internal 127.0.0.1:{p+1}
+    └── bun / node / sh                installs, builds and release, one uid per project, transient
 ```
 
 The runner owns every child's lifecycle: it spawns fleets as needed, restarts them with 1–30 s backoff, and sends SIGTERM followed by SIGKILL past the stop budget. There is no second supervisor. The runner also serves **Noite ID** at `id.<domain>` and the MCP endpoint at `/api/v1/mcp`.
@@ -27,18 +27,18 @@ The browser never holds a runner token. The console needs a D1 database, `CONSOL
 
 ## Ports and routing
 
-Published: `:80`/`:443` (host `HTTP_PORT`/`HTTPS_PORT`, default 9080/9443 for local Compose), or no inbound ports at all with [Cloudflare Tunnel](/self-hosting/protection#cloudflare-tunnel) ingress. `:8080` (runner API) is published only by the e2e lane. Each app takes two fleet ports from `NOITE_FLEET_PORTS` (default `20000-29999`); both Cello listeners bind `127.0.0.1`, so fleet ports are never published and only the co-located edge can reach them. Exhaustion is an error instead of wandering into ephemeral ports.
+Published: `:80`/`:443` (host `HTTP_PORT`/`HTTPS_PORT`, default 9080/9443 for local Compose), or no inbound ports at all with [Cloudflare Tunnel](/self-hosting/protection#cloudflare-tunnel) ingress. `:8080` (runner API) is published only by the e2e lane. Each project takes two fleet ports from `NOITE_FLEET_PORTS` (default `20000-29999`); both Cello listeners bind `127.0.0.1`, so fleet ports are never published and only the co-located edge can reach them. Exhaustion is an error instead of wandering into ephemeral ports.
 
 Caddy routes by `Host`:
 
 | Host | Reaches |
 | --- | --- |
 | `api.<domain>` | Runner API (`/api/v1`), OAuth endpoints and MCP |
-| `git.<domain>` | Git smart-HTTP for app repositories |
+| `git.<domain>` | Git smart-HTTP for project repositories |
 | `id.<domain>` | Noite ID passkey provider and OIDC issuer |
-| `<slug>.<domain>` | An app's production fleet |
+| `<slug>.<domain>` | A project's production fleet |
 | `<slug-prefix>-p-<hash8>.<domain>` | A [preview environment](/apps/environments)'s fleet (flat canonical host; legacy two-level hosts are accepted only by the gate) |
-| Verified custom domains | The app that proved ownership |
+| Verified custom domains | The project that proved ownership |
 
 The edge also enforces request-rate limits before traffic reaches a worker and cancels traffic for fenced projects; see [Edge protection](/self-hosting/protection). Certificates are issued on demand and gated so only live configured hosts get one.
 
@@ -62,7 +62,7 @@ The bundled RustFS store provides this bucket with zero configuration; productio
 
 `git push` hits smart-HTTP at `git.<domain>/<slug>` with Basic auth: username `git`, password a grant bearer that carries `project:deploy` (a push) or `project:read` (a fetch). Never embed the grant in the remote URL; let Git prompt or use a credential helper.
 
-receive-pack writes the tip as `refs/heads/main/<sha>.bundle` plus the `MANIFEST.json` linearization point, so a half-written push stays invisible. Unknown slugs answer 404 — pushing never creates an app. A push must fast-forward unless the grant carries `admin`. Every push to the production branch deploys; pushes to other branches can feed preview environments.
+receive-pack writes the tip as `refs/heads/main/<sha>.bundle` plus the `MANIFEST.json` linearization point, so a half-written push stays invisible. Unknown slugs answer 404 — pushing never creates a project. A push must fast-forward unless the grant carries `admin`. Every push to the production branch deploys; pushes to other branches can feed preview environments.
 
 ### Stock Void CLI
 

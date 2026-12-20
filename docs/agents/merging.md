@@ -4,7 +4,7 @@ Mechanics behind the merging rules in `AGENTS.md`. Read before pushing to `main`
 
 ## Direct commits to `main`
 
-- Maintainers push small, dependency-ordered commits directly to `main`; no PR or merge queue is required. Keep `.husky/pre-commit` enabled: it runs the read-only staged-candidate gates (lint/format, changelog, test hygiene, Rust fmt/tests) without rewriting the worktree, and `ci.yml` runs the full hosted gate on every push to `main`.
+- Maintainers push small, dependency-ordered commits directly to `main`; no PR or merge queue is required. Keep `.husky/pre-commit` enabled: it runs the read-only staged-candidate gates (lint/format, changelog, test hygiene, Rust fmt/tests) without rewriting the worktree, and `ci.yml` runs the full GitHub-hosted gate on every push to `main`.
 - Review changes to credentials, network fencing, isolation and state transitions independently before pushing. `.github/security-paths.yml` lists change-sensitive paths (auth, isolation, secrets, the image, the gates): on a PR, `security-gate` fails until a reviewer — never the author — adds `security-reviewed` (each push strips it; labelling re-runs only `security-gate`). On a direct push, the same independent review is still required.
 - Never force-push shared `main`; fix forward with a new commit. A red `main` run is stop-the-line: fix it before landing anything else.
 

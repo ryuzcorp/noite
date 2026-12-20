@@ -168,7 +168,7 @@ The dev base is `noite.localhost`, never bare `localhost`: every app and every p
 | [`apps/cli`](apps/cli) | `noite` CLI: host ops, CI deploys, projects, sandboxes, Replay and CI workflows |
 | [`apps/void-proxy`](apps/void-proxy) | Void platform proxy assets embedded in the runner |
 | [`apps/void-sandbox`](apps/void-sandbox) | Void sandbox controller bundle baked into the image |
-| [`edge/`](edge) | custom Caddy edge module: routing, TLS, edge cache |
+| [`apps/edge/`](apps/edge) | custom Caddy edge module: routing, TLS, edge cache |
 | [`e2e/test`](e2e/test) | sample apps and the hostile-tenant isolation probe |
 | [`docker/`](docker) | the Dockerfile, Compose files and the installer |
 

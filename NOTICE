@@ -25,7 +25,7 @@ The runner's generated edge dispatch artifact
 `routing-rules` modules of the pinned `@void/edge` npm package, and the ISR key test vectors
 (`apps/void-proxy/isr-vectors.json`) are generated from the pinned
 `@void/isr` npm package. Both are reproduced verbatim from the pinned
-releases by `docker/generate-void-edge.ts` and carry their source version
+releases by `scripts/generate-void-edge.ts` and carry their source version
 and tarball hash in the artifact header.
 
 --------------------------------------------------------------------------------

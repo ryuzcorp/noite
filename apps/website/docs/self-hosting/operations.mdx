@@ -41,7 +41,7 @@ old install holds; stop it and delete its data (`docker compose down -v`;
 multi installs add `-f compose.yaml -f compose.multi.yaml`); move the old
 `.env` aside so the fresh install generates new secrets; empty the bucket or
 point the reinstall at an empty bucket or prefix; then install the CLI if needed and run `sudo noite up` to start fresh.
-Re-create your apps and mint fresh scoped grants — 0.2.x credentials do not
+Re-create your projects and mint fresh scoped grants — 0.2.x credentials do not
 carry over — and escrow `NOITE_MASTER_KEY` separately (outside backups) when
 it was set externally. The moved-aside `.env` still holds secrets
 (`RUNNER_TOKEN`, the RustFS keys): keep it `chmod 600` and delete it securely
@@ -72,7 +72,7 @@ docker compose pull && docker compose up -d
 
 The image is disposable and state lives in the volumes and the bucket, so an update is a pull plus a recreate. The runner stops every fleet in parallel inside its stop budget (`NOITE_STOP_BUDGET_MS`, 25 s; Compose's `stop_grace_period` is 35 s), then Caddy, then writes a final state snapshot — measured at ~0.3 s for 15 running fleets.
 
-A new image also restarts every tenant fleet, and that is the part you feel. Measured on a 32-core host with 1, 5 and 15 sample apps: the runner spawned every fleet within 50 ms of the new container starting (SIGTERM handling is installed before any child starts and the REST listener binds early, so an upgrade interrupted at any point still stops every fleet cleanly inside the stop budget and writes the final state snapshot) — and every app was serving again within 5.1 s of the container starting, at every fleet count (the fastest fleet answered in ~2.1 s). Fleets boot in parallel, so the window tracks the slowest fleet rather than the number of apps.
+A new image also restarts every tenant fleet, and that is the part you feel. Measured on a 32-core host with 1, 5 and 15 sample projects: the runner spawned every fleet within 50 ms of the new container starting (SIGTERM handling is installed before any child starts and the REST listener binds early, so an upgrade interrupted at any point still stops every fleet cleanly inside the stop budget and writes the final state snapshot) — and every project was serving again within 5.1 s of the container starting, at every fleet count (the fastest fleet answered in ~2.1 s). Fleets boot in parallel, so the window tracks the slowest fleet rather than the number of projects.
 
 What a visitor sees in that window is a delayed response, not an error: the edge holds the request for up to 20 s (`lb_try_duration`) and serves it the moment the fleet is healthy. Only a fleet that takes longer than that answers the short "starting" page (503 with `Retry-After: 5`, which reloads itself). The installer says so and asks once before it recreates a changed image (`--yes`, `NOITE_YES=1` or `NOITE_CONFIRM=1` skips the prompt); with many tenants, batch upgrades and run them off-peak anyway.
 
@@ -111,7 +111,7 @@ from the archive and its decryption key.
 **External S3:** the bundled-volume command refuses installs backed by your own
 bucket. Use the provider's versioning or replication across failure domains;
 those object backups must be coordinated with a consistent runner database
-backup. A runner-volume copy alone cannot restore those apps.
+backup. A runner-volume copy alone cannot restore those projects.
 
 ## Restore
 
@@ -132,7 +132,7 @@ NOITE_BACKUP_IDENTITY=/path/to/age-identity make restore FROM=backups/farol
 The command verifies checksums, decrypts, and validates the volume archives
 before stopping the stack. It refuses plaintext backups. After restore, use
 the runner's local admin socket to revoke obsolete grants, confirm the
-production URL and serving revision, and open an app before admitting traffic.
+production URL and serving revision, and open a project before admitting traffic.
 
 ## Void email and AI
 
@@ -201,7 +201,7 @@ Image rules follow the platform's container rules, with two sandbox additions. A
 
   ```bash
   docker compose exec noite sh -c 'curl -fsS -H "Authorization: Bearer $RUNNER_TOKEN" \
-    http://127.0.0.1:8080/v1/apps'                       # id + slug per app
+    http://127.0.0.1:8080/v1/apps'                       # id + slug per project
   docker compose exec noite sh -c 'curl -fsS -H "Authorization: Bearer $RUNNER_TOKEN" \
     "http://127.0.0.1:8080/v1/apps/<id>/metrics?hours=720"'   # hourly counters, 30 days
   ```

@@ -7,6 +7,7 @@ This file holds only what every session needs. Everything else is a page, read o
 | Before touching | Read |
 | --- | --- |
 | anything — what lives where, the pieces, URLs | [docs/agents/architecture.md](docs/agents/architecture.md) |
+| word choice — instance/project/fleet/grant, legacy names | [docs/agents/glossary.md](docs/agents/glossary.md) |
 | the local stack, `make` targets, probing the runner | [docs/agents/local-stack.md](docs/agents/local-stack.md) |
 | e2e lanes, suites, isolation coverage | [docs/agents/e2e.md](docs/agents/e2e.md) |
 | pushes, PRs, review, stacks | [docs/agents/merging.md](docs/agents/merging.md) |
@@ -19,7 +20,7 @@ This file holds only what every session needs. Everything else is a page, read o
 
 ## Project overview
 
-- Noite is a tiny, self-hostable PaaS for [Cello](https://cello.ryuz.eu/) — user accounts, apps, subdomains, and thin deploy/build logs + status. Spec: [SPEC.md](SPEC.md).
+- Noite is a tiny, self-hostable PaaS for [Cello](https://cello.ryuz.eu/) — user accounts, projects, subdomains, and thin deploy/build logs + status. Spec: [SPEC.md](SPEC.md).
 - Bun monorepo, one image, one service: `tini` → the Rust runner (`apps/runner`) as PID 1, supervising Caddy (edge) and one Cello fleet per tenant app; one S3 bucket holds `git/`, `fleets/`, `envs/`, `runner/state/`. There is no v1 compatibility anywhere: no env aliases, no legacy tables, no migration path.
 - Deploys: tip `.bundle` → bare mirror + worktree → optional build → the app's Cello fleet → reload.
 - Tenancy: `NOITE_TENANCY=cloud` is the full managed-cloud platform profile (per-project fleets/builds uids, fail-closed `/ready`, required scoped bucket credentials) with every Noite platform surface enabled (MCP, Replay, sandboxes, GitHub App, OIDC trust, human sign-in/OAuth/console, pairing, invites). `hosted` is not accepted, and there is no `/v2` API compatibility layer.
@@ -41,8 +42,8 @@ This file holds only what every session needs. Everything else is a page, read o
 ## Integrating Farol
 
 - Land small, dependency-ordered commits directly on `main`; pull requests are optional for outside contributions or larger changes (mechanics: [merging.md](docs/agents/merging.md)).
-- Keep the pre-commit gate enabled. Hosted `main` CI covers cross-architecture images, external provenance, and container integration lanes that the hook does not run.
-- Review changes to credentials, network fencing, and state transitions independently before pushing. The exact candidate must still pass the pre-commit hook ([`.husky/pre-commit`](.husky/pre-commit)) and hosted `main` CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)); before tagging, follow [release.md](docs/agents/release.md) and [testing.md](docs/agents/testing.md).
+- Keep the pre-commit gate enabled. GitHub-hosted `main` CI covers cross-architecture images, external provenance, and container integration lanes that the hook does not run.
+- Review changes to credentials, network fencing, and state transitions independently before pushing. The exact candidate must still pass the pre-commit hook ([`.husky/pre-commit`](.husky/pre-commit)) and GitHub-hosted `main` CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)); before tagging, follow [release.md](docs/agents/release.md) and [testing.md](docs/agents/testing.md).
 
 ## Subsystem invariants
 
@@ -60,7 +61,7 @@ Every lifecycle is one closed type with one transition point. Never compare stat
 
 - Tests must catch real, consumer-visible bugs: no retries, no wall-clock sleeps — flakes are bugs, fix them at the root. Every fix gets a fail-before test where a test can express it. Details: [testing.md](docs/agents/testing.md).
 - Prefer small, focused changes; split a large diff into reviewable steps.
-- Release notes go in `changelog.d/<unique-topic>.md` (one file per change; the release script also folds pending `## [Unreleased]` notes). Add an `### Operator action required` bullet when an operator must act; `bun docker/check-changelog.ts` validates fragments and pending notes.
+- Release notes go in `changelog.d/<unique-topic>.md` (one file per change; the release script also folds pending `## [Unreleased]` notes). Add an `### Operator action required` bullet when an operator must act; `bun scripts/check-changelog.ts` validates fragments and pending notes.
 - Run `bun run check` and (for runner code) the cargo build before declaring done — automatic formatting/lint is not a substitute for the ryu build.
 - If an instruction would change a locked decision in `SPEC.md`, remove a deliberate ignore marker, or alter a baked-image pin, pause and ask for explicit confirmation first.
 

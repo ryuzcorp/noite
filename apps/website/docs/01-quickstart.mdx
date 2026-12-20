@@ -1,9 +1,9 @@
 ---
 title: Quickstart
-description: Install the noite CLI and 0.3 beta on a fresh server, create the first operator with a Noite ID passkey, sign in to the console, and deploy an app with the Void CLI or Git.
+description: Install the noite CLI and 0.3 beta on a fresh server, create the first operator with a Noite ID passkey, sign in to the console, and deploy a project with the Void CLI or Git.
 ---
 
-From a fresh Ubuntu or Debian server to a live app. You need a public server with ports 80 and 443 free and at least 2 GB of memory. Install the `noite` CLI with the release installer or mise, then run `noite up` to provision and start the server; nothing is cloned or built on your machine. On your laptop you need Git, and optionally Bun or Node for the stock Void CLI.
+From a fresh Ubuntu or Debian server to a live project. You need a public server with ports 80 and 443 free and at least 2 GB of memory. Install the `noite` CLI with the release installer or mise, then run `noite up` to provision and start the server; nothing is cloned or built on your machine. On your laptop you need Git, and optionally Bun or Node for the stock Void CLI.
 
 <Steps>
   <Step title="Point DNS at the server">
@@ -58,7 +58,7 @@ From a fresh Ubuntu or Debian server to a live app. You need a public server wit
     The console server completes the OAuth exchange, keeps the instance's tokens encrypted on the server, and proxies runner calls to `https://api.<domain>/api/v1`. The browser only holds the console session cookie; it never receives a runner bearer. You can add more instances from the console's Instances page, or self-host the console with your own D1 database — see [Console](/self-hosting/console).
   </Step>
 
-  <Step title="Deploy an app with the Void CLI">
+  <Step title="Deploy a project with the Void CLI">
     The stock [Void CLI](https://void.cloud/reference/cli) deploys a Void project directly to your instance. Use `void@1.18.1` with Noite's Void 1.18 platform API.
 
     ```bash
@@ -101,12 +101,12 @@ From a fresh Ubuntu or Debian server to a live app. You need a public server wit
     git push -u origin main
     ```
 
-    Git prompts for credentials: username `git`, password a grant bearer carrying `project:deploy` on the app. Mint one from the server with `noite-runner admin grant create` or the console's **Settings → Limits & Tokens** (the **Deploy tokens** section); keep it in your credential helper rather than embedding it in the remote URL. Every push to `main` deploys. See [Create with Git](/apps/create#create-with-git), [Create an app](/apps/create) and [Build](/apps/build) for static sites, Vite/Rsbuild builds and config rules.
+    Git prompts for credentials: username `git`, password a grant bearer carrying `project:deploy` on the project. Mint one from the server with `noite-runner admin grant create` or the console's **Settings → Limits & Tokens** (the **Deploy tokens** section); keep it in your credential helper rather than embedding it in the remote URL. Every push to `main` deploys. See [Create with Git](/apps/create#create-with-git), [Create an app](/apps/create) and [Build](/apps/build) for static sites, Vite/Rsbuild builds and config rules.
 
     Already on GitHub? Import a public repository once at creation, or bind a repository through Noite's GitHub App for sync and `Noite build` check runs. See [GitHub](/apps/create#github) and [GitHub check runs](/apps/deploy#github-check-runs).
   </Step>
 
-  <Step title="Open the app">
+  <Step title="Open the project">
     Open `https://<slug>.<domain>`. The first visit to a new hostname waits a few seconds while Caddy issues its certificate. The console's Deployments tab shows the build log and status; [Observe](/apps/observe) covers runtime logs, metrics, errors and sleep.
   </Step>
 </Steps>
