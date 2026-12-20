@@ -378,7 +378,7 @@ async fn events_stream(
     let Some(project_id) = non_empty(q.project_id.as_deref()) else {
         return ApiError::bad("project_id is required").into_response();
     };
-    let app = match super::farol_projects::resolve_scoped_project(
+    let app = match crate::service::projects::resolve_scoped_project(
         &state.pool,
         &access,
         &project_id,
@@ -588,7 +588,7 @@ pub async fn read_events(
     project: &str,
     query: EventsQuery,
 ) -> Result<EventPage, ApiError> {
-    let app = super::farol_projects::resolve_scoped_project(
+    let app = crate::service::projects::resolve_scoped_project(
         &state.pool,
         access,
         project,
@@ -681,7 +681,7 @@ async fn logs_stream(
     headers: HeaderMap,
 ) -> Response {
     let target = non_empty(q.target_id.as_deref());
-    let app = match super::farol_projects::resolve_scoped_project(
+    let app = match crate::service::projects::resolve_scoped_project(
         &state.pool,
         &access,
         &project_id,
@@ -858,7 +858,8 @@ pub async fn deployment_stream(
     Path((project_id, deployment_id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    let app = match super::farol_projects::resolve_project(&state.pool, project_id.trim()).await {
+    let app = match crate::service::projects::resolve_project(&state.pool, project_id.trim()).await
+    {
         Ok(app) => app,
         Err(e) => return e.into_response(),
     };

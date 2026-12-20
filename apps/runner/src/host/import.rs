@@ -294,7 +294,7 @@ pub fn spawn(state: &AppState, app: App, source: GitSource) -> bool {
     // or the slot is inserted under this lock and the delete's sweep (which
     // runs after the mark) is guaranteed to find it. Checking outside the lock
     // left a window where a retry spawned an import nobody cancelled.
-    if crate::service::apps::deleting(&app.id) || runs.contains_key(&app.id) {
+    if crate::service::projects::deleting(&app.id) || runs.contains_key(&app.id) {
         return false;
     }
     let key = import_key(&app.id);
@@ -475,7 +475,7 @@ async fn import_once(
 /// staging ref (not only at publish): a slug freed by a delete can be taken by
 /// a new app, and writing into its mirror would hand it this tree.
 pub(crate) async fn ensure_app_target(state: &AppState, app: &App) -> anyhow::Result<()> {
-    if crate::service::apps::deleting(&app.id) {
+    if crate::service::projects::deleting(&app.id) {
         anyhow::bail!("app {} is being deleted; import stopped", app.id);
     }
     match db::get_app(&state.pool, &app.id).await? {
@@ -906,13 +906,13 @@ mod tests {
                 name: "User One".to_string(),
             },
         };
-        assert!(crate::service::apps::deleting_claim_for_test(&app.id));
+        assert!(crate::service::projects::deleting_claim_for_test(&app.id));
         assert!(
             !spawn(&h.state, app.clone(), source.clone()),
             "the delete claim closes import admission"
         );
         assert!(!imports().contains_key(&app.id), "nothing was registered");
-        crate::service::apps::deleting_release_for_test(&app.id);
+        crate::service::projects::deleting_release_for_test(&app.id);
         assert!(
             spawn(&h.state, app.clone(), source),
             "once the delete is over an import may start"

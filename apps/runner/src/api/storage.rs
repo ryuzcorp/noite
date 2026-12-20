@@ -198,7 +198,7 @@ pub async fn app_r2_put(
     Query(q): Query<R2ObjectQuery>,
     request: axum::extract::Request,
 ) -> Response {
-    let app = match service::apps::app_or_404(&state, &id).await {
+    let app = match service::projects::app_or_404(&state, &id).await {
         Ok(app) => app,
         Err(e) => return e.into_response(),
     };

@@ -201,7 +201,7 @@ async fn verification_handler(
     Extension(access): Extension<Access>,
     Path(project_id): Path<String>,
 ) -> Result<Json<TransferVerification>, ApiError> {
-    let app = super::farol_projects::resolve_scoped_project(
+    let app = crate::service::projects::resolve_scoped_project(
         &state.pool,
         &access,
         &project_id,

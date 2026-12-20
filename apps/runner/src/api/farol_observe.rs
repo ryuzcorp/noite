@@ -230,7 +230,7 @@ async fn resolve_project(
     if project.trim() != project || project.is_empty() {
         return Err(ApiError::bad("invalid project"));
     }
-    let app = match super::farol_projects::resolve_project(&state.pool, project).await {
+    let app = match crate::service::projects::resolve_project(&state.pool, project).await {
         Ok(app) => Some(app),
         Err(ApiError::NotFound(_)) => None,
         Err(error) => {

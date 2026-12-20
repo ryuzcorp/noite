@@ -134,7 +134,7 @@ pub async fn list_deploys_stream(
     Path(id): Path<String>,
     Query(q): Query<DeployQuery>,
 ) -> Response {
-    let app = match service::apps::app_or_404(&state, &id).await {
+    let app = match service::projects::app_or_404(&state, &id).await {
         Ok(app) => app,
         Err(e) => return e.into_response(),
     };

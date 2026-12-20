@@ -20,7 +20,7 @@ use crate::authority::{self, Access, AuditEntry, Resource, Scope};
 use crate::models::now_iso;
 use crate::AppState;
 
-use super::farol_projects::resolve_scoped_project;
+use crate::service::projects::resolve_scoped_project;
 
 fn internal(e: impl std::fmt::Display) -> ApiError {
     tracing::warn!(error = %e, "console API datastore failure");
@@ -1910,7 +1910,7 @@ mod tests {
             .execute(&h.state.pool)
             .await
             .expect("force id collision");
-        let resolved = crate::api::farol_projects::resolve_project(&h.state.pool, "collision")
+        let resolved = crate::service::projects::resolve_project(&h.state.pool, "collision")
             .await
             .expect("resolves");
         assert_eq!(resolved.id, "collision", "id beats slug on collision");

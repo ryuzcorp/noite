@@ -5,8 +5,9 @@
 //! plain-text message). Nothing here knows about axum extractors, and nothing
 //! in `crate::api` is imported from here.
 
-pub mod apps;
 pub mod browser_telemetry;
+pub mod builds;
+pub mod deployments;
 pub mod deploys;
 pub(crate) mod detached;
 pub mod domains;
@@ -20,11 +21,13 @@ pub mod events;
 pub mod fence;
 pub mod git;
 pub mod github_sync;
+pub mod instance;
 pub mod limits;
 pub mod look_tokens;
 pub mod mutation_gate;
 pub mod observe;
 pub(crate) mod project_lock;
+pub mod projects;
 pub mod source;
 pub mod storage;
 pub mod telemetry;

@@ -6,7 +6,7 @@ use crate::host::deploy;
 use crate::models::Deploy;
 use crate::AppState;
 
-use super::apps::app_or_404;
+use super::projects::app_or_404;
 
 pub fn sha_valid(sha: &str) -> bool {
     (7..=40).contains(&sha.len()) && sha.chars().all(|c| c.is_ascii_hexdigit())

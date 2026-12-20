@@ -676,7 +676,7 @@ async fn reconcile_once(
 /// is not being deleted, and still desires to run. Re-read per spawn so a
 /// delete that landed mid-tick is not undone by a stale snapshot.
 async fn still_wanted(pool: &SqlitePool, procs: &ProcMap, app_id: &str) -> sqlx::Result<bool> {
-    if crate::service::apps::deleting(app_id) {
+    if crate::service::projects::deleting(app_id) {
         return Ok(false);
     }
     // The delete marked the app before its first stop: a row still marked
@@ -697,7 +697,7 @@ async fn env_still_wanted(
     procs: &ProcMap,
     env: &crate::models::Environment,
 ) -> sqlx::Result<bool> {
-    if crate::service::apps::deleting(&env.app_id) {
+    if crate::service::projects::deleting(&env.app_id) {
         return Ok(false);
     }
     // Teardown marks the environment before its first stop but deletes the
@@ -992,14 +992,14 @@ mod tests {
             .expect("live row"));
 
         // A delete in progress (the row is still there for a moment).
-        assert!(crate::service::apps::deleting_claim_for_test(&app.id));
+        assert!(crate::service::projects::deleting_claim_for_test(&app.id));
         assert!(
             !still_wanted(&pool, &supervisor::new_procs(), &app.id)
                 .await
                 .expect("deleting"),
             "a deleting app wants no fleet"
         );
-        crate::service::apps::deleting_release_for_test(&app.id);
+        crate::service::projects::deleting_release_for_test(&app.id);
 
         // The row is gone.
         db::delete_app(&pool, &app.id).await.expect("delete");

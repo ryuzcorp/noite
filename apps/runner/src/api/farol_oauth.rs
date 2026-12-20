@@ -45,7 +45,7 @@ use crate::authority::{
 };
 use crate::config::Config;
 
-use super::farol_ingest::KeyRateLimiter;
+use crate::service::limits::KeyRateLimiter;
 use crate::AppState;
 
 /// The native dashboard's fixed client id, and its exact redirect allow-list.

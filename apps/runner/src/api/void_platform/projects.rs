@@ -278,7 +278,7 @@ pub async fn create_handler(
         )
             .into_response();
     }
-    match service::apps::create(&state, &slug, &slug, None, None).await {
+    match service::projects::create(&state, &slug, &slug, None, None).await {
         Ok(app) => {
             crate::authority::write_audit(
                 &state.pool,
@@ -368,7 +368,7 @@ pub async fn delete_handler(
             );
         }
     }
-    match service::apps::delete(&state, &app.id).await {
+    match service::projects::delete(&state, &app.id).await {
         // Deletion drains in the background (D1/telemetry history); the row
         // is gone, so the CLI's contract is satisfied either way.
         Ok(_) => {

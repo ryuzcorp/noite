@@ -16,8 +16,7 @@
 //! permissive CORS layer in front of it: browser SDK tabs POST cross-origin
 //! and rely on the open `access-control-allow-origin: *` answer).
 
-use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
@@ -32,6 +31,7 @@ use serde_json::{json, Value};
 use crate::api_error::ApiError;
 use crate::host::errors::{SdkEvent, SdkFrame};
 use crate::service;
+use crate::service::limits::KeyRateLimiter;
 use crate::AppState;
 
 /// Largest envelope the browser-error ingest reads: one exception event is a
@@ -50,10 +50,6 @@ const MAX_TEXT: usize = 2000;
 /// check plus this bound, never the network origin.
 const INGEST_RPM: u32 = 600;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
-/// Cap on live rate-limit buckets: attacker-chosen keys must not grow memory
-/// without bound (expired entries drop first, then one arbitrary entry —
-/// buckets only throttle, so exact eviction order is not load-bearing).
-const MAX_BUCKETS: usize = 4096;
 
 /// Exact spec transport: the Sentry SDK posts the trailing-slash path (the
 /// worker needed a dedicated slash middleware for it), so both spellings
@@ -398,71 +394,8 @@ fn refusal() -> ApiError {
     ApiError::not_found("unknown project or key")
 }
 
-struct Bucket {
-    count: u32,
-    reset_at: Instant,
-}
-
-/// Per-key intake bound: decisions never touch another key's counter, and the
-/// map is capped so attacker-chosen keys cannot grow it without bound.
-/// Bucket keys are key digests, never attacker bytes.
-pub(crate) struct KeyRateLimiter {
-    buckets: Mutex<HashMap<[u8; 32], Bucket>>,
-    budget: u32,
-    window: Duration,
-}
-
-impl KeyRateLimiter {
-    fn new() -> Self {
-        Self::with_budget(INGEST_RPM, RATE_WINDOW)
-    }
-
-    pub(crate) fn with_budget(budget: u32, window: Duration) -> Self {
-        Self {
-            buckets: Mutex::new(HashMap::new()),
-            budget,
-            window,
-        }
-    }
-
-    /// `Ok(remaining)` when the request may proceed, `Err(retry_after)` when
-    /// the key is over budget. A poisoned lock fails open (the bound is an
-    /// abuse backstop, not an auth decision); auth stays fail-closed.
-    pub(crate) fn decision(&self, key: &str, now: Instant) -> Result<u32, Duration> {
-        use sha2::{Digest, Sha256};
-        let digest = Sha256::digest(key.as_bytes());
-        let mut id = [0u8; 32];
-        id.copy_from_slice(&digest);
-        let mut buckets = self.buckets.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(b) = buckets.get_mut(&id) {
-            if b.reset_at > now {
-                b.count += 1;
-                if b.count > self.budget {
-                    return Err(b.reset_at.saturating_duration_since(now));
-                }
-                return Ok(self.budget - b.count);
-            }
-        }
-        if buckets.len() >= MAX_BUCKETS {
-            buckets.retain(|_, b| b.reset_at > now);
-            if buckets.len() >= MAX_BUCKETS {
-                if let Some(oldest) = buckets.keys().next().cloned() {
-                    buckets.remove(&oldest);
-                }
-            }
-        }
-        buckets.insert(
-            id,
-            Bucket {
-                count: 1,
-                reset_at: now + self.window,
-            },
-        );
-        Ok(self.budget - 1)
-    }
-}
-
-static INGEST_LIMITER: LazyLock<KeyRateLimiter> = LazyLock::new(KeyRateLimiter::new);
+static INGEST_LIMITER: LazyLock<KeyRateLimiter> =
+    LazyLock::new(|| KeyRateLimiter::with_budget(INGEST_RPM, RATE_WINDOW));
 
 fn rate_limited(limiter: &KeyRateLimiter, key: &str) -> Option<axum::response::Response> {
     let retry_after = match limiter.decision(key, Instant::now()) {
@@ -699,7 +632,7 @@ mod tests {
 
     #[test]
     fn limiter_denies_over_budget_and_isolates_keys() {
-        let limiter = KeyRateLimiter::new();
+        let limiter = KeyRateLimiter::with_budget(INGEST_RPM, RATE_WINDOW);
         let now = Instant::now();
         for _ in 0..INGEST_RPM {
             assert!(limiter.decision("k1", now).is_ok());

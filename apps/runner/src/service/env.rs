@@ -9,7 +9,7 @@ use crate::db;
 use crate::models::AppEnv;
 use crate::AppState;
 
-use super::apps::app_or_404;
+use super::projects::app_or_404;
 
 pub fn name_valid(name: &str) -> bool {
     !name.is_empty()

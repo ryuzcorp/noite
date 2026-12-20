@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use super::apps::app_or_404;
+use super::projects::app_or_404;
 use crate::api_error::ApiError;
 use crate::host::storage::{
     self,

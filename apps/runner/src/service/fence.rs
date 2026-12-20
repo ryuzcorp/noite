@@ -414,8 +414,8 @@ pub async fn quiesce(
     if key.is_empty() || key.len() > 200 {
         return Err(ApiError::bad("idempotencyKey must be 1..=200 chars"));
     }
-    let app = crate::api::farol_projects::resolve_project(&state.pool, &project).await?;
-    if crate::service::apps::deleting(&app.id) {
+    let app = crate::service::projects::resolve_project(&state.pool, &project).await?;
+    if crate::service::projects::deleting(&app.id) {
         return Err(ApiError::conflict(
             "the project is being deleted; a fence cannot own its source",
         ));
@@ -630,7 +630,7 @@ async fn quiesce_inner(
             // prefixes the fence just proved stopped. Reject the receipt and
             // let the delete wake, hit `require_writable`, and clear its
             // marker; the retry then certifies.
-            if crate::service::apps::deleting(&app.id) {
+            if crate::service::projects::deleting(&app.id) {
                 let detail = "a delete started while this fence was stopping; it is refused by the fence and a retry certifies";
                 let _ = fence_db::note_pending(&state.pool, &app.id, &row.fence_id, detail).await;
                 return Ok(QuiesceOutcome::Pending(receipt(
@@ -875,7 +875,7 @@ pub async fn resume(
     if fence_id.is_empty() || fence_id.len() > 64 {
         return Err(ApiError::bad("fenceId is required"));
     }
-    let app = crate::api::farol_projects::resolve_project(&state.pool, &project).await?;
+    let app = crate::service::projects::resolve_project(&state.pool, &project).await?;
     let outcome = resume_inner(state, &app, fence_id).await;
     let word = if outcome.is_ok() { "ok" } else { "failed" };
     audit(state, access, "fence.resume", &app.id, word).await;

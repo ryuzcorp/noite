@@ -33,8 +33,8 @@ use crate::lifecycle::hostname_ok;
 use crate::models::{AppDomain, DomainStatus};
 use crate::AppState;
 
-use super::apps::app_or_404;
 use super::environments::role_ok;
+use super::projects::app_or_404;
 
 /// Enforce one gate. A missing role is a refusal, never a default: the caller
 /// (the control UI) always knows its role, and an unknown caller must not

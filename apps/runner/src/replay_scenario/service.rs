@@ -227,7 +227,7 @@ pub async fn start_run(
     access: &Access,
     body: StartRunBody,
 ) -> Result<StartRunResult, ApiError> {
-    let app = crate::api::farol_projects::resolve_scoped_project(
+    let app = crate::service::projects::resolve_scoped_project(
         &state.pool,
         access,
         &body.project_id,
@@ -498,7 +498,7 @@ pub async fn dump_schema(
     project_id: &str,
     database: &str,
 ) -> Result<SchemaDump, ApiError> {
-    let app = crate::api::farol_projects::resolve_scoped_project(
+    let app = crate::service::projects::resolve_scoped_project(
         &state.pool,
         access,
         project_id,
@@ -795,7 +795,7 @@ async fn live_schema_dump(
     project_id: &str,
     database: &str,
 ) -> Result<SchemaDump, ApiError> {
-    let app = crate::service::apps::app_or_404(state, project_id).await?;
+    let app = crate::service::projects::app_or_404(state, project_id).await?;
     let database = database.trim();
     if database.is_empty() || database.starts_with('-') {
         return Err(ApiError::bad("unknown D1 database"));

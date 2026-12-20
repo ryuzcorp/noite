@@ -257,7 +257,7 @@ pub(super) async fn delete_project(
                 json!({ "resources": resources, "domains": domains }),
             )));
         }
-        match service::apps::delete(&state, &app.id).await {
+        match service::projects::delete(&state, &app.id).await {
             Ok(_) => {
                 state.state_sync.mark_dirty();
                 super::authority_audit(

@@ -280,7 +280,7 @@ async fn queue_run_handler(
     Path(project_id): Path<String>,
     Json(body): Json<QueueRunBody>,
 ) -> Result<Json<WorkflowRunView>, ApiError> {
-    let app = super::farol_projects::resolve_scoped_project(
+    let app = crate::service::projects::resolve_scoped_project(
         &state.pool,
         &access,
         project_id.trim(),
@@ -368,7 +368,7 @@ async fn list_runs_handler(
     Path(project_id): Path<String>,
     Query(query): Query<RunsQuery>,
 ) -> Result<Json<WorkflowRunPage>, ApiError> {
-    let app = super::farol_projects::resolve_scoped_project(
+    let app = crate::service::projects::resolve_scoped_project(
         &state.pool,
         &access,
         project_id.trim(),
@@ -425,7 +425,7 @@ async fn run_status_handler(
     Extension(access): Extension<Access>,
     Path((project_id, run_id)): Path<(String, String)>,
 ) -> Result<Json<WorkflowRunView>, ApiError> {
-    let app = super::farol_projects::resolve_scoped_project(
+    let app = crate::service::projects::resolve_scoped_project(
         &state.pool,
         &access,
         project_id.trim(),
@@ -454,7 +454,7 @@ async fn run_log_handler(
     Extension(access): Extension<Access>,
     Path((project_id, run_id)): Path<(String, String)>,
 ) -> Result<Json<RunLogView>, ApiError> {
-    let app = super::farol_projects::resolve_scoped_project(
+    let app = crate::service::projects::resolve_scoped_project(
         &state.pool,
         &access,
         project_id.trim(),
@@ -487,7 +487,7 @@ async fn rerun_handler(
     Extension(access): Extension<Access>,
     Path((project_id, run_id)): Path<(String, String)>,
 ) -> Result<Json<WorkflowRunView>, ApiError> {
-    let app = super::farol_projects::resolve_scoped_project(
+    let app = crate::service::projects::resolve_scoped_project(
         &state.pool,
         &access,
         project_id.trim(),
@@ -547,7 +547,7 @@ async fn cancel_run_handler(
     Extension(access): Extension<Access>,
     Path((project_id, run_id)): Path<(String, String)>,
 ) -> Result<Json<CancelView>, ApiError> {
-    let app = super::farol_projects::resolve_scoped_project(
+    let app = crate::service::projects::resolve_scoped_project(
         &state.pool,
         &access,
         project_id.trim(),
@@ -606,7 +606,7 @@ async fn run_statuses_handler(
     Extension(access): Extension<Access>,
     Path((project_id, run_id)): Path<(String, String)>,
 ) -> Result<Json<Vec<CommitStatusView>>, ApiError> {
-    let app = super::farol_projects::resolve_scoped_project(
+    let app = crate::service::projects::resolve_scoped_project(
         &state.pool,
         &access,
         project_id.trim(),
@@ -647,7 +647,7 @@ async fn get_checks_handler(
     Extension(access): Extension<Access>,
     Path(project_id): Path<String>,
 ) -> Result<Json<RequiredChecksView>, ApiError> {
-    let app = super::farol_projects::resolve_scoped_project(
+    let app = crate::service::projects::resolve_scoped_project(
         &state.pool,
         &access,
         project_id.trim(),
@@ -677,7 +677,7 @@ async fn set_checks_handler(
     Path(project_id): Path<String>,
     Json(body): Json<SetChecksBody>,
 ) -> Result<Json<RequiredChecksView>, ApiError> {
-    let app = super::farol_projects::resolve_scoped_project(
+    let app = crate::service::projects::resolve_scoped_project(
         &state.pool,
         &access,
         project_id.trim(),
@@ -729,7 +729,7 @@ async fn migrate_handler(
     Path(project_id): Path<String>,
     Json(body): Json<MigrateBody>,
 ) -> Result<Json<MigrateView>, ApiError> {
-    let app = super::farol_projects::resolve_scoped_project(
+    let app = crate::service::projects::resolve_scoped_project(
         &state.pool,
         &access,
         project_id.trim(),

@@ -412,7 +412,7 @@ async fn import_inner(
 ) -> Result<ImportReceipt, ApiError> {
     let resolved = {
         let trimmed = project.trim();
-        match crate::api::farol_projects::resolve_project(&state.pool, trimmed).await {
+        match crate::service::projects::resolve_project(&state.pool, trimmed).await {
             Ok(app) => Some(app),
             Err(ApiError::NotFound(_)) => None,
             Err(error) => return Err(error),
@@ -2301,7 +2301,7 @@ pub async fn abandon(
 ) -> Result<AbandonReceipt, ApiError> {
     let resolved = {
         let trimmed = project.trim();
-        match crate::api::farol_projects::resolve_project(&state.pool, trimmed).await {
+        match crate::service::projects::resolve_project(&state.pool, trimmed).await {
             Ok(app) => Some(app),
             Err(ApiError::NotFound(_)) => None,
             Err(error) => return Err(error),

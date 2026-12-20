@@ -137,7 +137,7 @@ fn truncate_bytes(text: &str, max: usize) -> String {
 
 /// The switch as served: ON unless the project explicitly turned it off.
 pub async fn get(state: &AppState, id: &str) -> Result<bool, ApiError> {
-    let app = super::apps::get(state, id).await?;
+    let app = super::projects::get(state, id).await?;
     db::get_browser_telemetry(&state.pool, &app.id)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))
@@ -151,7 +151,7 @@ pub async fn set(
     enabled: bool,
     updated_by: &str,
 ) -> Result<bool, ApiError> {
-    let app = super::apps::get(state, id).await?;
+    let app = super::projects::get(state, id).await?;
     db::set_browser_telemetry(&state.pool, &app.id, enabled, updated_by)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;

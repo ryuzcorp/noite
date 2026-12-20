@@ -36,8 +36,7 @@
 //! The MCP/HTTP shared functions below are the seam a future Noite MCP
 //! reuses, so HTTP and MCP cannot disagree.
 
-use std::sync::LazyLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::{
     extract::{DefaultBodyLimit, Path, Query, RawQuery, State},
@@ -50,36 +49,15 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::farol_ingest::KeyRateLimiter;
 use crate::api_error::ApiError;
 use crate::authority::{Access, Scope};
 use crate::host::{exec, forge, git_http, git_identity, source, web_commit};
 use crate::models::{now_iso, App};
+use crate::service::git::{Archive, ArchiveBody};
 use crate::AppState;
 
 /// Max `idempotencyKey` length, in bytes (project-create parity).
 const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
-/// Hard ceiling on one archive's total blob bytes.
-const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
-/// Presigned archive URL lifetime, in seconds (stack spec §4.6: 1 h).
-const ARCHIVE_URL_SECS: u64 = 3600;
-/// Per-principal mutation budget for the commit + archive endpoints (grants
-/// parity: commits hash, build and publish, archives zip and upload, so one
-/// principal may drive neither without bound). Past it both answer 429 with
-/// `Retry-After`. Checked before any authz detail, so a spent principal
-/// learns nothing new past this point, valid request or not.
-static COMMIT_MUTATION_LIMITER: LazyLock<KeyRateLimiter> =
-    LazyLock::new(|| KeyRateLimiter::with_budget(60, Duration::from_secs(60)));
-
-fn mutation_rate_limit(access: &Access) -> Result<(), ApiError> {
-    if let Err(retry_after) = COMMIT_MUTATION_LIMITER.decision(
-        &format!("commit-mutation:{}", access.principal_id),
-        Instant::now(),
-    ) {
-        return Err(ApiError::rate_limited(retry_after.as_secs().max(1)));
-    }
-    Ok(())
-}
 /// Max files one search fans out to (per-file `git grep` calls).
 const MAX_SEARCH_FILES: usize = 100;
 /// Max matches one search returns.
@@ -462,29 +440,8 @@ pub struct SearchResponse {
     pub truncated: bool,
 }
 
-/// `POST /api/v1/projects/{project_id}/archives` body.
-#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct ArchiveBody {
-    /// Branch, tag, `refs/drafts/<id>` or sha (default: `main`'s tip).
-    #[serde(default)]
-    pub r#ref: Option<String>,
-}
-
-/// A one-hour presigned download of the revision's zip.
-#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct Archive {
-    /// The archived commit sha.
-    pub sha: String,
-    /// Zip size, in bytes.
-    pub size_bytes: u64,
-    /// Presigned GET URL, valid one hour.
-    pub url: String,
-    /// When the URL stops working (ISO-8601 UTC).
-    pub expires_at: String,
-}
-
+/// Validate one idempotency key shape (project-create parity: required
+/// non-empty, at most 128 bytes when present).
 /// Route table for this module. The parent merges it into the combined
 /// `/api/v1` router under the scoped-grant middleware and its 64 KiB body limit,
 /// so the large commit body rides the dedicated `commit_router` below.
@@ -567,48 +524,6 @@ pub fn commit_router(state: &AppState) -> Router<AppState> {
 )]
 pub(super) struct CommitsApi;
 
-/// Resolve a read/commit ref: absent means `main`'s tip (a repo whose `main`
-/// has no commit yet reads 404 with the push hint, like the v1 source
-/// reads); an explicit ref goes through the draft-aware resolver.
-async fn resolve_read_ref(
-    bare: &std::path::Path,
-    reference: Option<&str>,
-) -> Result<String, ApiError> {
-    match reference.map(str::trim).filter(|r| !r.is_empty()) {
-        Some(reference) => forge::resolve_api_ref(bare, reference)
-            .await
-            .map_err(forge_error),
-        None => {
-            let refs = git_http::list_refs(bare)
-                .await
-                .map_err(|e| ApiError::internal(e.to_string()))?;
-            refs.get(&format!("refs/heads/{}", forge::DEFAULT_BRANCH))
-                .cloned()
-                .ok_or_else(|| {
-                    ApiError::not_found("repository has no commits yet (push to create it)")
-                })
-        }
-    }
-}
-
-/// The app plus its manifest-synced push mirror, resolved by id or slug
-/// under `check` (scope before existence).
-async fn app_repo(
-    state: &AppState,
-    access: &Access,
-    id: &str,
-    check: fn(&Access, &str) -> Result<(), ApiError>,
-) -> Result<(App, std::path::PathBuf), ApiError> {
-    let app = super::farol_projects::resolve_scoped_project(&state.pool, access, id.trim(), check)
-        .await?;
-    let bare = forge::read_mirror(state, &app.slug)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    Ok((app, bare))
-}
-
-/// Validate one idempotency key shape (project-create parity: required
-/// non-empty, at most 128 bytes when present).
 fn idem_key(key: Option<&str>) -> Result<Option<String>, ApiError> {
     let Some(key) = key.map(str::trim).filter(|k| !k.is_empty()) else {
         return Ok(None);
@@ -800,7 +715,7 @@ pub async fn create_commit(
     body: CreateCommitBody,
 ) -> Result<(CommitCreated, bool), ApiError> {
     let project = project.trim();
-    if let Err(limited) = mutation_rate_limit(access) {
+    if let Err(limited) = crate::service::git::mutation_rate_limit(access) {
         audit_mutation(
             &state.pool,
             access,
@@ -812,7 +727,7 @@ pub async fn create_commit(
         .await;
         return Err(limited);
     }
-    let app = super::farol_projects::resolve_scoped_project(
+    let app = crate::service::projects::resolve_scoped_project(
         &state.pool,
         access,
         project,
@@ -1077,7 +992,7 @@ pub async fn promote_draft(
     body: PromoteBody,
 ) -> Result<(Promoted, bool), ApiError> {
     let project = project.trim();
-    let app = super::farol_projects::resolve_scoped_project(
+    let app = crate::service::projects::resolve_scoped_project(
         &state.pool,
         access,
         project,
@@ -1295,7 +1210,7 @@ pub async fn delete_draft(
     draft: &str,
 ) -> Result<(), ApiError> {
     let project = project.trim();
-    let app = super::farol_projects::resolve_scoped_project(
+    let app = crate::service::projects::resolve_scoped_project(
         &state.pool,
         access,
         project,
@@ -1335,9 +1250,10 @@ pub async fn read_tree(
     project: &str,
     query: &TreeQuery,
 ) -> Result<source::TreeResponse, ApiError> {
-    let (app, bare) = app_repo(state, access, project, require_project_read).await?;
+    let (app, bare) =
+        crate::service::git::scoped_app_repo(state, access, project, require_project_read).await?;
     let _ = app;
-    let sha = resolve_read_ref(&bare, query.r#ref.as_deref()).await?;
+    let sha = crate::service::git::resolve_read_ref(&bare, query.r#ref.as_deref()).await?;
     let prefix = query
         .prefix
         .as_deref()
@@ -1365,9 +1281,10 @@ pub async fn read_file(
     path: &str,
     reference: Option<&str>,
 ) -> Result<source::BlobResponse, ApiError> {
-    let (app, bare) = app_repo(state, access, project, require_project_read).await?;
+    let (app, bare) =
+        crate::service::git::scoped_app_repo(state, access, project, require_project_read).await?;
     let _ = app;
-    let sha = resolve_read_ref(&bare, reference).await?;
+    let sha = crate::service::git::resolve_read_ref(&bare, reference).await?;
     if !source::valid_path(path) {
         return Err(ApiError::bad(format!("invalid path {path:?}")));
     }
@@ -1573,9 +1490,10 @@ pub async fn search_code(
         .clamp(1, MAX_SEARCH_MATCHES);
     let include_generated = query.include_generated.unwrap_or(false);
 
-    let (app, bare) = app_repo(state, access, project, require_project_read).await?;
+    let (app, bare) =
+        crate::service::git::scoped_app_repo(state, access, project, require_project_read).await?;
     let _ = app;
-    let sha = resolve_read_ref(&bare, query.r#ref.as_deref()).await?;
+    let sha = crate::service::git::resolve_read_ref(&bare, query.r#ref.as_deref()).await?;
     let git_dir = format!("--git-dir={}", bare.display());
 
     // Phase 1: the matching files (NUL-separated, unambiguous even for
@@ -1765,7 +1683,8 @@ pub async fn read_history(
             return Err(ApiError::bad(format!("invalid path {path:?}")));
         }
     }
-    let (app, bare) = app_repo(state, access, project, require_project_read).await?;
+    let (app, bare) =
+        crate::service::git::scoped_app_repo(state, access, project, require_project_read).await?;
     let _ = app;
     let sha = match query
         .r#ref
@@ -1816,7 +1735,8 @@ pub async fn read_commit(
     project: &str,
     sha: &str,
 ) -> Result<forge::GitCommitDetail, ApiError> {
-    let (app, bare) = app_repo(state, access, project, require_project_read).await?;
+    let (app, bare) =
+        crate::service::git::scoped_app_repo(state, access, project, require_project_read).await?;
     let _ = app;
     let resolved = forge::resolve_api_ref(&bare, sha.trim())
         .await
@@ -1837,7 +1757,8 @@ pub async fn read_diff(
     if query.base.trim().is_empty() || query.head.trim().is_empty() {
         return Err(ApiError::bad("base and head are required"));
     }
-    let (app, bare) = app_repo(state, access, project, require_project_read).await?;
+    let (app, bare) =
+        crate::service::git::scoped_app_repo(state, access, project, require_project_read).await?;
     let base_sha = forge::resolve_api_ref(&bare, query.base.trim())
         .await
         .map_err(forge_error)?;
@@ -1856,116 +1777,6 @@ pub async fn read_diff(
     )
     .await
     .map_err(forge_error)
-}
-
-/// Total blob bytes under `rev` (symlinks count their target path length,
-/// like the tree does).
-async fn tree_bytes(bare: &std::path::Path, rev: &str) -> anyhow::Result<u64> {
-    let out = forge::git_out(bare, &["ls-tree", "-r", "-z", "-l", rev]).await?;
-    let mut total = 0u64;
-    for record in out.trim_end_matches('\0').split('\0') {
-        if record.is_empty() {
-            continue;
-        }
-        let Some((head, _)) = record.rsplit_once('\t') else {
-            continue;
-        };
-        let tokens: Vec<&str> = head.split_whitespace().collect();
-        if tokens.len() < 4 || tokens[1] != "blob" {
-            continue;
-        }
-        total += tokens[3].parse::<u64>().unwrap_or(0);
-        if total > MAX_ARCHIVE_BYTES {
-            break;
-        }
-    }
-    Ok(total)
-}
-
-/// MCP/HTTP shared mutation: zip one revision into the store and answer a
-/// one-hour presigned download. Needs `project:read` even though it writes a
-/// content-addressed store object, because no project state moves. Trees over
-/// 64 MiB are refused with 400.
-pub async fn create_archive(
-    state: &AppState,
-    access: &Access,
-    project: &str,
-    body: &ArchiveBody,
-) -> Result<Archive, ApiError> {
-    let project = project.trim();
-    if let Err(limited) = mutation_rate_limit(access) {
-        audit_mutation(
-            &state.pool,
-            access,
-            "archive.create",
-            project,
-            None,
-            "denied",
-        )
-        .await;
-        return Err(limited);
-    }
-    let (app, bare) = app_repo(state, access, project, require_project_read).await?;
-    let sha = resolve_read_ref(&bare, body.r#ref.as_deref()).await?;
-    if tree_bytes(&bare, &sha)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?
-        > MAX_ARCHIVE_BYTES
-    {
-        return Err(ApiError::bad(
-            "revision is larger than 64 MiB; fetch it through tree/file reads instead",
-        ));
-    }
-    let bytes = exec::run_cmd(
-        "git",
-        &[
-            &format!("--git-dir={}", bare.display()),
-            "archive",
-            "--format=zip",
-            &sha,
-        ],
-        None,
-        &[],
-        Duration::from_secs(60),
-    )
-    .await
-    .map_err(|e| ApiError::internal(e.to_string()))?;
-    let size_bytes = bytes.len() as u64;
-    // Deterministic key: re-archiving one sha rewrites the same bytes, so
-    // the object never accumulates.
-    let key = format!("archives/{}/{sha}.zip", app.id);
-    let tmp = std::env::temp_dir().join(format!(
-        "noite-archive-{}-{sha}.zip",
-        crate::models::new_id()
-    ));
-    tokio::fs::write(&tmp, bytes)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    let put = crate::host::s3::s3_cp_upload(&state.config, &tmp, &key).await;
-    let _ = tokio::fs::remove_file(&tmp).await;
-    put.map_err(|e| ApiError::internal(e.to_string()))?;
-    use rusty_s3::S3Action as _;
-    let (handle, creds) = crate::host::s3::s3_bucket(&state.config, &state.config.s3_bucket)
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    let url = handle
-        .get_object(Some(&creds), &key)
-        .sign(Duration::from_secs(ARCHIVE_URL_SECS));
-    let expires_at = chrono::Utc::now() + chrono::Duration::seconds(ARCHIVE_URL_SECS as i64);
-    audit_mutation(
-        &state.pool,
-        access,
-        "archive.create",
-        &app.id,
-        Some(&sha),
-        "ok",
-    )
-    .await;
-    Ok(Archive {
-        sha,
-        size_bytes,
-        url: url.as_str().to_string(),
-        expires_at: expires_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-    })
 }
 
 #[utoipa::path(
@@ -2222,9 +2033,9 @@ async fn archive_handler(
     State(state): State<AppState>,
     Extension(access): Extension<Access>,
     Path(project_id): Path<String>,
-    Json(body): Json<ArchiveBody>,
-) -> Result<Json<Archive>, ApiError> {
-    create_archive(&state, &access, &project_id, &body)
+    Json(body): Json<crate::service::git::ArchiveBody>,
+) -> Result<Json<crate::service::git::Archive>, ApiError> {
+    crate::service::git::create_archive(&state, &access, &project_id, &body)
         .await
         .map(Json)
 }

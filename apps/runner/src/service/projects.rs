@@ -1,13 +1,18 @@
 //! App CRUD + sleep: the operations behind the `/v1/apps` routes.
 
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use crate::api_error::ApiError;
+use crate::authority::{self, Access, Resource, Scope};
 use crate::db;
+use crate::db::labels as project_labels;
 use crate::host::{deploy, git_http, import, logs, purge, rename, sleep, supervisor};
 use crate::lifecycle::slug_ok;
-use crate::models::{App, AppSource, AppStatus, DesiredState, WriteGuard};
+use crate::models::{App, AppSource, AppStateFrame, AppStatus, DesiredState, WriteGuard};
 use crate::AppState;
 
 /// Serializes the per-account quota decision with the row insert (NOITE-APPS-001):
@@ -845,7 +850,7 @@ pub async fn delete(state: &AppState, id: &str) -> Result<Deletion, ApiError> {
         return Ok(Deletion::InProgress);
     }
     // A dropped HTTP handler must not cancel the purge halfway (see
-    // `service::detached`): the work runs as its own task, and the timeout
+    // `crate::service::detached`): the work runs as its own task, and the timeout
     // below only stops waiting for it.
     let state = state.clone();
     let id = app.id;
@@ -3794,5 +3799,2315 @@ mod tests {
             "the tombstone clears once the rows are gone"
         );
         drop(dir);
+    }
+}
+
+/// Default page size for `GET /api/v1/projects`.
+const DEFAULT_LIMIT: u16 = 50;
+/// Hard cap: one page never carries more than this many projects.
+const MAX_LIMIT: u16 = 100;
+
+/// The DTO columns of one project row: identity, lifecycle, serving SHA,
+/// timestamps. No buckets, prefixes, ports, keys, configs, or secrets.
+const PROJECT_COLS: &str = "id, slug, name, status, desired_state, \
+     last_deploy_sha AS serving_sha, created_at, updated_at";
+
+/// One app row projected to exactly the columns the API DTOs serve.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub(crate) struct ProjectRow {
+    pub(crate) id: String,
+    pub(crate) slug: String,
+    pub(crate) name: String,
+    pub(crate) status: String,
+    pub(crate) desired_state: String,
+    pub(crate) serving_sha: Option<String>,
+    pub(crate) created_at: String,
+    pub(crate) updated_at: String,
+}
+
+/// A project as the API serves it: identity plus the actual persisted
+/// lifecycle. `serving_sha` is the SHA the production target serves; it is
+/// `None` before the first successful deploy and whenever the app is
+/// stopped (desired or observed) — a stopped app's last SHA is history, not
+/// what serves.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Project {
+    /// Stable project id (`app.id`).
+    pub id: String,
+    /// DNS-safe handle (`app.slug`); the keyset pagination cursor.
+    pub slug: String,
+    /// Display name.
+    pub name: String,
+    /// Observed lifecycle (`AppStatus`: `pending`, `provisioned`,
+    /// `importing`, `error`, `building`, `deploying`, `running`,
+    /// `sleeping`, `stopped`, `failed`).
+    pub status: String,
+    /// Operator intent (`DesiredState`: `running` or `stopped`).
+    pub desired_state: String,
+    /// SHA the production target currently serves; `None` before the first
+    /// successful deploy and while the app is stopped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serving_sha: Option<String>,
+    /// Primary production URL: the first verified custom domain, else
+    /// `https://<slug>.<base>`.
+    pub url: String,
+    /// Verified custom-domain hostnames.
+    pub domains: Vec<String>,
+    /// Public clone remote for the project's Git smart-HTTP repository
+    /// (`git.<base>/<slug>`). Absent on the wire when Git HTTP is not
+    /// publicly reachable: a tailscale-only tunnel or a disabled/blank Git
+    /// public base.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_url: Option<String>,
+    /// Where the project's source comes from: `git` (imported from GitHub or
+    /// deployed from Git), `void` (created or deployed through the Void upload
+    /// contract), or `unlinked` (neither yet).
+    pub source_mode: String,
+    /// Newest deployment attempt for the project, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_deployment: Option<LastDeployment>,
+    /// Row creation time (ISO-8601 UTC).
+    pub created_at: String,
+    /// Last row update (ISO-8601 UTC).
+    pub updated_at: String,
+    /// Last minute the edge counted a request for this project (adapter
+    /// gap G-activity; minute resolution, ISO-8601 UTC). Sourced from the
+    /// edge's exact per-minute buckets (`edge_minute`), so the value lags
+    /// the counts pull by at most one tick. `None` (absent on the wire)
+    /// when the edge never counted a request for this project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_request_at: Option<String>,
+    /// External-owner labels (`outer.owner`, …). Noite stores and filters
+    /// them but never interprets them. Absent on the wire for projects
+    /// that carry none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
+}
+
+/// The newest deployment attempt attached to a project.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LastDeployment {
+    pub id: String,
+    pub status: String,
+    pub sha: String,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit_message: Option<String>,
+}
+
+/// Keyset page of [`Project`]: `next_cursor` carries the next page's
+/// `cursor`, and is `None` when this page is the last one.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectPage {
+    /// Projects in slug order, at most the requested limit.
+    pub projects: Vec<Project>,
+    /// Cursor for the next page, if more visible projects remain.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// Query shape of `GET /api/v1/projects`.
+#[derive(Debug, Clone, Default, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(rename_all = "camelCase")]
+pub struct PageRequest {
+    /// Last slug of the previous page; absent/empty starts from the first
+    /// visible project.
+    #[serde(default)]
+    #[param(required = false)]
+    pub cursor: Option<String>,
+    /// Max projects to return; defaults to 50, clamps to 1–100.
+    #[serde(default)]
+    #[param(required = false, minimum = 1, maximum = 100)]
+    pub limit: Option<u16>,
+    /// Label filter `key=value`: only projects carrying the entry. Both
+    /// sides must be non-empty; the key must be a valid label key.
+    #[serde(default)]
+    #[param(required = false)]
+    pub label: Option<String>,
+}
+
+impl PageRequest {
+    pub(crate) fn effective_limit(&self) -> usize {
+        self.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT) as usize
+    }
+
+    pub(crate) fn effective_cursor(&self) -> Option<&str> {
+        self.cursor.as_deref().filter(|cursor| !cursor.is_empty())
+    }
+
+    /// Split `?label=k=v` into its entry, or complain about the shape.
+    /// Scope failures stay 403s from the caller; a malformed filter is a
+    /// 400 — it names no project either way.
+    fn label_filter(&self) -> Result<Option<(String, String)>, ApiError> {
+        let Some(raw) = self.label.as_deref().filter(|label| !label.is_empty()) else {
+            return Ok(None);
+        };
+        let Some((key, value)) = raw.split_once('=') else {
+            return Err(ApiError::bad("label filter must be key=value"));
+        };
+        if key.is_empty() || value.is_empty() || value.len() > 256 {
+            return Err(ApiError::bad("label filter must be key=value"));
+        }
+        project_labels::validate_label_key(key)
+            .map_err(|detail| ApiError::bad(format!("invalid label filter: {detail}")))?;
+        Ok(Some((key.to_string(), value.to_string())))
+    }
+}
+
+/// MCP/HTTP shared read: the projects this grant may see, keyset-paginated.
+/// An instance grant pages the whole table; a project grant narrows to its
+/// single row; a target grant sees an empty list. With `?label=k=v`, an
+/// instance grant narrows to the projects carrying the entry, and a project
+/// grant keeps its row only when it carries the entry.
+///
+/// Reads need `project:read` — or the service plane's `instance:projects`,
+/// which sees every project the way an instance `project:read` does.
+pub async fn list_projects(
+    state: &AppState,
+    access: &Access,
+    page: PageRequest,
+) -> Result<ProjectPage, ApiError> {
+    let limit = page.effective_limit();
+    let filter = page.label_filter()?;
+    let mut page = match &access.resource {
+        Resource::Instance => {
+            require_instance_read(access)?;
+            match filter {
+                // `keyset_page` attaches labels itself, so the DTO query
+                // stays column-exact.
+                None => keyset_page(&state.pool, page.effective_cursor(), limit).await?,
+                Some((key, value)) => {
+                    filtered_page(&state.pool, &key, &value, page.effective_cursor(), limit).await?
+                }
+            }
+        }
+        Resource::Project { project_id } => {
+            require_project_read(access, project_id)?;
+            match project_lookup(&state.pool, project_id).await {
+                Ok(row) => {
+                    let labels = project_labels::list_labels(&state.pool, &row.id)
+                        .await
+                        .map_err(internal)?;
+                    let visible = match &filter {
+                        None => true,
+                        Some((key, value)) => {
+                            labels.get(key).map(String::as_str) == Some(value.as_str())
+                        }
+                    };
+                    if !visible {
+                        ProjectPage {
+                            projects: Vec::new(),
+                            next_cursor: None,
+                        }
+                    } else {
+                        let mut project = project_from_row(&row, labels);
+                        project.last_request_at =
+                            crate::db::last_edge_minute(&state.pool, &project.id)
+                                .await
+                                .map_err(internal)?;
+                        paginate(vec![project], page.effective_cursor(), limit)
+                    }
+                }
+                Err(ApiError::NotFound(_)) => ProjectPage {
+                    projects: Vec::new(),
+                    next_cursor: None,
+                },
+                Err(e) => return Err(e),
+            }
+        }
+        Resource::Target { .. } => ProjectPage {
+            projects: Vec::new(),
+            next_cursor: None,
+        },
+    };
+    attach_project_extras(state, &mut page.projects).await?;
+    Ok(page)
+}
+
+/// MCP/HTTP shared read: one project by id. Scope first (403), then
+/// existence (404).
+pub async fn get_project(state: &AppState, access: &Access, id: &str) -> Result<Project, ApiError> {
+    let app = resolve_scoped_project(&state.pool, access, id, require_project_read).await?;
+    let row = project_lookup(&state.pool, &app.id).await?;
+    let labels = project_labels::list_labels(&state.pool, &row.id)
+        .await
+        .map_err(internal)?;
+    let mut project = project_from_row(&row, labels);
+    project.last_request_at = crate::db::last_edge_minute(&state.pool, &project.id)
+        .await
+        .map_err(internal)?;
+    let mut projects = [project];
+    attach_project_extras(state, &mut projects).await?;
+    Ok(projects.into_iter().next().expect("single project"))
+}
+
+/// Service-plane project lifecycle (stack spec §§4.3, 4.9): create, label,
+/// and delete projects through `instance:projects`. Scope is verified
+/// before any existence lookup, so a grant that cannot manage projects gets
+/// 403 whether or not the row exists. Mutations audit under
+/// `project.create` / `project.labels` / `project.delete` (label values
+/// never reach the audit trail — only the action and outcome do).
+/// `POST /api/v1/projects` body: slug, display name, labels, and the key that
+/// makes a retry safe.
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateProjectBody {
+    /// DNS-safe handle; globally unique like every slug.
+    pub slug: String,
+    /// Display name.
+    pub name: String,
+    /// External-owner entries (`outer.owner`, …), validated like every
+    /// label write.
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    /// Initial per-app limits, the same body `PUT .../limits` accepts.
+    /// Omitted keeps the platform defaults; an explicit object needs
+    /// `instance:limits` exactly as the separate mutation does.
+    #[serde(default)]
+    pub limits: Option<PutLimitsBody>,
+    /// Initial edge state (`active | sleeping | held | suspended |
+    /// expired`). Omitted means `active`; an explicit value needs
+    /// `instance:state` exactly as the separate mutation does.
+    #[serde(default)]
+    pub state: Option<String>,
+    /// Optional write embargo for a project created as a transfer
+    /// destination. The state is forced to `held` and a durable embargo row
+    /// commits with the app row.
+    #[serde(default)]
+    pub write_embargo: Option<WriteEmbargoBody>,
+    /// Idempotency key (required): retrying with the same key returns the
+    /// project the first request created instead of a second project.
+    pub idempotency_key: String,
+}
+
+/// `POST /api/v1/projects` write-embargo descriptor. Only the generic
+/// transfer-destination kind exists while the inbound import/abort path is
+/// still local; an unknown kind is refused before any row.
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WriteEmbargoBody {
+    pub kind: String,
+    pub operation_key: String,
+}
+
+/// `PATCH /api/v1/projects/{id}/labels` body: `set` upserts entries, `unset`
+/// deletes them. The 16-entry cap applies to the merged result.
+#[derive(Debug, Clone, Default, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PatchLabelsBody {
+    /// Entries to add or overwrite.
+    #[serde(default)]
+    pub set: BTreeMap<String, String>,
+    /// Keys to remove. Unknown keys are ignored.
+    #[serde(default)]
+    pub unset: Vec<String>,
+}
+
+/// `PATCH …/labels` answer: the project's full label map after the patch.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectLabels {
+    /// The project's labels after the patch.
+    pub labels: BTreeMap<String, String>,
+}
+
+/// Max idempotency-key length, in bytes.
+const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
+
+/// Audit one service-plane step. Best-effort like every audit write: a
+/// failed append warns, never fails the call.
+async fn audit_service_step(
+    pool: &sqlx::SqlitePool,
+    access: &Access,
+    action: &str,
+    project_id: Option<&str>,
+    outcome: &str,
+) {
+    if let Err(e) = crate::authority::write_audit(
+        pool,
+        &crate::authority::AuditEntry {
+            actor_id: access.principal_id.clone(),
+            grant_id: access.grant_id.clone(),
+            action: action.to_string(),
+            project_id: project_id.map(str::to_string),
+            target_id: None,
+            sha: None,
+            scopes: access.scopes.clone(),
+            outcome: outcome.to_string(),
+        },
+    )
+    .await
+    {
+        tracing::warn!(action, error = %format!("{e:#}"), "audit append failed");
+    }
+}
+
+/// Scope gate for the service-plane mutations: `instance:projects` on an
+/// instance-scoped grant. Both halves are required: the resource check pins
+/// the service plane to instance grants (a project-scoped grant never
+/// manages projects, not even its own — the service plane is a separate
+/// privilege from project membership), and the scope check names the exact
+/// operation. Returns the trimmed project id the mutation acts on.
+fn require_service_manage(access: &Access, project: &str) -> Result<String, ApiError> {
+    let project = project.trim();
+    if !matches!(access.resource, Resource::Instance) {
+        return Err(ApiError::forbidden(
+            "managing projects requires the instance:projects scope",
+        ));
+    }
+    if access.allows(Scope::InstanceProjects, Some(project), None) {
+        Ok(project.to_string())
+    } else {
+        Err(ApiError::forbidden(
+            "managing projects requires the instance:projects scope",
+        ))
+    }
+}
+
+/// The initial policy a create body asks for, normalized to what it will
+/// enforce: an omitted state is `active`, an omitted limit field is the
+/// platform default, and an omitted indexing policy is `index`. The receipt
+/// hash binds the key to this policy, so an explicit default and an omitted
+/// field are the same request, while any real variation is a 409.
+pub(crate) struct InitialPolicy {
+    state: String,
+    client_rpm: Option<i64>,
+    app_rpm: Option<i64>,
+    memory_mb: Option<i64>,
+    cpu_max_percent: Option<i64>,
+    pids_max: Option<i64>,
+    sleep_after_s: Option<i64>,
+    monthly_cap: Option<i64>,
+    index_policy: String,
+    log_retention_days: Option<i64>,
+    backups_keep: Option<i64>,
+}
+
+impl InitialPolicy {
+    fn is_default(&self) -> bool {
+        self.state == "active"
+            && self.client_rpm.is_none()
+            && self.app_rpm.is_none()
+            && self.memory_mb.is_none()
+            && self.cpu_max_percent.is_none()
+            && self.pids_max.is_none()
+            && self.sleep_after_s.is_none()
+            && self.monthly_cap.is_none()
+            && self.index_policy == "index"
+            && self.log_retention_days.is_none()
+            && self.backups_keep.is_none()
+    }
+}
+
+pub(crate) fn normalize_initial_policy(
+    state: Option<&str>,
+    limits: Option<&PutLimitsBody>,
+) -> InitialPolicy {
+    let limits = limits.cloned().unwrap_or_default();
+    InitialPolicy {
+        state: state.unwrap_or("active").to_string(),
+        client_rpm: limits.client_rpm,
+        app_rpm: limits.app_rpm,
+        memory_mb: limits.memory_mb,
+        cpu_max_percent: limits.cpu_max_percent,
+        pids_max: limits.pids_max,
+        sleep_after_s: limits.sleep_after_s,
+        monthly_cap: limits.monthly_cap,
+        index_policy: limits.index_policy.unwrap_or_else(|| "index".to_string()),
+        log_retention_days: limits.log_retention_days,
+        backups_keep: limits.backups_keep,
+    }
+}
+
+/// Canonical hash of a create body: normalized slug and name plus the
+/// labels in key order (`BTreeMap` iterates sorted), field-separated so
+/// `("ab", "c")` and `("a", "bc")` never collide, then the normalized
+/// initial policy. Two requests hash equal exactly when they would create
+/// the same project with the same policy.
+pub(crate) fn create_body_hash(
+    slug: &str,
+    name: &str,
+    labels: &BTreeMap<String, String>,
+    policy: &InitialPolicy,
+) -> String {
+    create_body_hash_for(slug, name, labels, policy, None)
+}
+
+pub(crate) fn create_body_hash_for(
+    slug: &str,
+    name: &str,
+    labels: &BTreeMap<String, String>,
+    policy: &InitialPolicy,
+    embargo: Option<&WriteEmbargoBody>,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(slug.as_bytes());
+    hasher.update([0]);
+    hasher.update(name.as_bytes());
+    hasher.update([0]);
+    for (key, value) in labels {
+        hasher.update(key.as_bytes());
+        hasher.update([0]);
+        hasher.update(value.as_bytes());
+        hasher.update([0]);
+    }
+    // A default policy adds no bytes, so receipts written before initial
+    // policy existed keep replaying. `0xff` cannot occur in the UTF-8 label
+    // stream, so a policy can never be confused with a label entry.
+    if !policy.is_default() {
+        hasher.update([0xff]);
+        hasher.update(policy.state.as_bytes());
+        hasher.update([0]);
+        for value in [
+            policy.client_rpm,
+            policy.app_rpm,
+            policy.memory_mb,
+            policy.cpu_max_percent,
+            policy.pids_max,
+            policy.sleep_after_s,
+            policy.monthly_cap,
+            policy.log_retention_days,
+            policy.backups_keep,
+        ] {
+            match value {
+                Some(v) => {
+                    hasher.update([1]);
+                    hasher.update(v.to_le_bytes());
+                }
+                None => hasher.update([0]),
+            }
+        }
+        hasher.update([0]);
+        hasher.update(policy.index_policy.as_bytes());
+    }
+    // A write embargo is part of the request identity: the same key with a
+    // different operation key (or a plain create) is a 409, never an adoption
+    // of an existing held project.
+    if let Some(embargo) = embargo {
+        hasher.update([0xfe]);
+        hasher.update(embargo.kind.as_bytes());
+        hasher.update([0]);
+        hasher.update(embargo.operation_key.trim().as_bytes());
+        hasher.update([0]);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+/// What one stored receipt means for this call.
+enum ReceiptOutcome {
+    /// No receipt, or a stale one naming a deleted project (removed, so
+    /// the key becomes usable again): the caller proceeds as a fresh
+    /// create.
+    Absent,
+    /// Same key, same principal, same body: return the first call's
+    /// project, uncreated. Boxed: the DTO dwarfs the sibling variants.
+    Replay(Box<Project>),
+    /// Same key, different principal or different body: the caller must
+    /// pick a fresh key. Carries the first call's project id for the
+    /// audit trail.
+    Mismatch(String),
+}
+
+/// Refuse to resume a pending project whose durable embargo does not match
+/// the request. A plain held app (or a different operation) is never adopted;
+/// the guard row is the proof, not the pending identity or held state.
+async fn ensure_pending_embargo_matches(
+    state: &AppState,
+    app_id: &str,
+    expected: Option<&crate::service::projects::CreateEmbargo>,
+) -> Result<(), ApiError> {
+    let guard = crate::db::embargo::get(&state.pool, app_id)
+        .await
+        .map_err(internal)?;
+    match (expected, guard) {
+        (None, None) => Ok(()),
+        (Some(expected), Some(row))
+            if row.kind == expected.kind && row.operation_key == expected.operation_key =>
+        {
+            Ok(())
+        }
+        (Some(_), _) => Err(ApiError::conflict_code(
+            "project_create_embargo_mismatch",
+            "the in-flight project was not created with this write embargo; use a fresh project key",
+        )),
+        (None, Some(_)) => Err(ApiError::conflict_code(
+            "project_create_embargo_mismatch",
+            "the in-flight project is a transfer destination; a plain create cannot adopt it",
+        )),
+    }
+}
+
+/// Load the receipt one idempotency key names and classify it for this
+/// call: stale receipts are removed (`None` → `Absent`), live ones replay
+/// only for the same principal asking for the same body.
+async fn resolve_receipt(
+    state: &AppState,
+    access: &Access,
+    idem_key: &str,
+    body_hash: &str,
+) -> Result<ReceiptOutcome, ApiError> {
+    let pool = &state.pool;
+    let row: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT project_id, principal_id, body_hash FROM project_create_idempotency \
+         WHERE idem_key = ?",
+    )
+    .bind(idem_key)
+    .fetch_optional(pool)
+    .await
+    .map_err(internal)?;
+    let Some((project_id, principal_id, stored_hash)) = row else {
+        return Ok(ReceiptOutcome::Absent);
+    };
+    match project_lookup(pool, &project_id).await {
+        Err(ApiError::NotFound(_)) => {
+            sqlx::query("DELETE FROM project_create_idempotency WHERE idem_key = ?")
+                .bind(idem_key)
+                .execute(pool)
+                .await
+                .map_err(internal)?;
+            Ok(ReceiptOutcome::Absent)
+        }
+        Err(e) => Err(e),
+        Ok(row) => {
+            if principal_id != access.principal_id || stored_hash != body_hash {
+                return Ok(ReceiptOutcome::Mismatch(row.id.clone()));
+            }
+            let labels = project_labels::list_labels(pool, &row.id)
+                .await
+                .map_err(internal)?;
+            let mut projects = [project_from_row(&row, labels)];
+            attach_project_extras(state, &mut projects).await?;
+            Ok(ReceiptOutcome::Replay(Box::new(
+                projects.into_iter().next().expect("single project"),
+            )))
+        }
+    }
+}
+
+/// The stable refusal when one idempotency key carries two different
+/// requests: `code` is what clients match on (it survives the transport
+/// edge's error mapping as JSON; the message is human context).
+fn idempotency_mismatch() -> ApiError {
+    ApiError::conflict_code(
+        "idempotency_key_mismatch",
+        "idempotency key was already used for a different request",
+    )
+}
+
+/// MCP/HTTP shared mutation: create a project with slug, name, labels, and
+/// an optional initial limits/state/embargo policy. Every value is validated
+/// before the app row lands, and the requested edge state, consistent desire,
+/// initial limits, and transfer embargo commit in the same transaction as the
+/// app row. That is what lets a held transfer destination carry an initial
+/// limits policy at all: the ordinary `PUT .../limits` writer correctly
+/// refuses an embargoed project, so a post-create write could never succeed.
+/// Neither narrows nor widens the create scope: an explicit limits/state
+/// needs its own instance scope.
+/// Returns the project and whether this call created it (a repeated
+/// idempotency key returns the first call's project, uncreated).
+pub async fn create_project(
+    state: &AppState,
+    access: &Access,
+    body: CreateProjectBody,
+) -> Result<(Project, bool), ApiError> {
+    if !matches!(access.resource, Resource::Instance)
+        || !access.allows(Scope::InstanceProjects, None, None)
+    {
+        audit_service_step(&state.pool, access, "project.create", None, "denied").await;
+        return Err(ApiError::forbidden(
+            "managing projects requires the instance:projects scope",
+        ));
+    }
+    // An initial policy is exactly its separate mutation smuggled into
+    // create: no scope is implied by `instance:projects`.
+    if body.limits.is_some() && !access.allows(Scope::InstanceLimits, None, None) {
+        audit_service_step(&state.pool, access, "project.create", None, "denied").await;
+        return Err(ApiError::forbidden(
+            "initial project limits require the instance:limits scope",
+        ));
+    }
+    if (body.state.is_some() || body.write_embargo.is_some())
+        && !access.allows(Scope::InstanceState, None, None)
+    {
+        audit_service_step(&state.pool, access, "project.create", None, "denied").await;
+        return Err(ApiError::forbidden(
+            "an initial project state requires the instance:state scope",
+        ));
+    }
+    let initial_state = body.state.as_deref().map(str::trim);
+    if let Some(next) = initial_state {
+        if let Err(e) = crate::service::edge_state::validate_state(next) {
+            audit_service_step(&state.pool, access, "project.create", None, "denied").await;
+            return Err(e);
+        }
+    }
+    let embargo = match body.write_embargo.as_ref() {
+        None => None,
+        Some(embargo) => {
+            if embargo.kind != "transfer_destination" {
+                audit_service_step(&state.pool, access, "project.create", None, "denied").await;
+                return Err(ApiError::bad(format!(
+                    "unknown write embargo kind {:?}",
+                    embargo.kind
+                )));
+            }
+            let operation_key = embargo.operation_key.trim();
+            if operation_key.is_empty() || operation_key.len() > MAX_IDEMPOTENCY_KEY_LEN {
+                audit_service_step(&state.pool, access, "project.create", None, "denied").await;
+                return Err(ApiError::bad(
+                    "writeEmbargo.operationKey is required (at most 128 bytes)",
+                ));
+            }
+            if initial_state.is_some_and(|state| state != "held") {
+                audit_service_step(&state.pool, access, "project.create", None, "denied").await;
+                return Err(ApiError::bad("a transfer destination must be created held"));
+            }
+            Some(crate::service::projects::CreateEmbargo {
+                kind: embargo.kind.clone(),
+                operation_key: operation_key.to_string(),
+                generation: crate::models::new_id(),
+            })
+        }
+    };
+    let initial_state = if embargo.is_some() {
+        Some("held")
+    } else {
+        initial_state
+    };
+    if let Some(limits) = &body.limits {
+        if let Err(e) = crate::service::limits::validate_set(
+            state,
+            limits.client_rpm,
+            limits.app_rpm,
+            limits.memory_mb,
+            limits.cpu_max_percent,
+            limits.pids_max,
+            limits.sleep_after_s,
+            limits.monthly_cap,
+            limits.index_policy.as_deref(),
+            limits.log_retention_days,
+            limits.backups_keep,
+        ) {
+            audit_service_step(&state.pool, access, "project.create", None, "denied").await;
+            return Err(e);
+        }
+    }
+    let slug = body.slug.trim().to_lowercase();
+    let name = body.name.trim().to_string();
+    let idem_key = body.idempotency_key.trim().to_string();
+    if slug.is_empty() || name.is_empty() {
+        audit_service_step(&state.pool, access, "project.create", None, "denied").await;
+        return Err(ApiError::bad("slug and name are required"));
+    }
+    if idem_key.is_empty() || idem_key.len() > MAX_IDEMPOTENCY_KEY_LEN {
+        audit_service_step(&state.pool, access, "project.create", None, "denied").await;
+        return Err(ApiError::bad(
+            "idempotencyKey is required (at most 128 bytes)",
+        ));
+    }
+    if let Err(detail) = project_labels::validate_labels(&body.labels) {
+        audit_service_step(&state.pool, access, "project.create", None, "denied").await;
+        return Err(ApiError::bad(format!("invalid labels: {detail}")));
+    }
+    // The body hash binds the key to one request: the same key + principal +
+    // body replays, any variation (including the initial policy) is a 409.
+    let policy = normalize_initial_policy(initial_state, body.limits.as_ref());
+    let body_hash = if body.write_embargo.is_some() {
+        create_body_hash_for(
+            &slug,
+            &name,
+            &body.labels,
+            &policy,
+            body.write_embargo.as_ref(),
+        )
+    } else {
+        create_body_hash(&slug, &name, &body.labels, &policy)
+    };
+    // Own the whole side-effecting mutation, from the receipt check through
+    // creation and finalization: a control plane that times out or
+    // disconnects drops only the waiter, so the project this key creates
+    // still gets its labels, policy, and receipt instead of being stranded
+    // with no way for a retry to identify it.
+    let state = state.clone();
+    let access = access.clone();
+    let labels = body.labels.clone();
+    let initial_limits = body.limits.as_ref().map(|limits| crate::db::NewLimits {
+        client_rpm: limits.client_rpm,
+        app_rpm: limits.app_rpm,
+        memory_mb: limits.memory_mb,
+        cpu_max_percent: limits.cpu_max_percent,
+        pids_max: limits.pids_max,
+        sleep_after_s: limits.sleep_after_s,
+        monthly_cap: limits.monthly_cap,
+        index_policy: limits
+            .index_policy
+            .as_deref()
+            .unwrap_or("index")
+            .to_string(),
+        log_retention_days: limits.log_retention_days,
+        backups_keep: limits.backups_keep,
+    });
+    let initial_state = initial_state.map(str::to_string);
+    // The ordinary limits writer used to push the edge table after its own
+    // commit; an initial policy now commits inside create, so do the same
+    // best-effort push once the create is finished. A non-active create has
+    // already pushed from `crate::service::projects`; a duplicate is harmless.
+    let push_edge = initial_limits.is_some();
+    crate::service::detached::run(format!("create-request:{slug}"), async move {
+        let out = create_project_inner(
+            &state,
+            &access,
+            &slug,
+            &name,
+            &idem_key,
+            &body_hash,
+            &labels,
+            initial_limits,
+            initial_state.as_deref(),
+            embargo,
+        )
+        .await;
+        if out.is_ok() && push_edge {
+            if let Err(e) = crate::host::edge_table::push_routes(&state.pool, &state.config).await {
+                tracing::warn!(
+                    slug = %slug,
+                    error = %format!("{e:#}"),
+                    "edge push after create with initial limits"
+                );
+            }
+        }
+        out
+    })
+    .await
+}
+
+/// Bounded in-process serialization for one idempotency key's create.
+///
+/// The runner owns the SQLite volume and the projects' store prefixes for
+/// this deployment, so it is the only process that creates a project: an
+/// in-process lock covers every create, and stripe collisions only serialize
+/// two unrelated keys briefly. The database's unique keys remain the backstop
+/// if a future layout ever allows a second writer. This is deliberately not
+/// the WAL slug lock: that one is held inside `crate::service::projects::create` and by
+/// purge/delete, so reusing it here would deadlock nested create/delete.
+const CREATE_KEY_SHARDS: usize = 64;
+
+fn create_key_locks() -> &'static [tokio::sync::Mutex<()>] {
+    static LOCKS: std::sync::LazyLock<[tokio::sync::Mutex<()>; CREATE_KEY_SHARDS]> =
+        std::sync::LazyLock::new(|| std::array::from_fn(|_| tokio::sync::Mutex::new(())));
+    &*LOCKS
+}
+
+/// Hold one key's stripe across the entire owned create: receipt and pending
+/// reads, app creation, finalization, and compensation. A same-key retry waits
+/// here instead of racing the first attempt's writes, and the receipt then
+/// decides replay versus 409.
+async fn lock_create_key(idem_key: &str) -> tokio::sync::MutexGuard<'static, ()> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    idem_key.hash(&mut hasher);
+    let locks = create_key_locks();
+    let shard = (hasher.finish() as usize) % locks.len();
+    locks[shard].lock().await
+}
+
+/// Test rendezvous for the create pipeline: every hook is keyed by the
+/// idempotency key so unrelated creates in other tests never see it.
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::collections::HashMap;
+    use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+    use tokio::sync::Notify;
+
+    fn slots() -> &'static Mutex<HashMap<String, Arc<Notify>>> {
+        static SLOTS: LazyLock<Mutex<HashMap<String, Arc<Notify>>>> =
+            LazyLock::new(|| Mutex::new(HashMap::new()));
+        &SLOTS
+    }
+
+    /// Fired once when an owned create attempt for `key` starts, before it
+    /// takes the key lock, so a test can tell a blocked retry exists.
+    pub(crate) fn attempt_started(key: &str) -> Arc<Notify> {
+        slots()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(format!("start:{key}"))
+            .or_default()
+            .clone()
+    }
+
+    #[derive(Default)]
+    pub(crate) struct FinalizeGate {
+        pub(crate) reached: Notify,
+        pub(crate) release: Notify,
+    }
+
+    fn gates() -> &'static Mutex<HashMap<String, Arc<FinalizeGate>>> {
+        static GATES: LazyLock<Mutex<HashMap<String, Arc<FinalizeGate>>>> =
+            LazyLock::new(|| Mutex::new(HashMap::new()));
+        &GATES
+    }
+
+    /// Install the one-shot rendezvous `finalize_create` takes for `key`
+    /// before applying labels: the first finalizer signals `reached` and
+    /// waits for `release`.
+    pub(crate) fn install_finalize_gate(key: &str) -> Arc<FinalizeGate> {
+        let gate = Arc::new(FinalizeGate::default());
+        gates()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.to_string(), gate.clone());
+        gate
+    }
+
+    /// Take (and thereby consume) the gate one key installed, if any.
+    pub(crate) fn take_finalize_gate(key: &str) -> Option<Arc<FinalizeGate>> {
+        gates()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(key)
+    }
+
+    fn start_gates() -> &'static Mutex<HashMap<String, Arc<FinalizeGate>>> {
+        static GATES: LazyLock<Mutex<HashMap<String, Arc<FinalizeGate>>>> =
+            LazyLock::new(|| Mutex::new(HashMap::new()));
+        &GATES
+    }
+
+    /// Like [`install_finalize_gate`], but taken right after the key lock is
+    /// held and before any receipt/pending read: tests can prove a competing
+    /// request waits on the serialized create instead of racing its writes.
+    pub(crate) fn install_start_gate(key: &str) -> Arc<FinalizeGate> {
+        let gate = Arc::new(FinalizeGate::default());
+        start_gates()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.to_string(), gate.clone());
+        gate
+    }
+
+    pub(crate) fn take_start_gate(key: &str) -> Option<Arc<FinalizeGate>> {
+        start_gates()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(key)
+    }
+}
+
+/// What one in-flight create identity means for this call.
+enum PendingOutcome {
+    /// No live identity under this key: proceed with a fresh create.
+    Absent,
+    /// The same principal and body are already creating this project: finish
+    /// that exact project. A different project's slug is never adopted.
+    Resume(String),
+    /// The key already names another request: the caller needs a fresh key.
+    Mismatch(String),
+}
+
+/// Load the in-flight create identity one idempotency key names and classify
+/// it for this call, exactly like [`resolve_receipt`]: a row whose project
+/// disappeared is stale and removed, and identity is principal plus body.
+async fn resolve_pending(
+    pool: &sqlx::SqlitePool,
+    access: &Access,
+    idem_key: &str,
+    body_hash: &str,
+) -> Result<PendingOutcome, ApiError> {
+    let Some((project_id, principal_id, stored_hash)) =
+        crate::db::get_create_pending(pool, idem_key)
+            .await
+            .map_err(internal)?
+    else {
+        return Ok(PendingOutcome::Absent);
+    };
+    match project_lookup(pool, &project_id).await {
+        Err(ApiError::NotFound(_)) => {
+            // Only this (key, project) identity is stale; a newer create may
+            // already own the key, so never delete by key alone.
+            crate::db::delete_create_pending(pool, idem_key, &project_id)
+                .await
+                .map_err(internal)?;
+            Ok(PendingOutcome::Absent)
+        }
+        Err(e) => Err(e),
+        Ok(row) => {
+            if principal_id != access.principal_id || stored_hash != body_hash {
+                return Ok(PendingOutcome::Mismatch(row.id));
+            }
+            Ok(PendingOutcome::Resume(row.id))
+        }
+    }
+}
+
+/// Refuse one key carrying two requests, auditing the refusal against the
+/// project the first request owns.
+async fn refuse_mismatch(state: &AppState, access: &Access, first_id: &str) -> ApiError {
+    audit_service_step(
+        &state.pool,
+        access,
+        "project.create",
+        Some(first_id),
+        "denied",
+    )
+    .await;
+    idempotency_mismatch()
+}
+
+/// The owned create mutation. Runs detached from the HTTP caller; every
+/// step after this point (receipt/pending resolution, app creation, labels,
+/// policy, receipt, compensation) survives a dropped caller.
+#[allow(clippy::too_many_arguments)]
+async fn create_project_inner(
+    state: &AppState,
+    access: &Access,
+    slug: &str,
+    name: &str,
+    idem_key: &str,
+    body_hash: &str,
+    labels: &BTreeMap<String, String>,
+    initial_limits: Option<crate::db::NewLimits>,
+    initial_state: Option<&str>,
+    embargo: Option<crate::service::projects::CreateEmbargo>,
+) -> Result<(Project, bool), ApiError> {
+    #[cfg(test)]
+    test_hooks::attempt_started(idem_key).notify_one();
+    // One key's whole create runs alone: a same-key retry waits here rather
+    // than racing this attempt's receipt/pending/finalization, so it always
+    // observes either the finished receipt or this attempt's pending row.
+    let _key_guard = lock_create_key(idem_key).await;
+    #[cfg(test)]
+    if let Some(gate) = test_hooks::take_start_gate(idem_key) {
+        gate.reached.notify_one();
+        gate.release.notified().await;
+    }
+    // A retry returns the first call's project before touching anything; a
+    // pending identity surviving beside a receipt is stale cleanup.
+    match resolve_receipt(state, access, idem_key, body_hash).await? {
+        ReceiptOutcome::Replay(project) => {
+            let id = project.id.clone();
+            let _ = crate::db::delete_create_pending(&state.pool, idem_key, &id).await;
+            audit_service_step(&state.pool, access, "project.create", Some(&id), "ok").await;
+            return Ok((*project, false));
+        }
+        ReceiptOutcome::Mismatch(first_id) => {
+            return Err(refuse_mismatch(state, access, &first_id).await);
+        }
+        ReceiptOutcome::Absent => {}
+    }
+    // An in-flight identity with this key names the project a crashed or
+    // dropped earlier attempt created: finish that project, never adopt a
+    // different one that happens to hold the slug.
+    match resolve_pending(&state.pool, access, idem_key, body_hash).await? {
+        PendingOutcome::Resume(project_id) => {
+            ensure_pending_embargo_matches(state, &project_id, embargo.as_ref()).await?;
+            return finalize_create(
+                state,
+                access,
+                &project_id,
+                labels,
+                idem_key,
+                body_hash,
+                false,
+            )
+            .await;
+        }
+        PendingOutcome::Mismatch(first_id) => {
+            return Err(refuse_mismatch(state, access, &first_id).await);
+        }
+        PendingOutcome::Absent => {}
+    }
+    let identity = crate::service::projects::CreateIdentity {
+        idem_key: idem_key.to_string(),
+        principal_id: access.principal_id.clone(),
+        body_hash: body_hash.to_string(),
+    };
+    let app = match crate::service::projects::create_with_identity(
+        state,
+        name,
+        slug,
+        None,
+        None,
+        Some(identity),
+        initial_state,
+        embargo.clone(),
+        initial_limits.as_ref(),
+    )
+    .await
+    {
+        Ok(app) => app,
+        Err(ApiError::Conflict(_)) => {
+            // A concurrent create won the slug while this call created
+            // nothing: converge to this key's receipt or in-flight
+            // identity instead of a bare conflict — unless the key
+            // belongs to another request.
+            match resolve_receipt(state, access, idem_key, body_hash).await? {
+                ReceiptOutcome::Replay(project) => {
+                    let id = project.id.clone();
+                    let _ = crate::db::delete_create_pending(&state.pool, idem_key, &id).await;
+                    audit_service_step(&state.pool, access, "project.create", Some(&id), "ok")
+                        .await;
+                    return Ok((*project, false));
+                }
+                ReceiptOutcome::Mismatch(first_id) => {
+                    return Err(refuse_mismatch(state, access, &first_id).await);
+                }
+                ReceiptOutcome::Absent => {}
+            }
+            match resolve_pending(&state.pool, access, idem_key, body_hash).await? {
+                PendingOutcome::Resume(project_id) => {
+                    ensure_pending_embargo_matches(state, &project_id, embargo.as_ref()).await?;
+                    return finalize_create(
+                        state,
+                        access,
+                        &project_id,
+                        labels,
+                        idem_key,
+                        body_hash,
+                        false,
+                    )
+                    .await;
+                }
+                PendingOutcome::Mismatch(first_id) => {
+                    return Err(refuse_mismatch(state, access, &first_id).await);
+                }
+                PendingOutcome::Absent => {}
+            }
+            audit_service_step(&state.pool, access, "project.create", None, "failed").await;
+            return Err(ApiError::conflict("slug already taken"));
+        }
+        Err(e) => {
+            audit_service_step(&state.pool, access, "project.create", None, "failed").await;
+            return Err(e);
+        }
+    };
+    finalize_create(state, access, &app.id, labels, idem_key, body_hash, true).await
+}
+
+/// Apply the labels to the project this key owns, then record the
+/// receipt and drop the in-flight identity. Shared by a fresh create and by a
+/// retry resuming a project a crash left half-initialized. The requested
+/// initial edge state, its desire, and any initial limits were committed with
+/// the app row, so this path never re-writes lifecycle or policy and cannot
+/// reopen a concurrently held or quiesced project.
+#[allow(clippy::too_many_arguments)]
+async fn finalize_create(
+    state: &AppState,
+    access: &Access,
+    app_id: &str,
+    labels: &BTreeMap<String, String>,
+    idem_key: &str,
+    body_hash: &str,
+    created: bool,
+) -> Result<(Project, bool), ApiError> {
+    #[cfg(test)]
+    if let Some(gate) = test_hooks::take_finalize_gate(idem_key) {
+        gate.reached.notify_one();
+        gate.release.notified().await;
+    }
+    if let Err(e) = project_labels::replace_labels(&state.pool, app_id, labels).await {
+        return compensate_failed_finalize(
+            state,
+            access,
+            app_id,
+            idem_key,
+            body_hash,
+            "labels",
+            &e.to_string(),
+        )
+        .await;
+    }
+    // The initial limit policy is already committed with the app row, in the
+    // create transaction that also wrote the state/desire and any embargo.
+    // There is no post-create policy write here: the ordinary limits writer
+    // sits behind the fence and must keep refusing an embargoed destination,
+    // and a resumed create finds the rows its own transaction committed.
+    let mut created = created;
+    // Record the receipt last, but never overwrite an existing one: a
+    // concurrent finalize of the same project leaves this key's receipt
+    // naming it, and a different project's receipt is the winner to answer.
+    let inserted = sqlx::query(
+        "INSERT INTO project_create_idempotency (idem_key, project_id, principal_id, body_hash, \
+         created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(idem_key) DO NOTHING",
+    )
+    .bind(idem_key)
+    .bind(app_id)
+    .bind(&access.principal_id)
+    .bind(body_hash)
+    .bind(crate::models::now_iso())
+    .execute(&state.pool)
+    .await
+    .map_err(internal)?;
+    if inserted.rows_affected() == 0 {
+        match resolve_receipt(state, access, idem_key, body_hash).await? {
+            // A concurrent finalize of this same project already recorded
+            // it: this call still answers the project, just not as creator.
+            ReceiptOutcome::Replay(project) if project.id == app_id => {
+                created = false;
+            }
+            ReceiptOutcome::Replay(project) => {
+                // The key belongs to another project: drop the duplicate
+                // this attempt created and answer the winner.
+                let _ = crate::db::delete_create_pending(&state.pool, idem_key, app_id).await;
+                let _ = crate::service::projects::delete(state, app_id).await;
+                let id = project.id.clone();
+                audit_service_step(&state.pool, access, "project.create", Some(&id), "ok").await;
+                return Ok((*project, false));
+            }
+            ReceiptOutcome::Mismatch(first_id) => {
+                // The key belongs to another request: this attempt's app is
+                // the duplicate, so drop it and its identity before 409.
+                let _ = crate::db::delete_create_pending(&state.pool, idem_key, app_id).await;
+                let _ = crate::service::projects::delete(state, app_id).await;
+                return Err(refuse_mismatch(state, access, &first_id).await);
+            }
+            ReceiptOutcome::Absent => {
+                // The conflicting receipt vanished (its project was deleted)
+                // between the insert and this read. Keep the in-flight
+                // identity so a retry can finish instead of claiming the
+                // project with no receipt.
+                return Err(ApiError::internal(
+                    "project created but its idempotency receipt was lost; retry the create",
+                ));
+            }
+        }
+    }
+    crate::db::delete_create_pending(&state.pool, idem_key, app_id)
+        .await
+        .map_err(internal)?;
+    let row = project_lookup(&state.pool, app_id).await?;
+    let labels = project_labels::list_labels(&state.pool, app_id)
+        .await
+        .map_err(internal)?;
+    let mut projects = [project_from_row(&row, labels)];
+    attach_project_extras(state, &mut projects).await?;
+    let project = projects.into_iter().next().expect("single project");
+    audit_service_step(
+        &state.pool,
+        access,
+        "project.create",
+        Some(&project.id),
+        "ok",
+    )
+    .await;
+    Ok((project, created))
+}
+
+/// Compensate a finalize step that failed after the app row landed. A
+/// receipt that already names this app means another finalizer completed it:
+/// answer that project and delete nothing. A receipt naming another project
+/// makes this app the duplicate, so it goes. Only a key with no receipt gets
+/// its failed app and pending identity removed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn compensate_failed_finalize(
+    state: &AppState,
+    access: &Access,
+    app_id: &str,
+    idem_key: &str,
+    body_hash: &str,
+    what: &str,
+    detail: &str,
+) -> Result<(Project, bool), ApiError> {
+    tracing::warn!(
+        app_id = %app_id,
+        step = %what,
+        error = %detail,
+        "create step failed; reconciling the just-created project"
+    );
+    match resolve_receipt(state, access, idem_key, body_hash).await? {
+        ReceiptOutcome::Replay(project) if project.id == app_id => {
+            // A live receipt names this project: it is finished, not failed.
+            let _ = crate::db::delete_create_pending(&state.pool, idem_key, app_id).await;
+            audit_service_step(&state.pool, access, "project.create", Some(app_id), "ok").await;
+            Ok((*project, false))
+        }
+        ReceiptOutcome::Replay(project) => {
+            // The key belongs to another project: this app is the duplicate.
+            let _ = crate::db::delete_create_pending(&state.pool, idem_key, app_id).await;
+            let _ = crate::service::projects::delete(state, app_id).await;
+            let id = project.id.clone();
+            audit_service_step(&state.pool, access, "project.create", Some(&id), "ok").await;
+            Ok((*project, false))
+        }
+        ReceiptOutcome::Mismatch(first_id) => {
+            let _ = crate::db::delete_create_pending(&state.pool, idem_key, app_id).await;
+            let _ = crate::service::projects::delete(state, app_id).await;
+            Err(refuse_mismatch(state, access, &first_id).await)
+        }
+        ReceiptOutcome::Absent => {
+            let _ = crate::db::delete_create_pending(&state.pool, idem_key, app_id).await;
+            let _ = crate::service::projects::delete(state, app_id).await;
+            audit_service_step(
+                &state.pool,
+                access,
+                "project.create",
+                Some(app_id),
+                "failed",
+            )
+            .await;
+            Err(ApiError::internal(format!(
+                "project created but its {what} failed; retry the create"
+            )))
+        }
+    }
+}
+
+/// MCP/HTTP shared mutation: merge a label patch onto a project.
+pub async fn patch_project_labels(
+    state: &AppState,
+    access: &Access,
+    project: &str,
+    body: PatchLabelsBody,
+) -> Result<ProjectLabels, ApiError> {
+    // Scope first: a grant that cannot manage projects learns nothing
+    // about whether the row exists.
+    let project = require_service_manage(access, project)?;
+    let app = resolve_project(&state.pool, &project).await?;
+    let row = project_lookup(&state.pool, &app.id).await?;
+    for (key, value) in &body.set {
+        if let Err(detail) = project_labels::validate_label_key(key)
+            .and_then(|()| project_labels::validate_label_value(value))
+        {
+            audit_service_step(
+                &state.pool,
+                access,
+                "project.labels",
+                Some(&row.id),
+                "denied",
+            )
+            .await;
+            return Err(ApiError::bad(format!("invalid labels: {detail}")));
+        }
+    }
+    for key in &body.unset {
+        if let Err(detail) = project_labels::validate_label_key(key) {
+            audit_service_step(
+                &state.pool,
+                access,
+                "project.labels",
+                Some(&row.id),
+                "denied",
+            )
+            .await;
+            return Err(ApiError::bad(format!("invalid labels: {detail}")));
+        }
+    }
+    let merged = project_labels::merge_labels(&state.pool, &row.id, &body.set, &body.unset)
+        .await
+        .map_err(internal)?;
+    if let Err(detail) = project_labels::validate_labels(&merged) {
+        audit_service_step(
+            &state.pool,
+            access,
+            "project.labels",
+            Some(&row.id),
+            "denied",
+        )
+        .await;
+        return Err(ApiError::bad(format!("invalid labels: {detail}")));
+    }
+    audit_service_step(&state.pool, access, "project.labels", Some(&row.id), "ok").await;
+    Ok(ProjectLabels { labels: merged })
+}
+
+/// MCP/HTTP shared mutation: delete a project through the same path as the
+/// app delete — fleets stop, the row goes with its purge tombstone and
+/// revoking scoped keys, and the background wipe clears local dirs plus the
+/// `git/`, `fleets/`, and `envs/` S3 prefixes, telemetry, and edge routes
+/// (see `crate::service::projects::delete` and `host::purge::purge_slug`).
+pub async fn delete_project(
+    state: &AppState,
+    access: &Access,
+    project: &str,
+) -> Result<crate::service::projects::Deletion, ApiError> {
+    let project = require_service_manage(access, project)?;
+    let project = resolve_project(&state.pool, &project).await?.id;
+    match crate::service::projects::delete(state, &project).await {
+        Ok(deletion) => {
+            audit_service_step(
+                &state.pool,
+                access,
+                "project.delete",
+                Some(&project),
+                match deletion {
+                    crate::service::projects::Deletion::Done => "ok",
+                    crate::service::projects::Deletion::InProgress => "accepted",
+                },
+            )
+            .await;
+            Ok(deletion)
+        }
+        Err(e @ ApiError::Conflict(_)) | Err(e @ ApiError::NotFound(_)) => Err(e),
+        Err(e) => {
+            audit_service_step(
+                &state.pool,
+                access,
+                "project.delete",
+                Some(&project),
+                "failed",
+            )
+            .await;
+            Err(e)
+        }
+    }
+}
+
+/// One keyset page over the whole project table, DTO columns only:
+/// `WHERE slug > cursor ORDER BY slug LIMIT limit+1`. Slugs are unique, so
+/// the cursor is a stable resume point; a cursor naming a vanished project
+/// still positions lexicographically.
+async fn keyset_page(
+    pool: &sqlx::SqlitePool,
+    cursor: Option<&str>,
+    limit: usize,
+) -> Result<ProjectPage, ApiError> {
+    let sql = format!("SELECT {PROJECT_COLS} FROM app WHERE slug > ? ORDER BY slug LIMIT ?");
+    let rows: Vec<ProjectRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(cursor.unwrap_or(""))
+        .bind((limit + 1) as i64)
+        .fetch_all(pool)
+        .await
+        .map_err(internal)?;
+    let has_more = rows.len() > limit;
+    let ids: Vec<String> = rows.iter().take(limit).map(|row| row.id.clone()).collect();
+    let labels = project_labels::list_labels_for(pool, &ids)
+        .await
+        .map_err(internal)?;
+    let mut page: Vec<Project> = rows
+        .iter()
+        .take(limit)
+        .map(|row| project_from_row(row, labels.get(&row.id).cloned().unwrap_or_default()))
+        .collect();
+    attach_last_requested(pool, &mut page).await?;
+    let next_cursor = has_more
+        .then(|| page.last().map(|project| project.slug.clone()))
+        .flatten();
+    Ok(ProjectPage {
+        projects: page,
+        next_cursor,
+    })
+}
+
+/// One page of the projects carrying `key = value`, in slug order. Label
+/// cardinality is small (at most 16 entries per project), so the match set
+/// loads whole and pages in memory; the cursor keeps its keyset meaning.
+async fn filtered_page(
+    pool: &sqlx::SqlitePool,
+    key: &str,
+    value: &str,
+    cursor: Option<&str>,
+    limit: usize,
+) -> Result<ProjectPage, ApiError> {
+    let mut ids = project_labels::projects_with_label(pool, key, value)
+        .await
+        .map_err(internal)?;
+    ids.sort();
+    ids.dedup();
+    let mut projects = Vec::with_capacity(ids.len());
+    for id in ids {
+        // A label row whose app row is gone (a cascade still in flight)
+        // reads as absent, never as a row from another project.
+        let sql = format!("SELECT {PROJECT_COLS} FROM app WHERE id = ? LIMIT 1");
+        let row: Option<ProjectRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(&id)
+            .fetch_optional(pool)
+            .await
+            .map_err(internal)?;
+        if let Some(row) = row {
+            let labels = project_labels::list_labels(pool, &row.id)
+                .await
+                .map_err(internal)?;
+            projects.push(project_from_row(&row, labels));
+        }
+    }
+    // Label match sets are small (≤16 labels per project), so one batched
+    // activity lookup covers the whole set before keyset pagination slices
+    // it — the cursor still positions over the full match order.
+    attach_last_requested(pool, &mut projects).await?;
+    Ok(paginate(projects, cursor, limit))
+}
+
+/// Central project resolver: address a project by id or slug, with ids
+/// winning on collision. Trims the key so padded path/query input resolves
+/// like the v1 reads. Datastore failures fail closed with a generic message;
+/// the detail goes to the runner log, never the client.
+pub(crate) async fn resolve_project(
+    pool: &sqlx::SqlitePool,
+    key: &str,
+) -> Result<crate::models::App, ApiError> {
+    let key = key.trim();
+    if let Some(app) = crate::db::get_app(pool, key).await.map_err(internal)? {
+        return Ok(app);
+    }
+    if let Some(app) = crate::db::get_app_by_slug(pool, key)
+        .await
+        .map_err(internal)?
+    {
+        return Ok(app);
+    }
+    Err(ApiError::not_found("project not found"))
+}
+
+/// Load one project row (DTO columns only) or answer 404, resolving either
+/// the project id or its slug through [`resolve_project`].
+pub(crate) async fn project_lookup(
+    pool: &sqlx::SqlitePool,
+    id: &str,
+) -> Result<ProjectRow, ApiError> {
+    let app = resolve_project(pool, id).await?;
+    let sql = format!("SELECT {PROJECT_COLS} FROM app WHERE id = ? LIMIT 1");
+    let row: Option<ProjectRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(&app.id)
+        .fetch_optional(pool)
+        .await
+        .map_err(internal)?;
+    row.ok_or_else(|| ApiError::not_found("project not found"))
+}
+
+/// Resolve a project for a scoped read/mutation: look up the row first so a
+/// slug is canonicalized to its project id, then enforce the scope against
+/// that canonical id. For project/target grants, an unknown key outside the
+/// grant's own project still answers 403, never a 404 oracle.
+pub(crate) async fn resolve_scoped_project(
+    pool: &sqlx::SqlitePool,
+    access: &Access,
+    project: &str,
+    check: impl FnOnce(&Access, &str) -> Result<(), ApiError>,
+) -> Result<crate::models::App, ApiError> {
+    let key = project.trim();
+    match resolve_project(pool, key).await {
+        Ok(app) => {
+            check(access, &app.id)?;
+            Ok(app)
+        }
+        // Scope before existence: when the key names no row, the scope gate
+        // still decides 403 vs 404, so a grant that cannot read never learns
+        // whether the project exists.
+        Err(ApiError::NotFound(_)) => match check(access, key) {
+            Ok(()) => Err(ApiError::not_found("project not found")),
+            Err(e) => Err(e),
+        },
+        Err(e) => Err(e),
+    }
+}
+
+/// Fill the derived project fields (`url`, verified `domains`, and the newest
+/// deployment) for a page or single project read.
+pub(crate) async fn attach_project_extras(
+    state: &crate::AppState,
+    projects: &mut [Project],
+) -> Result<(), ApiError> {
+    if projects.is_empty() {
+        return Ok(());
+    }
+    let base = state.config.base_domain.trim().trim_end_matches('.');
+    let git_base = public_git_base(&state.config);
+    let modes = project_source_modes(&state.pool, projects)
+        .await
+        .map_err(internal)?;
+    for project in projects.iter_mut() {
+        project.git_url = git_base
+            .as_ref()
+            .map(|origin| format!("{origin}/{}", project.slug));
+        project.source_mode = modes
+            .get(&project.id)
+            .copied()
+            .map(str::to_string)
+            .unwrap_or_else(|| "unlinked".to_string());
+        let mut domains: Vec<String> = crate::db::list_domains_for(&state.pool, &project.id)
+            .await
+            .map_err(internal)?
+            .into_iter()
+            .filter(|domain| domain.status.is_verified())
+            .map(|domain| domain.hostname)
+            .collect();
+        domains.sort();
+        project.url = domains
+            .first()
+            .map(|hostname| format!("https://{hostname}"))
+            .unwrap_or_else(|| format!("https://{}.{}", project.slug, base));
+        project.domains = domains;
+        let row: Option<(String, String, String, String, String)> = sqlx::query_as(
+            "SELECT d.id, d.status, d.sha, d.created_at, d.updated_at \
+             FROM target_deployment d JOIN deployment_target t ON t.id = d.target_id \
+             WHERE t.app_id = ? AND t.kind = 'production' \
+             ORDER BY d.created_at DESC, d.id DESC LIMIT 1",
+        )
+        .bind(&project.id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(internal)?;
+        project.last_deployment = match row {
+            Some((id, status, sha, created_at, updated_at)) => {
+                let mirror = crate::host::forge::read_mirror(state, &project.slug)
+                    .await
+                    .ok();
+                let commit_message = match mirror.as_deref() {
+                    Some(path) => super::deployments::commit_meta_in(path, &sha)
+                        .await
+                        .map(|(m, _)| m),
+                    None => None,
+                };
+                Some(LastDeployment {
+                    id,
+                    status,
+                    sha,
+                    created_at,
+                    updated_at,
+                    commit_message,
+                })
+            }
+            None => None,
+        };
+    }
+    Ok(())
+}
+
+/// The public Git smart-HTTP origin for this install: `git.<base>` on the
+/// same scheme/port the runner advertises its public app URLs with (plain
+/// http on a localhost base or when `CADDY_AUTO_HTTPS=off`).
+pub(crate) fn public_git_origin(config: &crate::config::Config) -> String {
+    let base = config
+        .tenant_bases()
+        .into_iter()
+        .next()
+        .filter(|host| !host.is_empty())
+        .unwrap_or_else(|| config.base_domain.clone());
+    let host = format!("git.{base}").to_lowercase();
+    if crate::config::is_localhost_domain(&config.base_domain) || !config.auto_https {
+        if config.http_port == 80 {
+            format!("http://{host}")
+        } else {
+            format!("http://{host}:{}", config.http_port)
+        }
+    } else if config.https_port == 443 {
+        format!("https://{host}")
+    } else {
+        format!("https://{host}:{}", config.https_port)
+    }
+}
+
+/// The public Git smart-HTTP base, or `None` when Git HTTP is not publicly
+/// reachable: a tailscale-only tunnel (or external ingress without grants)
+/// answers 404 for the `git.` edge route, and a blank `GIT_PUBLIC_BASE`
+/// disables the remote.
+fn public_git_base(config: &crate::config::Config) -> Option<String> {
+    if ((config.external_ingress || config.tunnel_ingress)
+        && config.tunnel_public_api == crate::host::tunnel::PublicApiMode::TailscaleOnly)
+        || config.git_public_base.trim().is_empty()
+    {
+        return None;
+    }
+    Some(public_git_origin(config))
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct ProjectSourceRow {
+    app_id: String,
+    is_void: i64,
+    imported: i64,
+    has_upload_deploy: i64,
+    has_git_deploy: i64,
+}
+
+/// Classify each project's source mode from the existing Void marker, import
+/// source and production/preview attempt intents (`upload` = Void, any other
+/// intent = Git). A project with none of them is `unlinked`.
+async fn project_source_modes(
+    pool: &sqlx::SqlitePool,
+    projects: &[Project],
+) -> Result<std::collections::HashMap<String, &'static str>, sqlx::Error> {
+    let mut out = std::collections::HashMap::with_capacity(projects.len());
+    if projects.is_empty() {
+        return Ok(out);
+    }
+    let ids: Vec<&str> = projects.iter().map(|project| project.id.as_str()).collect();
+    let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let sql = format!(
+        "SELECT a.id AS app_id, \
+         EXISTS(SELECT 1 FROM void_project v WHERE v.app_id = a.id) AS is_void, \
+         (a.import_source IS NOT NULL) AS imported, \
+         EXISTS(SELECT 1 FROM target_deployment d JOIN deployment_target t ON t.id = d.target_id \
+                WHERE t.app_id = a.id AND d.intent = 'upload') AS has_upload_deploy, \
+         EXISTS(SELECT 1 FROM target_deployment d JOIN deployment_target t ON t.id = d.target_id \
+                WHERE t.app_id = a.id AND d.intent <> 'upload') AS has_git_deploy \
+         FROM app a WHERE a.id IN ({placeholders})"
+    );
+    let mut query = sqlx::query_as::<_, ProjectSourceRow>(sqlx::AssertSqlSafe(sql));
+    for id in ids {
+        query = query.bind(id);
+    }
+    for row in query.fetch_all(pool).await? {
+        let mode = if row.is_void != 0 || row.has_upload_deploy != 0 {
+            "void"
+        } else if row.imported != 0 || row.has_git_deploy != 0 {
+            "git"
+        } else {
+            "unlinked"
+        };
+        out.insert(row.app_id, mode);
+    }
+    Ok(out)
+}
+
+fn require_instance_read(access: &Access) -> Result<(), ApiError> {
+    // The service plane's `instance:projects` sees every project the way an
+    // instance `project:read` does (create/delete/labels imply listing what
+    // those operations act on).
+    if access.allows(Scope::ProjectRead, None, None)
+        || access.allows(Scope::InstanceProjects, None, None)
+    {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden("project not visible to this grant"))
+    }
+}
+
+pub(crate) fn require_project_read(access: &Access, project_id: &str) -> Result<(), ApiError> {
+    // `instance:projects` on an instance grant passes for any project id
+    // (the `Resource::Instance` arm); on a project grant it stays inside
+    // its own project, like `project:read`.
+    if access.allows(Scope::ProjectRead, Some(project_id), None)
+        || access.allows(Scope::InstanceProjects, Some(project_id), None)
+    {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden("project not visible to this grant"))
+    }
+}
+
+/// Slice an access-filtered list into a keyset page. Sorts by `(slug, id)`
+/// first, so callers may hand over rows in any order; the cursor positions
+/// lexicographically, so a cursor naming a project that has since vanished
+/// (or lost visibility) still pages forward correctly.
+pub(crate) fn paginate(
+    mut projects: Vec<Project>,
+    cursor: Option<&str>,
+    limit: usize,
+) -> ProjectPage {
+    projects.sort_by(|a, b| a.slug.cmp(&b.slug).then(a.id.cmp(&b.id)));
+    let start = match cursor {
+        Some(cursor) => projects
+            .iter()
+            .position(|project| project.slug.as_str() > cursor)
+            .unwrap_or(projects.len()),
+        None => 0,
+    };
+    let window = &projects[start..];
+    let end = window.len().min(limit);
+    let page: Vec<Project> = window[..end].to_vec();
+    let next_cursor = (window.len() > limit)
+        .then(|| page.last().map(|project| project.slug.clone()))
+        .flatten();
+    ProjectPage {
+        projects: page,
+        next_cursor,
+    }
+}
+
+pub(crate) fn project_from_row(row: &ProjectRow, labels: BTreeMap<String, String>) -> Project {
+    // A stopped app serves nothing: its last SHA is history, not the
+    // current route. Gate on both the operator intent and the observed
+    // status, so a stop racing a deploy cannot leak a stale SHA as serving.
+    let parked = row.desired_state == DesiredState::Stopped.as_str()
+        || row.status == AppStatus::Stopped.as_str();
+    Project {
+        id: row.id.clone(),
+        slug: row.slug.clone(),
+        name: row.name.clone(),
+        status: row.status.clone(),
+        desired_state: row.desired_state.clone(),
+        serving_sha: if parked {
+            None
+        } else {
+            row.serving_sha.clone()
+        },
+        url: String::new(),
+        domains: Vec::new(),
+        git_url: None,
+        source_mode: "unlinked".into(),
+        last_deployment: None,
+        created_at: row.created_at.clone(),
+        updated_at: row.updated_at.clone(),
+        // Read paths overwrite this from `edge_minute`; constructors only
+        // (create, idempotency replay) serve projects the edge never saw.
+        last_request_at: None,
+        labels,
+    }
+}
+
+/// Fill `last_request_at` on a page of projects with one batched lookup
+/// (adapter gap G-activity). Projects the edge never counted keep `None`,
+/// which stays absent on the wire.
+async fn attach_last_requested(
+    pool: &sqlx::SqlitePool,
+    projects: &mut [Project],
+) -> Result<(), ApiError> {
+    let ids: Vec<String> = projects.iter().map(|p| p.id.clone()).collect();
+    let latest = crate::db::last_edge_minutes(pool, &ids)
+        .await
+        .map_err(internal)?;
+    for project in projects {
+        project.last_request_at = latest.get(&project.id).cloned();
+    }
+    Ok(())
+}
+
+/// Datastore failure mapped for the client: the chain stays in the runner
+/// log (with the query context), the body stays a generic 500.
+pub(crate) fn internal(e: sqlx::Error) -> ApiError {
+    tracing::warn!(error = %format!("{e:#}"), "farol_projects: datastore read failed");
+    ApiError::internal("internal error")
+}
+
+/// One custom domain as settings serve it: the claim state, the DNS
+/// targets the operator must publish, plus the verification token on
+/// `pending` claims for grants that can manage domains (the token proves
+/// this app's own claim; rival claims get a different one). Verified rows
+/// and readers never carry the token. `challengeName` is the exact TXT
+/// name `verify` looks up (`dns::challenge_name`); it is not secret, so
+/// every reader who can list the claim sees it. `cnameTarget` is the
+/// configured `NOITE_CF_FALLBACK_HOST` and is absent when unset — never
+/// derived from another setting.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsDomain {
+    pub hostname: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification_token: Option<String>,
+    pub challenge_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cname_target: Option<String>,
+}
+
+/// The app's own limit overrides (`None` = platform default).
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsLimits {
+    pub client_rpm: Option<i64>,
+    pub app_rpm: Option<i64>,
+    pub memory_mb: Option<i64>,
+    /// Fleet CPU quota as percent of one core (`None` = the install
+    /// `RUNNER_FLEET_CPU_MAX`).
+    pub cpu_max_percent: Option<i64>,
+    /// Fleet `pids.max` (`None` = `FLEET_PIDS_MAX`).
+    pub pids_max: Option<i64>,
+    pub sleep_after_s: Option<i64>,
+    pub monthly_cap: Option<i64>,
+    pub index_policy: String,
+    /// Log retention in days (`None` = platform default).
+    pub log_retention_days: Option<i64>,
+    /// D1 snapshots kept per database (`None` = 7).
+    pub backups_keep: Option<i64>,
+}
+
+/// Project settings as the API serves them: safe identity fields plus the
+/// domains and limits the settings panel edits. Buckets, prefixes, ports,
+/// keys, configs, and import sources are never projected.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSettings {
+    pub project: Project,
+    pub domains: Vec<SettingsDomain>,
+    pub limits: SettingsLimits,
+    /// Browser-telemetry beacon intake switch: ON unless the project
+    /// explicitly opted out (its own durable table, absent = ON).
+    pub browser_telemetry: bool,
+}
+
+/// `PATCH .../settings` body: every field optional, only present fields
+/// are applied. `desiredState` is `running`|`stopped`; limit fields use an
+/// explicit JSON `null` to reset to the platform default and a missing
+/// field to leave the override alone, mirroring the v1 limits contract.
+#[derive(Debug, Clone, Default, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PatchSettingsBody {
+    #[serde(default)]
+    pub desired_state: Option<String>,
+    #[serde(default, deserialize_with = "opt_opt")]
+    pub client_rpm: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "opt_opt")]
+    pub app_rpm: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "opt_opt")]
+    pub memory_mb: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "opt_opt")]
+    pub cpu_max_percent: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "opt_opt")]
+    pub pids_max: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "opt_opt")]
+    pub sleep_after_s: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "opt_opt")]
+    pub monthly_cap: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "opt_opt")]
+    pub log_retention_days: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "opt_opt")]
+    pub backups_keep: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "opt_opt_string")]
+    pub index_policy: Option<Option<String>>,
+    /// Browser-telemetry switch: present sets it, absent leaves it. No
+    /// null-reset — the default (absent row) is ON, so `false` is the
+    /// opt-out and `true` re-enables.
+    #[serde(default)]
+    pub browser_telemetry: Option<bool>,
+}
+
+/// `Option<Option<String>>` for PATCH string fields: JSON `null` resets,
+/// absent leaves.
+fn opt_opt_string<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<Option<String>>::deserialize(deserializer).map(|opt| Some(opt.flatten()))
+}
+
+/// `Option<Option<i64>>` that tells JSON `null` (reset) apart from absent
+/// (leave): serde's derived `Option` maps both to `None`, so without this
+/// PATCH could never reset a limit to its default.
+fn opt_opt<'de, D>(deserializer: D) -> Result<Option<Option<i64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<Option<i64>>::deserialize(deserializer).map(|opt| Some(opt.flatten()))
+}
+
+/// `PUT .../limits` body: per-app overrides, `None` = platform default.
+#[derive(Debug, Clone, Default, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PutLimitsBody {
+    #[serde(default)]
+    pub client_rpm: Option<i64>,
+    #[serde(default)]
+    pub app_rpm: Option<i64>,
+    #[serde(default)]
+    pub memory_mb: Option<i64>,
+    /// Fleet CPU quota as percent of one core (`None` = the install
+    /// `RUNNER_FLEET_CPU_MAX`; 100 = one core).
+    #[serde(default)]
+    pub cpu_max_percent: Option<i64>,
+    /// Fleet `pids.max` (`None` = `FLEET_PIDS_MAX`).
+    #[serde(default)]
+    pub pids_max: Option<i64>,
+    #[serde(default)]
+    pub sleep_after_s: Option<i64>,
+    #[serde(default)]
+    pub monthly_cap: Option<i64>,
+    #[serde(default)]
+    pub index_policy: Option<String>,
+    /// Log retention in days (`None` = platform default).
+    #[serde(default)]
+    pub log_retention_days: Option<i64>,
+    /// D1 snapshots kept per database (`None` = 7).
+    #[serde(default)]
+    pub backups_keep: Option<i64>,
+}
+
+pub(crate) fn resource_owns_project(access: &Access, project: &str) -> bool {
+    match &access.resource {
+        crate::authority::Resource::Instance => true,
+        crate::authority::Resource::Project { project_id } => project_id == project,
+        crate::authority::Resource::Target { project_id, .. } => project_id == project,
+    }
+}
+
+/// Scope gate for mutations that audits the denial: a refused attempt
+/// leaves a `denied` row under the same action word as the grant of it,
+/// so refused quota/ingress attempts are visible like granted ones.
+/// Resolves the project by id or slug and returns its canonical id.
+pub(crate) async fn require_mutation(
+    pool: &sqlx::SqlitePool,
+    access: &Access,
+    action: &str,
+    scope: Scope,
+    project: &str,
+) -> Result<String, ApiError> {
+    let mut denied_project: Option<String> = None;
+    let result = resolve_scoped_project(pool, access, project, |access, canonical| {
+        if access.allows(scope, Some(canonical), None) {
+            Ok(())
+        } else {
+            denied_project = Some(canonical.to_string());
+            Err(ApiError::forbidden("grant does not allow this operation"))
+        }
+    })
+    .await;
+    match result {
+        Ok(app) => Ok(app.id),
+        Err(ApiError::Forbidden(message)) => {
+            if let Some(project_id) = denied_project {
+                // Denials audit only for the grant's own project with a
+                // well-formed id — the data-route rule (`farol_data::auditable_id`
+                // plus the resource check) — so a refused attempt cannot mint rows
+                // against arbitrary project strings.
+                if resource_owns_project(access, &project_id)
+                    && super::environments::auditable_id(&project_id)
+                {
+                    audit_mutation(pool, access, action, &project_id, None, None, "denied").await;
+                }
+            }
+            Err(ApiError::forbidden(message))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Audit one mutation step's outcome, then hand back its result scrubbed:
+/// failures leave a `failed` row (so partial application is visible) and
+/// never carry runner internals.
+pub(crate) async fn audit_result<T>(
+    pool: &sqlx::SqlitePool,
+    access: &Access,
+    action: &str,
+    project: &str,
+    result: Result<T, ApiError>,
+) -> Result<T, ApiError> {
+    match result {
+        Ok(value) => {
+            audit_mutation(pool, access, action, project, None, None, "ok").await;
+            Ok(value)
+        }
+        Err(error) => {
+            audit_mutation(pool, access, action, project, None, None, "failed").await;
+            Err(scrub(error))
+        }
+    }
+}
+
+/// Scrub runner internals at the ops boundary: a service `Internal` chain
+/// (store paths, subprocess argv, bucket names, stderr) goes to the runner
+/// log, and the client gets one generic word. Client-safe errors
+/// (`BadRequest`, `NotFound`, `Conflict`) pass through with their message
+/// so DNS and validation hints stay informative.
+pub(crate) fn scrub(error: ApiError) -> ApiError {
+    match error {
+        ApiError::Internal(chain) => {
+            tracing::warn!("ops service failure: {chain}");
+            ApiError::internal("runner could not complete the request")
+        }
+        other => other,
+    }
+}
+
+/// Best-effort mutation audit: a failure to append never fails the mutation
+/// itself, it only logs. Carries no values — the entry type has no value
+/// field, so a secret can never reach the audit trail through these paths.
+pub(crate) async fn audit_mutation(
+    pool: &sqlx::SqlitePool,
+    access: &Access,
+    action: &str,
+    project_id: &str,
+    target_id: Option<&str>,
+    sha: Option<&str>,
+    outcome: &str,
+) {
+    if let Err(e) = authority::write_audit(
+        pool,
+        &authority::AuditEntry {
+            actor_id: access.principal_id.clone(),
+            grant_id: access.grant_id.clone(),
+            action: action.to_string(),
+            project_id: Some(project_id.to_string()),
+            target_id: target_id.map(str::to_string),
+            sha: sha.map(str::to_string),
+            scopes: access.scopes.clone(),
+            outcome: outcome.to_string(),
+        },
+    )
+    .await
+    {
+        tracing::warn!(action, error = %format!("{e:#}"), "audit append failed");
+    }
+}
+
+/// Project one domain row, revealing the verification token only on
+/// `pending` claims to callers that can manage domains. The challenge
+/// name is the exact name `verify` looks up; the CNAME target rides only
+/// when the instance configured `NOITE_CF_FALLBACK_HOST`.
+pub(crate) fn settings_domain(
+    row: &crate::models::AppDomain,
+    can_manage: bool,
+    cname_target: Option<&str>,
+) -> SettingsDomain {
+    SettingsDomain {
+        hostname: row.hostname.clone(),
+        status: if row.is_verified() {
+            "verified".to_string()
+        } else {
+            "pending".to_string()
+        },
+        verified_at: row.verified_at.clone(),
+        verification_token: if !row.is_verified() && can_manage {
+            Some(row.token.clone())
+        } else {
+            None
+        },
+        challenge_name: crate::dns::challenge_name(&row.hostname),
+        cname_target: cname_target.map(str::to_string),
+    }
+}
+
+pub(crate) fn settings_limits(view: &crate::service::limits::LimitsView) -> SettingsLimits {
+    SettingsLimits {
+        client_rpm: view.client_rpm,
+        app_rpm: view.app_rpm,
+        memory_mb: view.memory_mb,
+        cpu_max_percent: view.cpu_max_percent,
+        pids_max: view.pids_max,
+        sleep_after_s: view.sleep_after_s,
+        monthly_cap: view.monthly_cap,
+        index_policy: view.index_policy.clone(),
+        log_retention_days: view.log_retention_days,
+        backups_keep: view.backups_keep,
+    }
+}
+
+/// MCP/HTTP shared read: safe project fields plus domains and limits.
+/// Reads `project:read`; every other credential stays out of the
+/// projection (pending-claim tokens only reach grants that can manage
+/// domains).
+pub async fn get_settings(
+    state: &AppState,
+    access: &Access,
+    project: &str,
+) -> Result<ProjectSettings, ApiError> {
+    let app = resolve_scoped_project(&state.pool, access, project, require_project_read).await?;
+    get_settings_inner(state, access, &app.id)
+        .await
+        .map_err(scrub)
+}
+
+/// Whether the caller may see pending-claim verification tokens: only
+/// grants that can manage domains (add/verify/remove).
+pub(crate) fn can_manage_domains(access: &Access, project: &str) -> bool {
+    access.allows(Scope::InstanceDomains, Some(project), None)
+}
+
+/// MCP/HTTP shared mutation: apply the present settings fields, gated
+/// per field class — the desired-state flip needs `project:deploy`;
+/// limit overrides (quotas, §4.2), the index policy and the
+/// browser-telemetry switch need `instance:limits`. A patch spanning
+/// both classes needs both scopes, and every scope check runs before
+/// any write, so a denied second check applies nothing. An empty patch
+/// keeps the `project:deploy` gate. Each applied step audits under its
+/// own action word, so a limits failure after a desired-state flip
+/// still leaves both rows. An explicit JSON `null` resets a limit to
+/// the platform default; an absent field leaves it alone.
+pub async fn patch_settings(
+    state: &AppState,
+    access: &Access,
+    project: &str,
+    body: PatchSettingsBody,
+) -> Result<ProjectSettings, ApiError> {
+    let limits_touched = body.client_rpm.is_some()
+        || body.app_rpm.is_some()
+        || body.memory_mb.is_some()
+        || body.cpu_max_percent.is_some()
+        || body.pids_max.is_some()
+        || body.sleep_after_s.is_some()
+        || body.monthly_cap.is_some()
+        || body.index_policy.is_some()
+        || body.log_retention_days.is_some()
+        || body.backups_keep.is_some();
+    // The browser-telemetry switch rides the same instance-limits scope
+    // bucket as the quotas (an instance policy knob, like `indexPolicy`).
+    let telemetry_touched = body.browser_telemetry.is_some();
+    let instance_touched = limits_touched || telemetry_touched;
+    // Field-scoped baseline: `desired_state` alone (and, unchanged, an
+    // empty patch) needs only `project:deploy`; limits/telemetry alone
+    // need only `instance:limits`, so a service bearer holding
+    // `instance:limits` but not `project:deploy` can reach them. A patch
+    // spanning both classes requires both scopes. All checks run before
+    // any write, under the one `settings.update` denial word.
+    let mut project = if body.desired_state.is_some() || !instance_touched {
+        require_mutation(
+            &state.pool,
+            access,
+            "settings.update",
+            Scope::ProjectDeploy,
+            project,
+        )
+        .await?
+    } else {
+        project.trim().to_string()
+    };
+    if instance_touched {
+        project = require_mutation(
+            &state.pool,
+            access,
+            "settings.update",
+            Scope::InstanceLimits,
+            &project,
+        )
+        .await?;
+    }
+    if let Some(desired) = body.desired_state.as_deref() {
+        audit_result(
+            &state.pool,
+            access,
+            "settings.desired_state",
+            &project,
+            crate::service::projects::patch(state, &project, Some(desired))
+                .await
+                .map_err(scrub),
+        )
+        .await?;
+    }
+    if limits_touched {
+        let outcome = apply_limits_patch(state, &project, &body).await;
+        audit_result(&state.pool, access, "settings.limits", &project, outcome).await?;
+    }
+    if let Some(enabled) = body.browser_telemetry {
+        let outcome = crate::service::browser_telemetry::set(state, &project, enabled, "admin")
+            .await
+            .map_err(scrub);
+        audit_result(
+            &state.pool,
+            access,
+            "settings.browser_telemetry",
+            &project,
+            outcome,
+        )
+        .await?;
+    }
+    get_settings_inner(state, access, &project)
+        .await
+        .map_err(scrub)
+}
+
+/// Apply the present limit overrides, keeping untouched fields. `None`
+/// clears back to the platform default. Returns the raw service outcome;
+/// the caller audits it, so a partial patch stays visible.
+async fn apply_limits_patch(
+    state: &AppState,
+    project: &str,
+    body: &PatchSettingsBody,
+) -> Result<(), ApiError> {
+    let current = settings_limits(&crate::service::limits::get(state, project).await?);
+    crate::service::limits::set(
+        state,
+        project,
+        body.client_rpm.unwrap_or(current.client_rpm),
+        body.app_rpm.unwrap_or(current.app_rpm),
+        body.memory_mb.unwrap_or(current.memory_mb),
+        body.cpu_max_percent.unwrap_or(current.cpu_max_percent),
+        body.pids_max.unwrap_or(current.pids_max),
+        body.sleep_after_s.unwrap_or(current.sleep_after_s),
+        body.monthly_cap.unwrap_or(current.monthly_cap),
+        body.index_policy
+            .clone()
+            .unwrap_or(Some(current.index_policy.clone())),
+        body.log_retention_days
+            .unwrap_or(current.log_retention_days),
+        body.backups_keep.unwrap_or(current.backups_keep),
+        Some("admin"),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Settings read after the scope check already passed (shared by the GET
+/// handler and the PATCH read-back). Tokens ride only to domain managers.
+async fn get_settings_inner(
+    state: &AppState,
+    access: &Access,
+    project: &str,
+) -> Result<ProjectSettings, ApiError> {
+    let resolved = resolve_project(&state.pool, project).await.map_err(scrub)?;
+    let project = resolved.id.as_str();
+    let can_manage = can_manage_domains(access, project);
+    let app = crate::service::projects::get(state, project)
+        .await
+        .map_err(scrub)?;
+    let labels = crate::db::labels::list_labels(&state.pool, &app.id)
+        .await
+        .map_err(|e| scrub(ApiError::internal(format!("labels read failed: {e}"))))?;
+    let domains = crate::service::domains::list(state, project, Some("view"))
+        .await
+        .map_err(scrub)?;
+    let limits = crate::service::limits::get(state, project)
+        .await
+        .map_err(scrub)?;
+    let last_request_at = crate::db::last_edge_minute(&state.pool, &app.id)
+        .await
+        .map_err(|e| scrub(ApiError::internal(format!("activity read failed: {e}"))))?;
+    let browser_telemetry = crate::service::browser_telemetry::get(state, &app.id)
+        .await
+        .map_err(scrub)?;
+    let mut projects = [Project {
+        id: app.id,
+        slug: app.slug,
+        name: app.name,
+        status: app.status.as_str().to_string(),
+        desired_state: app.desired_state.as_str().to_string(),
+        serving_sha: app.last_deploy_sha,
+        url: String::new(),
+        domains: Vec::new(),
+        git_url: None,
+        source_mode: "unlinked".into(),
+        last_deployment: None,
+        created_at: app.created_at,
+        updated_at: app.updated_at,
+        last_request_at,
+        labels,
+    }];
+    attach_project_extras(state, &mut projects).await?;
+    Ok(ProjectSettings {
+        project: projects.into_iter().next().expect("single project"),
+        domains: domains
+            .iter()
+            .map(|row| settings_domain(row, can_manage, state.config.cf_fallback_host.as_deref()))
+            .collect(),
+        limits: settings_limits(&limits),
+        browser_telemetry,
+    })
+}
+
+/// One `AppStateFrame`, serialized, with every derived field filled: the
+/// fleet hold and the automatic-deploy budget (the same annotations the app
+/// routes serve, so a frame never reports `eligible` while a deploy is
+/// paused).
+/// `None` when the app row is gone or the snapshot failed; the page that
+/// holds the stream navigates away or keeps the previous frame.
+pub async fn project_state_frame(state: &AppState, app_id: &str) -> Option<String> {
+    let pool = &state.pool;
+    let procs = &state.procs;
+    let mut app = match db::get_app(pool, app_id).await {
+        Ok(Some(app)) => app,
+        Ok(None) => return None,
+        Err(e) => {
+            tracing::warn!(error = %e, "state stream: skipping failed snapshot");
+            return None;
+        }
+    };
+    // The frame carries the hold too, so a badge that flips to
+    // "crashed, retrying" no longer waits for a refetch.
+    crate::host::supervisor::annotate_holds(procs, std::slice::from_mut(&mut app)).await;
+    let mut environments = match db::list_environments(pool, app_id).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(error = %e, "state stream: skipping failed snapshot");
+            return None;
+        }
+    };
+    crate::host::auto_deploy::annotate_frame(pool, &mut app, &mut environments).await;
+    match serde_json::to_string(&AppStateFrame { app, environments }) {
+        Ok(json) => Some(json),
+        Err(e) => {
+            tracing::warn!(error = %e, "state stream: dropping unserializable snapshot");
+            None
+        }
     }
 }
