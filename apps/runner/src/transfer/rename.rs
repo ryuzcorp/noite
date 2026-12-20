@@ -1199,13 +1199,8 @@ async fn cancel_pending_rename(
     // the attempt was pending, so an object that exists at the destination is
     // newer than the target's copy: keep it and only delete the target copy
     // (destination-wins, mirroring `move_dir`'s local parking). A retry after
-    // a partial cancel keeps whatever already returned.
-    move_s3_prefix_keep_destination(
-        cfg,
-        &format!("s3://{}/git/{}/", cfg.s3_bucket, pending.to),
-        &format!("s3://{}/git/{}/", cfg.s3_bucket, app.slug),
-    )
-    .await?;
+    // a partial cancel keeps whatever already returned. Source repos are
+    // keyed by project id, so a rename never moves them: no `git/` walk.
     move_s3_prefix_keep_destination(
         cfg,
         &format!("s3://{}/fleets/{}/", cfg.s3_bucket, pending.to),
@@ -1586,12 +1581,8 @@ async fn rename_slugged(
         move_dir(from, to).await?;
     }
 
-    move_s3_prefix(
-        cfg,
-        &format!("s3://{}/git/{}/", cfg.s3_bucket, app.slug),
-        &format!("s3://{}/git/{new_slug}/", cfg.s3_bucket),
-    )
-    .await?;
+    // Source repos are keyed by project id, so a rename never moves them:
+    // no `git/` walk here (or in the re-sweep below).
     move_s3_prefix(
         cfg,
         &format!("s3://{}/fleets/{}/", cfg.s3_bucket, app.slug),
@@ -1690,12 +1681,6 @@ async fn rename_slugged(
     // land under the new slug instead of orphaning under the old one.
     supervisor::stop_fleet(procs, &app.slug, supervisor::StopGrace::NORMAL).await;
     supervisor::stop_environment_fleets(procs, &app.slug, supervisor::StopGrace::NORMAL).await;
-    move_s3_prefix(
-        cfg,
-        &format!("s3://{}/git/{}/", cfg.s3_bucket, app.slug),
-        &format!("s3://{}/git/{new_slug}/", cfg.s3_bucket),
-    )
-    .await?;
     move_s3_prefix(
         cfg,
         &format!("s3://{}/fleets/{}/", cfg.s3_bucket, app.slug),

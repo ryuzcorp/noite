@@ -67,6 +67,7 @@ impl super::Config {
             &mut env_problems,
         );
         let (fleet_port_min, fleet_port_max) = parse_fleet_ports(&mut env_problems);
+        let source_ports = crate::config::source::parse_source(&mut env_problems);
         // The per-app ceiling defaults to the effective platform default, so
         // in multi a tenant can only lower its cap until the operator raises
         // the ceiling.
@@ -372,6 +373,10 @@ impl super::Config {
             caddy_admin_url: env::var("CADDY_ADMIN_URL")
                 .unwrap_or_else(|_| "http://127.0.0.1:2019".into()),
             git_public_base,
+            source_enabled: true,
+            source_listen_port: source_ports.listen_port,
+            source_internal_port: source_ports.internal_port,
+            source_max_push_bytes: source_ports.max_push_bytes,
             max_apps_per_user: env_num(
                 "RUNNER_MAX_APPS_PER_USER",
                 10,

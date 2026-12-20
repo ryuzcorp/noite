@@ -32,11 +32,7 @@ pub(crate) async fn deploy_inner_stages(
     let commit_sha = progress
         .sha
         .clone()
-        .or_else(|| {
-            let re = regex::Regex::new(r"(?i)/([0-9a-f]{7,40})\.bundle$").ok()?;
-            re.captures(object_key)
-                .and_then(|c| c.get(1).map(|m| m.as_str().to_lowercase()))
-        })
+        .or_else(|| fetch::object_sha(object_key))
         .ok_or_else(|| anyhow::anyhow!("could not parse commit sha from {object_key}"))?;
     progress.sha = Some(commit_sha.clone());
 
@@ -85,71 +81,89 @@ pub(crate) async fn deploy_inner_stages(
         let _ = std::fs::set_permissions(slug_dir, std::fs::Permissions::from_mode(0o755));
     }
 
-    progress
-        .step(
-            "fetch",
-            DeployStatus::Building,
-            &format!(
-                "{} via {} (work={})",
-                cfg.s3_uri(object_key),
-                cfg.s3_endpoint,
-                work.display()
-            ),
-        )
-        .await?;
-
-    // T5.2: the bare mirror (`repos/<slug>.git`, same one the source preview
-    // reads) already has this sha on a warm app — fetch from it instead of
-    // re-downloading the full bundle from S3. The mirror only ever gains the
-    // shas deploys fetched, so `cat-file -e` is the whole check.
-    let bare = exec::work_root(cfg)
-        .join("repos")
-        .join(format!("{}.git", app.slug));
-    let mirror_warm = bare.join("HEAD").exists()
-        && exec::run_cmd(
-            "git",
-            &[
-                &format!("--git-dir={}", bare.display()),
-                "cat-file",
-                "-e",
-                &commit_sha,
-            ],
-            Some(&work),
-            &[],
-            Duration::from_secs(30),
-        )
-        .await
-        .is_ok();
-    let bundle_path = work.join(format!("{commit_sha}.bundle"));
-    let fetch_from = if mirror_warm {
-        tracing::info!(slug = %app.slug, sha = %&commit_sha[..12.min(commit_sha.len())], "mirror warm; skipping bundle download");
+    let src_dir = if let Some(sha) = fetch::artifact_sha(object_key) {
+        // Platform source: the descriptor is the commit itself (bare sha or
+        // the webhook tip key). The mirror serves it warm, or the node serves
+        // it by hash — any reachable SHA deploys, rollbacks included.
         progress
-            .log(
+            .step(
+                "fetch",
                 DeployStatus::Building,
                 &format!(
-                    "mirror warm ({}); skipping bundle download\n",
-                    &commit_sha[..12.min(commit_sha.len())]
+                    "platform source {} (work={})",
+                    &sha[..12.min(sha.len())],
+                    work.display()
                 ),
             )
             .await?;
-        bare.clone()
+        materialize_sha(pool, cfg, app, &work, &sha).await?
     } else {
-        let uri = cfg.s3_uri(object_key);
-        s3::s3_cp_download(cfg, &uri, &bundle_path).await?;
-        let bytes = tokio::fs::metadata(&bundle_path).await?.len();
         progress
-            .log(
+            .step(
+                "fetch",
                 DeployStatus::Building,
                 &format!(
-                    "downloaded {bytes} bytes · {}\n",
-                    &commit_sha[..12.min(commit_sha.len())]
+                    "{} via {} (work={})",
+                    cfg.s3_uri(object_key),
+                    cfg.s3_endpoint,
+                    work.display()
                 ),
             )
             .await?;
-        bundle_path.clone()
-    };
 
-    let src_dir = materialize_bundle(cfg, app, &work, &fetch_from, &commit_sha, fetch_ref).await?;
+        // T5.2: the bare mirror (`repos/<slug>.git`, same one the source preview
+        // reads) already has this sha on a warm app — fetch from it instead of
+        // re-downloading the full bundle from S3. The mirror only ever gains the
+        // shas deploys fetched, so `cat-file -e` is the whole check.
+        let bare = exec::work_root(cfg)
+            .join("repos")
+            .join(format!("{}.git", app.slug));
+        let mirror_warm = bare.join("HEAD").exists()
+            && exec::run_cmd(
+                "git",
+                &[
+                    &format!("--git-dir={}", bare.display()),
+                    "cat-file",
+                    "-e",
+                    &commit_sha,
+                ],
+                Some(&work),
+                &[],
+                Duration::from_secs(30),
+            )
+            .await
+            .is_ok();
+        let bundle_path = work.join(format!("{commit_sha}.bundle"));
+        let fetch_from = if mirror_warm {
+            tracing::info!(slug = %app.slug, sha = %&commit_sha[..12.min(commit_sha.len())], "mirror warm; skipping bundle download");
+            progress
+                .log(
+                    DeployStatus::Building,
+                    &format!(
+                        "mirror warm ({}); skipping bundle download\n",
+                        &commit_sha[..12.min(commit_sha.len())]
+                    ),
+                )
+                .await?;
+            bare.clone()
+        } else {
+            let uri = cfg.s3_uri(object_key);
+            s3::s3_cp_download(cfg, &uri, &bundle_path).await?;
+            let bytes = tokio::fs::metadata(&bundle_path).await?.len();
+            progress
+                .log(
+                    DeployStatus::Building,
+                    &format!(
+                        "downloaded {bytes} bytes · {}\n",
+                        &commit_sha[..12.min(commit_sha.len())]
+                    ),
+                )
+                .await?;
+            bundle_path.clone()
+        };
+
+        materialize_bundle(cfg, app, &work, &fetch_from, &commit_sha, fetch_ref).await?
+    };
     // Tenant env (`.dev.vars` model): build + release see the same vars the
     // fleet gets at spawn. Reserved platform names filtered in db (now
     // including RUNNER_*/NOITE_*/BETTER_AUTH_*/CADDY_*/LD_*/NODE_OPTIONS/BUN_*).

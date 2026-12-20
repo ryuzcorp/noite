@@ -8,7 +8,7 @@ mod driver {
     use std::sync::{Arc, Mutex};
 
     use super::super::super::{
-        drive_ready_targets_with, gate_bundle, AttemptExecutor, BundleGate, DeployTarget,
+        drive_ready_targets_with, gate_artifacts, ArtifactGate, AttemptExecutor, DeployTarget,
         DeployTrigger, DriveReport, LogState, PreparedAttempt, ProcMap,
     };
     use crate::api::tests::Harness;
@@ -95,6 +95,10 @@ mod driver {
         let harness = Harness::with_config(|cfg| {
             cfg.s3_endpoint = endpoint.clone();
             cfg.s3_public_endpoint = endpoint;
+            // The new source path: project source lives on the platform
+            // node, so the driver gates on the deploy mirror plus the
+            // node — never the S3 bundle listing.
+            cfg.source_enabled = true;
         })
         .await;
         crate::deployment_target::store::apply_schema(&harness.state.pool)
@@ -103,8 +107,52 @@ mod driver {
         (harness, objects)
     }
 
-    fn bundle_key(slug: &str, git_ref: &str, sha: &str) -> String {
-        format!("git/{slug}/{git_ref}/{sha}.bundle")
+    /// A fake platform control plane: answers `repo_info` 200 for any
+    /// repo (the repo exists) while the smart-HTTP listener stays closed,
+    /// so an unfetchable SHA judges missing instead of unreachable.
+    async fn spawn_fake_control() -> u16 {
+        let app = axum::Router::new()
+            .route(
+                "/_cello/artifacts/v1/namespaces/{ns}/repos/{name}",
+                axum::routing::get(
+                    |axum::extract::Path((_ns, name)): axum::extract::Path<(
+                        String,
+                        String,
+                    )>| async move {
+                        axum::Json(serde_json::json!({
+                            "id": "repo_0123456789abcdef01234567",
+                            "name": name,
+                            "remote": format!("http://127.0.0.1:1/git/noite/{name}.git"),
+                        }))
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("fake control listener");
+        let port = listener.local_addr().expect("port").port();
+        tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("fake control serves");
+        });
+        port
+    }
+
+    /// A harness whose platform node answers the control API (every repo
+    /// exists) but serves no objects: the gate judges unknown SHAs
+    /// missing — the rollback-fails-fast and grace-close paths.
+    async fn missing_harness() -> Harness {
+        let control = spawn_fake_control().await;
+        let harness = Harness::with_config(|cfg| {
+            cfg.source_enabled = true;
+            cfg.source_internal_port = control;
+        })
+        .await;
+        crate::deployment_target::store::apply_schema(&harness.state.pool)
+            .await
+            .expect("targets schema");
+        harness
     }
 
     /// Trigger → queued → driven → serving: the driver claims the queued
@@ -112,25 +160,25 @@ mod driver {
     /// serving pointer through the guarded writers.
     #[tokio::test]
     async fn driver_drives_queued_attempt_to_serving() {
-        let (harness, objects) = driver_harness().await;
+        let (harness, _objects) = driver_harness().await;
         let pool = &harness.state.pool;
         let app = harness.seed_app("driven").await;
+        let work = std::path::PathBuf::from(&harness.state.config.work_dir);
+        // A real commit in the deploy mirror: the gate proves the SHA
+        // against the mirror, never the bundle listing.
+        let (sha, _, _) = seed_linear_mirror(&work, &app.slug).await;
         let target = ensure_production_target(pool, &app.id)
             .await
             .expect("target");
         let AdvanceOutcome::Advanced {
             generation,
             deployment_id,
-        } = advance_desired(pool, &target.id, SHA_A, TargetIntent::Deploy)
+        } = advance_desired(pool, &target.id, &sha, TargetIntent::Deploy)
             .await
             .expect("advance")
         else {
             panic!("first advance must allocate");
         };
-        objects.lock().unwrap().insert(
-            bundle_key(&app.slug, "refs/heads/main", SHA_A),
-            "bundle-bytes".to_string(),
-        );
         let executor = Arc::new(FakeExecutor::default());
         let report = drive_ready_targets_with(
             pool,
@@ -151,7 +199,7 @@ mod driver {
         );
         assert_eq!(
             *executor.walked.lock().unwrap(),
-            vec![(SHA_A.to_string(), DeployTrigger::Explicit)]
+            vec![(sha.clone(), DeployTrigger::Explicit)]
         );
         let row = get_deployment(pool, &deployment_id)
             .await
@@ -163,7 +211,7 @@ mod driver {
             .await
             .expect("read")
             .expect("target");
-        assert_eq!(target.serving_sha.as_deref(), Some(SHA_A));
+        assert_eq!(target.serving_sha.as_deref(), Some(sha.as_str()));
         assert_eq!(
             target.serving_deployment_id.as_deref(),
             Some(deployment_id.as_str())
@@ -176,23 +224,21 @@ mod driver {
     /// itself (which the run would then fail on).
     #[tokio::test]
     async fn stop_between_claim_and_pipeline_start_cancels() {
-        let (harness, objects) = driver_harness().await;
+        let (harness, _objects) = driver_harness().await;
         let pool = &harness.state.pool;
         let app = harness.seed_app("stopgap").await;
+        let work = std::path::PathBuf::from(&harness.state.config.work_dir);
+        let (sha, _, _) = seed_linear_mirror(&work, &app.slug).await;
         let target = ensure_production_target(pool, &app.id)
             .await
             .expect("target");
         let AdvanceOutcome::Advanced { deployment_id, .. } =
-            advance_desired(pool, &target.id, SHA_A, TargetIntent::Deploy)
+            advance_desired(pool, &target.id, &sha, TargetIntent::Deploy)
                 .await
                 .expect("advance")
         else {
             panic!("first advance must allocate");
         };
-        objects.lock().unwrap().insert(
-            bundle_key(&app.slug, "refs/heads/main", SHA_A),
-            "bundle-bytes".to_string(),
-        );
         let row = get_deployment(pool, &deployment_id)
             .await
             .expect("read")
@@ -229,7 +275,7 @@ mod driver {
             app_id: &app.id,
             cancel: prepared.early_cancel.clone(),
             environment_id: None,
-            sha: Some(SHA_A.to_string()),
+            sha: Some(sha.clone()),
             id: Some(deploy_id.clone()),
             step: "fetch",
         };
@@ -371,45 +417,36 @@ mod driver {
         assert_eq!(status, TargetDeployStatus::Superseded.as_str(), "{id}");
     }
 
-    /// The gate's four outcomes: a listed bundle is ready; a healthy
-    /// but empty listing with a push mirror too cold to judge stays
-    /// queued instead of failing; a failed mirror sync reads as a
+    /// The artifacts gate's three outcomes: a SHA the deploy mirror
+    /// already holds is ready with no node involved; a SHA no mirror
+    /// holds on an unreachable node is a store outage (stay queued);
+    /// a SHA no mirror holds on a reachable node is missing.
     #[tokio::test]
-    async fn gate_bundle_names_the_four_outcomes() {
-        let (harness, objects) = driver_harness().await;
+    async fn gate_artifacts_names_the_three_outcomes() {
+        let (harness, _) = driver_harness().await;
         let cfg = &harness.state.config;
-        objects.lock().unwrap().insert(
-            bundle_key("gate", "refs/heads/main", SHA_A),
-            "bundle-bytes".to_string(),
-        );
+        let pool = &harness.state.pool;
+        let app = harness.seed_app("gate").await;
+        let work = std::path::PathBuf::from(&cfg.work_dir);
+        let (a, _, _) = seed_linear_mirror(&work, &app.slug).await;
+        // Warm mirror: ready without touching the node.
         assert_eq!(
-            gate_bundle(cfg, &harness.state.wal, "gate", "refs/heads/main", SHA_A).await,
-            BundleGate::Ready(bundle_key("gate", "refs/heads/main", SHA_A))
+            gate_artifacts(cfg, pool, &app, &a).await,
+            ArtifactGate::Ready
         );
-        // Healthy listing, absent key, cold push mirror: not final.
+        // Cold mirror, unreachable node (nothing listens on the test
+        // default ports): a store outage, never a failure.
         assert_eq!(
-            gate_bundle(cfg, &harness.state.wal, "gate", "refs/heads/main", SHA_B).await,
-            BundleGate::NotFinal
+            gate_artifacts(cfg, pool, &app, SHA_B).await,
+            ArtifactGate::StoreUnavailable
         );
-        // A mirror sync failure reads as a store outage: unavailable.
-        let mut offline = (**cfg).clone();
-        offline.s3_endpoint = "http://127.0.0.1:1".to_string();
-        let wal_offline = crate::git::git_store::build_wal(&offline);
+        // Cold mirror, reachable node that cannot serve the SHA: missing.
+        let control = spawn_fake_control().await;
+        let mut missing_cfg = (**cfg).clone();
+        missing_cfg.source_internal_port = control;
         assert_eq!(
-            gate_bundle(cfg, &wal_offline, "gate", "refs/heads/main", SHA_B).await,
-            BundleGate::StoreUnavailable
-        );
-        // An unreadable endpoint is a store outage: unavailable.
-        assert_eq!(
-            gate_bundle(
-                &offline,
-                &harness.state.wal,
-                "gate",
-                "refs/heads/main",
-                SHA_A
-            )
-            .await,
-            BundleGate::StoreUnavailable
+            gate_artifacts(&missing_cfg, pool, &app, SHA_B).await,
+            ArtifactGate::Missing
         );
     }
 
@@ -418,16 +455,18 @@ mod driver {
     /// never handed to the pipeline.
     #[tokio::test]
     async fn driver_never_drives_superseded_rows() {
-        let (harness, objects) = driver_harness().await;
+        let (harness, _objects) = driver_harness().await;
         let pool = &harness.state.pool;
         let app = harness.seed_app("superseded").await;
+        let work = std::path::PathBuf::from(&harness.state.config.work_dir);
+        let (sha_a, sha_b, _) = seed_linear_mirror(&work, &app.slug).await;
         let target = ensure_production_target(pool, &app.id)
             .await
             .expect("target");
         let AdvanceOutcome::Advanced {
             deployment_id: old_id,
             ..
-        } = advance_desired(pool, &target.id, SHA_A, TargetIntent::Deploy)
+        } = advance_desired(pool, &target.id, &sha_a, TargetIntent::Deploy)
             .await
             .expect("advance aaa")
         else {
@@ -436,16 +475,12 @@ mod driver {
         let AdvanceOutcome::Advanced {
             deployment_id: new_id,
             ..
-        } = advance_desired(pool, &target.id, SHA_B, TargetIntent::Deploy)
+        } = advance_desired(pool, &target.id, &sha_b, TargetIntent::Deploy)
             .await
             .expect("advance bbb")
         else {
             panic!("newer SHA must allocate");
         };
-        objects.lock().unwrap().insert(
-            bundle_key(&app.slug, "refs/heads/main", SHA_B),
-            "bundle-bytes".to_string(),
-        );
         let executor = Arc::new(FakeExecutor::default());
         let report = drive_ready_targets_with(
             pool,
@@ -466,7 +501,7 @@ mod driver {
         );
         assert_eq!(
             *executor.walked.lock().unwrap(),
-            vec![(SHA_B.to_string(), DeployTrigger::Explicit)]
+            vec![(sha_b.clone(), DeployTrigger::Explicit)]
         );
         assert_eq!(
             get_deployment(pool, &old_id)
@@ -486,23 +521,20 @@ mod driver {
         );
     }
 
-    /// Only rollbacks fail fast on a missing bundle: their SHA is
-    /// historical, so a healthy listing without its tip bundle (every
-    /// push prunes superseded bundles via `prune_old_bundles`) plus
-    /// synced mirrors that cannot serve it is final. The driver closes
-    /// the attempt as failed with the recovery instruction, so the
-    /// next status read explains it instead of polling a row the idle
-    /// driver will never drive.
+    /// Only rollbacks fail fast on a missing SHA: their SHA is
+    /// historical, so a reachable node that cannot serve it is final.
+    /// The driver closes the attempt as failed with the recovery
+    /// instruction, so the next status read explains it instead of
+    /// polling a row the idle driver will never drive. (An unreachable
+    /// node stays queued instead — see `rollback_waits_out_a_cold_push_mirror`.)
     #[tokio::test]
     async fn driver_fails_a_bundleless_rollback_fast() {
-        let (harness, _) = driver_harness().await;
+        let harness = missing_harness().await;
         let pool = &harness.state.pool;
         let app = harness.seed_app("pruned").await;
         let work = std::path::PathBuf::from(&harness.state.config.work_dir);
         // Warm mirrors with real history not containing the rollback
-        // SHA: the production shape. (A push mirror too cold to judge
-        // would stay queued instead — see
-        // `rollback_waits_out_a_cold_push_mirror`.)
+        // SHA: the production shape.
         let _ = seed_linear_mirror(&work, &app.slug).await;
         let target = ensure_production_target(pool, &app.id)
             .await
@@ -745,31 +777,69 @@ mod driver {
         ));
     }
 
-    /// A deploy whose bundle simply hasn't landed yet stays queued:
-    /// reconcile and trigger paths queue the row before the mirror
-    /// push lays the bundle, and failing it would record a spurious
-    /// failure for every mirrored push. Once the bundle appears the
+    /// A deploy whose SHA simply hasn't synced yet stays queued:
+    /// reconcile and trigger paths queue the row before the post-push
+    /// mirror sync lands the objects, and failing it would record a
+    /// spurious failure for every push. Once the objects appear the
     /// next tick drives it.
     #[tokio::test]
     async fn driver_holds_deploy_rows_until_the_bundle_lands() {
-        let (harness, objects) = driver_harness().await;
+        use std::time::Duration;
+
+        let (harness, _objects) = driver_harness().await;
         let pool = &harness.state.pool;
         let app = harness.seed_app("landing").await;
         let work = std::path::PathBuf::from(&harness.state.config.work_dir);
-        // Warm mirrors without the deploy SHA: the first tick reads a
-        // true Missing (not a cold mirror), and still waits.
+        // Warm mirrors without the deploy SHA: the first tick cannot
+        // serve it (and the node is unreachable in this harness), so
+        // the row waits instead of failing.
         let _ = seed_linear_mirror(&work, &app.slug).await;
+        let src = work.join(format!("{}-linear-src", app.slug));
+        std::fs::write(src.join("index.txt"), "d").expect("write");
+        async fn git_run(dir: &std::path::Path, args: Vec<String>) -> String {
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            crate::host::exec::run_cmd(
+                "git",
+                &refs,
+                Some(dir),
+                &[("GIT_CONFIG_NOSYSTEM", "1")],
+                Duration::from_secs(30),
+            )
+            .await
+            .expect("git")
+        }
+        async fn git_commit(dir: &std::path::Path) -> String {
+            git_run(dir, vec!["add".to_string(), ".".to_string()]).await;
+            git_run(
+                dir,
+                vec![
+                    "-c".to_string(),
+                    "user.email=test@example.com".to_string(),
+                    "-c".to_string(),
+                    "user.name=test".to_string(),
+                    "commit".to_string(),
+                    "-m".to_string(),
+                    "d".to_string(),
+                ],
+            )
+            .await;
+            git_run(dir, vec!["rev-parse".to_string(), "HEAD".to_string()])
+                .await
+                .trim()
+                .to_lowercase()
+        }
+        let sha_d = git_commit(&src).await;
         let target = ensure_production_target(pool, &app.id)
             .await
             .expect("target");
         let AdvanceOutcome::Advanced { deployment_id, .. } =
-            advance_desired(pool, &target.id, SHA_A, TargetIntent::Deploy)
+            advance_desired(pool, &target.id, &sha_d, TargetIntent::Deploy)
                 .await
                 .expect("advance")
         else {
             panic!("must allocate");
         };
-        // No bundle yet: the row waits, it does not fail.
+        // No objects yet: the row waits, it does not fail.
         let executor = Arc::new(FakeExecutor::default());
         let report = drive_ready_targets_with(
             pool,
@@ -797,11 +867,23 @@ mod driver {
                 .status,
             TargetDeployStatus::Queued
         );
-        // The mirror push lands the bundle: the next tick drives it.
-        objects.lock().unwrap().insert(
-            bundle_key(&app.slug, "refs/heads/main", SHA_A),
-            "bundle-bytes".to_string(),
-        );
+        // The post-push sync lands the objects in the deploy mirror:
+        // the next tick drives it.
+        let bare = work.join("repos").join(format!("{}.git", app.slug));
+        crate::host::exec::run_cmd(
+            "git",
+            &[
+                &format!("--git-dir={}", bare.display()),
+                "fetch",
+                &src.to_string_lossy(),
+                sha_d.as_str(),
+            ],
+            None,
+            &[("GIT_CONFIG_NOSYSTEM", "1")],
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("sync the deploy mirror");
         let report = drive_ready_targets_with(
             pool,
             &harness.state.config,
@@ -829,12 +911,12 @@ mod driver {
         );
     }
 
-    /// A deploy row that outlives the missing-bundle grace closes as
-    /// failed: the commit provably never reached the ref, so leaving
+    /// A deploy row that outlives the missing-object grace closes as
+    /// failed: the node provably cannot serve the commit, so leaving
     /// it queued would wedge it the way rollbacks used to wedge.
     #[tokio::test]
     async fn driver_fails_graceless_deploy_rows() {
-        let (harness, _) = driver_harness().await;
+        let harness = missing_harness().await;
         let pool = &harness.state.pool;
         let app = harness.seed_app("graceless").await;
         let work = std::path::PathBuf::from(&harness.state.config.work_dir);
@@ -1008,15 +1090,14 @@ mod driver {
         );
     }
 
-    /// A deploy that outlives the grace with no resolvable ref closes
-    /// too: when the push mirror has nothing to judge (a first mirror
-    /// push that never arrives), the commit provably never reached the
-    /// runner, so staying queued would wedge it silently. Rollbacks in
-    /// the same state keep waiting (see
+    /// A deploy that outlives the grace with no servable object closes
+    /// too: when the node answers but cannot serve the SHA, the commit
+    /// provably never reached it, so staying queued would wedge it
+    /// silently. Rollbacks in the same state keep waiting (see
     /// `rollback_waits_out_a_cold_push_mirror`).
     #[tokio::test]
     async fn driver_fails_graceless_deploys_without_a_ref() {
-        let (harness, _) = driver_harness().await;
+        let harness = missing_harness().await;
         let pool = &harness.state.pool;
         let app = harness.seed_app("noref").await;
         let target = ensure_production_target(pool, &app.id)
@@ -1030,8 +1111,8 @@ mod driver {
             panic!("must allocate");
         };
         // No mirrors at all, and older than the default grace: the
-        // sync rebuilds nothing from the empty store, so there is no
-        // ref to judge — and the row is old enough to call it final.
+        // reachable node still cannot serve the SHA, so the row is old
+        // enough to call it final.
         sqlx::query("UPDATE target_deployment SET created_at = ? WHERE id = ?")
             .bind("2020-01-01T00:00:00.000Z")
             .bind(&deployment_id)
@@ -1423,11 +1504,11 @@ mod driver {
         (clean(a), clean(b), clean(c))
     }
 
-    /// The mirror fallback is bound to the target's ref: a production
-    /// rollback to a preview-only commit fails fast instead of
-    /// building a SHA that was never on `main`'s history.
+    /// The artifacts gate serves any reachable SHA: a production
+    /// rollback to a commit that only ever lived on a preview ref
+    /// drives from the mirror instead of failing on ref history.
     #[tokio::test]
-    async fn production_rollback_refuses_preview_only_commits() {
+    async fn production_rollback_drives_any_reachable_sha() {
         let (harness, _) = driver_harness().await;
         let pool = &harness.state.pool;
         let app = harness.seed_app("refscope").await;
@@ -1458,26 +1539,23 @@ mod driver {
             report,
             DriveReport {
                 checked: 1,
-                driven: 0
+                driven: 1
             }
         );
-        assert!(executor.walked.lock().unwrap().is_empty());
+        assert_eq!(
+            *executor.walked.lock().unwrap(),
+            vec![(feature_sha.clone(), DeployTrigger::Rollback)]
+        );
         let row = get_deployment(pool, &deployment_id)
             .await
             .expect("read")
             .expect("row");
-        assert_eq!(row.status, TargetDeployStatus::Failed);
-        let error = row.error.expect("a failed attempt names its cause");
-        assert!(
-            error.contains("the rollback target is unavailable"),
-            "actionable cause, got: {error}"
-        );
+        assert_eq!(row.status, TargetDeployStatus::Serving);
     }
 
     /// The same preview-only commit drives on its own preview target:
-    /// the gate follows the target's ref, so a preview rollback to a
-    /// SHA on the preview ref's history is served from the warm
-    /// mirror.
+    /// the gate serves it from the warm mirror's objects, whatever
+    /// ref the target tracks.
     #[tokio::test]
     async fn preview_rollback_drives_from_its_own_ref_history() {
         let (harness, _) = driver_harness().await;
@@ -1549,10 +1627,9 @@ mod driver {
         );
     }
 
-    /// A preview ref drives while `main` is still unborn: the probe
-    /// judges the target ref itself, not HEAD, so a dangling HEAD
-    /// with a live preview ref still serves. A HEAD-only check would
-    /// leave this row queued until the grace.
+    /// A preview ref drives while `main` is still unborn: the gate
+    /// needs only the SHA's objects in the deploy mirror, not a live
+    /// `main`, so a dangling HEAD with the objects still serves.
     #[tokio::test]
     async fn preview_drives_while_main_is_unborn() {
         use std::time::Duration;
@@ -1638,10 +1715,9 @@ mod driver {
     }
 
     /// Rolling forward between rollbacks drives: with `main` at C,
-    /// roll back to B, then A, then B again. The deploy mirror's
-    /// `main` tracks the last deploy (B, then A), so ancestry read
-    /// there would fail the final roll-forward; ancestry against the
-    /// push mirror's real refs keeps it drivable.
+    /// roll back to B, then A, then B again. The gate serves every
+    /// SHA from the mirror's objects, so no ref position can wedge
+    /// the final roll-forward.
     #[tokio::test]
     async fn rollback_forward_between_rollbacks_drives() {
         use std::time::Duration;
@@ -1702,8 +1778,9 @@ mod driver {
                 },
                 "rollback to {sha} must drive"
             );
-            // `materialize_bundle` force-moves the deploy mirror's ref
-            // to whatever just deployed — never the push mirror's.
+            // The deploy mirror's `main` tracks the last deploy
+            // explicitly here (the pipeline checks objects out without
+            // moving refs) — never the push mirror's.
             move_deploy_main(&work, &app.slug, sha).await;
         }
         assert_eq!(
@@ -1722,11 +1799,12 @@ mod driver {
         assert_eq!(target.serving_sha.as_deref(), Some(b.as_str()));
     }
 
-    /// A wiped push mirror never fails a rollback: with no resolvable
-    /// HEAD the probe cannot judge history, so the row stays queued
-    /// with no error. Once the mirror is rebuilt the next tick drives
-    /// it — the disaster-recovery shape (wipe/restore), where operators
-    /// roll back before any git request re-touches the slug.
+    /// A wiped deploy mirror never fails a rollback: with no local
+    /// objects and no reachable node the gate cannot judge the SHA, so
+    /// the row stays queued with no error. Once the mirror is rebuilt
+    /// the next tick drives it — the disaster-recovery shape
+    /// (wipe/restore), where operators roll back before any git
+    /// request re-touches the slug.
     #[tokio::test]
     async fn rollback_waits_out_a_cold_push_mirror() {
         use std::time::Duration;
@@ -1736,10 +1814,11 @@ mod driver {
         let app = harness.seed_app("coldmirror").await;
         let work = std::path::PathBuf::from(&harness.state.config.work_dir);
         let (_a, b, _c) = seed_linear_mirror(&work, &app.slug).await;
-        // Post-wipe state: the push mirror is gone and the stub store
-        // holds no manifest, so the sync rebuilds nothing.
-        std::fs::remove_dir_all(work.join("git-http").join(format!("{}.git", app.slug)))
-            .expect("wipe push mirror");
+        // Post-wipe state: the deploy mirror is gone and the platform
+        // node is unreachable in this harness, so the fetch proves
+        // nothing and the row waits.
+        std::fs::remove_dir_all(work.join("repos").join(format!("{}.git", app.slug)))
+            .expect("wipe deploy mirror");
         let target = ensure_production_target(pool, &app.id)
             .await
             .expect("target");
@@ -1777,11 +1856,11 @@ mod driver {
             .expect("row");
         assert_eq!(row.status, TargetDeployStatus::Queued);
         assert_eq!(row.error, None);
-        // The mirror rebuilt (what the sync restores from the store):
-        // clear the empty shell the cold sync left behind, then lay
-        // the real refs. The next tick drives the rollback.
+        // The mirror rebuilt (what the post-push sync restores from the
+        // node): clear the empty shell the cold fetch left behind, then
+        // lay the real objects. The next tick drives the rollback.
         let src = work.join(format!("{}-linear-src", app.slug));
-        let bare = work.join("git-http").join(format!("{}.git", app.slug));
+        let bare = work.join("repos").join(format!("{}.git", app.slug));
         std::fs::remove_dir_all(&bare).ok();
         std::fs::create_dir_all(bare.parent().expect("mirror dir")).expect("mirror dir");
         crate::host::exec::run_cmd(
@@ -1889,26 +1968,24 @@ mod driver {
         use crate::deployment_target::record_pin;
         use crate::deployment_target::status::PinReason;
 
-        let (harness, objects) = driver_harness().await;
+        let (harness, _objects) = driver_harness().await;
         let pool = &harness.state.pool;
         let app = harness.seed_app("rollback").await;
+        let work = std::path::PathBuf::from(&harness.state.config.work_dir);
+        let (sha_a, sha_b, _) = seed_linear_mirror(&work, &app.slug).await;
         let target = ensure_production_target(pool, &app.id)
             .await
             .expect("target");
-        record_pin(pool, &target.id, PinReason::Rollback, SHA_A)
+        record_pin(pool, &target.id, PinReason::Rollback, &sha_a)
             .await
             .expect("pin the rejected tip");
         let AdvanceOutcome::Advanced { deployment_id, .. } =
-            advance_desired(pool, &target.id, SHA_B, TargetIntent::Rollback)
+            advance_desired(pool, &target.id, &sha_b, TargetIntent::Rollback)
                 .await
                 .expect("advance rollback")
         else {
             panic!("must allocate");
         };
-        objects.lock().unwrap().insert(
-            bundle_key(&app.slug, "refs/heads/main", SHA_B),
-            "bundle-bytes".to_string(),
-        );
         let executor = Arc::new(FakeExecutor::default());
         let report = drive_ready_targets_with(
             pool,
@@ -1929,7 +2006,7 @@ mod driver {
         );
         assert_eq!(
             *executor.walked.lock().unwrap(),
-            vec![(SHA_B.to_string(), DeployTrigger::Rollback)]
+            vec![(sha_b.clone(), DeployTrigger::Rollback)]
         );
         // The pin survives the drive: reconciliation still cannot redeploy
         // the rejected tip while the rollback serves.
@@ -1937,8 +2014,8 @@ mod driver {
             .await
             .expect("read")
             .expect("target");
-        assert_eq!(target.pinned_sha.as_deref(), Some(SHA_A));
-        assert_eq!(target.serving_sha.as_deref(), Some(SHA_B));
+        assert_eq!(target.pinned_sha.as_deref(), Some(sha_a.as_str()));
+        assert_eq!(target.serving_sha.as_deref(), Some(sha_b.as_str()));
         assert_eq!(
             get_deployment(pool, &deployment_id)
                 .await

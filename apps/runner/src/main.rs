@@ -29,6 +29,7 @@ mod replay;
 mod sandbox;
 mod schema_version;
 mod service;
+mod source;
 mod telemetry;
 #[cfg(test)]
 mod testutil;
@@ -79,6 +80,7 @@ pub enum ReadyFailure {
     Cgroups(String),
     Caddy(String),
     DrainProof(String),
+    Source(String),
 }
 
 impl ReadyFailure {
@@ -91,6 +93,7 @@ impl ReadyFailure {
             Self::Cgroups(detail) => format!("cgroups: {detail}"),
             Self::Caddy(detail) => format!("caddy: {detail}"),
             Self::DrainProof(detail) => format!("cello drain proof: {detail}"),
+            Self::Source(detail) => format!("source: {detail}"),
         }
     }
 }
@@ -744,6 +747,51 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
+    // Project source plane (one always-on Cello node, loopback only): secrets
+    // first (sealed rows, so restarts reuse them), then the delivery schema,
+    // then supervision — in that order, so the router below never serves the
+    // webhook route with no secret and the git routes never forward to a node
+    // that was never started. A failed secret, schema, credential, or spawn
+    // fails the boot rather than serving half a source plane.
+    let _platform_child = if config.source_enabled {
+        crate::source::receiver::ensure_schema(&pool).await?;
+        let operator_token =
+            crate::source::platform::platform_operator_token(&pool, &config).await?;
+        let webhook_secret =
+            crate::source::platform::platform_webhook_secret(&pool, &config).await?;
+        let creds = crate::credentials::fleet_credentials(
+            &pool,
+            &config,
+            &crate::source::platform::platform_scope(),
+        )
+        .await?;
+        let state_dir = crate::source::platform::state_dir(&config);
+        tokio::fs::create_dir_all(&state_dir).await?;
+        let Some(state_arg) = state_dir.to_str() else {
+            anyhow::bail!(
+                "platform state dir is not valid UTF-8: {}",
+                state_dir.display()
+            );
+        };
+        let env = crate::source::platform::platform_env(
+            &config,
+            state_arg,
+            &creds.access_key,
+            &creds.secret_key,
+            creds.session_token.as_deref(),
+            &operator_token,
+            &webhook_secret,
+        );
+        tracing::info!(
+            listen = config.source_listen_port,
+            internal = config.source_internal_port,
+            "supervising the platform source node"
+        );
+        Some(crate::source::platform::supervise(&config, &env))
+    } else {
+        None
+    };
+
     let procs = crate::fleet::supervisor::new_procs();
     let logs = crate::telemetry::logs::new_state();
     // Before the first fleet spawns (the loop's first tick spawns them all):
@@ -1070,7 +1118,20 @@ async fn main() -> anyhow::Result<()> {
             Some(app) => crate::api::github_webhook::WebhookSecret::new(app.webhook_secret),
             None => crate::api::github_webhook::WebhookSecret::new(Vec::new()),
         };
-    let app = api::router::router_with_github(state, webhook_secret, reconcile_waker);
+    let source_webhook_secret = if config.source_enabled {
+        let secret = crate::source::platform::platform_webhook_secret(&state.pool, &state.config)
+            .await
+            .map_err(|e| anyhow::anyhow!("platform webhook secret unavailable: {e:#}"))?;
+        crate::source::receiver::WebhookSecret::new(secret.into_bytes())
+    } else {
+        crate::source::receiver::WebhookSecret::new(Vec::new())
+    };
+    let app = api::router::router_with_github(
+        state,
+        webhook_secret,
+        reconcile_waker,
+        source_webhook_secret,
+    );
 
     let budget = std::time::Duration::from_millis(config.stop_budget_ms);
     // Peer addresses for per-client bounds (the Void login limiter keys by

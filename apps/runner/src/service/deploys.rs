@@ -218,42 +218,22 @@ pub async fn prepare_rollback(
         Some(env_id) => Some(super::environments::env_or_404(state, &app.id, env_id).await?),
         None => None,
     };
-    let success = match db::get_success_deploy(
+    let prior = db::get_success_deploy(
         &state.pool,
         &app.id,
         &sha,
         environment.as_ref().map(|env| env.id.as_str()),
     )
     .await
-    {
-        Ok(Some(row)) => row,
-        Ok(None) => return Err(ApiError::not_found("no successful deploy at that sha")),
-        Err(e) => return Err(ApiError::internal(e.to_string())),
-    };
-    // The bundle lives under the ref the deploy came from: `git/<slug>/<ref>/`
-    // for a preview (mirroring `after_receive`); for production the main tip —
-    // or the branch a one-off branch deploy recorded, so rolling back to its
-    // sha fetches the bundle that exists instead of assuming `refs/heads/main`.
-    let reference = match &environment {
-        Some(env) => env.git_ref.clone(),
-        None => {
-            // Any branch success at this sha names the ref, not only the newest
-            // row: after a rollback/redeploy of that sha the newest success is
-            // a `rollback` row, which would otherwise fall back to main.
-            let branch = if success.intent == crate::models::DeployIntent::Branch {
-                success.actor.clone()
-            } else {
-                db::get_success_branch_deploy(&state.pool, &app.id, &sha)
-                    .await
-                    .map_err(|e| ApiError::internal(e.to_string()))?
-                    .and_then(|row| row.actor)
-            };
-            recorded_branch_ref(branch.as_deref())
-                .unwrap_or("refs/heads/main")
-                .to_string()
-        }
-    };
-    let key = format!("git/{}/{}/{sha}.bundle", app.slug, reference);
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+    if prior.is_none() {
+        return Err(ApiError::not_found("no successful deploy at that sha"));
+    }
+    // The fetch descriptor is the sha itself: the pipeline fetches it by hash
+    // from the platform node, so the ref the deploy came from no longer
+    // matters — rollbacks of any reachable sha work, whatever the ref moved
+    // on to since.
+    let key = sha.clone();
     let target = match environment {
         Some(env) => deploy::DeployTarget::Environment(Box::new(env)),
         None => deploy::DeployTarget::Production,
@@ -380,9 +360,10 @@ pub async fn prepare_branch_deploy(
                 ApiError::bad(msg)
             }
         })?;
-    // The bundle `after_receive` wrote for that branch's tip, never the
-    // production one: the branch's commit is materialized from its own ref.
-    let key = format!("git/{}/{}/{sha}.bundle", app.slug, branch);
+    // The fetch descriptor is the branch tip's sha itself: the pipeline
+    // fetches it by hash from the platform node, never the production
+    // branch's bundle.
+    let key = sha.clone();
     let deploy_id = db::queue_deploy(
         &state.pool,
         &app.id,
@@ -429,23 +410,10 @@ pub async fn deploy_branch(
     Ok(out)
 }
 
-/// A branch deploy's recorded ref, validated before it becomes an S3 key: a
-/// stored row must not be able to point the bundle read outside the app's own
-/// branch namespace. `None` falls back to the production ref.
-fn recorded_branch_ref(reference: Option<&str>) -> Option<&str> {
-    let reference = reference?;
-    let name = reference.strip_prefix("refs/heads/")?;
-    if !crate::git::forge::valid_branch_name(name) || crate::git::forge::is_reserved_ref(reference)
-    {
-        return None;
-    }
-    Some(reference)
-}
-
 /// The full branch ref for a caller's reference: a branch name gains the
 /// `refs/heads/` prefix, an already-qualified branch ref is kept. Anything
 /// under another `refs/` namespace (tags, hidden previews) is refused here so
-/// the history label and the bundle key always name a branch. A name that
+/// the history label always names a branch. A name that
 /// looks like a sha (`deadbeef`, `20240101`) is still a branch name: the
 /// picker only sends branches, and resolution below has no sha fallback.
 fn branch_ref(reference: &str) -> Result<String, ApiError> {

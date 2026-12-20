@@ -15,8 +15,7 @@ use crate::deploy::lifecycle::{sha_same, DEPLOY_IN_FLIGHT_MS, DEPLOY_STUCK_MS};
 use crate::deploy::{self, Deploying};
 use crate::edge::edge_table;
 use crate::fleet::supervisor::{self, ProcMap};
-use crate::git::tips::{self, TipBundle};
-use crate::git::tips::{TipNotify, TipReceiver};
+use crate::git::tips::{TipBundle, TipNotify, TipReceiver};
 use crate::models::{App, AppStatus, DesiredState};
 use crate::telemetry::logs::LogState;
 use crate::telemetry::metrics::{self, MetricsState};
@@ -239,6 +238,15 @@ pub async fn run_forever(
         if last_cred_sweep.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
             last_cred_sweep = Some(Instant::now());
             let left = crate::credentials::sweep(&pool, &cfg).await;
+            // Bounded retention for the platform webhook delivery log: the
+            // dedupe table only needs the recent replay window.
+            match crate::source::receiver::prune_deliveries(&pool, 7).await {
+                Ok(dropped) if dropped > 0 => {
+                    tracing::info!(dropped, "pruned source webhook deliveries")
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %format!("{e:#}"), "source delivery prune failed"),
+            }
             if left > 0 {
                 tracing::warn!(left, "scoped keys still awaiting revocation");
             }
@@ -409,7 +417,9 @@ async fn reconcile_once(
     }
 
     // Fallback sweep, throttled to RUNNER_TIP_SWEEP_S (60 s): without it a
-    // bundle written by another runner or by hand would never deploy.
+    // tip the webhook missed (runner down, delivery lost) would never deploy.
+    // The sweep reads the platform node's refs directly — no bundle listing —
+    // and heals a missing repo for a live project on NOT_FOUND.
     let sweep_due = last_sweep
         .map(|t| t.elapsed() >= Duration::from_secs(cfg.tip_sweep_s.max(1)))
         .unwrap_or(true);
@@ -503,17 +513,28 @@ async fn reconcile_once(
             continue;
         }
 
-        match tips::head_main_bundle(cfg, &app.slug).await {
-            Ok(Some(tip)) => {
+        match crate::source::platform::ref_tip(pool, cfg, &app.id, "refs/heads/main").await {
+            Ok(Some(sha)) => {
+                // The fetch descriptor is the sha: the gate proves it and
+                // the pipeline fetches it by hash.
+                let tip = TipBundle { key: sha.clone(), sha };
                 let target = deploy::DeployTarget::Production;
                 if !sweep_needs_tip(pool, app, &target, &tip.sha).await? {
                     continue;
                 }
-                tracing::info!(slug = %app.slug, sha = %&tip.sha[..12.min(tip.sha.len())], "git tip changed");
+                tracing::info!(slug = %app.slug, sha = %&tip.sha[..12.min(tip.sha.len())], "source tip changed");
                 spawn_tip_deploy(pool, cfg, procs, logs, deploying, app.clone(), target, tip);
             }
             Ok(None) => {}
-            Err(e) => tracing::warn!(slug = %app.slug, error = %e, "list tip"),
+            Err(e) if e.is_not_found() => {
+                // Repo-heal: a live project with no repo (a create that
+                // never finished, a wiped store) gets an empty repo, so
+                // the next push lands; the sweep deploys once it does.
+                if let Err(heal) = crate::source::platform::ensure_repo(pool, cfg, &app.id).await {
+                    tracing::warn!(slug = %app.slug, error = %format!("{heal:#}"), "source repo heal failed");
+                }
+            }
+            Err(e) => tracing::warn!(slug = %app.slug, error = %e, "source refs listing failed"),
         }
     }
 
@@ -575,20 +596,26 @@ async fn reconcile_once(
         if env_has_in_flight(pool, &env.id).await || claimed.contains(&env.app_id) {
             continue;
         }
-        match tips::head_ref_bundle(cfg, &env.app_slug, &env.git_ref).await {
-            Ok(Some(tip)) => {
+        match crate::source::platform::ref_tip(pool, cfg, &env.app_id, &env.git_ref).await {
+            Ok(Some(sha)) => {
                 let Some(app) = apps.iter().find(|a| a.id == env.app_id).cloned() else {
                     continue;
                 };
+                let tip = TipBundle { key: sha.clone(), sha };
                 let target = deploy::DeployTarget::Environment(Box::new(env.clone()));
                 if !sweep_needs_tip(pool, &app, &target, &tip.sha).await? {
                     continue;
                 }
-                tracing::info!(fleet = %fleet, sha = %&tip.sha[..12.min(tip.sha.len())], "git tip changed");
+                tracing::info!(fleet = %fleet, sha = %&tip.sha[..12.min(tip.sha.len())], "source tip changed");
                 spawn_tip_deploy(pool, cfg, procs, logs, deploying, app, target, tip);
             }
             Ok(None) => {}
-            Err(e) => tracing::warn!(fleet = %fleet, error = %e, "list tip"),
+            Err(e) if e.is_not_found() => {
+                if let Err(heal) = crate::source::platform::ensure_repo(pool, cfg, &env.app_id).await {
+                    tracing::warn!(fleet = %fleet, error = %format!("{heal:#}"), "source repo heal failed");
+                }
+            }
+            Err(e) => tracing::warn!(fleet = %fleet, error = %e, "source refs listing failed"),
         }
     }
         Ok(())

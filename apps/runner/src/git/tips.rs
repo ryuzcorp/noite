@@ -16,16 +16,8 @@ pub struct TipBundle {
     pub sha: String,
 }
 
-/// One moved ref's tip bundle.
-#[derive(Debug, Clone)]
-pub struct RefTip {
-    /// Full ref name (`refs/heads/<branch>`).
-    pub git_ref: String,
-    pub bundle: TipBundle,
-}
-
-/// One moved tip: which app, which ref, and the bundle key + sha the write
-/// produced.
+/// One moved tip: which app, which ref, and the fetch descriptor + sha the
+/// write produced.
 #[derive(Debug, Clone)]
 pub struct TipNotify {
     pub app_id: String,
@@ -41,7 +33,8 @@ pub fn channel() -> (TipSender, TipReceiver) {
     tokio::sync::mpsc::unbounded_channel()
 }
 
-/// Newest tip bundle under one ref's prefix (the fallback sweep's read).
+/// Newest tip bundle under one ref's prefix (the boot rehydrate read; the
+/// reconcile sweep reads the platform node instead).
 pub async fn head_ref_bundle(
     cfg: &Config,
     slug: &str,

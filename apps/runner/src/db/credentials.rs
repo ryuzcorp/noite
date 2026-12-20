@@ -363,9 +363,10 @@ pub async fn orphan_scoped_credentials(pool: &SqlitePool) -> sqlx::Result<Vec<Sc
     let rows: Vec<ScopedRow> = sqlx::query_as(
         "SELECT scope, app_id, handle, prefix, store, state, nonce, ciphertext \
          FROM main.scoped_credential \
-         WHERE app_id NOT IN (SELECT id FROM main.app) \
+         WHERE app_id <> 'platform' \
+           AND (app_id NOT IN (SELECT id FROM main.app) \
             OR (scope LIKE 'env:%' \
-                AND substr(scope, 5) NOT IN (SELECT id FROM main.environment)) \
+                AND substr(scope, 5) NOT IN (SELECT id FROM main.environment))) \
          ORDER BY updated_at",
     )
     .fetch_all(pool)
@@ -380,6 +381,7 @@ pub async fn orphan_operator_token_scopes(pool: &SqlitePool) -> sqlx::Result<Vec
     sqlx::query_scalar(
         "SELECT scope FROM main.fleet_operator_token \
          WHERE app_id <> '_control' \
+           AND app_id <> 'platform' \
            AND (app_id NOT IN (SELECT id FROM main.app) \
                 OR (scope LIKE 'env:%' \
                     AND substr(scope, 5) NOT IN (SELECT id FROM main.environment)))",

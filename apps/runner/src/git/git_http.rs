@@ -58,8 +58,7 @@ use crate::authority::audit::{write_audit, AuditEntry};
 use crate::authority::{Access, Scope};
 use crate::config::Config;
 use crate::db;
-use crate::git::git_policy::{self, PolicyDecision};
-use crate::git::tips::{RefTip, TipBundle};
+use crate::git::git_policy;
 use crate::host::exec;
 use crate::host::s3;
 use crate::models::App;
@@ -76,45 +75,6 @@ pub struct InfoRefsQuery {
 /// against. Callers re-resolve under the slug guard before touching any repo.
 struct Authed {
     app: App,
-}
-
-/// The race a slug-keyed remote always carries: authorize, open, and read can
-/// straddle a rename or purge that repoints the slug at a different app (or
-/// nothing). Reads close it by holding the runner's per-slug lock from the
-/// app-id revalidation through the git process itself — rename/purge/create
-/// take the same guard, so the repo opened here cannot belong to a successor
-/// app. Uses the locked sync variant: the unlocked one would re-take this
-/// guard inside `rehydrate` and self-deadlock. The guard is returned held so
-/// the caller keeps it across the git invocation.
-#[allow(clippy::result_large_err)]
-async fn guarded_bare(
-    state: &AppState,
-    slug: &str,
-    app_id: &str,
-) -> Result<(App, PathBuf, tokio::sync::OwnedMutexGuard<()>), Response> {
-    let guard = state.wal.lock(slug).await;
-    let current = match db::get_app_by_slug(&state.pool, slug).await {
-        Ok(Some(current)) if current.id == app_id => current,
-        Ok(_) => {
-            return Err((
-                StatusCode::CONFLICT,
-                "the app was deleted or renamed; fetch again",
-            )
-                .into_response());
-        }
-        Err(e) => {
-            tracing::warn!(slug = %slug, error = %format!("{e:#}"), "git-auth: project revalidation failed");
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response());
-        }
-    };
-    let bare = match state.wal.ensure_synced_locked(slug).await {
-        Ok(b) => b,
-        Err(e) => {
-            tracing::warn!(slug = %slug, error = %format!("{e:#}"), "git-auth: worktree sync failed");
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response());
-        }
-    };
-    Ok((current, bare, guard))
 }
 
 /// The write grant re-checked at the mutation boundary: the bearer that
@@ -250,6 +210,20 @@ async fn authorize(
     Ok(Authed { app })
 }
 
+/// The platform operator token for one proxied call, or the 500 the handler
+/// answers when the instance cannot mint one (missing master key, sealed row
+/// that no longer opens): fail closed, never unauthenticated.
+#[allow(clippy::result_large_err)]
+async fn platform_token(state: &AppState) -> Result<String, Response> {
+    match crate::source::platform::platform_operator_token(&state.pool, &state.config).await {
+        Ok(token) => Ok(token),
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "git proxy: operator token unavailable");
+            Err((StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response())
+        }
+    }
+}
+
 /// Canonical push-mirror path (`Wal::mirror_path`): `<work>/git-http/<slug>.git`,
 /// holding the real pushed refs. Writers go through the WAL under the slug
 /// lock; lock-free readers (the deploy driver's ancestry probe) may read refs
@@ -269,17 +243,6 @@ fn pkt_line_bytes(payload: &[u8]) -> Vec<u8> {
     let total = payload.len() + 4;
     let mut out = format!("{total:04x}").into_bytes();
     out.extend_from_slice(payload);
-    out
-}
-
-fn flush_pkt() -> &'static [u8] {
-    b"0000"
-}
-
-fn wrap_advertise(service: &str, refs: &[u8]) -> Vec<u8> {
-    let mut out = pkt_line(&format!("# service={service}\n"));
-    out.extend_from_slice(flush_pkt());
-    out.extend_from_slice(refs);
     out
 }
 
@@ -414,302 +377,6 @@ pub(crate) async fn delete_ref_prefix(cfg: &Config, slug: &str, refname: &str) {
     let _ = s3::s3_rm_prefix(cfg, &bucket, &prefix).await;
 }
 
-/// Prefix for the throwaway quarantine dirs a fast-forward probe indexes a
-/// push's pack into. Removed after the probe; the boot sweep clears leftovers
-/// from a killed probe the same way it clears orphaned spools.
-const FF_QUARANTINE_PREFIX: &str = "ff-";
-
-/// `old` must be an ancestor of `new` for a fast-forward update. `alternates`
-/// adds a quarantine object dir to the lookup, so objects the bare mirror has
-/// not seen yet (the push's own pack) resolve without touching the live repo.
-async fn is_fast_forward_in(bare: &Path, old: &str, new: &str, alternates: Option<&str>) -> bool {
-    let git_dir = format!("--git-dir={}", bare.display());
-    let mut env: Vec<(&str, &str)> = Vec::new();
-    if let Some(dir) = alternates {
-        env.push(("GIT_ALTERNATE_OBJECT_DIRECTORIES", dir));
-    }
-    exec::run_cmd(
-        "git",
-        &[git_dir.as_str(), "merge-base", "--is-ancestor", old, new],
-        None,
-        &env,
-        Duration::from_secs(15),
-    )
-    .await
-    .is_ok()
-}
-
-/// A throwaway quarantine dir that removes itself on drop: a cancelled or
-/// disconnected probe future never runs its cleanup tail, so without this the
-/// indexed pack copy would linger in the spool dir until the next boot. Best
-/// effort like every other drop cleanup (SIGKILL still skips it; the boot
-/// sweep covers that).
-struct QuarantineGuard {
-    path: PathBuf,
-}
-
-impl QuarantineGuard {
-    /// Create the dir and wrap it in one synchronous stretch: there is no
-    /// await between the `mkdir` and the guard value, so a cancel can never
-    /// land with the dir on disk and no guard owning it (an async
-    /// `create_dir_all` publishes the dir from a blocking thread before the
-    /// awaiting task resumes to build the guard). One metadata `mkdir` never
-    /// blocks the executor the way a pack-sized read would.
-    fn create(spool_dir: &Path) -> std::io::Result<Self> {
-        let path = spool_dir.join(format!(
-            "{FF_QUARANTINE_PREFIX}{}-{:016x}.quarantine",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        std::fs::create_dir_all(&path)?;
-        Ok(Self { path })
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for QuarantineGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-/// The first update in `updates` that is not a fast-forward, evaluated
-/// against the received objects (`None` when every update fast-forwards).
-///
-/// The bare mirror does not contain the pushed commits yet — they arrive in
-/// the spooled request — so `merge-base --is-ancestor` on the bare repo alone
-/// refuses every genuine update (every non-admin push looked like a
-/// force-push). The pack section of the spooled body (everything past the
-/// command head) streams from the spool file into `index-pack --stdin` inside
-/// a throwaway quarantine dir, and the ancestry probe reads the bare repo
-/// with that dir as an alternate object store.
-/// Nothing is written to the live repo and no ref moves; the guard removes
-/// the quarantine dir on return or on drop, and the boot sweep clears
-/// leftovers from a kill. Any failure — a missing pack, corrupt objects, an
-/// unknown revision — refuses: fail closed, never open.
-async fn ff_updates_allowed(
-    bare: &Path,
-    updates: &[(&str, &str, &str)],
-    spooled: &SpooledPush,
-    spool_dir: &Path,
-) -> Option<String> {
-    // No-op updates (`old == new`) resolve without any objects.
-    let pending: Vec<(&str, &str, &str)> = updates
-        .iter()
-        .copied()
-        .filter(|(_, old, new)| old != new)
-        .collect();
-    if pending.is_empty() {
-        return None;
-    }
-    // The file is the head followed by the raw pack: the head is exactly the
-    // prefix the pump walked through the first flush. Only the head-sized
-    // prefix is ever read — the pack (up to the 2 GiB spool cap) is never
-    // held in RAM, and every read below is async, never blocking the
-    // executor.
-    if !spool_head_matches(&spooled.path, &spooled.head).await {
-        return Some(pending[0].0.to_string());
-    }
-    let quarantine = match QuarantineGuard::create(spool_dir) {
-        Ok(quarantine) => quarantine,
-        Err(_) => return Some(pending[0].0.to_string()),
-    };
-    // The guard owns the dir from here: whatever happens below — refusal,
-    // timeout, operator cancel, dropped connection — dropping it removes the
-    // quarantine. The pack streams straight from the spool file into
-    // `index-pack --stdin`; there is no second copy on disk.
-    let refused = ff_probe(
-        quarantine.path(),
-        bare,
-        &spooled.path,
-        spooled.head.len() as u64,
-        &pending,
-    )
-    .await;
-    drop(quarantine);
-    refused
-}
-
-/// Compare the spool file's head-sized prefix against the in-memory head
-/// without reading the pack behind it. Any I/O failure refuses (fail
-/// closed): a head that cannot be proven is not the head the pump walked.
-async fn spool_head_matches(path: &Path, head: &[u8]) -> bool {
-    use tokio::io::AsyncReadExt;
-    let file = match tokio::fs::File::open(path).await {
-        Ok(file) => file,
-        Err(_) => return false,
-    };
-    let mut prefix = vec![0u8; head.len()];
-    let mut file = file.take(head.len() as u64);
-    if file.read_exact(&mut prefix).await.is_err() {
-        return false;
-    }
-    prefix == head
-}
-
-/// Index the spool file's pack section (everything past `pack_offset`) into
-/// the quarantine dir and run the ancestry probe for every update, returning
-/// the first ref the probe cannot prove fast-forward (an unevaluable pack
-/// refuses on the first pending ref). The quarantine is a throwaway bare
-/// repo whose objects stay out of the live mirror: `index-pack --fix-thin`
-/// resolves thin deltas against the live repo through alternates, and the
-/// probe reads the live repo with the quarantine as its alternate.
-async fn ff_probe(
-    quarantine: &Path,
-    bare: &Path,
-    spool_path: &Path,
-    pack_offset: u64,
-    pending: &[(&str, &str, &str)],
-) -> Option<String> {
-    let (Some(quarantine_str), Some(bare_objects), Some(quarantine_objects)) = (
-        quarantine.to_str(),
-        bare.join("objects").to_str().map(str::to_string),
-        quarantine.join("objects").to_str().map(str::to_string),
-    ) else {
-        return Some(pending[0].0.to_string());
-    };
-    if exec::run_cmd(
-        "git",
-        &["init", "--bare", "--quiet", quarantine_str],
-        None,
-        &[],
-        Duration::from_secs(60),
-    )
-    .await
-    .is_err()
-    {
-        return Some(pending[0].0.to_string());
-    }
-    let index = [
-        "--git-dir",
-        quarantine_str,
-        "index-pack",
-        "--stdin",
-        "--fix-thin",
-    ];
-    if exec::run_cmd_file_stdin_at(
-        "git",
-        &index,
-        spool_path,
-        pack_offset,
-        None,
-        &[("GIT_ALTERNATE_OBJECT_DIRECTORIES", bare_objects.as_str())],
-        Duration::from_secs(300),
-    )
-    .await
-    .is_err()
-    {
-        return Some(pending[0].0.to_string());
-    }
-    for (refname, old, new) in pending {
-        if !is_fast_forward_in(bare, old, new, Some(quarantine_objects.as_str())).await {
-            return Some(refname.to_string());
-        }
-    }
-    None
-}
-
-/// What one `after_receive` landed: the moved refs' tip bundles, and the refs
-/// that disappeared in this write (a deleted branch takes its preview
-/// environment with it).
-pub(crate) struct MovedRefs {
-    pub tips: Vec<crate::git::tips::RefTip>,
-    pub deleted: Vec<String>,
-}
-
-/// Persist a push git already accepted: the WAL cuts one tip bundle per
-/// changed ref and flips the manifest once, then the superseded bundles and
-/// deleted-ref prefixes are pruned. Returns a tip per moved ref
-/// (production's `refs/heads/main` and every branch a preview environment
-/// may track), so a push to `refs/heads/<branch>` reaches the deploy
-/// pipeline.
-///
-/// The caller holds the slug's lock (`receive_pack`, `forge::publish_refname`
-/// take it across the whole mutation), so the locked record runs inside it:
-/// re-taking the guard here would self-deadlock.
-pub(crate) async fn after_receive(
-    state: &AppState,
-    app: &App,
-    bare: &Path,
-    before: &HashMap<String, String>,
-) -> anyhow::Result<MovedRefs> {
-    let mut refs: std::collections::BTreeMap<String, String> = before
-        .iter()
-        .map(|(name, sha)| (name.clone(), sha.clone()))
-        .collect();
-    // The WAL tracks the retired preview namespace (so the boot sweep can
-    // delete what an upgrade left), and its snapshot must cover the same refs
-    // or a surviving preview ref reads as a create while the manifest already
-    // has it — that conflict would fail the whole push. Carry whatever the
-    // mirror still holds through unchanged.
-    let git_dir = format!("--git-dir={}", bare.display());
-    let retired = exec::run_cmd(
-        "git",
-        &[
-            &git_dir,
-            "for-each-ref",
-            "--format=%(objectname) %(refname)",
-            PREVIEW_REF_PREFIX,
-        ],
-        None,
-        &[],
-        Duration::from_secs(30),
-    )
-    .await?;
-    for line in retired.lines() {
-        let Some((sha, refname)) = line.trim().split_once(' ') else {
-            continue;
-        };
-        if refname.starts_with(PREVIEW_REF_PREFIX) {
-            refs.insert(refname.to_string(), sha.to_string());
-        }
-    }
-    let snapshot = ryuz_git::git::RefSnapshot {
-        refs,
-        head: None,
-        peeled: Default::default(),
-    };
-    let outcome = state
-        .wal
-        .record_push_locked(&app.slug, &snapshot, None)
-        .await?;
-    // Prune superseded bundles + deleted-ref prefixes (readers moved on to
-    // the flipped manifest), exactly as the old bundle-then-flip path did.
-    for moved_ref in &outcome.moved {
-        if let Some(bundle) = &moved_ref.bundle {
-            prune_old_bundles(&state.config, &app.slug, &moved_ref.refname, bundle).await;
-        } else {
-            tracing::warn!(
-                refname = %moved_ref.refname,
-                "push recorded without a tip bundle; deploy falls back to the tip sweep"
-            );
-        }
-    }
-    for refname in &outcome.deleted {
-        delete_ref_prefix(&state.config, &app.slug, refname).await;
-    }
-    // Every moved ref, not only `main`: the loop decides what tracks a ref
-    // (production, or a preview environment).
-    Ok(MovedRefs {
-        tips: outcome
-            .moved
-            .iter()
-            .filter_map(|moved_ref| {
-                moved_ref.bundle.as_ref().map(|bundle| RefTip {
-                    git_ref: moved_ref.refname.clone(),
-                    bundle: TipBundle {
-                        key: bundle.clone(),
-                        sha: moved_ref.sha.clone(),
-                    },
-                })
-            })
-            .collect(),
-        deleted: outcome.deleted.clone(),
-    })
-}
-
 pub async fn info_refs(
     State(state): State<AppState>,
     AxumPath(slug): AxumPath<String>,
@@ -726,60 +393,38 @@ pub async fn info_refs(
         Ok(t) => t,
         Err(r) => return r,
     };
-    // The guard stays held across the git invocation below: a rename or purge
-    // cannot repoint the slug at another app's repo mid-read.
-    let (_, bare, _guard) = match guarded_bare(&state, &slug, &app.id).await {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    let prog = if service == "git-upload-pack" {
-        "upload-pack"
-    } else {
-        "receive-pack"
-    };
-    let Some(bare_arg) = bare.to_str() else {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("bare mirror path is not valid UTF-8: {}", bare.display()),
-        )
-            .into_response();
-    };
-    let out = match exec::run_cmd(
-        "git",
-        &[
-            "-c",
-            &format!("uploadpack.hideRefs={PREVIEW_REF_PREFIX}"),
-            "-c",
-            &format!("uploadpack.hideRefs={DRAFT_REF_PREFIX}"),
-            prog,
-            "--stateless-rpc",
-            "--advertise-refs",
-            bare_arg,
-        ],
-        None,
-        &[],
-        Duration::from_secs(30),
-    )
-    .await
-    {
-        Ok(s) => s.into_bytes(),
+    // The guard stays held across the proxy call below: a rename or purge
+    // cannot repoint the slug at another app's repo mid-read. The repo is
+    // keyed by project id, so the guard only protects the slug-to-app mapping
+    // the bearer was authorized for.
+    let _guard = state.wal.lock(&slug).await;
+    match db::get_app_by_slug(&state.pool, &slug).await {
+        Ok(Some(current)) if current.id == app.id => {}
+        Ok(_) => {
+            return (
+                StatusCode::CONFLICT,
+                "the app was deleted or renamed; fetch again",
+            )
+                .into_response();
+        }
         Err(e) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response();
+            tracing::warn!(slug = %slug, error = %format!("{e:#}"), "git-auth: project revalidation failed");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
         }
     };
-    let body = wrap_advertise(service, &out);
-    (
-        StatusCode::OK,
-        [
-            (
-                header::CONTENT_TYPE,
-                format!("application/x-{service}-advertisement"),
-            ),
-            (header::CACHE_CONTROL, "no-cache".into()),
-        ],
-        body,
-    )
-        .into_response()
+    let token = match platform_token(&state).await {
+        Ok(token) => token,
+        Err(r) => return r,
+    };
+    let name = crate::source::proxy::repo_for(&app.id);
+    let base = crate::source::proxy::upstream_url(
+        &crate::source::platform::public_base(&state.config),
+        crate::source::identity::NAMESPACE,
+        &name,
+        "info/refs",
+    );
+    let url = format!("{base}?service={service}");
+    crate::source::proxy::forward(reqwest::Method::GET, &url, &token, None, None, Vec::new()).await
 }
 
 pub async fn upload_pack(
@@ -794,43 +439,46 @@ pub async fn upload_pack(
     };
     // Same guard as the advertisement: the fetch reads only the repo the
     // bearer was authorized for, even across a concurrent rename or purge.
-    let (_, bare, _guard) = match guarded_bare(&state, &slug, &app.id).await {
-        Ok(t) => t,
+    let _guard = state.wal.lock(&slug).await;
+    match db::get_app_by_slug(&state.pool, &slug).await {
+        Ok(Some(current)) if current.id == app.id => {}
+        Ok(_) => {
+            return (
+                StatusCode::CONFLICT,
+                "the app was deleted or renamed; fetch again",
+            )
+                .into_response();
+        }
+        Err(e) => {
+            tracing::warn!(slug = %slug, error = %format!("{e:#}"), "git-auth: project revalidation failed");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
+        }
+    };
+    let token = match platform_token(&state).await {
+        Ok(token) => token,
         Err(r) => return r,
     };
-    let Some(bare_arg) = bare.to_str() else {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("bare mirror path is not valid UTF-8: {}", bare.display()),
-        )
-            .into_response();
-    };
-    match exec::run_cmd_stdin(
-        "git",
-        &[
-            "-c",
-            &format!("uploadpack.hideRefs={PREVIEW_REF_PREFIX}"),
-            "-c",
-            &format!("uploadpack.hideRefs={DRAFT_REF_PREFIX}"),
-            "upload-pack",
-            "--stateless-rpc",
-            bare_arg,
-        ],
-        &body,
+    let name = crate::source::proxy::repo_for(&app.id);
+    let url = crate::source::proxy::upstream_url(
+        &crate::source::platform::public_base(&state.config),
+        crate::source::identity::NAMESPACE,
+        &name,
+        "git-upload-pack",
+    );
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/x-git-upload-pack-request")
+        .to_string();
+    crate::source::proxy::forward(
+        reqwest::Method::POST,
+        &url,
+        &token,
+        Some(&content_type),
         None,
-        &[],
-        Duration::from_secs(300),
+        body.to_vec(),
     )
     .await
-    {
-        Ok(out) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/x-git-upload-pack-result")],
-            out,
-        )
-            .into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response(),
-    }
 }
 
 /// git's RPC probe (`remote-curl.c: probe_rpc`): when a push body exceeds
@@ -887,12 +535,6 @@ pub(crate) async fn sweep_orphaned_spools(dir: &Path) -> usize {
         if name.starts_with("push-")
             && name.ends_with(".pack")
             && tokio::fs::remove_file(entry.path()).await.is_ok()
-        {
-            swept += 1;
-        }
-        if name.starts_with(FF_QUARANTINE_PREFIX)
-            && name.ends_with(".quarantine")
-            && tokio::fs::remove_dir_all(entry.path()).await.is_ok()
         {
             swept += 1;
         }
@@ -1126,45 +768,17 @@ fn policy_head(body: &[u8]) -> Result<Vec<git_policy::PushCommand>, (StatusCode,
     }
 }
 
-/// The `git receive-pack` argv for one push. `deny` mirrors the push policy in
-/// git itself (non-fast-forward updates and ref deletions need admin), so a
-/// parsing divergence cannot become a force-push or a delete (NOITE-GIT-001).
-/// `-c` must precede the subcommand.
-fn receive_argv(bare: &Path, deny: bool) -> anyhow::Result<Vec<String>> {
-    let mut argv: Vec<String> = Vec::new();
-    if deny {
-        argv.extend(
-            [
-                "-c",
-                "receive.denyNonFastForwards=true",
-                "-c",
-                "receive.denyDeletes=true",
-            ]
-            .map(str::to_string),
-        );
-    }
-    let Some(bare_arg) = bare.to_str() else {
-        anyhow::bail!("bare mirror path is not valid UTF-8: {}", bare.display());
-    };
-    argv.extend(["receive-pack", "--stateless-rpc", bare_arg].map(str::to_string));
-    Ok(argv)
-}
-
 pub async fn receive_pack(
     State(state): State<AppState>,
     AxumPath(slug): AxumPath<String>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    // The push cap is the worktree quota: a bundle that does not fit
-    // `RUNNER_BUILD_MAX_MB` can never deploy past the worktree check, so it
-    // is refused at the door (413) instead of spooled past it. The floor
-    // keeps probes and small pushes working when the quota is zeroed.
-    let cap = state
-        .config
-        .build_max_mb
-        .saturating_mul(1024 * 1024)
-        .max(1024 * 1024);
+    // The push cap is the platform node's own (`NOITE_SOURCE_MAX_PUSH_BYTES`,
+    // enforced again upstream): a pack that does not fit can never land, so
+    // it is refused at the door (413) instead of spooled past it. The floor
+    // keeps probes and small pushes working when the knob is zeroed.
+    let cap = state.config.source_max_push_bytes.max(1024 * 1024);
     // Phase one runs before any auth decision and stays bounded either way:
     // frames stream into the spool file (never RAM) and the pump stops at
     // the head, the head bound, or EOF. An unauthenticated client therefore
@@ -1312,9 +926,9 @@ pub async fn receive_pack(
             .map(|(r, o, n)| (r.to_string(), o.to_string(), n.to_string()))
             .collect();
         match crate::git::mirror::check_local_push(&flags, updates) {
-            // `NeedsFfCheck` falls through to the shared ancestry probe below:
-            // the outage gate already constrained the refs to `local/*`, and
-            // git's own deny flags stay on as the second enforcement.
+            // `NeedsFfCheck` used to fall through to the runner-side ancestry
+            // probe; the platform node enforces fast-forward now, so both
+            // outcomes that reach the node are allowed here.
             crate::git::mirror::LocalPush::Allow
             | crate::git::mirror::LocalPush::NeedsFfCheck(_) => {}
             crate::git::mirror::LocalPush::Deny(msg) => {
@@ -1322,40 +936,20 @@ pub async fn receive_pack(
                 return (StatusCode::FORBIDDEN, msg).into_response();
             }
         }
-    } else {
-        match git_policy::check_push_policy(role, &parsed) {
-            PolicyDecision::Allow => {}
-            PolicyDecision::Deny(msg) => {
-                audit_push(&state.pool, &access, &app.id, None, "refused").await;
-                return (StatusCode::FORBIDDEN, msg).into_response();
-            }
-        }
     }
-    let bare = match state.wal.ensure_synced_locked(&app.slug).await {
-        Ok(b) => b,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response(),
-    };
-    if role != "admin" {
-        // Evaluated against the received objects (quarantine), not the bare
-        // mirror alone: a genuine update's commits only arrive in this push.
-        let updates = git_policy::updates_needing_ff(&parsed);
-        if let Some(refname) =
-            ff_updates_allowed(&bare, &updates, &spooled, &spool_dir(&state.config)).await
-        {
-            audit_push(&state.pool, &access, &app.id, None, "refused").await;
-            return (
-                StatusCode::FORBIDDEN,
-                format!("rule push-policy: 'push' may not force-push {refname} (admin only)"),
-            )
-                .into_response();
-        }
+    // Ref-namespace authz (retired previews, drafts-API-only, `refs/heads/refs/`,
+    // heads/tags-only below admin): evaluated before the forward. Everything
+    // else — fast-forward, deletes — is the platform node's call per the
+    // policy header below.
+    if let Some(reason) = git_policy::protocol_namespace_refusal(&parsed, role == "admin") {
+        audit_push(&state.pool, &access, &app.id, None, "refused").await;
+        return (StatusCode::FORBIDDEN, reason).into_response();
     }
-    let before = match list_refs(&bare).await {
-        Ok(m) => m,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response(),
-    };
-    // A `main` that does not exist yet is the first push this repo ever sees.
-    let first_main_push = !before.contains_key("refs/heads/main");
+    // The role above maps to the node's per-request push policy: plain pushes
+    // stay fast-forward-only, admins get full semantics. The node is the
+    // single enforcer — refused refs come back as `ng` lines in the report,
+    // never as runner-side 403s.
+    let policy = crate::source::proxy::policy_for_role(role == "admin");
     match admit_push(&state.pool, &access, &app.id).await {
         Ok(true) => {}
         Ok(false) => return unauthorized(),
@@ -1368,117 +962,134 @@ pub async fn receive_pack(
                 .into_response();
         }
     }
-    // Defense in depth for the policy above: git itself refuses non-fast-forward
-    // updates and ref deletions for anything below admin, so a parsing
-    // divergence can never become a force-push or a delete (NOITE-GIT-001).
-    let argv = match receive_argv(&bare, role != "admin") {
-        Ok(argv) => argv,
+    // The forward: the exact bytes the client sent (bounded by the cap at
+    // admission) stream to the node's receive-pack with the operator token
+    // and this push's policy. The spool drops its file on the way out.
+    let token = match platform_token(&state).await {
+        Ok(token) => token,
+        Err(r) => return r,
+    };
+    let name = crate::source::proxy::repo_for(&app.id);
+    let url = crate::source::proxy::upstream_url(
+        &crate::source::platform::public_base(&state.config),
+        crate::source::identity::NAMESPACE,
+        &name,
+        "git-receive-pack",
+    );
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/x-git-receive-pack-request")
+        .to_string();
+    let body_bytes = match tokio::fs::read(&spooled.path).await {
+        Ok(bytes) => bytes,
         Err(e) => {
-            audit_push(&state.pool, &access, &app.id, None, "error").await;
-            return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response();
+            tracing::warn!(slug = %slug, error = %format!("{e:#}"), "git receive: spooled push unreadable");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "noite: could not forward the push".to_string(),
+            )
+                .into_response();
         }
     };
-    let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
-    let out = match exec::run_cmd_file_stdin(
-        "git",
-        &argv,
-        &spooled.path,
-        None,
-        &[],
-        Duration::from_secs(300),
+    let head = spooled.head.clone();
+    drop(spooled);
+    let answer = match crate::source::proxy::forward_raw(
+        reqwest::Method::POST,
+        &url,
+        &token,
+        Some(&content_type),
+        Some(policy),
+        body_bytes,
     )
     .await
     {
-        Ok(o) => o,
-        Err(e) => {
+        Ok(answer) => answer,
+        Err(response) => {
             audit_push(&state.pool, &access, &app.id, None, "error").await;
-            return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response();
+            return response;
         }
     };
-    // Push-driven deploy (T2.2): notify the reconcile loop, which drains the
-    // channel every tick and deploys. A crash here only delays the deploy to
-    // the next fallback sweep — the bundle and manifest are already stored.
-    match after_receive(&state, &app, &bare, &before).await {
-        Ok(moved) => {
-            // The durable outcome, one row per landed tip (plus one per
-            // deleted ref, keyed by its removed pre-image): which commits
-            // this grant actually moved, under whose identity.
-            for tip in &moved.tips {
-                audit_push(&state.pool, &access, &app.id, Some(&tip.bundle.sha), "ok").await;
+    // The node answered with a receive-pack report: per-ref `ok`/`ng` lines
+    // are the enforcement outcome. `ok` refs landed on the node; `ng` refs
+    // were refused by the node's policy and never moved. SHAs come from the
+    // parsed commands (the report names refs only).
+    let (ok_refs, ng) = crate::source::proxy::parse_receive_report(&answer.body);
+    for line in &ng {
+        audit_push(&state.pool, &access, &app.id, None, "refused").await;
+        tracing::info!(slug = %slug, report = %line, "git receive: node refused a ref");
+    }
+    let by_ref: std::collections::HashMap<&str, &git_policy::PushCommand> = parsed
+        .iter()
+        .map(|cmd| (cmd.refname.as_str(), cmd))
+        .collect();
+    let mut tips: Vec<(String, String)> = Vec::new();
+    let mut deleted: Vec<(String, String)> = Vec::new();
+    for refname in &ok_refs {
+        match by_ref.get(refname.as_str()) {
+            Some(cmd) if git_policy::is_zero_oid(&cmd.new) => {
+                deleted.push((refname.clone(), cmd.old.clone()))
             }
-            for refname in &moved.deleted {
-                audit_push(
-                    &state.pool,
-                    &access,
-                    &app.id,
-                    before.get(refname).map(String::as_str),
-                    "ok",
-                )
-                .await;
-            }
-            // Outage resume set (stack spec §6.2, v2.1): every local-only tip is
-            // tracked in the mirror queue, so the reconnect pass reconciles
-            // exactly what moved while GitHub was unreachable. Best-effort:
-            // a dropped enqueue never fails the push it records.
-            for tip in &moved.tips {
-                if tip
-                    .git_ref
-                    .starts_with(crate::git::mirror::LOCAL_REF_PREFIX)
-                {
-                    if let Err(e) = crate::git::mirror::enqueue_sync(
-                        &state.pool,
-                        &app.id,
-                        &tip.git_ref,
-                        &tip.bundle.sha,
-                    )
-                    .await
-                    {
-                        tracing::warn!(refname = %tip.git_ref, error = %e, "mirror queue enqueue failed");
-                    }
-                }
-            }
-            // A deleted ref's environment is torn down on its own task, so the
-            // push does not wait for a fleet drain; `moved.tips` below holds
-            // the refs that still exist, so nothing deploys into a gone
-            // environment in the meantime.
-            crate::transfer::env_teardown::on_refs_deleted(&state, &app, &moved.deleted).await;
-            if !app.is_stopped() {
-                for tip in &moved.tips {
-                    let _ = state.tip_tx.send(crate::git::tips::TipNotify {
-                        app_id: app.id.clone(),
-                        git_ref: tip.git_ref.clone(),
-                        tip: tip.bundle.clone(),
-                    });
-                }
+            Some(cmd) => tips.push((refname.clone(), cmd.new.clone())),
+            None => {
+                tracing::warn!(slug = %slug, refname = %refname, "git receive: node confirmed a ref outside the parsed commands");
             }
         }
-        Err(e) => {
-            audit_push(&state.pool, &access, &app.id, None, "error").await;
-            tracing::error!(slug = %app.slug, error = %format!("{e:#}"), "git receive sync to s3 failed");
-            // The pusher gets a stable message; the cause stays in the log.
-            return (
-                StatusCode::CONFLICT,
-                "noite: the push could not be recorded; retry, and contact the operator if it persists",
-            )
-                .into_response();
+    }
+    // The durable outcome, one row per landed tip (plus one per deleted ref,
+    // keyed by its removed pre-image): which commits this grant actually
+    // moved, under whose identity.
+    for (_, sha) in &tips {
+        audit_push(&state.pool, &access, &app.id, Some(sha), "ok").await;
+    }
+    for (_, old) in &deleted {
+        audit_push(&state.pool, &access, &app.id, Some(old), "ok").await;
+    }
+    // Outage resume set (stack spec §6.2, v2.1): every local-only tip is
+    // tracked in the mirror queue, so the reconnect pass reconciles
+    // exactly what moved while GitHub was unreachable. Best-effort:
+    // a dropped enqueue never fails the push it records.
+    for (git_ref, sha) in &tips {
+        if git_ref.starts_with(crate::git::mirror::LOCAL_REF_PREFIX) {
+            if let Err(e) =
+                crate::git::mirror::enqueue_sync(&state.pool, &app.id, git_ref, sha).await
+            {
+                tracing::warn!(refname = %git_ref, error = %e, "mirror queue enqueue failed");
+            }
+        }
+    }
+    // A deleted ref's environment is torn down on its own task, so the push
+    // does not wait for a fleet drain.
+    let deleted_refs: Vec<String> = deleted.iter().map(|(r, _)| r.clone()).collect();
+    crate::transfer::env_teardown::on_refs_deleted(&state, &app, &deleted_refs).await;
+    // Post-push mirror sync: pull every landed tip into the deploy mirror now
+    // (latency), while the tip notification itself travels through the
+    // platform webhook — never both, so a push deploys exactly once. A sync
+    // failure only warns: the webhook tip still deploys via fetch-by-sha.
+    if !tips.is_empty() {
+        let mirror = crate::source::mirror::bare_repo(&state.config, &app.slug);
+        if let Err(e) =
+            crate::source::mirror::sync_mirror(&state.config, &token, &app.id, &mirror).await
+        {
+            tracing::warn!(slug = %app.slug, error = %format!("{e:#}"), "git receive: post-push mirror sync failed");
         }
     }
     // Native forge PRs are deleted in Farol (stack spec §2): GitHub owns pull
     // requests, so a push moves branch tips and nothing else follows them.
-    // The push that created `main` was the first one to this app — print the
-    // app URL as a `remote:` line, where the client already looks for push
-    // feedback.
-    let mut out = out;
-    if first_main_push && wants_sideband(&spooled.head) {
+    // A created `main` prints the app URL as a `remote:` line, where the
+    // client already looks for push feedback.
+    let first_main_push = ok_refs.iter().any(|r| r == "refs/heads/main")
+        && by_ref
+            .get("refs/heads/main")
+            .is_some_and(|cmd| git_policy::is_zero_oid(&cmd.old));
+    let mut out = answer.body;
+    if first_main_push && wants_sideband(&head) {
         let url = state.config.public_app_url(&app.subdomain);
         out = with_notes(out, &[format!("noite: {url}")]);
     }
     (
         StatusCode::OK,
-        [(
-            header::CONTENT_TYPE,
-            "application/x-git-receive-pack-result",
-        )],
+        [(header::CONTENT_TYPE, answer.content_type)],
         out,
     )
         .into_response()
@@ -1596,24 +1207,6 @@ mod tests {
         assert!(!wants_sideband(b"0000"));
     }
 
-    /// Run git in one directory with a fixed test identity (panics on failure).
-    async fn git_in(cwd: &std::path::Path, args: &[&str]) -> String {
-        exec::run_cmd(
-            "git",
-            args,
-            Some(cwd),
-            &[
-                ("GIT_AUTHOR_NAME", "Up"),
-                ("GIT_AUTHOR_EMAIL", "up@example.com"),
-                ("GIT_COMMITTER_NAME", "Up"),
-                ("GIT_COMMITTER_EMAIL", "up@example.com"),
-            ],
-            Duration::from_secs(60),
-        )
-        .await
-        .unwrap_or_else(|e| panic!("git {args:?}: {e:#}"))
-    }
-
     /// NOITE-GIT-001: the head is the policy input, so a head the policy layer
     /// cannot read is refused instead of skipping every check.
     #[test]
@@ -1638,17 +1231,6 @@ mod tests {
         let mut weird = pkt_line_bytes(&[0xff, 0xfe, 0xfd, 0x00, b'a']);
         weird.extend_from_slice(b"0000");
         assert!(policy_head(&weird).is_err());
-    }
-
-    /// A non-UTF-8 mirror path (an operator mount) is an error, never a panic:
-    /// every argv/path conversion in this module reports instead of unwrapping.
-    #[cfg(unix)]
-    #[test]
-    fn non_utf8_mirror_paths_are_errors_not_panics() {
-        use std::os::unix::ffi::OsStrExt;
-        let bad = std::path::Path::new(std::ffi::OsStr::from_bytes(b"/tmp/\xff.git"));
-        let err = receive_argv(bad, true).expect_err("refused");
-        assert!(format!("{err:#}").contains("not valid UTF-8"), "{err:#}");
     }
 
     /// Only `git` + a non-empty grant password authenticates: legacy fallbacks
@@ -1734,40 +1316,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(guard.path());
     }
 
-    /// Reads open only the repo the bearer was authorized for: if the slug is
-    /// reassigned (or deleted) between `authorize` and the repo open, the
-    /// guard re-resolves the app id first and refuses instead of serving the
-    /// successor's refs. The refusal lands before any mirror sync, so this
-    /// holds even with the object store unreachable.
-    #[tokio::test]
-    async fn slug_reassigned_between_auth_and_read_is_refused() {
-        let guard = temp_dir("guarded-race");
-        let (state, config, pool) = handler_state(guard.path()).await;
-        let stale = seed_app(&pool, &config, "blog").await;
-        // The slug now belongs to a different app: same name, new row.
-        sqlx::query("DELETE FROM app WHERE id = ?")
-            .bind(&stale.id)
-            .execute(&pool)
-            .await
-            .expect("delete");
-        let _successor = seed_app(&pool, &config, "blog").await;
-        let refused = guarded_bare(&state, "blog", &stale.id)
-            .await
-            .expect_err("stale app id refuses");
-        assert_eq!(refused.status(), StatusCode::CONFLICT);
-        // A deleted slug refuses the same way, never as another app's repo.
-        sqlx::query("DELETE FROM app WHERE slug = ?")
-            .bind("blog")
-            .execute(&pool)
-            .await
-            .expect("delete");
-        let refused = guarded_bare(&state, "blog", &stale.id)
-            .await
-            .expect_err("missing slug refuses");
-        assert_eq!(refused.status(), StatusCode::CONFLICT);
-        let _ = std::fs::remove_dir_all(guard.path());
-    }
-
     /// Push audit rows record who landed what without secrets: actor and
     /// grant ids, the fixed action word, project, tip sha, and outcome — and
     /// no field anywhere containing the bearer itself.
@@ -1831,80 +1379,167 @@ mod tests {
         let _ = std::fs::remove_dir_all(guard.path());
     }
 
-    /// NOITE-GIT-001: git itself refuses a delete for a role below admin, with
-    /// the policy layer bypassed entirely (this drives `receive-pack` with the
-    /// exact argv `receive_pack` builds for `push`), and the ref survives. The
-    /// same request is served with the admin argv.
+    /// The runner never enforces fast-forward/delete itself: a plain push
+    /// forwards with the `fast-forward` policy and an instance admin with
+    /// `any`, and the node's answer passes straight through to the client.
+    /// The fake node below records the header and answers a canned report —
+    /// no local git runs, no WAL moves.
     #[tokio::test]
-    async fn git_refuses_a_delete_for_the_push_role() {
-        let guard_deny = temp_dir("deny");
-        let dir = guard_deny.path().to_path_buf();
-        let bare = dir.join("t.git");
-        init_bare(&bare).await.expect("init");
-        let work = dir.join("w");
-        std::fs::create_dir_all(&work).expect("work");
-        git_in(&work, &["init", "-b", "main"]).await;
-        std::fs::write(work.join("f.txt"), "hi").expect("write");
-        git_in(&work, &["add", "-A"]).await;
-        git_in(&work, &["commit", "-m", "one"]).await;
-        let sha = git_in(&work, &["rev-parse", "HEAD"])
-            .await
-            .trim()
-            .to_string();
-        // `main` is HEAD; `gone`/`kept` are ordinary branches, so a refused
-        // delete of those can only be `receive.denyDeletes`.
-        for branch in ["main", "gone", "kept"] {
-            git_in(
-                &dir,
-                &[
-                    &format!("--git-dir={}", bare.display()),
-                    "fetch",
-                    work.to_str().unwrap(),
-                    &format!("+refs/heads/main:refs/heads/{branch}"),
-                ],
+    async fn push_role_forwards_fast_forward_policy_and_admin_forwards_any() {
+        for (scopes, resource_admin, want_policy) in [
+            (vec![Scope::ProjectDeploy], false, "fast-forward"),
+            (vec![Scope::InstanceAdmin], true, "any"),
+        ] {
+            let guard = temp_dir("forward-policy");
+            let seen: Arc<std::sync::Mutex<Vec<String>>> =
+                Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen_route = seen.clone();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("fake node listener");
+            let port = listener.local_addr().expect("port").port();
+            let app = axum::Router::new()
+                .route(
+                    "/git/{ns}/{repo}/git-receive-pack",
+                    axum::routing::post(move |headers: HeaderMap, body: axum::body::Bytes| {
+                        let seen_route = seen_route.clone();
+                        async move {
+                            if let Some(policy) =
+                                headers.get(crate::source::proxy::PUSH_POLICY_HEADER)
+                            {
+                                seen_route
+                                    .lock()
+                                    .expect("seen")
+                                    .push(policy.to_str().unwrap_or("?").to_string());
+                            }
+                            let mut out = pkt_line_bytes(b"unpack ok\n");
+                            out.extend_from_slice(&pkt_line_bytes(b"ok refs/heads/main\n"));
+                            out.extend_from_slice(b"0000");
+                            let _ = body;
+                            (
+                                StatusCode::OK,
+                                [(
+                                    header::CONTENT_TYPE,
+                                    "application/x-git-receive-pack-result",
+                                )],
+                                out,
+                            )
+                        }
+                    }),
+                )
+                .fallback(|| async {
+                    (
+                        StatusCode::NOT_FOUND,
+                        "no fake route for this smart-HTTP call",
+                    )
+                });
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.expect("fake node serves");
+            });
+            let (state, config, pool) =
+                handler_state_with_source_listen_port(guard.path(), port).await;
+            assert!(config.source_enabled);
+            let app_row = seed_app(&pool, &config, "blog").await;
+            let bearer = if resource_admin {
+                seed_grant(&pool, scopes, crate::authority::Resource::Instance).await
+            } else {
+                seed_grant(
+                    &pool,
+                    scopes,
+                    crate::authority::Resource::Project {
+                        project_id: app_row.id.clone(),
+                    },
+                )
+                .await
+            };
+            let res = receive_pack(
+                State(state),
+                AxumPath("blog".to_string()),
+                git_headers(&bearer),
+                Body::from(valid_head()),
             )
             .await;
+            assert_eq!(res.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(res.into_body(), 1024 * 1024)
+                .await
+                .expect("report body");
+            assert!(
+                String::from_utf8_lossy(&body).contains("ok refs/heads/main"),
+                "the node report passes through"
+            );
+            assert_eq!(
+                seen.lock().expect("seen").as_slice(),
+                &[want_policy.to_string()],
+                "role maps to exactly one policy header"
+            );
+            let _ = std::fs::remove_dir_all(guard.path());
         }
-        let delete_request = |refname: &str| {
-            let payload = format!("{sha} {} {refname}\0report-status", "0".repeat(40));
-            let mut body = pkt_line_bytes(payload.as_bytes());
-            body.extend_from_slice(b"0000");
-            body
-        };
-        let run = |deny: bool, body: Vec<u8>| {
-            let argv = receive_argv(&bare, deny).expect("argv");
-            async move {
-                let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-                exec::run_cmd_stdin("git", &refs, &body, None, &[], Duration::from_secs(60))
-                    .await
-                    .expect("receive-pack")
-            }
-        };
+    }
 
-        let refused = run(true, delete_request("refs/heads/main")).await;
-        let text = String::from_utf8_lossy(&refused).into_owned();
-        assert!(text.contains("ng refs/heads/main"), "{text}");
-        assert!(text.contains("prohibited"), "{text}");
-        let text = String::from_utf8_lossy(&run(true, delete_request("refs/heads/gone")).await)
-            .into_owned();
-        assert!(text.contains("ng refs/heads/gone"), "{text}");
-        assert!(text.contains("deletion prohibited"), "{text}");
-        let refs = list_refs(&bare).await.expect("refs");
-        assert_eq!(
-            refs.get("refs/heads/gone").map(String::as_str),
-            Some(sha.as_str())
-        );
-
-        // Admin (`deny = false`): the same request goes through, which is what
-        // makes the flag pair — not git's default — the enforcement.
-        let allowed = run(false, delete_request("refs/heads/kept")).await;
-        let text = String::from_utf8_lossy(&allowed).into_owned();
-        assert!(text.contains("ok refs/heads/kept"), "{text}");
-        assert!(!list_refs(&bare)
+    /// A node refusal arrives as `ng` in the 200 report, not as a runner-side
+    /// 403: the client sees which ref the node refused, and the audit row
+    /// records the refusal.
+    #[tokio::test]
+    async fn node_refusal_arrives_as_ng_not_a_local_403() {
+        let guard = temp_dir("forward-ng");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
-            .expect("refs")
-            .contains_key("refs/heads/kept"));
-        let _ = std::fs::remove_dir_all(&dir);
+            .expect("fake node listener");
+        let port = listener.local_addr().expect("port").port();
+        let app = axum::Router::new().route(
+            "/git/{ns}/{repo}/git-receive-pack",
+            axum::routing::post(|| async {
+                let mut out = pkt_line_bytes(b"unpack ok\n");
+                out.extend_from_slice(&pkt_line_bytes(
+                    b"ng refs/heads/main non-fast-forward (policy fast-forward)\n",
+                ));
+                out.extend_from_slice(b"0000");
+                (
+                    StatusCode::OK,
+                    [(
+                        header::CONTENT_TYPE,
+                        "application/x-git-receive-pack-result",
+                    )],
+                    out,
+                )
+            }),
+        );
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("fake node serves");
+        });
+        let (state, _config, pool) =
+            handler_state_with_source_listen_port(guard.path(), port).await;
+        let app_row = seed_app(&pool, &_config, "blog").await;
+        let bearer = seed_grant(
+            &pool,
+            vec![Scope::ProjectDeploy],
+            crate::authority::Resource::Project {
+                project_id: app_row.id.clone(),
+            },
+        )
+        .await;
+        let res = receive_pack(
+            State(state),
+            AxumPath("blog".to_string()),
+            git_headers(&bearer),
+            Body::from(valid_head()),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(res.into_body(), 1024 * 1024)
+            .await
+            .expect("report body");
+        assert!(
+            String::from_utf8_lossy(&body).contains("ng refs/heads/main"),
+            "the node refusal passes through"
+        );
+        let outcome: String =
+            sqlx::query_scalar("SELECT outcome FROM audit_log ORDER BY id DESC LIMIT 1")
+                .fetch_one(&pool)
+                .await
+                .expect("refusal audit row");
+        assert_eq!(outcome, "refused");
+        let _ = std::fs::remove_dir_all(guard.path());
     }
 
     /// git's RPC probe is exactly one flush packet: a large push POSTs `0000`
@@ -2085,8 +1720,15 @@ mod tests {
 
     /// A handler state with a migrated file DB, a seeded app, and the spool
     /// dir inside the test's temp dir: refusals must leave it file-free.
-    async fn handler_state(dir: &std::path::Path) -> (AppState, Arc<Config>, sqlx::SqlitePool) {
+    /// The fake-node tests point the platform smart-HTTP base at their own
+    /// listener through `port`.
+    async fn handler_state_with_source_listen_port(
+        dir: &std::path::Path,
+        port: u16,
+    ) -> (AppState, Arc<Config>, sqlx::SqlitePool) {
         let mut cfg = crate::config::config_for_tests();
+        cfg.source_enabled = true;
+        cfg.source_listen_port = port;
         cfg.database_url = format!("sqlite:{}?mode=rwc", dir.join("noite.sqlite").display());
         cfg.work_dir = dir.join("work").to_string_lossy().into_owned();
         std::fs::create_dir_all(&cfg.work_dir).expect("work dir");
@@ -2120,6 +1762,12 @@ mod tests {
             source_maps: Default::default(),
         };
         (state, config, pool)
+    }
+
+    /// The default handler state: the platform smart-HTTP base keeps the
+    /// test default (no node is dialed unless a test overrides the port).
+    async fn handler_state(dir: &std::path::Path) -> (AppState, Arc<Config>, sqlx::SqlitePool) {
+        handler_state_with_source_listen_port(dir, crate::config::source::DEFAULT_LISTEN_PORT).await
     }
 
     async fn seed_app(pool: &sqlx::SqlitePool, cfg: &Config, slug: &str) -> App {
@@ -2329,10 +1977,9 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("spool dir");
         std::fs::write(dir.join("push-1-2-0000000000000000.pack"), b"x").expect("orphan");
         std::fs::write(dir.join("push-3-4-ffffffffffffffff.pack"), b"y").expect("orphan");
-        std::fs::create_dir(dir.join("ff-5-0000000000000000.quarantine")).expect("quarantine");
         std::fs::write(dir.join("keep.txt"), b"z").expect("keeper");
         std::fs::create_dir(dir.join("ff-keep")).expect("keeper dir");
-        assert_eq!(sweep_orphaned_spools(&dir).await, 3);
+        assert_eq!(sweep_orphaned_spools(&dir).await, 2);
         assert!(dir.join("keep.txt").exists(), "non-spool files stay");
         assert!(dir.join("ff-keep").exists(), "unmatched dirs stay");
         assert!(spool_files(&dir).is_empty());
@@ -2376,407 +2023,5 @@ mod tests {
         assert_eq!(res.status(), StatusCode::FORBIDDEN);
         assert!(spool_files(&spool_dir(&config)).is_empty());
         let _ = std::fs::remove_dir_all(guard.path());
-    }
-    /// Non-admin updates evaluate fast-forward against the received objects,
-    /// not the bare mirror alone: a genuine child commit is accepted where the
-    /// bare-only probe refused everything, a diverged tip is still refused,
-    /// and an unevaluable pack refuses (fail closed). The live mirror gains
-    /// no objects and the quarantine dir is gone afterwards.
-    #[tokio::test]
-    async fn fast_forward_evaluated_against_received_objects() {
-        let guard = temp_dir("ff-quarantine");
-        let dir = guard.path().to_path_buf();
-        let bare = dir.join("t.git");
-        init_bare(&bare).await.expect("init");
-        let work = dir.join("w");
-        std::fs::create_dir_all(&work).expect("work");
-        git_in(&work, &["init", "-b", "main"]).await;
-        git_in(&work, &["commit", "--allow-empty", "-m", "one"]).await;
-        let a = git_in(&work, &["rev-parse", "HEAD"])
-            .await
-            .trim()
-            .to_string();
-        // The mirror tracks `main` at A; the push's own objects are not there.
-        git_in(
-            &dir,
-            &[
-                &format!("--git-dir={}", bare.display()),
-                "fetch",
-                work.to_str().expect("work path"),
-                "+refs/heads/main:refs/heads/main",
-            ],
-        )
-        .await;
-        // A child commit B, packed the way send-pack ships a push: a thin
-        // pack of exactly the new objects.
-        git_in(&work, &["commit", "--allow-empty", "-m", "two"]).await;
-        let b = git_in(&work, &["rev-parse", "HEAD"])
-            .await
-            .trim()
-            .to_string();
-        let pack_obj = |revs: String| {
-            let work = work.clone();
-            async move {
-                exec::run_cmd_stdin(
-                    "git",
-                    &["pack-objects", "--revs", "--thin", "--stdout"],
-                    revs.as_bytes(),
-                    Some(&work),
-                    &[],
-                    Duration::from_secs(60),
-                )
-                .await
-                .expect("pack")
-            }
-        };
-        let pack_b = pack_obj(format!("{b}\n^{a}\n")).await;
-        let spooled = |tag: &str, old: &str, new: &str, pack: &[u8]| {
-            let mut head =
-                pkt_line_bytes(format!("{old} {new} refs/heads/main\0report-status\n").as_bytes());
-            head.extend_from_slice(b"0000");
-            let path = dir.join(format!("push-{tag}.pack"));
-            std::fs::write(&path, [head.clone(), pack.to_vec()].concat()).expect("spool");
-            SpooledPush { path, head }
-        };
-        let spooled_b = spooled("b", &a, &b, &pack_b);
-        let updates = vec![("refs/heads/main", a.as_str(), b.as_str())];
-        // The bare-only probe cannot see B: this refusal is the bug (every
-        // non-admin update looked like a force-push).
-        assert!(!is_fast_forward_in(&bare, &a, &b, None).await);
-        // Against the received objects the child is accepted...
-        assert_eq!(
-            ff_updates_allowed(&bare, &updates, &spooled_b, &dir).await,
-            None
-        );
-        // ...the quarantine dir is gone, and the live mirror gained no refs.
-        assert!(
-            std::fs::read_dir(&dir).expect("read").all(|entry| !entry
-                .expect("entry")
-                .file_name()
-                .to_string_lossy()
-                .starts_with(FF_QUARANTINE_PREFIX)),
-            "quarantine removed"
-        );
-        let refs = list_refs(&bare).await.expect("refs");
-        assert_eq!(
-            refs.get("refs/heads/main").map(String::as_str),
-            Some(a.as_str())
-        );
-        // A sibling commit C is not a descendant of B: the same probe refuses
-        // it, so the fix cannot become a force-push.
-        git_in(&work, &["checkout", "-b", "side", &a]).await;
-        git_in(&work, &["commit", "--allow-empty", "-m", "side"]).await;
-        let c = git_in(&work, &["rev-parse", "HEAD"])
-            .await
-            .trim()
-            .to_string();
-        let pack_bc = pack_obj(format!("{c}\n{b}\n^{a}\n")).await;
-        let spooled_c = spooled("c", &b, &c, &pack_bc);
-        let updates = vec![("refs/heads/main", b.as_str(), c.as_str())];
-        assert_eq!(
-            ff_updates_allowed(&bare, &updates, &spooled_c, &dir).await,
-            Some("refs/heads/main".to_string())
-        );
-        // A no-op update (`old == new`) needs no objects at all.
-        let missing = SpooledPush {
-            path: dir.join("push-missing.pack"),
-            head: b"0000".to_vec(),
-        };
-        assert_eq!(
-            ff_updates_allowed(
-                &bare,
-                &[("refs/heads/main", a.as_str(), a.as_str())],
-                &missing,
-                &dir
-            )
-            .await,
-            None
-        );
-        // An unevaluable pack refuses instead of skipping the check.
-        let junk = spooled("junk", &a, &b, b"junk");
-        assert_eq!(
-            ff_updates_allowed(
-                &bare,
-                &[("refs/heads/main", a.as_str(), b.as_str())],
-                &junk,
-                &dir
-            )
-            .await,
-            Some("refs/heads/main".to_string())
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Our own VmRSS in KiB: the bounded-memory probe below asserts the delta,
-    /// not the absolute value (the allocator keeps arenas across tests).
-    fn rss_kib() -> u64 {
-        let status = std::fs::read_to_string("/proc/self/status").expect("status");
-        status
-            .lines()
-            .find_map(|line| {
-                line.strip_prefix("VmRSS:")?
-                    .split_whitespace()
-                    .next()?
-                    .parse::<u64>()
-                    .ok()
-            })
-            .expect("VmRSS")
-    }
-
-    fn quarantine_dirs(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-        std::fs::read_dir(dir)
-            .expect("spool dir")
-            .filter_map(|entry| {
-                let entry = entry.expect("entry");
-                let name = entry.file_name().to_string_lossy().into_owned();
-                (name.starts_with(FF_QUARANTINE_PREFIX) && name.ends_with(".quarantine"))
-                    .then(|| entry.path())
-            })
-            .collect()
-    }
-
-    /// A dropped quarantine guard removes its dir: the probe's cleanup tail
-    /// never runs on cancel, so the guard is the cleanup.
-    #[tokio::test]
-    async fn dropped_quarantine_guard_removes_its_dir() {
-        let guard = temp_dir("ff-guard-drop");
-        let dir = guard.path().join("spool");
-        std::fs::create_dir_all(&dir).expect("spool dir");
-        let path = {
-            let quarantine = QuarantineGuard::create(&dir).expect("create");
-            assert!(quarantine.path().is_dir(), "guard creates the dir");
-            quarantine.path().to_path_buf()
-        };
-        assert!(!path.exists(), "drop removes the dir");
-        let _ = std::fs::remove_dir_all(guard.path());
-    }
-
-    /// The probe streams a large pack from the spool file: a ~48 MiB
-    /// incompressible pack is accepted as a fast-forward while our own RSS
-    /// grows by far less than the pack (the old full-read-then-copy path
-    /// held two copies, ~96 MiB). No `received.pack` second copy is ever
-    /// written — the pack reaches `index-pack` straight from the spool.
-    /// Set in the isolated child so the probe body runs instead of
-    /// re-spawning itself.
-    const RSS_CHILD_ENV: &str = "NOITE_FF_LARGE_PACK_CHILD";
-    /// The exact harness name, for the child's `--exact` filter.
-    const RSS_TEST_NAME: &str =
-        "git::git_http::tests::fast_forward_streams_a_large_pack_with_bounded_memory";
-
-    #[tokio::test]
-    async fn fast_forward_streams_a_large_pack_with_bounded_memory() {
-        // RSS is process-wide and the test harness runs tests in parallel
-        // threads: another test's allocation inside the measurement window
-        // made this probe flake on main (run 48450258504, RSS assertion).
-        // Run this probe alone in a fresh child so the delta measures only
-        // the pack path; a buffering regression still fails the same bound.
-        if std::env::var_os(RSS_CHILD_ENV).is_none() {
-            let exe = std::env::current_exe().expect("test binary path");
-            let out = std::process::Command::new(exe)
-                .args(["--exact", RSS_TEST_NAME, "--nocapture", "--test-threads=1"])
-                .env(RSS_CHILD_ENV, "1")
-                .output()
-                .expect("spawn the isolated bounded-memory probe");
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert!(
-                out.status.success(),
-                "isolated bounded-memory probe failed\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
-            );
-            assert!(
-                stdout.contains("bounded-memory probe:"),
-                "the child ran no probe body (filter matched nothing)\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
-            );
-            return;
-        }
-        let guard = temp_dir("ff-large-pack");
-        let dir = guard.path().to_path_buf();
-        let bare = dir.join("t.git");
-        init_bare(&bare).await.expect("init");
-        let work = dir.join("w");
-        std::fs::create_dir_all(&work).expect("work");
-        git_in(&work, &["init", "-b", "main"]).await;
-        git_in(&work, &["commit", "--allow-empty", "-m", "one"]).await;
-        let a = git_in(&work, &["rev-parse", "HEAD"])
-            .await
-            .trim()
-            .to_string();
-        git_in(
-            &dir,
-            &[
-                &format!("--git-dir={}", bare.display()),
-                "fetch",
-                work.to_str().expect("work path"),
-                "+refs/heads/main:refs/heads/main",
-            ],
-        )
-        .await;
-        // Incompressible payload: zeros would deflate to kilobytes and prove
-        // nothing about memory, so the blob comes from the kernel RNG.
-        let blob = work.join("big.bin");
-        let rand = std::fs::File::open("/dev/urandom").expect("urandom");
-        let out = std::fs::File::create(&blob).expect("blob");
-        const BLOB_LEN: u64 = 48 * 1024 * 1024;
-        use std::io::{Read, Write};
-        let mut out = std::io::BufWriter::new(out);
-        let mut rand = std::io::BufReader::new(rand);
-        std::io::copy(&mut rand.by_ref().take(BLOB_LEN), &mut out).expect("fill");
-        out.flush().expect("flush");
-        drop(out);
-        git_in(&work, &["add", "big.bin"]).await;
-        git_in(&work, &["commit", "-m", "big"]).await;
-        let b = git_in(&work, &["rev-parse", "HEAD"])
-            .await
-            .trim()
-            .to_string();
-        let pack = exec::run_cmd_stdin(
-            "git",
-            &["pack-objects", "--revs", "--thin", "--stdout"],
-            format!("{b}\n^{a}\n").as_bytes(),
-            Some(&work),
-            &[],
-            Duration::from_secs(120),
-        )
-        .await
-        .expect("pack");
-        assert!(
-            pack.len() as u64 > 40 * 1024 * 1024,
-            "the test pack must stay incompressible, got {} bytes",
-            pack.len()
-        );
-        let mut head =
-            pkt_line_bytes(format!("{a} {b} refs/heads/main\0report-status\n").as_bytes());
-        head.extend_from_slice(b"0000");
-        let path = dir.join("push-big.pack");
-        let pack_len = pack.len();
-        std::fs::write(&path, [head.clone(), pack].concat()).expect("spool");
-        std::fs::remove_file(&blob).expect("free the worktree blob");
-        let spooled = SpooledPush { path, head };
-        let updates = vec![("refs/heads/main", a.as_str(), b.as_str())];
-        let before = rss_kib();
-        let refused = ff_updates_allowed(&bare, &updates, &spooled, &dir).await;
-        let after = rss_kib();
-        assert_eq!(refused, None, "the large child pack fast-forwards");
-        let delta = after.saturating_sub(before);
-        // Isolated process: the only allocations in this window are the pack
-        // path itself. The bound stays strict — a load-then-copy regression
-        // (~2x48 MiB) is far past it.
-        assert!(
-            delta < 32 * 1024,
-            "RSS grew by {delta} KiB across a 48 MiB pack; the pack must stream, not load"
-        );
-        println!(
-            "bounded-memory probe: RSS delta {delta} KiB across {} bytes",
-            pack_len
-        );
-        assert!(
-            quarantine_dirs(&dir).is_empty(),
-            "quarantine removed after a large probe"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Cancelling the probe mid-index still removes the quarantine dir: the
-    /// guard owns the cleanup, not the future's tail. The pack is large so
-    /// the abort lands while `index-pack` is still running.
-    #[tokio::test]
-    async fn cancelled_probe_removes_its_quarantine() {
-        let guard = temp_dir("ff-cancel");
-        let dir = guard.path().to_path_buf();
-        let bare = dir.join("t.git");
-        init_bare(&bare).await.expect("init");
-        let work = dir.join("w");
-        std::fs::create_dir_all(&work).expect("work");
-        git_in(&work, &["init", "-b", "main"]).await;
-        git_in(&work, &["commit", "--allow-empty", "-m", "one"]).await;
-        let a = git_in(&work, &["rev-parse", "HEAD"])
-            .await
-            .trim()
-            .to_string();
-        git_in(
-            &dir,
-            &[
-                &format!("--git-dir={}", bare.display()),
-                "fetch",
-                work.to_str().expect("work path"),
-                "+refs/heads/main:refs/heads/main",
-            ],
-        )
-        .await;
-        let blob = work.join("big.bin");
-        let rand = std::fs::File::open("/dev/urandom").expect("urandom");
-        let out = std::fs::File::create(&blob).expect("blob");
-        use std::io::{Read, Write};
-        let mut out = std::io::BufWriter::new(out);
-        let mut rand = std::io::BufReader::new(rand);
-        std::io::copy(&mut rand.by_ref().take(64 * 1024 * 1024), &mut out).expect("fill");
-        out.flush().expect("flush");
-        drop(out);
-        git_in(&work, &["add", "big.bin"]).await;
-        git_in(&work, &["commit", "-m", "big"]).await;
-        let b = git_in(&work, &["rev-parse", "HEAD"])
-            .await
-            .trim()
-            .to_string();
-        // Past the 64 MiB stdout cap, so the pack goes to disk, never RAM:
-        // `pack-objects` writes `<prefix>-<hash>.pack`, which is appended
-        // behind the head with a kernel-buffered copy.
-        let prefix = dir.join("packsrc").to_string_lossy().into_owned();
-        let pack_name = exec::run_cmd_stdin(
-            "git",
-            &["pack-objects", "--revs", prefix.as_str()],
-            format!("{b}\n^{a}\n").as_bytes(),
-            Some(&work),
-            &[],
-            Duration::from_secs(120),
-        )
-        .await
-        .expect("pack");
-        let pack_name = String::from_utf8(pack_name).expect("pack name");
-        let pack_name = pack_name.trim().to_string();
-        let mut head =
-            pkt_line_bytes(format!("{a} {b} refs/heads/main\0report-status\n").as_bytes());
-        head.extend_from_slice(b"0000");
-        let path = dir.join("push-cancel.pack");
-        {
-            use std::io::Write;
-            let mut spool = std::fs::File::create(&path).expect("spool");
-            spool.write_all(&head).expect("head");
-            let mut pack_file =
-                std::fs::File::open(format!("{prefix}-{pack_name}.pack")).expect("pack file");
-            assert!(
-                pack_file.metadata().expect("pack stat").len() > 40 * 1024 * 1024,
-                "the test pack must stay incompressible"
-            );
-            std::io::copy(&mut pack_file, &mut spool).expect("append pack");
-        }
-        let spooled = SpooledPush { path, head };
-        let dir_task = dir.clone();
-        let bare_task = bare.clone();
-        let handle = tokio::spawn(async move {
-            let updates = vec![("refs/heads/main", a.as_str(), b.as_str())];
-            ff_updates_allowed(&bare_task, &updates, &spooled, &dir_task).await
-        });
-        // Wait for the probe to create its quarantine dir (yield, never
-        // sleep), then cancel while `index-pack` is still indexing.
-        let deadline = std::time::Instant::now() + Duration::from_secs(120);
-        loop {
-            if !quarantine_dirs(&dir).is_empty() {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the probe never created its quarantine dir"
-            );
-            tokio::task::yield_now().await;
-        }
-        handle.abort();
-        let _ = handle.await;
-        let leftovers = quarantine_dirs(&dir);
-        assert!(
-            leftovers.is_empty(),
-            "a cancelled probe leaves no quarantine dir, left: {leftovers:?}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

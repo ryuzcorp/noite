@@ -1287,7 +1287,7 @@ async fn git(dir: &std::path::Path, args: &[&str]) -> String {
 }
 
 /// Deploying another branch to production resolves *that* branch's tip and
-/// reads its own tip bundle: never the production branch's sha or bundle. The
+/// fetches its own sha: never the production branch's sha. The
 /// row records the operator's choice (`branch` intent plus the branch ref in
 /// `actor`), which is what the history paints.
 #[tokio::test]
@@ -1337,9 +1337,8 @@ async fn branch_deploy_resolves_that_branchs_tip() {
             .expect("prepare branch deploy");
     assert_eq!(prepared.sha, feature_sha, "the branch tip, not main's");
     assert_eq!(
-        prepared.key,
-        format!("git/{}/refs/heads/feature/{feature_sha}.bundle", app.slug),
-        "the bundle a branch deploy reads is that branch's own ref"
+        prepared.key, feature_sha,
+        "a branch deploy fetches its own tip sha, not main's bundle"
     );
 
     let row = crate::db::get_deploy(&h.state.pool, &app.id, &prepared.deploy_id)
@@ -1371,8 +1370,8 @@ async fn branch_deploy_resolves_that_branchs_tip() {
     .expect("a hex-looking branch name deploys");
     assert_eq!(dated.sha, feature_sha);
 
-    // The branch deploy lands: a rollback to its sha must read the branch's own
-    // bundle (the main one does not hold this sha on a cold mirror).
+    // The branch deploy lands: a rollback to its sha must fetch the branch's
+    // own sha (no ref history lookup).
     crate::db::upsert_deploy(
         &h.state.pool,
         Some(&prepared.deploy_id),
@@ -1399,9 +1398,8 @@ async fn branch_deploy_resolves_that_branchs_tip() {
         .await
         .expect("rollback to a branch deploy");
     assert_eq!(
-        rollback.key,
-        format!("git/{}/refs/heads/feature/{feature_sha}.bundle", app.slug),
-        "a rollback of a branch deploy reads the branch bundle, not main's"
+        rollback.key, feature_sha,
+        "a rollback of a branch deploy fetches the branch sha, not main's"
     );
 
     // The rollback lands: the newest success at the sha is now a `rollback`
@@ -1432,9 +1430,8 @@ async fn branch_deploy_resolves_that_branchs_tip() {
         .await
         .expect("rollback of a rollback");
     assert_eq!(
-        again.key,
-        format!("git/{}/refs/heads/feature/{feature_sha}.bundle", app.slug),
-        "a later rollback keeps the branch provenance"
+        again.key, feature_sha,
+        "a later rollback still fetches the same sha"
     );
 
     // A ref the caller cannot see is refused before anything is queued.

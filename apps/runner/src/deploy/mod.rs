@@ -292,7 +292,7 @@ struct PreparedAttempt {
 async fn prepare_attempt(
     pool: &SqlitePool,
     cfg: &Config,
-    wal: &GitWal,
+    _wal: &GitWal,
     deploying: &Deploying,
     attempt: &TargetDeployment,
 ) -> anyhow::Result<Option<PreparedAttempt>> {
@@ -379,40 +379,27 @@ async fn prepare_attempt(
         };
         (key, crate::api::void_platform::drive::upload_ref(&row.sha))
     } else {
-        let key = match gate_bundle(cfg, wal, &app.slug, &git_ref, &row.sha).await {
-            BundleGate::Ready(key) => key,
-            BundleGate::StoreUnavailable => return Ok(None),
-            BundleGate::NotFinal if row.intent == TargetIntent::Rollback => {
-                tracing::debug!(
-                    slug = %app.slug,
-                    sha = %row.sha,
-                    git_ref = %git_ref,
-                    "target driver: push mirror cannot judge this ref yet; leaving queued",
-                );
-                return Ok(None);
-            }
-            BundleGate::Missing if row.intent == TargetIntent::Rollback => {
+        // Project source lives on the platform node: the gate proves the SHA
+        // is servable (mirror-warm or fetch-by-sha, so rollbacks of any
+        // reachable SHA work) and the pipeline materializes from the mirror —
+        // no bundle keys anywhere on this path.
+        match gate_artifacts(cfg, pool, &app, &row.sha).await {
+            ArtifactGate::Ready => {}
+            ArtifactGate::StoreUnavailable => return Ok(None),
+            ArtifactGate::Missing if row.intent == TargetIntent::Rollback => {
                 let detail = format!(
-                    "no bundle for {} under {} and the local mirrors cannot serve it \
-                 (tip bundles are pruned on newer pushes, and it is not on {}'s pushed \
-                 history or its objects are absent locally): the rollback target is \
-                 unavailable; push the commit to {} or land it as a new commit, \
-                 then deploy it",
-                    row.sha, git_ref, git_ref, git_ref,
+                    "the platform node cannot serve commit {} (no ref advertises it and it is not fetchable by hash): the rollback target is unavailable; push the commit to {} or land it as a new commit, then deploy it",
+                    row.sha, git_ref,
                 );
                 close_missing(pool, &app.slug, &target_row.id, &row, &detail).await?;
                 return Ok(None);
             }
-            // A deploy or resume outlives the grace with no bundle and no
-            // resolvable ref: the commit provably never reached the runner
-            // (a first mirror push that never arrives, a deleted ref), so
-            // leaving it queued would wedge it silently.
-            BundleGate::Missing | BundleGate::NotFinal
+            ArtifactGate::Missing
                 if row.intent != TargetIntent::Rollback
                     && row_outlived_grace(&row, cfg.missing_bundle_grace_s) =>
             {
                 let detail = format!(
-                    "commit {} never reached {} (no bundle within {}): push the commit \
+                    "commit {} never reached {} (no object within {} on the platform node): push the commit \
                  to {} and trigger the deploy again",
                     row.sha,
                     git_ref,
@@ -422,9 +409,9 @@ async fn prepare_attempt(
                 close_missing(pool, &app.slug, &target_row.id, &row, &detail).await?;
                 return Ok(None);
             }
-            BundleGate::Missing | BundleGate::NotFinal => return Ok(None),
+            ArtifactGate::Missing => return Ok(None),
         };
-        (key, git_ref.clone())
+        (row.sha.clone(), git_ref.clone())
     };
     // One deploy per app at a time; a busy app keeps its queued row for the
     // next tick instead of failing it.
@@ -883,11 +870,7 @@ async fn run_pipeline(
             let commit_sha = progress
                 .sha
                 .clone()
-                .or_else(|| {
-                    let re = regex::Regex::new(r"(?i)/([0-9a-f]{7,40})\.bundle$").ok()?;
-                    re.captures(object_key)
-                        .and_then(|c| c.get(1).map(|m| m.as_str().to_lowercase()))
-                })
+                .or_else(|| fetch::object_sha(object_key))
                 .ok_or_else(|| anyhow::anyhow!("could not parse commit sha from {object_key}"));
             let commit_sha = match commit_sha {
                 Ok(sha) => sha,

@@ -64,14 +64,15 @@ pub fn parse_receive_commands(body: &[u8]) -> anyhow::Result<Vec<PushCommand>> {
     Ok(cmds)
 }
 
-pub enum PolicyDecision {
-    Allow,
-    Deny(String),
-}
-
-/// Structural policy: deletes need `admin`; anything below `push` is denied.
-/// Fast-forward checks need the repo and run separately via [`updates_needing_ff`].
-pub fn check_push_policy(role: &str, cmds: &[PushCommand]) -> PolicyDecision {
+/// Ref-namespace rules for the git protocol: Noite's own authz, evaluated
+/// before a push is forwarded to the platform node. The retired preview
+/// namespace stays closed to every role, the draft namespace moves only
+/// through the commits API, and a branch literally named `refs/…` would
+/// shadow the reserved namespaces. Below admin, the protocol stays inside
+/// `refs/heads/*` and `refs/tags/*`. Fast-forward and delete rules are NOT
+/// here — the platform node enforces those per the push-policy header.
+/// `None` allows.
+pub fn protocol_namespace_refusal(cmds: &[PushCommand], is_admin: bool) -> Option<String> {
     // The retired preview namespace stays closed to every role: nothing tracks
     // it any more, and a write there would reintroduce refs the storage layer
     // no longer snapshots.
@@ -79,9 +80,7 @@ pub fn check_push_policy(role: &str, cmds: &[PushCommand]) -> PolicyDecision {
         cmd.refname
             .starts_with(crate::git::git_http::PREVIEW_REF_PREFIX)
     }) {
-        return PolicyDecision::Deny(
-            "rule push-policy: refs/previews/* is retired and may not be written".into(),
-        );
+        return Some("rule push-policy: refs/previews/* is retired and may not be written".into());
     }
     // The draft namespace moves only through the commits API
     // (compare-and-swap, idempotency, audit): a git-protocol write would
@@ -90,7 +89,7 @@ pub fn check_push_policy(role: &str, cmds: &[PushCommand]) -> PolicyDecision {
         cmd.refname
             .starts_with(crate::git::git_http::DRAFT_REF_PREFIX)
     }) {
-        return PolicyDecision::Deny(
+        return Some(
             "rule push-policy: refs/drafts/* moves only through the /api/v1 commits API".into(),
         );
     }
@@ -101,37 +100,23 @@ pub fn check_push_policy(role: &str, cmds: &[PushCommand]) -> PolicyDecision {
         .iter()
         .any(|cmd| cmd.refname.starts_with("refs/heads/refs/"))
     {
-        return PolicyDecision::Deny(
-            "rule push-policy: a branch name may not start with refs/".into(),
-        );
+        return Some("rule push-policy: a branch name may not start with refs/".into());
     }
-    if role == "admin" {
-        return PolicyDecision::Allow;
-    }
-    if role != "push" {
-        return PolicyDecision::Deny(format!(
-            "rule push-policy: role {role:?} may not push (need push or admin)"
-        ));
-    }
-    for cmd in cmds {
-        if !(cmd.refname.starts_with("refs/heads/") || cmd.refname.starts_with("refs/tags/")) {
-            return PolicyDecision::Deny(format!(
+    if !is_admin {
+        if let Some(cmd) = cmds.iter().find(|cmd| {
+            !(cmd.refname.starts_with("refs/heads/") || cmd.refname.starts_with("refs/tags/"))
+        }) {
+            return Some(format!(
                 "rule push-policy: 'push' may only update refs/heads/* and refs/tags/* (got {})",
                 cmd.refname
             ));
         }
-        if is_zero_oid(&cmd.new) {
-            return PolicyDecision::Deny(format!(
-                "rule push-policy: 'push' may not delete {} (admin only)",
-                cmd.refname
-            ));
-        }
     }
-    PolicyDecision::Allow
+    None
 }
 
-/// Non-create, non-delete updates: (refname, old, new). Callers verify `old`
-/// is an ancestor of `new` for non-admin roles before running git.
+/// Non-create, non-delete updates: (refname, old, new). The outage gate
+/// reads these to constrain non-admin pushes to `local/*` refs.
 pub fn updates_needing_ff(cmds: &[PushCommand]) -> Vec<(&str, &str, &str)> {
     cmds.iter()
         .filter(|c| !is_zero_oid(&c.old) && !is_zero_oid(&c.new))
@@ -180,7 +165,7 @@ mod tests {
     }
 
     #[test]
-    fn policy_allows_push_ff_and_creates() {
+    fn namespaces_allow_heads_and_tags_creates() {
         let cmds = vec![
             PushCommand {
                 old: "a".repeat(40),
@@ -190,53 +175,30 @@ mod tests {
             PushCommand {
                 old: "0".repeat(40),
                 new: "b".repeat(40),
-                refname: "refs/heads/feat".into(),
+                refname: "refs/tags/v1".into(),
             },
         ];
-        assert!(matches!(
-            check_push_policy("push", &cmds),
-            PolicyDecision::Allow
-        ));
-        assert!(matches!(
-            check_push_policy("admin", &cmds),
-            PolicyDecision::Allow
-        ));
+        assert_eq!(protocol_namespace_refusal(&cmds, false), None);
+        assert_eq!(protocol_namespace_refusal(&cmds, true), None);
     }
 
     #[test]
-    fn policy_denies_deletes_for_push() {
-        let cmds = vec![PushCommand {
-            old: "a".repeat(40),
-            new: "0".repeat(40),
-            refname: "refs/heads/main".into(),
-        }];
-        match check_push_policy("push", &cmds) {
-            PolicyDecision::Deny(msg) => assert!(msg.contains("may not delete")),
-            PolicyDecision::Allow => panic!("delete allowed for push"),
-        }
-        assert!(matches!(
-            check_push_policy("admin", &cmds),
-            PolicyDecision::Allow
-        ));
-    }
-
-    #[test]
-    fn policy_denies_the_retired_preview_namespace() {
+    fn namespaces_deny_the_retired_preview_namespace() {
         let cmds = vec![PushCommand {
             old: "0".repeat(40),
             new: "b".repeat(40),
             refname: "refs/previews/user/feat".into(),
         }];
-        for role in ["push", "admin"] {
-            match check_push_policy(role, &cmds) {
-                PolicyDecision::Deny(msg) => assert!(msg.contains("retired"), "{msg}"),
-                PolicyDecision::Allow => panic!("preview ref allowed for {role}"),
+        for is_admin in [false, true] {
+            match protocol_namespace_refusal(&cmds, is_admin) {
+                Some(msg) => assert!(msg.contains("retired"), "{msg}"),
+                None => panic!("preview ref allowed for admin={is_admin}"),
             }
         }
     }
 
     #[test]
-    fn policy_denies_a_refs_shaped_branch_name() {
+    fn namespaces_deny_a_refs_shaped_branch_name() {
         // A branch literally named `refs/…` would land as
         // `refs/heads/refs/…`: no role may push one.
         let cmds = vec![PushCommand {
@@ -244,21 +206,26 @@ mod tests {
             new: "b".repeat(40),
             refname: "refs/heads/refs/previews/x".into(),
         }];
-        for role in ["push", "admin"] {
-            match check_push_policy(role, &cmds) {
-                PolicyDecision::Deny(msg) => assert!(msg.contains("refs/"), "{msg}"),
-                PolicyDecision::Allow => panic!("refs-shaped branch allowed for {role}"),
+        for is_admin in [false, true] {
+            match protocol_namespace_refusal(&cmds, is_admin) {
+                Some(msg) => assert!(msg.contains("refs/"), "{msg}"),
+                None => panic!("refs-shaped branch allowed for admin={is_admin}"),
             }
         }
     }
 
     #[test]
-    fn policy_denies_non_push_roles() {
-        let cmds = vec![];
-        assert!(matches!(
-            check_push_policy("view", &cmds),
-            PolicyDecision::Deny(_)
-        ));
+    fn namespaces_keep_push_inside_heads_and_tags() {
+        let cmds = vec![PushCommand {
+            old: "a".repeat(40),
+            new: "b".repeat(40),
+            refname: "refs/notes/review".into(),
+        }];
+        match protocol_namespace_refusal(&cmds, false) {
+            Some(msg) => assert!(msg.contains("refs/heads"), "{msg}"),
+            None => panic!("notes ref allowed for push"),
+        }
+        assert_eq!(protocol_namespace_refusal(&cmds, true), None);
     }
 
     #[test]

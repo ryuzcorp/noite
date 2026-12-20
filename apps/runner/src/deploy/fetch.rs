@@ -1,82 +1,187 @@
-//! Source fetch: bundle gating, mirror probing, and materializing the build worktree.
+//! Source fetch: proving one SHA is servable (artifacts gate), and
+//! materializing the build worktree from the deploy mirror — by hash from
+//! the platform node, or from a bundle for Void upload artifacts.
 
 use super::*;
 
-/// What the bundle gate decided for one queued attempt: the S3 tip bundle
-/// the push path lays, a SHA on this ref's pushed history (which the
-/// pipeline materializes from the warm deploy mirror instead), a store
-/// outage the driver must ride out, or a cold mirror it cannot judge yet —
-/// never a silent skip. Only rollback attempts fail fast on a
-/// healthy-but-empty listing (their SHA is historical and can never land
+/// What the artifacts gate decided for one queued attempt: the SHA is already
+/// in the deploy mirror or the platform node served it by hash, the node is
+/// reachable but cannot serve it, or the node cannot be reached at all —
+/// never a silent skip. Only rollback attempts fail fast on a reachable node
+/// that cannot serve the SHA (their SHA is historical and can never land
 /// later); `Deploy` and `Resume` rows stay queued until they outlive the
-/// missing-bundle grace so a bundle that simply hasn't landed yet still
-/// drives.
+/// missing-bundle grace so a SHA that simply hasn't synced yet still drives.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum BundleGate {
-    /// Deployable now: the S3 tip bundle, or the canonical key served
-    /// from the warm deploy mirror (a rollback past the previous push
-    /// still builds — the pipeline skips the download when the objects
-    /// are local and the SHA is on the ref's pushed history).
-    Ready(String),
-    /// The listing succeeded and names no bundle, and the synced mirrors
-    /// cannot serve the SHA either: final for rollbacks (fail the
-    /// attempt), grace-bound for deploys and resumes.
+pub(crate) enum ArtifactGate {
+    /// Deployable now: the SHA resolves in the deploy mirror (seeded by the
+    /// post-push sync, an earlier gate, or the materialize step's own fetch).
+    Ready,
+    /// The node is reachable but cannot serve this SHA (no ref advertises
+    /// it and no object answers by hash): final for rollbacks, grace-bound
+    /// for deploys and resumes.
     Missing,
-    /// The push mirror has no resolvable HEAD even after a sync
-    /// (wipe/restore with the store still converging, or an empty shell
-    /// the sync left behind): no history to judge against, so the row
-    /// stays queued — never failed.
-    NotFinal,
-    /// The listing itself failed, or the mirror sync did: a store outage
-    /// retries on a later tick, never fails the attempt.
+    /// The node cannot be reached, or its answer cannot be judged (no
+    /// operator token, missing repo row, transport error): the row stays
+    /// queued and retries on a later tick.
     StoreUnavailable,
 }
 
-/// Prove this SHA is drivable on this target's ref before the driver spends
-/// a heavy slot: the exact S3 key the push path lays
-/// (`git/<slug>/<ref>/…`), or a commit on the ref's pushed history whose
-/// objects sit in the deploy mirror. A missing bundle on a healthy
-/// listing fails a rollback attempt, grace-bounds a deploy or resume,
-/// and stays queued while a mirror is too cold to judge; an unreadable
-/// listing (store outage) always retries.
-pub(crate) async fn gate_bundle(
+/// Prove this SHA is drivable before the driver spends a heavy slot: it
+/// resolves in the deploy mirror already, or the platform node serves it by
+/// hash (which also warms the mirror for the materialize step). Rollbacks of
+/// any reachable SHA work — not only SHAs that are still some ref's tip.
+pub(crate) async fn gate_artifacts(
     cfg: &Config,
-    wal: &GitWal,
-    slug: &str,
-    git_ref: &str,
+    pool: &SqlitePool,
+    app: &App,
     sha: &str,
-) -> BundleGate {
-    let key = format!("git/{slug}/{git_ref}/{sha}.bundle");
-    let prefix = format!("git/{slug}/{git_ref}/");
-    let listing = match s3::s3_list_prefix(cfg, &cfg.s3_bucket, &prefix).await {
-        Ok(listing) => listing,
-        Err(_) => return BundleGate::StoreUnavailable,
-    };
-    let value: serde_json::Value = match serde_json::from_str(&listing) {
-        Ok(value) => value,
-        Err(_) => return BundleGate::StoreUnavailable,
-    };
-    // A parseable listing is authoritative: S3 names every key under the
-    // prefix, so a missing key means the bundle is gone (pruned by a
-    // newer push), not merely slow. An absent `Contents` is the empty
-    // prefix — equally authoritative.
-    let present = value
-        .get("Contents")
-        .and_then(|c| c.as_array())
-        .is_some_and(|contents| {
-            contents
-                .iter()
-                .any(|obj| obj.get("Key").and_then(|k| k.as_str()) == Some(key.as_str()))
-        });
-    if present {
-        return BundleGate::Ready(key);
+) -> ArtifactGate {
+    let mirror = crate::source::mirror::bare_repo(cfg, &app.slug);
+    let dir = format!("--git-dir={}", mirror.display());
+    if rev_parse_commit(&dir, sha).await {
+        return ArtifactGate::Ready;
     }
-    match mirror_probe(cfg, wal, slug, git_ref, sha).await {
-        MirrorProbe::Ready => BundleGate::Ready(key),
-        MirrorProbe::Absent => BundleGate::Missing,
-        MirrorProbe::NotFinal => BundleGate::NotFinal,
-        MirrorProbe::StoreDown => BundleGate::StoreUnavailable,
+    let token = match crate::source::platform::platform_operator_token(pool, cfg).await {
+        Ok(token) => token,
+        Err(e) => {
+            tracing::warn!(slug = %app.slug, error = %format!("{e:#}"), "artifacts gate: no operator token");
+            return ArtifactGate::StoreUnavailable;
+        }
+    };
+    if crate::source::mirror::fetch_sha(cfg, &token, &app.id, &mirror, sha)
+        .await
+        .is_ok()
+    {
+        return ArtifactGate::Ready;
     }
+    // The fetch failed: a reachable node means the SHA is truly absent
+    // (Missing); an unreachable node means the row must wait (outage).
+    match repo_is_reachable(pool, cfg, &app.id).await {
+        true => ArtifactGate::Missing,
+        false => ArtifactGate::StoreUnavailable,
+    }
+}
+
+/// True when the platform node answers for this project's repo: the control
+/// plane is up and the repo row exists. Any failure (transport, auth, an
+/// unknown repo a later sweep heals) reads as unreachable — the gate stays
+/// queued instead of failing an attempt it cannot judge.
+async fn repo_is_reachable(pool: &SqlitePool, cfg: &Config, app_id: &str) -> bool {
+    let client = match crate::source::platform::host_client(pool, cfg).await {
+        Ok(client) => client,
+        Err(_) => return false,
+    };
+    client
+        .repo_info(
+            crate::source::identity::NAMESPACE,
+            &crate::source::identity::repo_name(app_id),
+        )
+        .await
+        .is_ok()
+}
+
+/// Fetch one SHA into the app's deploy mirror and check it out into the
+/// build worktree. The mirror persists across deploys, so repeated deploys of
+/// one SHA never re-fetch; a cold mirror fetches by hash from the platform
+/// node (no ref advertisement needed — rollbacks of pruned SHAs work as
+/// long as the node still serves the objects).
+/// True when `rev` resolves to a commit in the bare mirror. Resolvability,
+/// not mere existence: a sync against an empty store leaves a dangling
+/// HEAD behind, and a dangling ref judges no history.
+pub(crate) async fn rev_parse_commit(git_dir: &str, rev: &str) -> bool {
+    exec::run_cmd(
+        "git",
+        &[
+            git_dir,
+            "rev-parse",
+            "--verify",
+            &format!("{rev}^{{commit}}"),
+        ],
+        None,
+        &[],
+        Duration::from_secs(10),
+    )
+    .await
+    .is_ok()
+}
+pub(crate) async fn materialize_sha(
+    pool: &SqlitePool,
+    cfg: &Config,
+    app: &App,
+    work: &Path,
+    sha: &str,
+) -> anyhow::Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let bare = crate::source::mirror::bare_repo(cfg, &app.slug);
+    let Some(bare_arg) = bare.to_str() else {
+        anyhow::bail!("deploy mirror path is not valid UTF-8: {}", bare.display());
+    };
+    tokio::fs::create_dir_all(&bare).await?;
+    if !tokio::fs::try_exists(bare.join("HEAD")).await? {
+        exec::run_cmd(
+            "git",
+            &["init", "--bare", bare_arg],
+            Some(work),
+            &[],
+            Duration::from_secs(30),
+        )
+        .await?;
+    }
+    let dir = format!("--git-dir={}", bare.display());
+    if !rev_parse_commit(&dir, sha).await {
+        let token = crate::source::platform::platform_operator_token(pool, cfg)
+            .await
+            .map_err(|e| anyhow::anyhow!("artifacts fetch: no operator token: {e:#}"))?;
+        crate::source::mirror::fetch_sha(cfg, &token, &app.id, &bare, sha)
+            .await
+            .map_err(|e| anyhow::anyhow!("platform node cannot serve {sha}: {e:#}"))?;
+    }
+    let src_dir = work.join("src");
+    let _ = tokio::fs::remove_dir_all(&src_dir).await;
+    tokio::fs::create_dir_all(&src_dir).await?;
+    source::checkout_into(&bare, sha, &src_dir).await?;
+    let _ = std::fs::set_permissions(work, std::fs::Permissions::from_mode(0o755));
+    Ok(src_dir)
+}
+
+/// The commit sha a fetch descriptor names, when it names one without the
+/// store: the bare hex sha (the artifacts driver descriptor), the
+/// `artifacts/<repo>/<sha>` tip key the webhook receiver mints, or the
+/// legacy `/sha.bundle` suffix both bundle eras share. Bundle keys that name
+/// no sha (and Void upload descriptors) return `None` — the caller keeps the
+/// legacy bundle path for those.
+pub(crate) fn object_sha(object_key: &str) -> Option<String> {
+    let key = object_key.trim();
+    if is_hex_sha(key) {
+        return Some(key.to_lowercase());
+    }
+    if let Some(rest) = key.strip_prefix("artifacts/") {
+        if let Some(sha) = rest.rsplit('/').next().filter(|s| is_hex_sha(s)) {
+            return Some(sha.to_lowercase());
+        }
+    }
+    regex::Regex::new(r"(?i)/([0-9a-f]{7,40})\.bundle$")
+        .ok()?
+        .captures(key)
+        .and_then(|c| c.get(1).map(|m| m.as_str().to_lowercase()))
+}
+
+/// The artifacts fetch descriptor's sha: the bare hex sha the driver stores,
+/// or the `artifacts/<repo>/<sha>` tip key. `None` keeps the legacy bundle
+/// path (bundle keys of either era, Void upload descriptors).
+pub(crate) fn artifact_sha(object_key: &str) -> Option<String> {
+    let key = object_key.trim();
+    if is_hex_sha(key) {
+        return Some(key.to_lowercase());
+    }
+    key.strip_prefix("artifacts/")
+        .and_then(|rest| rest.rsplit('/').next())
+        .filter(|s| is_hex_sha(s))
+        .map(|s| s.to_lowercase())
+}
+
+fn is_hex_sha(s: &str) -> bool {
+    (7..=64).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
 /// What the upload gate decided for one queued attempt on a Void-created
@@ -116,131 +221,6 @@ pub(crate) async fn gate_upload(
         UploadGate::Ready(key)
     } else {
         UploadGate::Missing
-    }
-}
-
-/// What the two-mirror probe found: the push mirror holds the real pushed
-/// refs, the deploy mirror the objects the pipeline reads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MirrorProbe {
-    /// The deploy mirror holds the objects and the SHA is on the ref's
-    /// pushed history: the pipeline builds without the S3 bundle.
-    Ready,
-    /// Both mirrors are warm enough to judge and the SHA is not servable:
-    /// not on the pushed history, or objects the pipeline reads are
-    /// absent. Final.
-    Absent,
-    /// The push mirror has no resolvable HEAD even after a sync
-    /// (wipe/restore with the store still converging, or an empty shell
-    /// the sync left behind): no history to judge against. Never
-    /// final — the row stays queued.
-    NotFinal,
-    /// The mirror sync itself failed: treat like a store outage.
-    StoreDown,
-}
-
-/// True when `rev` resolves to a commit in the bare mirror. Resolvability,
-/// not mere existence: a sync against an empty store leaves a dangling
-/// HEAD behind, and a dangling ref judges no history.
-pub(crate) async fn rev_parse_commit(git_dir: &str, rev: &str) -> bool {
-    exec::run_cmd(
-        "git",
-        &[
-            git_dir,
-            "rev-parse",
-            "--verify",
-            &format!("{rev}^{{commit}}"),
-        ],
-        None,
-        &[],
-        Duration::from_secs(10),
-    )
-    .await
-    .is_ok()
-}
-
-/// The pipeline's warm-mirror read, reused by the driver gate and bound
-/// to this target's ref. Two mirrors compose here on purpose:
-/// - the deploy mirror (`repos/<slug>.git`) must hold the objects the
-///   pipeline will read (`cat-file -e`);
-/// - the SHA must be an ancestor of `git_ref` in the push mirror
-///   (`git-http/<slug>.git`), which holds the real pushed refs.
-///
-/// The deploy mirror's own refs cannot answer ancestry: `materialize_bundle`
-/// force-moves them on every production run (rollbacks included), so they
-/// track the last deploy, not upstream history — reading them would fail a
-/// roll-forward between rollbacks and admit branch-deploy commits. When the
-/// push mirror's HEAD won't resolve, the probe syncs it through the
-/// process WAL (never a second WAL, whose locks wouldn't be shared): a
-/// sync error reads as a store outage. What is judged afterwards is the
-/// target ref itself, so a preview ref drives while `main` is still
-/// unborn; a ref that still won't resolve is not final. Both probes are
-/// read-only and bounded; an unknown SHA is simply absent.
-pub(crate) async fn mirror_probe(
-    cfg: &Config,
-    wal: &GitWal,
-    slug: &str,
-    git_ref: &str,
-    sha: &str,
-) -> MirrorProbe {
-    let push_bare = crate::git::git_http::http_bare(cfg, slug);
-    let push_dir = format!("--git-dir={}", push_bare.display());
-    // Resolvability, not mere existence: a sync against an empty store
-    // leaves a dangling HEAD behind, which judges nothing.
-    if !rev_parse_commit(&push_dir, "HEAD").await {
-        // Cold or empty-shell push mirror (wipe/restore): rebuild from
-        // the store before judging history. Only this case syncs — a
-        // warm mirror's refs move on pushes, which the probe reads
-        // lock-free.
-        if wal.ensure_synced(slug).await.is_err() {
-            return MirrorProbe::StoreDown;
-        }
-        if !rev_parse_commit(&push_dir, git_ref).await {
-            return MirrorProbe::NotFinal;
-        }
-    }
-    let deploy_bare = crate::deploy::source::bare_repo(cfg, slug);
-    if !deploy_bare.join("HEAD").exists() {
-        return MirrorProbe::NotFinal;
-    }
-    if exec::run_cmd(
-        "git",
-        &[
-            &format!("--git-dir={}", deploy_bare.display()),
-            "cat-file",
-            "-e",
-            sha,
-        ],
-        None,
-        &[],
-        Duration::from_secs(10),
-    )
-    .await
-    .is_err()
-    {
-        return MirrorProbe::Absent;
-    }
-    // Lock-free read of the WAL-managed push mirror: a concurrent push only
-    // ever shows the previous ref, which delays a drive by one tick at worst.
-    if exec::run_cmd(
-        "git",
-        &[
-            &format!("--git-dir={}", push_bare.display()),
-            "merge-base",
-            "--is-ancestor",
-            sha,
-            git_ref,
-        ],
-        None,
-        &[],
-        Duration::from_secs(10),
-    )
-    .await
-    .is_ok()
-    {
-        MirrorProbe::Ready
-    } else {
-        MirrorProbe::Absent
     }
 }
 

@@ -2201,6 +2201,45 @@ mod tests {
         })
     }
 
+    /// A fake platform node answering the smart-HTTP advertisement: the
+    /// git surface proxies to the node, so tests that read the
+    /// advertisement point the harness at this listener instead of a
+    /// real Cello. Advertises one `main` tip, never any draft ref.
+    async fn spawn_advertise_node(main_sha: &str) -> u16 {
+        fn pkt_line(payload: &[u8]) -> Vec<u8> {
+            let mut out = format!("{:04x}", payload.len() + 4).into_bytes();
+            out.extend_from_slice(payload);
+            out
+        }
+        let sha = main_sha.to_string();
+        let app = axum::Router::new().route(
+            "/git/{ns}/{repo}/info/refs",
+            axum::routing::get(move || {
+                let sha = sha.clone();
+                async move {
+                    let mut out = pkt_line(b"# service=git-upload-pack\n");
+                    out.extend_from_slice(b"0000");
+                    out.extend_from_slice(&pkt_line(format!("{sha} refs/heads/main\n").as_bytes()));
+                    out.extend_from_slice(b"0000");
+                    (
+                        axum::http::StatusCode::OK,
+                        [(
+                            axum::http::header::CONTENT_TYPE,
+                            "application/x-git-upload-pack-advertisement",
+                        )],
+                        out,
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("advertise listener");
+        let port = listener.local_addr().expect("port").port();
+        tokio::spawn(async move { axum::serve(listener, app).await.expect("serves") });
+        port
+    }
+
     fn commits_url(id: &str) -> String {
         format!("/api/v1/projects/{id}/commits")
     }
@@ -2613,7 +2652,13 @@ mod tests {
     /// leaves the ref and tree exactly where they were.
     #[tokio::test]
     async fn draft_append_cas_replay_and_stale() {
-        let h = Harness::new().await;
+        // The git surface proxies the advertisement to the platform node.
+        let advertise = spawn_advertise_node(&"a".repeat(40)).await;
+        let h = Harness::with_config(|cfg| {
+            cfg.source_enabled = true;
+            cfg.source_listen_port = advertise;
+        })
+        .await;
         let app = h.seed_app("append-app").await;
         let t0 = seed_main(&h, &app.slug).await;
         let rw = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
@@ -2863,7 +2908,14 @@ mod tests {
     /// hides them, and the push policy refuses them for every role.
     #[tokio::test]
     async fn drafts_hidden_from_git_and_push() {
-        let h = Harness::new().await;
+        // The git surface proxies the advertisement to the platform node:
+        // it advertises `main`, never the runner-side draft refs.
+        let advertise = spawn_advertise_node(&"b".repeat(40)).await;
+        let h = Harness::with_config(|cfg| {
+            cfg.source_enabled = true;
+            cfg.source_listen_port = advertise;
+        })
+        .await;
         let app = h.seed_app("hide-app").await;
         seed_main(&h, &app.slug).await;
         let rw = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
@@ -2890,18 +2942,16 @@ mod tests {
         assert!(!adv.contains("refs/drafts/"));
         // Even an admin push of the draft ref is refused: drafts move only
         // through the commits API (CAS + idempotency + audit).
-        for role in ["push", "admin"] {
+        for is_admin in [false, true] {
             let cmds = vec![crate::git::git_policy::PushCommand {
                 old: "0000000000000000000000000000000000000000".to_string(),
                 new: "1111111111111111111111111111111111111111".to_string(),
                 refname: "refs/drafts/h1".to_string(),
             }];
             assert!(
-                matches!(
-                    crate::git::git_policy::check_push_policy(role, &cmds),
-                    crate::git::git_policy::PolicyDecision::Deny(_)
-                ),
-                "role {role}"
+                crate::git::git_policy::protocol_namespace_refusal(&cmds, is_admin)
+                    .is_some_and(|msg| msg.contains("drafts")),
+                "admin={is_admin}"
             );
         }
         h.finish().await;

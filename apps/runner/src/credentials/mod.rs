@@ -500,6 +500,12 @@ pub enum Scope {
         slug: String,
         label: String,
     },
+    /// The platform source node: one install-wide scope over `platform/`,
+    /// minted like a fleet scope in multi/cloud tenancy. It names no app
+    /// row (rename-proof by construction: the repo identity is the project
+    /// id, never the slug), so the orphan sweep and the prefix checks below
+    /// treat it as always owned.
+    Platform,
 }
 
 impl Scope {
@@ -524,12 +530,14 @@ impl Scope {
         match self {
             Self::App { app_id, .. } => format!("app:{app_id}"),
             Self::Environment { env_id, .. } => format!("env:{env_id}"),
+            Self::Platform => "platform".to_string(),
         }
     }
 
     pub fn app_id(&self) -> &str {
         match self {
             Self::App { app_id, .. } | Self::Environment { app_id, .. } => app_id,
+            Self::Platform => "platform",
         }
     }
 
@@ -540,6 +548,7 @@ impl Scope {
         match self {
             Self::App { slug, .. } => format!("fleets/{slug}/"),
             Self::Environment { slug, label, .. } => format!("envs/{slug}/{label}/"),
+            Self::Platform => "platform/".to_string(),
         }
     }
 }
@@ -1029,6 +1038,10 @@ pub async fn release_transfer_scratch(
 /// app — or that environment — no longer exists. A rename changes the app's
 /// slug, so a scope built from a pre-rename snapshot does not match this.
 async fn current_prefix(pool: &sqlx::SqlitePool, scope: &Scope) -> anyhow::Result<Option<String>> {
+    // The platform scope names no app row: it always exists.
+    if matches!(scope, Scope::Platform) {
+        return Ok(Some("platform/".to_string()));
+    }
     let Some(app) = db::get_app(pool, scope.app_id()).await? else {
         return Ok(None);
     };
@@ -1038,6 +1051,7 @@ async fn current_prefix(pool: &sqlx::SqlitePool, scope: &Scope) -> anyhow::Resul
             Some(env) if env.app_id == app.id => format!("envs/{}/{}/", env.app_slug, env.label),
             _ => return Ok(None),
         },
+        Scope::Platform => return Ok(Some("platform/".to_string())),
     }))
 }
 
@@ -1198,6 +1212,11 @@ async fn live_row_owns_prefix(
     pool: &sqlx::SqlitePool,
     row: &db::ScopedCredential,
 ) -> anyhow::Result<bool> {
+    // The platform scope owns `platform/` with no app row behind it — check
+    // before the app lookup, which has no row to find.
+    if row.scope == "platform" {
+        return Ok(row.prefix == "platform/");
+    }
     let Some(app) = db::get_app(pool, &row.app_id).await? else {
         return Ok(false);
     };

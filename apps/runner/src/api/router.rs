@@ -22,16 +22,26 @@ use crate::AppState;
 pub fn router_for_tests(state: AppState) -> Router {
     let (reconcile_waker, _reconcile_rx) = api::github_webhook::ReconcileWaker::new();
     let webhook_secret = api::github_webhook::WebhookSecret::new(Vec::new());
-    router_with_github(state, webhook_secret, reconcile_waker)
+    let source_webhook_secret = crate::source::receiver::WebhookSecret::new(Vec::new());
+    router_with_github(
+        state,
+        webhook_secret,
+        reconcile_waker,
+        source_webhook_secret,
+    )
 }
 
 /// Boot's router: the sealed GitHub App config supplies the webhook HMAC
 /// secret and the reconciler loop shares this waker, so accepted deliveries
-/// wake a drain instead of waiting for the next poll.
+/// wake a drain instead of waiting for the next poll. The platform source
+/// secret authenticates the node's push deliveries on the loopback-only
+/// `/internal/source-webhook` route (never exposed by the edge); empty in
+/// tests, where the route refuses every delivery fail-closed.
 pub fn router_with_github(
     state: AppState,
     webhook_secret: api::github_webhook::WebhookSecret,
     reconcile_waker: api::github_webhook::ReconcileWaker,
+    source_webhook_secret: crate::source::receiver::WebhookSecret,
 ) -> Router {
     Router::new()
         .route("/health", get(api::health))
@@ -295,6 +305,7 @@ pub fn router_with_github(
         // browser flow (passkey session + one-time codes): both mount outside
         // the v1 bearer middleware, same posture as the ingest routes.
         .merge(api::github_webhook::router(webhook_secret, reconcile_waker))
+        .merge(crate::source::receiver::router(source_webhook_secret))
         .merge(crate::edge::preview_auth::router(&state))
         // Human authentication (stack spec §4.4): runner-rendered pages plus
         // the passkey ceremony endpoints. Same-origin by construction (the
