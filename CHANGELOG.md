@@ -10,6 +10,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 <!-- Pending release notes live in ## [Unreleased] directly; new notes go in changelog.d/<topic>.md and the release PR assembles both with `bun docker/changelog-release.ts`. -->
 
+## [0.3.0-beta.22] - 2026-12-20
+
+### Operator action required
+
+- None.
+
+### Changed
+
+- The bundled Cello runtime is now **0.7.0** (`ghcr.io/ryuzcorp/cello:0.7.0@sha256:6dbb67275bf066c749b3f0032869f7df74848080e78d72cf9aa22d7faaf8ccdc`), the image published by `publish.yml` for tag `v0.7.0`. Newly pinned workerd matches: `new Request(prior)` with a buffered body steals it (`clone()` still copies), and empty-statement SQL errors use workerd's exact message. No configuration, storage-format, or wire changes.
+
 ## [0.3.0-beta.21] - 2026-12-20
 
 ### Operator action required
