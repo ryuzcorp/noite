@@ -4,16 +4,13 @@
 // `signin` mode with no console session.
 import { defineHandler } from "void";
 
-import {
-  allowsLoopbackTargets,
-  consoleOriginFor,
-} from "../../../pages/_lib/server/console-origin.ts";
-import { serializeOAuthNonceCookie, startSignin } from "../../../pages/_lib/server/connect.ts";
-import { assertSameOriginCsrf } from "../../../pages/_lib/server/csrf.ts";
-import { ConsoleError, errorResponse } from "../../../pages/_lib/server/errors.ts";
-import { isLoopbackOrigin } from "../../../pages/_lib/server/origins.ts";
-import { allowSigninStart, signinClientKey } from "../../../pages/_lib/server/rate-limit.ts";
-import { dbFromContext, readJsonObject } from "../../../pages/_lib/server/runtime.ts";
+import { allowsLoopbackTargets, consoleOriginFor } from "../../../pages/_server/console-origin.ts";
+import { serializeOAuthNonceCookie, startSignin } from "../../../pages/_server/connect.ts";
+import { assertSameOriginCsrf } from "../../../pages/_server/csrf.ts";
+import { ConsoleError, errorResponse } from "../../../pages/_server/errors.ts";
+import { isLoopbackOrigin } from "../../../pages/_server/origins.ts";
+import { allowSigninStart, signinClientKey } from "../../../pages/_server/rate-limit.ts";
+import { dbFromContext, readJsonObject } from "../../../pages/_server/runtime.ts";
 
 export const POST = defineHandler(async (c) => {
   try {

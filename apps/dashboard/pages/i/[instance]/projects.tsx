@@ -20,18 +20,27 @@ import { atom } from "ilha";
 
 import {
   ensureConsole,
-  FailureNote,
   NewProjectDialog,
   PanelPad,
   QuickstartTabs,
   useProjects,
-} from "../../_instance-kit.tsx";
-import { Blank, Mono, Panel, Section, Status } from "../../_kit.tsx";
-import { filterProjectCards, projectCardModels, projectStatuses } from "../../_lib/api-instance.ts";
-import { readConsoleState, type InstanceSummary } from "../../_lib/console.ts";
-import { timeAgo } from "../../_lib/format.ts";
-import { projectHref, useConsoleRoute } from "../../_lib/route.ts";
-import { LoadingRows, PageHeader, Row, Unpaired } from "../../_ui.tsx";
+} from "../../_instance/ui.tsx";
+import { FailureNote } from "../../_shared/ui/feedback.tsx";
+import {
+  Blank,
+  Mono,
+  Panel,
+  Section,
+  Status,
+  LoadingRows,
+  PageHeader,
+  Row,
+  Unpaired,
+} from "../../_shared/ui/ui.tsx";
+import { filterProjectCards, projectCardModels, projectStatuses } from "../../_instance/client.ts";
+import { readConsoleState, type InstanceSummary } from "../../_console/console.ts";
+import { timeAgo } from "../../_shared/runner/format.ts";
+import { projectHref, useConsoleRoute } from "../../_console/route.ts";
 
 const styles = stylex.create({
   stack: {

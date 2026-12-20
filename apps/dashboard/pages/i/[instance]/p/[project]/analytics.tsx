@@ -17,22 +17,26 @@ import {
   type AnalyticsRange,
   type AnalyticsResponse,
   type AnalyticsTopEntry,
-} from "../../../../_lib/api-observe.ts";
-import type { AppMetric, MetricsBreakdown } from "../../../../_lib/api.ts";
-import { hasScope } from "../../../../_lib/console.ts";
-import { bytes, compact, duration, percent } from "../../../../_lib/format.ts";
-import { useConsoleRoute } from "../../../../_lib/route.ts";
-import { getBreakdown, getMetrics } from "../../../../_lib/runner.ts";
-import { Blank, Kpi, KpiStrip, Muted, Panel, Section, Truncate } from "../../../../_kit.tsx";
+} from "../../../../_observability/api-observe.ts";
+import type { AppMetric, MetricsBreakdown } from "../../../../_shared/runner/api.ts";
+import { hasScope } from "../../../../_console/console.ts";
+import { bytes, compact, duration, percent } from "../../../../_shared/runner/format.ts";
+import { useConsoleRoute } from "../../../../_console/route.ts";
+import { getBreakdown, getMetrics } from "../../../../_observability/client.ts";
 import {
-  AreaChart,
-  failureOf,
-  ObserveDenied,
-  type ChartSeries,
-  type Failure,
-} from "../../../../_observe-kit.tsx";
-import { ObservabilitySubNav } from "../../../../_project-kit.tsx";
-import { LoadingRows, Unpaired } from "../../../../_ui.tsx";
+  Blank,
+  Kpi,
+  KpiStrip,
+  Muted,
+  Panel,
+  Section,
+  Truncate,
+  LoadingRows,
+  Unpaired,
+} from "../../../../_shared/ui/ui.tsx";
+import { AreaChart, ObserveDenied, type ChartSeries } from "../../../../_observability/ui.tsx";
+import { failureOf, type Failure } from "../../../../_shared/ui/feedback.tsx";
+import { ObservabilitySubNav } from "../../../../_project/ui.tsx";
 
 const RANGES: readonly { value: AnalyticsRange; label: string }[] = [
   { value: "24h", label: "24h" },

@@ -22,20 +22,29 @@ import type { View } from "ilha";
 
 import {
   Actions,
-  ConfirmDialog,
   DangerPanel,
-  ErrorText,
   Field,
   FormGrid,
-  ModalDialog,
   MutedText,
   Pad,
   Stack,
   TightStack,
   TokenBox,
-} from "../../../../_config-kit.tsx";
-import { Blank, Mono, Panel, Section, Status, TableActionsHead } from "../../../../_kit.tsx";
-import type { ProjectSettings, SettingsLimits } from "../../../../_lib/api.ts";
+} from "../../../../_project/config-ui.tsx";
+import { ConfirmDialog, ErrorText, ModalDialog } from "../../../../_shared/ui/feedback.tsx";
+import {
+  Blank,
+  Mono,
+  Panel,
+  Section,
+  Status,
+  TableActionsHead,
+  CopyChip,
+  LoadingRows,
+  NeedsScope,
+  Note,
+} from "../../../../_shared/ui/ui.tsx";
+import type { ProjectSettings, SettingsLimits } from "../../../../_shared/runner/api.ts";
 import {
   createProjectToken,
   deleteProject,
@@ -50,20 +59,15 @@ import {
   type ProjectTokenCreated,
   type ProjectTokenSummary,
   type QuiesceResult,
-} from "../../../../_lib/api-config.ts";
-import { hasScope, readSession } from "../../../../_lib/console.ts";
-import { absoluteTime, timeAgo } from "../../../../_lib/format.ts";
-import { instanceHref, useConsoleRoute } from "../../../../_lib/route.ts";
-import {
-  getSettings,
-  newIdempotencyKey,
-  patchSettings,
-  putLimits,
-  RunnerError,
-} from "../../../../_lib/runner.ts";
-import { clearActiveProject } from "../../../../_lib/store.ts";
-import { CopyChip, LoadingRows, NeedsScope, Note } from "../../../../_ui.tsx";
-import { RepoOriginBar, SettingsSubNav } from "../../../../_project-kit.tsx";
+} from "../../../../_project/api-config.ts";
+import { hasScope, readSession } from "../../../../_console/console.ts";
+import { absoluteTime, timeAgo } from "../../../../_shared/runner/format.ts";
+import { instanceHref, useConsoleRoute } from "../../../../_console/route.ts";
+import { getSettings, patchSettings, putLimits } from "../../../../_project/client.ts";
+import { newIdempotencyKey } from "../../../../_deployments/client.ts";
+import { RunnerError } from "../../../../_shared/runner/transport.ts";
+import { clearActiveProject } from "../../../../_console/store.ts";
+import { RepoOriginBar, SettingsSubNav } from "../../../../_project/ui.tsx";
 
 const styles = stylex.create({
   infoGrid: {

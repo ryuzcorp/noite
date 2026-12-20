@@ -19,9 +19,7 @@ import { atom, watch } from "ilha";
 
 import {
   CodeBlock,
-  ConfirmDialog,
   ensureConsole,
-  FailureNote,
   FormField,
   FormGrid,
   MonoInput,
@@ -30,7 +28,9 @@ import {
   ScopeCheckList,
   ScopeChips,
   useProjects,
-} from "../../_instance-kit.tsx";
+} from "../../_instance/ui.tsx";
+import { ConfirmDialog } from "../../_shared/ui/feedback.tsx";
+import { FailureNote } from "../../_shared/ui/feedback.tsx";
 import {
   Blank,
   Mono,
@@ -41,18 +41,23 @@ import {
   Section,
   TableActionsHead,
   Truncate,
-} from "../../_kit.tsx";
+  LoadingRows,
+  NeedsScope,
+  Note,
+  PageHeader,
+  Row,
+  Unpaired,
+} from "../../_shared/ui/ui.tsx";
 import {
   addOidcTrust,
   deleteOidcTrust,
   listOidcTrust,
   type OidcTrustPolicy,
-} from "../../_lib/api-instance.ts";
-import { readConsoleState, type InstanceSummary } from "../../_lib/console.ts";
-import { absoluteTime, timeAgo } from "../../_lib/format.ts";
-import { projectHref, useConsoleRoute } from "../../_lib/route.ts";
-import { SCOPES } from "../../_lib/scopes.ts";
-import { LoadingRows, NeedsScope, Note, PageHeader, Row, Unpaired } from "../../_ui.tsx";
+} from "../../_instance/client.ts";
+import { readConsoleState, type InstanceSummary } from "../../_console/console.ts";
+import { absoluteTime, timeAgo } from "../../_shared/runner/format.ts";
+import { projectHref, useConsoleRoute } from "../../_console/route.ts";
+import { SCOPES } from "../../_identity/scopes.ts";
 
 const styles = stylex.create({
   stack: {
@@ -572,9 +577,9 @@ function TokensBody({
         }
         confirmLabel="Delete policy"
         destructive
-        working={working()}
-        onOpenChange={(open) => {
-          if (!open) {
+        busy={working()}
+        onClose={() => {
+          if (!working()) {
             confirmRemove.set(null);
           }
         }}

@@ -25,29 +25,37 @@ import {
   Pad,
   Stack,
   TightStack,
-} from "../../../../../_config-kit.tsx";
-import { Mono as KitMono, Panel, Section, Status } from "../../../../../_kit.tsx";
+} from "../../../../../_project/config-ui.tsx";
+import {
+  Mono as KitMono,
+  Panel,
+  Section,
+  Status,
+  MonoBlock,
+  NeedsScope,
+  Note,
+} from "../../../../../_shared/ui/ui.tsx";
 import type {
   ReplayDiff,
   ReplayDisplay,
   ReplayRunSummary,
   SchemaDump,
-} from "../../../../../_lib/api.ts";
-import { hasScope, readSession } from "../../../../../_lib/console.ts";
-import { shortSha } from "../../../../../_lib/format.ts";
-import { useConsoleRoute } from "../../../../../_lib/route.ts";
+} from "../../../../../_shared/runner/api.ts";
+import { hasScope, readSession } from "../../../../../_console/console.ts";
+import { shortSha } from "../../../../../_shared/runner/format.ts";
+import { useConsoleRoute } from "../../../../../_console/route.ts";
 import {
   cancelReplay,
   dumpSchema,
   replayDiff,
   replayDisplay,
   replayStatus,
-  RunnerError,
   shaError,
   startReplay,
-} from "../../../../../_lib/runner.ts";
-import { DeploymentsSubNav } from "../../../../../_project-kit.tsx";
-import { Mono, NeedsScope, Note } from "../../../../../_ui.tsx";
+} from "../../../../../_deployments/client.ts";
+import { RunnerError } from "../../../../../_shared/runner/transport.ts";
+import { sanitizeErrorHint } from "../../../../../_deployments/model.ts";
+import { DeploymentsSubNav } from "../../../../../_project/ui.tsx";
 
 const styles = stylex.create({
   cellMono: {
@@ -65,14 +73,6 @@ function failureOf(error: unknown): Failure {
   return error instanceof RunnerError
     ? { code: error.code, message: error.message, status: error.status }
     : { code: "error", message: String(error), status: 0 };
-}
-
-const MAX_ERROR_HINT_LENGTH = 128;
-const CONTROL_CHARS_GLOBAL = /[\u0000-\u001F\u007F]/g;
-
-/** Sanitize an ?error= hint: trim, strip control chars, cap at 128 chars. */
-export function sanitizeErrorHint(raw: string | null | undefined): string {
-  return (raw ?? "").trim().replace(CONTROL_CHARS_GLOBAL, "").slice(0, MAX_ERROR_HINT_LENGTH);
 }
 
 export default function ReplayPage() {
@@ -296,7 +296,7 @@ export default function ReplayPage() {
                   </button>
                 </Actions>
                 {dumped === null ? null : (
-                  <Mono
+                  <MonoBlock
                     label="D1 schema"
                     text={`-- ${dumped.projectId}/${dumped.database}: ${dumped.tables} tables, ${dumped.migrationsApplied} migrations\n${dumped.schema}`}
                   />

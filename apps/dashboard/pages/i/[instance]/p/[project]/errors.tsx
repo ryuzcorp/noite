@@ -15,18 +15,19 @@ import { switchRoot, switchThumb } from "coatx/switch";
 import { colors } from "coatx/tokens.stylex";
 import { atom, watch } from "ilha";
 
-import { Actions, ErrorText, Field, MutedText } from "../../../../_config-kit.tsx";
-import type { ErrorIssueList, ErrorIssueView } from "../../../../_lib/api.ts";
+import { Actions, Field, MutedText } from "../../../../_project/config-ui.tsx";
+import { ErrorText, failureOf, type Failure } from "../../../../_shared/ui/feedback.tsx";
+import type { ErrorIssueList, ErrorIssueView } from "../../../../_shared/runner/api.ts";
 import {
   getProjectAlerts,
   parseRecipients,
   putProjectAlerts,
   type ProjectAlerts,
-} from "../../../../_lib/alerts.ts";
-import { hasScope } from "../../../../_lib/console.ts";
-import { absoluteTime, compact, timeAgo } from "../../../../_lib/format.ts";
-import { projectHref, useConsoleRoute } from "../../../../_lib/route.ts";
-import { listErrors } from "../../../../_lib/runner.ts";
+} from "../../../../_project/alerts.ts";
+import { hasScope } from "../../../../_console/console.ts";
+import { absoluteTime, compact, timeAgo } from "../../../../_shared/runner/format.ts";
+import { projectHref, useConsoleRoute } from "../../../../_console/route.ts";
+import { listErrors } from "../../../../_observability/client.ts";
 import {
   Blank,
   Muted,
@@ -35,15 +36,12 @@ import {
   Sparkline,
   statusLabel,
   Truncate,
-} from "../../../../_kit.tsx";
-import {
-  failureOf,
-  microsecondsToIso,
-  ObserveDenied,
-  type Failure,
-} from "../../../../_observe-kit.tsx";
-import { ObservabilitySubNav } from "../../../../_project-kit.tsx";
-import { LoadingRows, Note, Unpaired } from "../../../../_ui.tsx";
+  LoadingRows,
+  Note,
+  Unpaired,
+} from "../../../../_shared/ui/ui.tsx";
+import { microsecondsToIso, ObserveDenied } from "../../../../_observability/ui.tsx";
+import { ObservabilitySubNav } from "../../../../_project/ui.tsx";
 
 type IssueStatus = "open" | "resolved" | "ignored";
 type IssueRow = ErrorIssueView & { users?: number };

@@ -6,9 +6,14 @@ import { segmentedControl, segmentedControlItem } from "coatx/segmented-control"
 import { colors } from "coatx/tokens.stylex";
 import { atom, watch } from "ilha";
 
-import { installApp, installReady, onInstallReady } from "./_pwa.ts";
-import { appBrand } from "./_brand.ts";
-import { applyThemeMode, storedThemeMode, THEME_STORAGE_KEY, type AppThemeMode } from "./_theme.ts";
+import { installApp, installReady, onInstallReady } from "./_shell/pwa.ts";
+import { appBrand } from "./_shell/brand.ts";
+import {
+  applyThemeMode,
+  storedThemeMode,
+  THEME_STORAGE_KEY,
+  type AppThemeMode,
+} from "./_shell/theme.ts";
 
 // Page chrome in StyleX (stack, page title); surfaces and controls are coatx.
 const styles = stylex.create({
@@ -42,7 +47,7 @@ const MODES: readonly { value: AppThemeMode; label: string }[] = [
 // The appearance picker: a segmented control with one segment per mode,
 // styled with the coatx segmented-control recipe. Controlled: the checked
 // segment follows the `mode` atom, and picking a segment persists the choice
-// and swaps the `theme()` classes on `<html>` (see `_theme.ts`). The server
+// and swaps the `theme()` classes on `<html>` (see `_shell/theme.ts`). The server
 // renders the `system` default; the client restores the stored mode after
 // hydration — same as every other atom-backed control.
 function AppearanceControl() {

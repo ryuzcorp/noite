@@ -5,15 +5,12 @@ import { defineHandler } from "void";
 import {
   allowsLoopbackTargets,
   consoleOriginFor,
-} from "../../../../pages/_lib/server/console-origin.ts";
-import { assertSameOriginCsrf } from "../../../../pages/_lib/server/csrf.ts";
-import {
-  serializeOAuthNonceCookie,
-  startReconnect,
-} from "../../../../pages/_lib/server/connect.ts";
-import { errorResponse } from "../../../../pages/_lib/server/errors.ts";
-import { dbFromContext } from "../../../../pages/_lib/server/runtime.ts";
-import { requireConsoleSession } from "../../../../pages/_lib/server/session.ts";
+} from "../../../../pages/_server/console-origin.ts";
+import { assertSameOriginCsrf } from "../../../../pages/_server/csrf.ts";
+import { serializeOAuthNonceCookie, startReconnect } from "../../../../pages/_server/connect.ts";
+import { errorResponse } from "../../../../pages/_server/errors.ts";
+import { dbFromContext } from "../../../../pages/_server/runtime.ts";
+import { requireConsoleSession } from "../../../../pages/_server/session.ts";
 
 export const POST = defineHandler(async (c) => {
   try {

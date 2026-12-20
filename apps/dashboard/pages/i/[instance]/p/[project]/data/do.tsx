@@ -14,7 +14,6 @@ import { atom, watch } from "ilha";
 
 import {
   DataNav,
-  FailureNote,
   MonoText,
   PaneButton,
   PaneList,
@@ -25,14 +24,12 @@ import {
   Toolbar,
   TwoPane,
   useDataTargets,
-  type Failure,
-  failureOf,
-} from "../../../../../_data-kit.tsx";
-import { Blank, Muted, Panel, Section } from "../../../../../_kit.tsx";
-import { useConsoleRoute } from "../../../../../_lib/route.ts";
-import { inspectDoClass, listDoClasses } from "../../../../../_lib/runner.ts";
-import type { DoInspect } from "../../../../../_lib/api.ts";
-import { LoadingRows, Note } from "../../../../../_ui.tsx";
+} from "../../../../../_data/ui.tsx";
+import { FailureNote, failureOf, type Failure } from "../../../../../_shared/ui/feedback.tsx";
+import { Blank, Muted, Panel, Section, LoadingRows, Note } from "../../../../../_shared/ui/ui.tsx";
+import { useConsoleRoute } from "../../../../../_console/route.ts";
+import { inspectDoClass, listDoClasses } from "../../../../../_data/client.ts";
+import type { DoInspect } from "../../../../../_shared/runner/api.ts";
 
 export default function DurableObjectsPage() {
   const { instanceId, projectRef, runnerUrl } = useConsoleRoute();
@@ -65,7 +62,7 @@ export default function DurableObjectsPage() {
       }
     } catch (error) {
       classes.set([]);
-      failure.set(failureOf(error, "project:data:read"));
+      failure.set(failureOf(error));
     } finally {
       loading.set(false);
     }
@@ -83,7 +80,7 @@ export default function DurableObjectsPage() {
       inspection.set(await inspectDoClass(runnerUrl, projectRef, name, targetIdValue));
     } catch (error) {
       inspection.set(null);
-      failure.set(failureOf(error, "project:data:read"));
+      failure.set(failureOf(error));
     } finally {
       inspecting.set(false);
     }
@@ -107,7 +104,7 @@ export default function DurableObjectsPage() {
                 </Pad>
               ) : failureSnapshot !== null && classes().length === 0 ? (
                 <Pad>
-                  <FailureNote failure={failureSnapshot} />
+                  <FailureNote error={failureSnapshot} scope="project:data:read" />
                 </Pad>
               ) : classes().length === 0 ? (
                 <Pad>
@@ -144,7 +141,7 @@ export default function DurableObjectsPage() {
           <Panel>
             {failureSnapshot !== null && classes().length > 0 ? (
               <Pad>
-                <FailureNote failure={failureSnapshot} />
+                <FailureNote error={failureSnapshot} scope="project:data:read" />
               </Pad>
             ) : inspecting() && current === null ? (
               <Pad>

@@ -1,7 +1,7 @@
 import { theme, themeStyle } from "coatx/themes.stylex";
 import { defineMiddleware } from "void";
 
-import { appBrand, initials, onAccent } from "../pages/_brand.ts";
+import { appBrand, initials, onAccent } from "../pages/_shell/brand.ts";
 
 // Unknown URLs land here: Void's pages fallback answers 404, and this
 // middleware swaps the default body for a branded page. A middleware —

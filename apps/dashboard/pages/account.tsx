@@ -17,20 +17,30 @@ import {
 } from "coatx/table";
 import { atom, watch } from "ilha";
 
-import { consoleFailure, DetailGrid } from "./_instance-kit.tsx";
-import { Blank, Muted, Panel, Section, Status } from "./_kit.tsx";
-import { installApp, installReady, onInstallReady } from "./_pwa.ts";
-import { ThemeControl } from "./_shell.tsx";
+import { consoleFailure } from "./_console/registry.ts";
+import { DetailGrid } from "./_instance/ui.tsx";
+import {
+  Blank,
+  Muted,
+  Panel,
+  Section,
+  Status,
+  LoadingRows,
+  Note,
+  PageHeader,
+  Row,
+} from "./_shared/ui/ui.tsx";
+import { installApp, installReady, onInstallReady } from "./_shell/pwa.ts";
+import { ThemeControl } from "./_shell/shell.tsx";
 import {
   consoleFetch,
   loadConsole,
   readConsoleState,
   signOutConsole,
   type InstanceSummary,
-} from "./_lib/console.ts";
-import { timeAgo } from "./_lib/format.ts";
-import { beginStepUp } from "./_lib/step-up.ts";
-import { LoadingRows, Note, PageHeader, Row } from "./_ui.tsx";
+} from "./_console/console.ts";
+import { timeAgo } from "./_shared/runner/format.ts";
+import { beginStepUp } from "./_console/step-up.ts";
 
 const styles = stylex.create({
   stack: {

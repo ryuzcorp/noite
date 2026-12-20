@@ -7,26 +7,26 @@
 // (requiring fresh auth from an already sign-in-enabled instance).
 import { defineHandler } from "void";
 
-import { consoleOriginFor } from "../../../pages/_lib/server/console-origin.ts";
-import { assertSameOriginCsrf } from "../../../pages/_lib/server/csrf.ts";
-import { disconnectInstance, setInstanceSignin } from "../../../pages/_lib/server/connect.ts";
-import { ConsoleError, errorResponse } from "../../../pages/_lib/server/errors.ts";
+import { consoleOriginFor } from "../../../pages/_server/console-origin.ts";
+import { assertSameOriginCsrf } from "../../../pages/_server/csrf.ts";
+import { disconnectInstance, setInstanceSignin } from "../../../pages/_server/connect.ts";
+import { ConsoleError, errorResponse } from "../../../pages/_server/errors.ts";
 import {
   dbFromContext,
   readJsonObject,
   vaultKeyFromContext,
-} from "../../../pages/_lib/server/runtime.ts";
+} from "../../../pages/_server/runtime.ts";
 import {
   clearSessionCookie,
   requireConsoleSession,
   requireFreshAuth,
   requireFreshAuthAny,
-} from "../../../pages/_lib/server/session.ts";
+} from "../../../pages/_server/session.ts";
 import {
   listInstances,
   toPublicInstance,
   updateInstanceDisplayName,
-} from "../../../pages/_lib/server/store.ts";
+} from "../../../pages/_server/store.ts";
 
 export const DELETE = defineHandler(async (c) => {
   try {

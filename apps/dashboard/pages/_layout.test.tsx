@@ -11,10 +11,10 @@ vi.mock("@ilha/void", async (importOriginal) => {
 
 import { render, renderHtml } from "ilha/test";
 
-import { appBrand } from "./_brand.ts";
-import type { Project } from "./_lib/api.ts";
-import type { InstanceSummary } from "./_lib/console.ts";
-import { CommandPalette, InstanceSwitcher, Sidebar } from "./_shell.tsx";
+import { appBrand } from "./_shell/brand.ts";
+import type { Project } from "./_shared/runner/api.ts";
+import type { InstanceSummary } from "./_console/console.ts";
+import { CommandPalette, InstanceSwitcher, Sidebar } from "./_shell/shell.tsx";
 import Layout from "./layout.tsx";
 
 function instance(id: string, name: string, scopes: string[] = []): InstanceSummary {

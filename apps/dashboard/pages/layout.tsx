@@ -5,7 +5,6 @@ import { card, cardContent, cardDescription, cardHeader, cardTitle } from "coatx
 import { colors } from "coatx/tokens.stylex";
 import { atom, ErrorBoundary, watch } from "ilha";
 import type { View } from "ilha";
-import type { IconNode } from "lucide";
 
 import {
   loadConsole,
@@ -15,26 +14,25 @@ import {
   readSession,
   seedConsole,
   type InstanceSummary,
-} from "./_lib/console.ts";
-import { parseConsolePath } from "./_lib/route.ts";
-import { listProjects } from "./_lib/runner.ts";
+} from "./_console/console.ts";
+import { parseConsolePath } from "./_console/route.ts";
+import { listProjects } from "./_instance/client.ts";
 import {
   getSidebarLoadedFor,
   readActiveProject,
   readSidebarProjects,
   setSidebarProjects,
-} from "./_lib/store.ts";
+} from "./_console/store.ts";
 import {
   bindPaletteShortcut,
   CommandPalette,
   crumbsFor,
-  Icon,
   paletteEntries,
   Scrim,
   Sidebar,
   Topbar,
-} from "./_shell.tsx";
-import { brandThemeStyle } from "./_theme.ts";
+} from "./_shell/shell.tsx";
+import { brandThemeStyle } from "./_shell/theme.ts";
 // CSS order is the cascade: `ui-sdk-layer.css` declares `@layer ui-sdk, coatx`
 // first; `coatx-layer.css` nests coatx under `coatx`; `app.css` loads Geist
 // fonts and document defaults; StyleX emits last and wins ties.
@@ -43,7 +41,7 @@ import "./coatx-layer.css";
 import "./app.css";
 
 if (typeof window !== "undefined") {
-  import("./_pwa");
+  import("./_shell/pwa.ts");
   if (import.meta.env.DEV) {
     import("virtual:stylex:runtime");
   }
@@ -103,11 +101,6 @@ export function BrandMark({ class: cls }: { class?: string }) {
       <path d="M36 202.5h25.11a36 36 0 0 1 36 36v49.38a36 36 0 0 1-36 36H36a36 36 0 0 1-36-36v-49.38a36 36 0 0 1 36-36Z" />
     </svg>
   );
-}
-
-/** Lucide icon in currentColor (kept for pages that import it from here). */
-export function LucideIcon({ icon }: { icon: IconNode; class?: string }) {
-  return <Icon icon={icon} />;
 }
 
 function ErrorFallback({ reset }: { error: Error; reset(): void }) {

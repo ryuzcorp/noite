@@ -29,27 +29,33 @@ import {
   type RequestItem,
   type RequestRange,
   type RequestStatusClass,
-} from "../../../../_lib/api-observe.ts";
-import { useConsoleRoute } from "../../../../_lib/route.ts";
-import { readStream } from "../../../../_lib/runner.ts";
-import { absoluteTime, duration } from "../../../../_lib/format.ts";
-import { Blank, Mono, Muted, Panel, Truncate } from "../../../../_kit.tsx";
+} from "../../../../_observability/api-observe.ts";
+import { useConsoleRoute } from "../../../../_console/route.ts";
+import { readStream } from "../../../../_shared/runner/stream.ts";
+import { absoluteTime, duration } from "../../../../_shared/runner/format.ts";
+import {
+  Blank,
+  Mono,
+  Muted,
+  Panel,
+  Truncate,
+  LoadingRows,
+  Unpaired,
+} from "../../../../_shared/ui/ui.tsx";
 import {
   clockFromMs,
   clockFromTimestamp,
-  failureOf,
   filterLogs,
   ObserveDenied,
   parseLogEntry,
   parseLogFrameData,
   parseLogLine,
   StatusClassBadge,
-  type Failure,
   type LogLevelFilter,
   type ParsedLogLine,
-} from "../../../../_observe-kit.tsx";
-import { ObservabilitySubNav } from "../../../../_project-kit.tsx";
-import { LoadingRows, Unpaired } from "../../../../_ui.tsx";
+} from "../../../../_observability/ui.tsx";
+import { failureOf, type Failure } from "../../../../_shared/ui/feedback.tsx";
+import { ObservabilitySubNav } from "../../../../_project/ui.tsx";
 
 const LIVE_LIMIT = 1000;
 const HISTORY_LIMIT = 500;

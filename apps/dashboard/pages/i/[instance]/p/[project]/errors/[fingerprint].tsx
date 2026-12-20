@@ -10,9 +10,13 @@ import { colors } from "coatx/tokens.stylex";
 import { atom, watch } from "ilha";
 import type { View } from "ilha";
 
-import type { ErrorEventView, ErrorIssueDetail, ErrorIssueView } from "../../../../../_lib/api.ts";
-import { hasScope } from "../../../../../_lib/console.ts";
-import { absoluteTime, compact, timeAgo } from "../../../../../_lib/format.ts";
+import type {
+  ErrorEventView,
+  ErrorIssueDetail,
+  ErrorIssueView,
+} from "../../../../../_shared/runner/api.ts";
+import { hasScope } from "../../../../../_console/console.ts";
+import { absoluteTime, compact, timeAgo } from "../../../../../_shared/runner/format.ts";
 import {
   opsCancelled,
   opsConfirmed,
@@ -21,27 +25,32 @@ import {
   opsStarted,
   opsSucceeded,
   type OpsConfirm,
-} from "../../../../../_lib/machines.ts";
-import { projectHref, useConsoleRoute } from "../../../../../_lib/route.ts";
-import { getErrorDetail, RunnerError, triageError } from "../../../../../_lib/runner.ts";
-import { Blank, Mono, Muted, Panel, Section, statusLabel } from "../../../../../_kit.tsx";
+} from "../../../../../_project/machines.ts";
+import { projectHref, useConsoleRoute } from "../../../../../_console/route.ts";
+import { getErrorDetail, triageError } from "../../../../../_observability/client.ts";
+import { RunnerError } from "../../../../../_shared/runner/transport.ts";
+import {
+  Blank,
+  Mono,
+  Muted,
+  Panel,
+  Section,
+  statusLabel,
+  CopyChip,
+  LoadingRows,
+  Note,
+  Row,
+  Unpaired,
+} from "../../../../../_shared/ui/ui.tsx";
 import {
   AreaChart,
-  failureOf,
   microsecondsToIso,
   ObserveDenied,
   StatusClassBadge,
   type ChartSeries,
-  type Failure,
-} from "../../../../../_observe-kit.tsx";
-import {
-  CopyChip,
-  LoadingRows,
-  Mono as MonoBlock,
-  Note,
-  Row,
-  Unpaired,
-} from "../../../../../_ui.tsx";
+} from "../../../../../_observability/ui.tsx";
+import { failureOf, type Failure } from "../../../../../_shared/ui/feedback.tsx";
+import { MonoBlock } from "../../../../../_shared/ui/ui.tsx";
 
 type IssueWithUsers = ErrorIssueView & { users?: number };
 type TriageAction = "error.resolve" | "error.ignore";

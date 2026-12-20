@@ -4,8 +4,8 @@
 // past-the-30-day-cap sessions are deleted.
 import { defineMiddleware } from "void";
 
-import { isProtectedPagePath, PUBLIC_PAGE_PATHS } from "../pages/_lib/auth-paths.ts";
-import type { ConsoleUser, InstanceSummary } from "../pages/_lib/console.ts";
+import { isProtectedPagePath, PUBLIC_PAGE_PATHS } from "../pages/_console/auth-paths.ts";
+import type { ConsoleUser, InstanceSummary } from "../pages/_console/console.ts";
 import {
   clearSessionCookie,
   loadConsoleSession,
@@ -13,8 +13,8 @@ import {
   setConsoleSession,
   sessionCookie,
   type LoadedConsoleSession,
-} from "../pages/_lib/server/session.ts";
-import { listInstances, toPublicInstance } from "../pages/_lib/server/store.ts";
+} from "../pages/_server/session.ts";
+import { listInstances, toPublicInstance } from "../pages/_server/store.ts";
 
 type SharedConsole = { user: ConsoleUser; instances: InstanceSummary[] } | null;
 

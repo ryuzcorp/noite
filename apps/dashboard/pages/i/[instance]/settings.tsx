@@ -9,23 +9,32 @@ import { colors } from "coatx/tokens.stylex";
 import { atom } from "ilha";
 
 import {
-  ConfirmDialog,
   DetailGrid,
-  disconnectConsoleInstance,
   ensureConsole,
-  FailureNote,
-  requestAuthorizeUrl,
   ScopeChips,
   uptimeLabel,
   useInstanceInfo,
   type DetailItem,
-} from "../../_instance-kit.tsx";
-import { Mono, Muted, Panel, Section, Status } from "../../_kit.tsx";
-import { readConsoleState, loadConsole, type InstanceSummary } from "../../_lib/console.ts";
-import { instanceRecipientPolicyText } from "../../_lib/email.ts";
-import { absoluteTime, timeAgo } from "../../_lib/format.ts";
-import { useConsoleRoute } from "../../_lib/route.ts";
-import { LoadingRows, Note, PageHeader, Row, Unpaired } from "../../_ui.tsx";
+} from "../../_instance/ui.tsx";
+import { ConfirmDialog } from "../../_shared/ui/feedback.tsx";
+import { disconnectConsoleInstance, requestAuthorizeUrl } from "../../_console/registry.ts";
+import { FailureNote } from "../../_shared/ui/feedback.tsx";
+import {
+  Mono,
+  Muted,
+  Panel,
+  Section,
+  Status,
+  LoadingRows,
+  Note,
+  PageHeader,
+  Row,
+  Unpaired,
+} from "../../_shared/ui/ui.tsx";
+import { readConsoleState, loadConsole, type InstanceSummary } from "../../_console/console.ts";
+import { instanceRecipientPolicyText } from "../../_project/email.ts";
+import { absoluteTime, timeAgo } from "../../_shared/runner/format.ts";
+import { useConsoleRoute } from "../../_console/route.ts";
 
 const styles = stylex.create({
   stack: {
@@ -273,8 +282,8 @@ function SettingsBody({ instance, runnerUrl }: { instance: InstanceSummary; runn
         description="The console revokes its refresh token and deletes the vaulted tokens for this instance. You can reconnect later from Instances."
         confirmLabel="Disconnect"
         destructive
-        working={working()}
-        onOpenChange={(open) => confirmOpen.set(open)}
+        busy={working()}
+        onClose={() => confirmOpen.set(false)}
         onConfirm={() => void disconnect()}
       />
     </div>

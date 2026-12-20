@@ -9,16 +9,17 @@ import { atom, watch } from "ilha";
 import type { View } from "ilha";
 import { ArrowUpRight } from "lucide";
 
-import { Mono, Muted, Status } from "../../../../_kit.tsx";
-import { Note } from "../../../../_ui.tsx";
-import { Icon } from "../../../../_shell.tsx";
-import type { Project } from "../../../../_lib/api.ts";
-import { timeAgo, shortSha } from "../../../../_lib/format.ts";
-import { useConsoleRoute } from "../../../../_lib/route.ts";
-import { readSession } from "../../../../_lib/console.ts";
-import { getProject, readStream, RunnerError } from "../../../../_lib/runner.ts";
-import { setActiveProject } from "../../../../_lib/store.ts";
-import { DeployDialog, ProjectTabs } from "../../../../_project-kit.tsx";
+import { Mono, Muted, Status, Note } from "../../../../_shared/ui/ui.tsx";
+import { Icon } from "../../../../_shell/shell.tsx";
+import type { Project } from "../../../../_shared/runner/api.ts";
+import { timeAgo, shortSha } from "../../../../_shared/runner/format.ts";
+import { useConsoleRoute } from "../../../../_console/route.ts";
+import { readSession } from "../../../../_console/console.ts";
+import { getProject } from "../../../../_instance/client.ts";
+import { readStream } from "../../../../_shared/runner/stream.ts";
+import { RunnerError } from "../../../../_shared/runner/transport.ts";
+import { setActiveProject } from "../../../../_console/store.ts";
+import { DeployDialog, ProjectTabs } from "../../../../_project/ui.tsx";
 
 const styles = stylex.create({
   header: {

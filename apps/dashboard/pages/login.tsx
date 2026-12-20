@@ -8,9 +8,9 @@ import { label } from "coatx/label";
 import { colors } from "coatx/tokens.stylex";
 import { atom, watch } from "ilha";
 
-import { connectErrorMessage } from "./_lib/connect-errors.ts";
-import { consoleFetch } from "./_lib/console.ts";
-import { Note } from "./_ui.tsx";
+import { connectErrorMessage } from "./_console/connect-errors.ts";
+import { consoleFetch } from "./_console/console.ts";
+import { Note } from "./_shared/ui/ui.tsx";
 import { BrandMark } from "./layout.tsx";
 
 export const LAST_INSTANCE_KEY = "noite.lastInstance";

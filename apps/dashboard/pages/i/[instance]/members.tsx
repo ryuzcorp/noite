@@ -20,19 +20,30 @@ import { atom, watch } from "ilha";
 
 import {
   CodeBlock,
-  ConfirmDialog,
   ensureConsole,
-  failureInfo,
-  FailureNote,
   FormField,
   FormGrid,
   PanelPad,
   ScopeCheckList,
   ScopeChips,
-} from "../../_instance-kit.tsx";
-import { Blank, Muted, Panel, Section, TableActionsHead } from "../../_kit.tsx";
+} from "../../_instance/ui.tsx";
+import { ConfirmDialog } from "../../_shared/ui/feedback.tsx";
+import { failureOf, FailureNote } from "../../_shared/ui/feedback.tsx";
 import {
-  createInvite,
+  Blank,
+  Muted,
+  Panel,
+  Section,
+  TableActionsHead,
+  LoadingRows,
+  NeedsScope,
+  Note,
+  PageHeader,
+  Row,
+  Unpaired,
+} from "../../_shared/ui/ui.tsx";
+import { createInvite, listInvites, revokeInvite } from "../../_identity/client.ts";
+import {
   initialInviteFlow,
   inviteCreated,
   inviteDraftChanged,
@@ -40,19 +51,16 @@ import {
   inviteReset,
   inviteStarted,
   inviteValidate,
-  listInvites,
   listMembers,
   removeMember,
-  revokeInvite,
   toggleInviteScope,
   type InviteFlow,
-  type InviteSummary,
   type MemberSummary,
-} from "../../_lib/api-instance.ts";
-import { readConsoleState, type InstanceSummary } from "../../_lib/console.ts";
-import { absoluteTime, timeAgo } from "../../_lib/format.ts";
-import { useConsoleRoute } from "../../_lib/route.ts";
-import { LoadingRows, NeedsScope, Note, PageHeader, Row, Unpaired } from "../../_ui.tsx";
+} from "../../_instance/client.ts";
+import type { InviteSummary } from "../../_shared/runner/api.ts";
+import { readConsoleState, type InstanceSummary } from "../../_console/console.ts";
+import { absoluteTime, timeAgo } from "../../_shared/runner/format.ts";
+import { useConsoleRoute } from "../../_console/route.ts";
 
 const styles = stylex.create({
   stack: {
@@ -95,7 +103,7 @@ const styles = stylex.create({
 });
 
 function errorText(error: unknown): string {
-  const info = failureInfo(error);
+  const info = failureOf(error);
   if (info === null) {
     return "";
   }
@@ -183,7 +191,7 @@ function MembersBody({ instance, runnerUrl }: { instance: InstanceSummary; runne
       notice.set(`Removed ${target.displayName}.`);
       members.set(await listMembers(runnerUrl));
     } catch (error) {
-      const info = failureInfo(error);
+      const info = failureOf(error);
       memberError.set(
         info ?? {
           status: 0,
@@ -628,12 +636,8 @@ function MembersBody({ instance, runnerUrl }: { instance: InstanceSummary; runne
         }
         confirmLabel="Remove member"
         destructive
-        working={workingMember() !== null}
-        onOpenChange={(open) => {
-          if (!open) {
-            confirmMember.set(null);
-          }
-        }}
+        busy={workingMember() !== null}
+        onClose={() => confirmMember.set(null)}
         onConfirm={() => void confirmRemoveMember()}
       />
       <ConfirmDialog
@@ -646,12 +650,8 @@ function MembersBody({ instance, runnerUrl }: { instance: InstanceSummary; runne
         }
         confirmLabel="Revoke invite"
         destructive
-        working={workingInvite() !== null}
-        onOpenChange={(open) => {
-          if (!open) {
-            confirmInvite.set(null);
-          }
-        }}
+        busy={workingInvite() !== null}
+        onClose={() => confirmInvite.set(null)}
         onConfirm={() => void confirmRevoke()}
       />
     </div>

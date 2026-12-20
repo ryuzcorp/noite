@@ -18,30 +18,34 @@ import { textarea } from "coatx/textarea";
 import { colors } from "coatx/tokens.stylex";
 import { atom, watch } from "ilha";
 
+import { Actions, Field, FieldBox, MutedText, TightStack } from "../../../_project/config-ui.tsx";
 import {
-  Actions,
   ConfirmDialog,
   ErrorText,
-  Field,
-  FieldBox,
   ModalDialog,
-  MutedText,
-  TightStack,
-} from "../../../_config-kit.tsx";
-import { RowMenu } from "../../../_deploys-kit.tsx";
-import { GroupPicker, IdentityShell, SecretOnceField } from "../../../_identity-kit.tsx";
-import {
-  CodeBlock,
-  ensureConsole,
-  failureInfo,
+  failureOf,
   FailureNote,
-  PanelPad,
-  useInstanceInfo,
-  type FailureInfo,
-} from "../../../_instance-kit.tsx";
-import { Blank, Mono, Muted, Panel, Section, TableActionsHead } from "../../../_kit.tsx";
-import { readConsoleState, type InstanceSummary } from "../../../_lib/console.ts";
-import { absoluteTime, timeAgo } from "../../../_lib/format.ts";
+  type Failure,
+} from "../../../_shared/ui/feedback.tsx";
+import { RowMenu } from "../../../_deployments/ui.tsx";
+import { GroupPicker, IdentityShell, SecretOnceField } from "../../../_identity/ui.tsx";
+import { CodeBlock, ensureConsole, PanelPad, useInstanceInfo } from "../../../_instance/ui.tsx";
+import {
+  Blank,
+  Mono,
+  Muted,
+  Panel,
+  Section,
+  TableActionsHead,
+  CopyChip,
+  LoadingRows,
+  NeedsScope,
+  Note,
+  PageHeader,
+  Unpaired,
+} from "../../../_shared/ui/ui.tsx";
+import { readConsoleState, type InstanceSummary } from "../../../_console/console.ts";
+import { absoluteTime, timeAgo } from "../../../_shared/runner/format.ts";
 import {
   buildNoiteIdEnvSnippet,
   clientAllowedLabel,
@@ -59,9 +63,8 @@ import {
   updateIdentityClient,
   type IdentityClient,
   type IdentityGroup,
-} from "../../../_lib/identity.ts";
-import { useConsoleRoute } from "../../../_lib/route.ts";
-import { CopyChip, LoadingRows, NeedsScope, Note, PageHeader, Unpaired } from "../../../_ui.tsx";
+} from "../../../_identity/identity.ts";
+import { useConsoleRoute } from "../../../_console/route.ts";
 
 const styles = stylex.create({
   cell: {
@@ -120,18 +123,6 @@ const styles = stylex.create({
   },
 });
 
-function failureOf(error: unknown): FailureInfo {
-  const info = failureInfo(error);
-  if (info !== null) {
-    return info;
-  }
-  return {
-    status: 0,
-    code: "error",
-    message: error instanceof Error ? error.message : String(error),
-  };
-}
-
 interface OneTimeClient {
   kind: "created" | "rotated";
   clientId: string;
@@ -162,7 +153,7 @@ function AppsBody({ instance, runnerUrl }: { instance: InstanceSummary; runnerUr
   const loading = atom(true);
   const loadError = atom<unknown | null>(null);
   const notice = atom<string | null>(null);
-  const actionError = atom<FailureInfo | null>(null);
+  const actionError = atom<Failure | null>(null);
 
   const dialogOpen = atom(false);
   const editingId = atom<string | null>(null);
@@ -173,7 +164,7 @@ function AppsBody({ instance, runnerUrl }: { instance: InstanceSummary; runnerUr
   const allowedMode = atom<"everyone" | "groups">("groups");
   const allowedGroups = atom<string[]>([]);
   const saving = atom(false);
-  const formError = atom<FailureInfo | null>(null);
+  const formError = atom<Failure | null>(null);
   const oneTime = atom<OneTimeClient | null>(null);
   const confirmDelete = atom<IdentityClient | null>(null);
   const deleting = atom(false);

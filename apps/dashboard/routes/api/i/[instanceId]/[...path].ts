@@ -3,11 +3,11 @@
 // unless small enough to replay after a 401 refresh.
 import { defineHandler } from "void";
 
-import { consoleOriginFor } from "../../../../pages/_lib/server/console-origin.ts";
-import { ConsoleError, errorResponse } from "../../../../pages/_lib/server/errors.ts";
-import { handleProxyRequest } from "../../../../pages/_lib/server/proxy.ts";
-import { dbFromContext, vaultKeyFromContext } from "../../../../pages/_lib/server/runtime.ts";
-import { currentConsoleSession } from "../../../../pages/_lib/server/session.ts";
+import { consoleOriginFor } from "../../../../pages/_server/console-origin.ts";
+import { ConsoleError, errorResponse } from "../../../../pages/_server/errors.ts";
+import { handleProxyRequest } from "../../../../pages/_server/proxy.ts";
+import { dbFromContext, vaultKeyFromContext } from "../../../../pages/_server/runtime.ts";
+import { currentConsoleSession } from "../../../../pages/_server/session.ts";
 
 function suffixFromUrl(pathname: string): string {
   const rest = pathname.startsWith("/api/i/") ? pathname.slice("/api/i/".length) : "";

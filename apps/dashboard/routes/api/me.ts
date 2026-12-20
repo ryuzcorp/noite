@@ -3,16 +3,16 @@
 // ?i=<id> when it is owned, else the most recently used instance.
 import { defineHandler } from "void";
 
-import { errorResponse } from "../../pages/_lib/server/errors.ts";
-import { dbFromContext } from "../../pages/_lib/server/runtime.ts";
-import { requireConsoleSession } from "../../pages/_lib/server/session.ts";
+import { errorResponse } from "../../pages/_server/errors.ts";
+import { dbFromContext } from "../../pages/_server/runtime.ts";
+import { requireConsoleSession } from "../../pages/_server/session.ts";
 import {
   getOwnedInstance,
   listInstances,
   mostRecentlyUsedInstance,
   toPublicInstance,
   type InstanceRow,
-} from "../../pages/_lib/server/store.ts";
+} from "../../pages/_server/store.ts";
 
 export const GET = defineHandler(async (c) => {
   try {

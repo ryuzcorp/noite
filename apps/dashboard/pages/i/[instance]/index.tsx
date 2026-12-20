@@ -11,7 +11,6 @@ import { atom, watch } from "ilha";
 import {
   ActivityRows,
   ensureConsole,
-  FailureNote,
   NewProjectDialog,
   PanelPad,
   ProjectCard,
@@ -20,19 +19,27 @@ import {
   openDeployEventStreams,
   uptimeLabel,
   useInstanceInfo,
-} from "../../_instance-kit.tsx";
-import { Panel, Section, Status } from "../../_kit.tsx";
-import type { AppMetric } from "../../_lib/api.ts";
+} from "../../_instance/ui.tsx";
+import { FailureNote } from "../../_shared/ui/feedback.tsx";
+import {
+  Panel,
+  Section,
+  Status,
+  LoadingRows,
+  PageHeader,
+  Row,
+  Unpaired,
+} from "../../_shared/ui/ui.tsx";
+import type { AppMetric } from "../../_shared/runner/api.ts";
 import {
   listAllProjects,
   projectCardModels,
   type DeploymentWithProject,
   type ProjectView,
-} from "../../_lib/api-instance.ts";
-import { readConsoleState, type InstanceSummary } from "../../_lib/console.ts";
-import { instanceHref, useConsoleRoute } from "../../_lib/route.ts";
-import { getMetrics } from "../../_lib/runner.ts";
-import { LoadingRows, PageHeader, Row, Unpaired } from "../../_ui.tsx";
+} from "../../_instance/client.ts";
+import { readConsoleState, type InstanceSummary } from "../../_console/console.ts";
+import { instanceHref, useConsoleRoute } from "../../_console/route.ts";
+import { getMetrics } from "../../_observability/client.ts";
 
 const styles = stylex.create({
   stack: {

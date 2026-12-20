@@ -8,7 +8,19 @@ import { button } from "coatx/button";
 import { colors } from "coatx/tokens.stylex";
 import { atom, watch } from "ilha";
 
-import { Dot, Mono as KitMono, Panel, Section, Status } from "../../../../../_kit.tsx";
+import {
+  Dot,
+  Mono as KitMono,
+  Muted,
+  Panel,
+  Section,
+  Status,
+  CopyChip,
+  LoadingRows,
+  Note,
+  PageHeader,
+  Row,
+} from "../../../../../_shared/ui/ui.tsx";
 import {
   cancelDeployment,
   deploymentRow,
@@ -21,9 +33,9 @@ import {
   promoteDeployment,
   type DeploymentAttempt,
   type ProjectDeployView,
-} from "../../../../../_lib/api-deploys.ts";
-import { hasScope } from "../../../../../_lib/console.ts";
-import { absoluteTime, shortSha, timeAgo } from "../../../../../_lib/format.ts";
+} from "../../../../../_deployments/api-deploys.ts";
+import { hasScope } from "../../../../../_console/console.ts";
+import { absoluteTime, shortSha, timeAgo } from "../../../../../_shared/runner/format.ts";
 import {
   opsCancelled,
   opsConfirmed,
@@ -32,24 +44,21 @@ import {
   opsStarted,
   opsSucceeded,
   OpsConfirm,
-} from "../../../../../_lib/machines.ts";
+} from "../../../../../_project/machines.ts";
 import {
   deploymentLog,
   newIdempotencyKey,
-  readStream,
   rollbackTarget,
-  type StreamFrame,
-} from "../../../../../_lib/runner.ts";
-import { projectHref, useConsoleRoute } from "../../../../../_lib/route.ts";
-import { CopyChip, LoadingRows, Note, PageHeader, Row, Subtle } from "../../../../../_ui.tsx";
+} from "../../../../../_deployments/client.ts";
+import { readStream, type StreamFrame } from "../../../../../_shared/runner/stream.ts";
+import { projectHref, useConsoleRoute } from "../../../../../_console/route.ts";
 import {
   ConfirmDialog,
-  createNotifier,
   FailureNote,
   failureOf,
-  ToastRegion,
   type Failure,
-} from "../../../../../_deploys-kit.tsx";
+} from "../../../../../_shared/ui/feedback.tsx";
+import { createNotifier, ToastRegion } from "../../../../../_deployments/ui.tsx";
 
 const STREAM_TAIL = 300;
 
@@ -371,7 +380,7 @@ export default function DeploymentDetailPage() {
         void load();
       }
     } catch (error) {
-      const problem = failureOf(error);
+      const problem = failureOf(error) ?? { status: 0, code: "error", message: String(error) };
       confirm.set(opsFailed(sending, `${problem.code}: ${problem.message}`));
     }
   }
@@ -407,7 +416,7 @@ export default function DeploymentDetailPage() {
         </Link>
       </div>
 
-      <FailureNote failure={failure()} scope="project:read" title="Deployment read failed" />
+      <FailureNote error={failure()} scope="project:read" title="Deployment read failed" />
 
       {loading() && detail === null ? (
         <LoadingRows count={3} />
@@ -465,7 +474,7 @@ export default function DeploymentDetailPage() {
                 <span class={stylex.attrs(styles.factLabel).class}>Commit</span>
                 <span class={stylex.attrs(styles.factValue).class}>
                   {detail.sha === "" ? (
-                    <Subtle>No SHA recorded</Subtle>
+                    <Muted>No SHA recorded</Muted>
                   ) : (
                     <CopyChip value={detail.sha} display={shortSha(detail.sha)} />
                   )}

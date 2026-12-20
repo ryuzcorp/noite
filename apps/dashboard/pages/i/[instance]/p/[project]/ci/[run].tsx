@@ -8,21 +8,23 @@ import { colors } from "coatx/tokens.stylex";
 import { atom, watch } from "ilha";
 import type { View } from "ilha";
 
-import { Actions, MutedText, Stack, TightStack } from "../../../../../_config-kit.tsx";
-import { Panel, Section, Status } from "../../../../../_kit.tsx";
-import type { CiRun, CiRunLog } from "../../../../../_lib/api.ts";
-import { hasScope, readSession } from "../../../../../_lib/console.ts";
-import { absoluteTime, shortSha, timeAgo } from "../../../../../_lib/format.ts";
-import { projectHref, useConsoleRoute } from "../../../../../_lib/route.ts";
+import { Actions, MutedText, Stack, TightStack } from "../../../../../_project/config-ui.tsx";
 import {
-  cancelCiRun,
-  ciRunLog,
-  ciRunStatus,
-  rerunCi,
-  RunnerError,
-} from "../../../../../_lib/runner.ts";
-import { CopyChip, LoadingRows, Mono, NeedsScope } from "../../../../../_ui.tsx";
-import { ciDuration, ciIsTerminal, ciStatus } from "../ci.tsx";
+  Panel,
+  Section,
+  Status,
+  CopyChip,
+  LoadingRows,
+  NeedsScope,
+} from "../../../../../_shared/ui/ui.tsx";
+import type { CiRun, CiRunLog } from "../../../../../_shared/runner/api.ts";
+import { hasScope, readSession } from "../../../../../_console/console.ts";
+import { absoluteTime, shortSha, timeAgo } from "../../../../../_shared/runner/format.ts";
+import { projectHref, useConsoleRoute } from "../../../../../_console/route.ts";
+import { cancelCiRun, ciRunLog, ciRunStatus, rerunCi } from "../../../../../_deployments/client.ts";
+import { RunnerError } from "../../../../../_shared/runner/transport.ts";
+import { MonoBlock } from "../../../../../_shared/ui/ui.tsx";
+import { ciDuration, ciIsTerminal, ciStatus } from "../../../../../_deployments/ui.tsx";
 
 const trStyle = stylex.create({
   grid: {
@@ -276,7 +278,7 @@ export default function CiRunPage() {
             {log === null ? (
               <MutedText>No log loaded.</MutedText>
             ) : (
-              <Mono label="Run log" text={log.log === "" ? "(empty log)" : log.log} />
+              <MonoBlock label="Run log" text={log.log === "" ? "(empty log)" : log.log} />
             )}
           </Section>
         </>

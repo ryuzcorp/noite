@@ -9,12 +9,12 @@ import {
   completeConnect,
   oauthNonceCookieName,
   readCookie,
-} from "../../pages/_lib/server/connect.ts";
-import { allowsLoopbackTargets, consoleOriginFor } from "../../pages/_lib/server/console-origin.ts";
-import { ConsoleError } from "../../pages/_lib/server/errors.ts";
-import { dbFromContext, vaultKeyFromContext } from "../../pages/_lib/server/runtime.ts";
-import { currentConsoleSession, sessionCookie } from "../../pages/_lib/server/session.ts";
-import { getPending, type PendingRow } from "../../pages/_lib/server/store.ts";
+} from "../../pages/_server/connect.ts";
+import { allowsLoopbackTargets, consoleOriginFor } from "../../pages/_server/console-origin.ts";
+import { ConsoleError } from "../../pages/_server/errors.ts";
+import { dbFromContext, vaultKeyFromContext } from "../../pages/_server/runtime.ts";
+import { currentConsoleSession, sessionCookie } from "../../pages/_server/session.ts";
+import { getPending, type PendingRow } from "../../pages/_server/store.ts";
 
 function redirect(location: string, cookies: string[]): Response {
   const headers = new Headers({

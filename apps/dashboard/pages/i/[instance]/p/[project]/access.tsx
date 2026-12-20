@@ -11,27 +11,31 @@ import { atom, watch } from "ilha";
 
 import {
   Actions,
-  ConfirmDialog,
-  ErrorText,
   FieldBox,
   MutedText,
   Stack,
   TightStack,
-} from "../../../../_config-kit.tsx";
-import { GroupPicker } from "../../../../_identity-kit.tsx";
-import { failureInfo, PanelPad, type FailureInfo } from "../../../../_instance-kit.tsx";
-import { Muted, Panel, Section } from "../../../../_kit.tsx";
-import { readSession } from "../../../../_lib/console.ts";
-import { listIdentityGroups, type IdentityGroup } from "../../../../_lib/identity.ts";
+} from "../../../../_project/config-ui.tsx";
+import {
+  ConfirmDialog,
+  ErrorText,
+  failureOf,
+  FailureNote,
+  type Failure,
+} from "../../../../_shared/ui/feedback.tsx";
+import { GroupPicker } from "../../../../_identity/ui.tsx";
+import { PanelPad } from "../../../../_instance/ui.tsx";
+import { Muted, Panel, Section, LoadingRows, NeedsScope } from "../../../../_shared/ui/ui.tsx";
+import { readSession } from "../../../../_console/console.ts";
+import { listIdentityGroups, type IdentityGroup } from "../../../../_identity/identity.ts";
 import {
   getProjectProtection,
   protectionChanged,
   putProjectProtection,
   type ProjectProtection,
-} from "../../../../_lib/protection.ts";
-import { useConsoleRoute } from "../../../../_lib/route.ts";
-import { SettingsSubNav } from "../../../../_project-kit.tsx";
-import { LoadingRows, NeedsScope } from "../../../../_ui.tsx";
+} from "../../../../_project/protection.ts";
+import { useConsoleRoute } from "../../../../_console/route.ts";
+import { SettingsSubNav } from "../../../../_project/ui.tsx";
 
 const styles = stylex.create({
   stack: {
@@ -100,18 +104,6 @@ const styles = stylex.create({
   },
 });
 
-function failureOf(error: unknown): FailureInfo {
-  const info = failureInfo(error);
-  if (info !== null) {
-    return info;
-  }
-  return {
-    status: 0,
-    code: "error",
-    message: error instanceof Error ? error.message : String(error),
-  };
-}
-
 export default function ProjectAccessPage() {
   const route = useConsoleRoute();
   const runnerUrl = route.runnerUrl;
@@ -121,7 +113,7 @@ export default function ProjectAccessPage() {
 
   const loading = atom(true);
   const loadError = atom<unknown | null>(null);
-  const actionError = atom<FailureInfo | null>(null);
+  const actionError = atom<Failure | null>(null);
   const notice = atom<string | null>(null);
   const saving = atom(false);
 
@@ -206,14 +198,7 @@ export default function ProjectAccessPage() {
     <Stack>
       <SettingsSubNav section="access" instanceId={route.instanceId} projectRef={projectRef} />
       <Section title="Sign in with Noite ID">
-        {loadError() === null ? null : (
-          <NeedsScope
-            status={failureOf(loadError()).status}
-            code={failureOf(loadError()).code}
-            message={failureOf(loadError()).message}
-            scope="project:read"
-          />
-        )}
+        {loadError() === null ? null : <FailureNote error={loadError()} scope="project:read" />}
         {loading() ? (
           <LoadingRows count={3} />
         ) : loadError() !== null ? null : (

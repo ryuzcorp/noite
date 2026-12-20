@@ -29,17 +29,29 @@ import {
 import { colors } from "coatx/tokens.stylex";
 import { atom, watch } from "ilha";
 
-import { Actions, ErrorText, Field, ModalDialog, TightStack } from "../../../_config-kit.tsx";
-import { IdentityShell } from "../../../_identity-kit.tsx";
+import { Actions, Field, TightStack } from "../../../_project/config-ui.tsx";
 import {
-  ensureConsole,
-  failureInfo,
+  ErrorText,
+  ModalDialog,
+  failureOf,
   FailureNote,
-  type FailureInfo,
-} from "../../../_instance-kit.tsx";
-import { Blank, Muted, Panel, Section } from "../../../_kit.tsx";
-import { readConsoleState, type InstanceSummary } from "../../../_lib/console.ts";
-import { absoluteTime, timeAgo } from "../../../_lib/format.ts";
+  type Failure,
+} from "../../../_shared/ui/feedback.tsx";
+import { IdentityShell } from "../../../_identity/ui.tsx";
+import { ensureConsole } from "../../../_instance/ui.tsx";
+import {
+  Blank,
+  Muted,
+  Panel,
+  Section,
+  LoadingRows,
+  NeedsScope,
+  Note,
+  PageHeader,
+  Unpaired,
+} from "../../../_shared/ui/ui.tsx";
+import { readConsoleState, type InstanceSummary } from "../../../_console/console.ts";
+import { absoluteTime, timeAgo } from "../../../_shared/runner/format.ts";
 import {
   addIdentityGroupMember,
   createIdentityGroup,
@@ -49,9 +61,8 @@ import {
   removeIdentityGroupMember,
   type IdentityGroup,
   type IdentityUser,
-} from "../../../_lib/identity.ts";
-import { useConsoleRoute } from "../../../_lib/route.ts";
-import { LoadingRows, NeedsScope, Note, PageHeader, Unpaired } from "../../../_ui.tsx";
+} from "../../../_identity/identity.ts";
+import { useConsoleRoute } from "../../../_console/route.ts";
 
 const styles = stylex.create({
   nameButton: {
@@ -105,18 +116,6 @@ const styles = stylex.create({
   },
 });
 
-function failureOf(error: unknown): FailureInfo {
-  const info = failureInfo(error);
-  if (info !== null) {
-    return info;
-  }
-  return {
-    status: 0,
-    code: "error",
-    message: error instanceof Error ? error.message : String(error),
-  };
-}
-
 function userLabel(user: IdentityUser): string {
   if (user.name.trim() !== "") {
     return user.name;
@@ -137,17 +136,17 @@ function GroupsBody({ instance, runnerUrl }: { instance: InstanceSummary; runner
   const loading = atom(true);
   const loadError = atom<unknown | null>(null);
   const notice = atom<string | null>(null);
-  const actionError = atom<FailureInfo | null>(null);
+  const actionError = atom<Failure | null>(null);
 
   const newOpen = atom(false);
   const newName = atom("");
   const newBusy = atom(false);
-  const newError = atom<FailureInfo | null>(null);
+  const newError = atom<Failure | null>(null);
 
   const selected = atom<IdentityGroup | null>(null);
   const members = atom<string[] | null>(null);
   const sheetLoading = atom(false);
-  const sheetError = atom<FailureInfo | null>(null);
+  const sheetError = atom<Failure | null>(null);
   const addUserId = atom("");
   const sheetWorking = atom(false);
 

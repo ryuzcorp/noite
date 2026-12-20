@@ -15,62 +15,26 @@ import {
 } from "coatx/table";
 import { atom, watch } from "ilha";
 
+import { Actions, Field, MutedText, Stack, TightStack } from "../../../../_project/config-ui.tsx";
+import { ErrorText, ModalDialog } from "../../../../_shared/ui/feedback.tsx";
 import {
-  Actions,
-  ErrorText,
-  Field,
-  ModalDialog,
-  MutedText,
-  Stack,
-  TightStack,
-} from "../../../../_config-kit.tsx";
-import { Blank, Mono, Panel, Section, Status } from "../../../../_kit.tsx";
-import type { CiRun } from "../../../../_lib/api.ts";
-import { hasScope, readSession } from "../../../../_lib/console.ts";
-import { absoluteTime, shortSha, span, timeAgo } from "../../../../_lib/format.ts";
-import { projectHref, useConsoleRoute } from "../../../../_lib/route.ts";
-import { listCiRuns, queueCiRun, RunnerError, shaError } from "../../../../_lib/runner.ts";
-import { DeploymentsSubNav } from "../../../../_project-kit.tsx";
-import { CopyChip, LoadingRows, NeedsScope } from "../../../../_ui.tsx";
-
-const TERMINAL: Record<string, true> = {
-  cancelled: true,
-  completed: true,
-  error: true,
-  failed: true,
-  failure: true,
-  skipped: true,
-  success: true,
-  succeeded: true,
-  timed_out: true,
-};
-
-interface Failure {
-  status: number;
-  code: string;
-  message: string;
-}
-
-function failureOf(error: unknown): Failure {
-  return error instanceof RunnerError
-    ? { code: error.code, message: error.message, status: error.status }
-    : { code: "error", message: String(error), status: 0 };
-}
-
-export function ciStatus(run: CiRun): string {
-  return run.conclusion ?? run.status;
-}
-
-export function ciIsTerminal(run: CiRun): boolean {
-  return TERMINAL[ciStatus(run).toLowerCase()] === true;
-}
-
-export function ciDuration(run: CiRun): string {
-  if (!ciIsTerminal(run)) {
-    return "in progress";
-  }
-  return span(run.createdAt, run.updatedAt);
-}
+  Blank,
+  Mono,
+  Panel,
+  Section,
+  Status,
+  CopyChip,
+  LoadingRows,
+  NeedsScope,
+} from "../../../../_shared/ui/ui.tsx";
+import type { CiRun } from "../../../../_shared/runner/api.ts";
+import { hasScope, readSession } from "../../../../_console/console.ts";
+import { absoluteTime, shortSha, timeAgo } from "../../../../_shared/runner/format.ts";
+import { projectHref, useConsoleRoute } from "../../../../_console/route.ts";
+import { listCiRuns, queueCiRun, shaError } from "../../../../_deployments/client.ts";
+import { DeploymentsSubNav } from "../../../../_project/ui.tsx";
+import { ciDuration, ciStatus } from "../../../../_deployments/ui.tsx";
+import { failureOf, type Failure } from "../../../../_shared/ui/feedback.tsx";
 
 function shortRunId(runId: string): string {
   return runId.length > 12 ? `${runId.slice(0, 12)}…` : runId;

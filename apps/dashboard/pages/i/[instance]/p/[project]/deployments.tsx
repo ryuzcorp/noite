@@ -10,7 +10,7 @@ import { nativeSelect } from "coatx/native-select";
 import { colors } from "coatx/tokens.stylex";
 import { atom, watch } from "ilha";
 
-import { Blank, Panel, Section, Status } from "../../../../_kit.tsx";
+import { Blank, Panel, Section, Status, LoadingRows } from "../../../../_shared/ui/ui.tsx";
 import {
   DEPLOYMENT_STATUS_FILTERS,
   deploymentFilters,
@@ -23,9 +23,9 @@ import {
   type DeploymentAttempt,
   type DeploymentRow,
   type FilterChoice,
-} from "../../../../_lib/api-deploys.ts";
-import { hasScope, readSession } from "../../../../_lib/console.ts";
-import { shortSha } from "../../../../_lib/format.ts";
+} from "../../../../_deployments/api-deploys.ts";
+import { hasScope, readSession } from "../../../../_console/console.ts";
+import { shortSha } from "../../../../_shared/runner/format.ts";
 import {
   opsCancelled,
   opsConfirmed,
@@ -34,34 +34,35 @@ import {
   opsStarted,
   opsSucceeded,
   OpsConfirm,
-} from "../../../../_lib/machines.ts";
+} from "../../../../_project/machines.ts";
+import { getProject } from "../../../../_instance/client.ts";
 import {
-  getProject,
   listDeployments,
-  listTargets,
   newIdempotencyKey,
-  readStream,
   rollbackTarget,
-} from "../../../../_lib/runner.ts";
-import { projectHref, useConsoleRoute } from "../../../../_lib/route.ts";
-import { LoadingRows } from "../../../../_ui.tsx";
+} from "../../../../_deployments/client.ts";
+import { listTargets } from "../../../../_observability/client.ts";
+import { readStream } from "../../../../_shared/runner/stream.ts";
+import { projectHref, useConsoleRoute } from "../../../../_console/route.ts";
 import {
   ConfirmDialog,
-  createNotifier,
-  DeploymentList,
   FailureNote,
   failureOf,
-  ToastRegion,
   type Failure,
+} from "../../../../_shared/ui/feedback.tsx";
+import {
+  createNotifier,
+  DeploymentList,
+  ToastRegion,
   type RowMenuAction,
-} from "../../../../_deploys-kit.tsx";
-import type { Project, TargetSummary } from "../../../../_lib/api.ts";
+} from "../../../../_deployments/ui.tsx";
+import type { Project, TargetSummary } from "../../../../_shared/runner/api.ts";
 import {
   DeploymentsSubNav,
   deriveGitUrl,
   gitDeployCommands,
   voidDeployCommands,
-} from "../../../../_project-kit.tsx";
+} from "../../../../_project/ui.tsx";
 
 const styles = stylex.create({
   stack: {
@@ -422,7 +423,7 @@ export default function DeploymentsPage() {
       pending.set(null);
       void loadFirst();
     } catch (error) {
-      const problem = failureOf(error);
+      const problem = failureOf(error) ?? { status: 0, code: "error", message: String(error) };
       confirm.set(opsFailed(sending, `${problem.code}: ${problem.message}`));
     }
   }
@@ -535,7 +536,7 @@ export default function DeploymentsPage() {
         </div>
       </Section>
 
-      <FailureNote failure={failure()} scope="project:read" title="Deployments failed" />
+      <FailureNote error={failure()} scope="project:read" title="Deployments failed" />
 
       {loading() && attempts.length === 0 ? (
         <LoadingRows count={4} />

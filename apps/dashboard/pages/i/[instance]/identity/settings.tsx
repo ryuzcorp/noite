@@ -16,27 +16,36 @@ import {
 import { colors } from "coatx/tokens.stylex";
 import { atom, watch } from "ilha";
 
-import { ConfirmDialog } from "../../../_config-kit.tsx";
-import { IdentityShell } from "../../../_identity-kit.tsx";
 import {
-  ensureConsole,
-  failureInfo,
+  ConfirmDialog,
+  failureOf,
   FailureNote,
-  PanelPad,
-  type FailureInfo,
-} from "../../../_instance-kit.tsx";
-import { Blank, Mono, Muted, Panel, Section } from "../../../_kit.tsx";
-import { readConsoleState, type InstanceSummary } from "../../../_lib/console.ts";
-import { absoluteTime, timeAgo } from "../../../_lib/format.ts";
+  type Failure,
+} from "../../../_shared/ui/feedback.tsx";
+import { IdentityShell } from "../../../_identity/ui.tsx";
+import { ensureConsole, PanelPad } from "../../../_instance/ui.tsx";
+import {
+  Blank,
+  Mono,
+  Muted,
+  Panel,
+  Section,
+  LoadingRows,
+  NeedsScope,
+  Note,
+  PageHeader,
+  Unpaired,
+} from "../../../_shared/ui/ui.tsx";
+import { readConsoleState, type InstanceSummary } from "../../../_console/console.ts";
+import { absoluteTime, timeAgo } from "../../../_shared/runner/format.ts";
 import {
   getIdentitySignupSetting,
   listIdentitySigningKeys,
   rotateIdentitySigningKey,
   setIdentitySignupSetting,
   type IdentitySigningKey,
-} from "../../../_lib/identity.ts";
-import { useConsoleRoute } from "../../../_lib/route.ts";
-import { LoadingRows, NeedsScope, Note, PageHeader, Unpaired } from "../../../_ui.tsx";
+} from "../../../_identity/identity.ts";
+import { useConsoleRoute } from "../../../_console/route.ts";
 
 const styles = stylex.create({
   switchRow: {
@@ -58,18 +67,6 @@ const styles = stylex.create({
   },
 });
 
-function failureOf(error: unknown): FailureInfo {
-  const info = failureInfo(error);
-  if (info !== null) {
-    return info;
-  }
-  return {
-    status: 0,
-    code: "error",
-    message: error instanceof Error ? error.message : String(error),
-  };
-}
-
 function SettingsBody({ instance, runnerUrl }: { instance: InstanceSummary; runnerUrl: string }) {
   const canAdmin = instance.scopes.includes("instance:admin");
   const signupOpen = atom<boolean | null>(null);
@@ -77,11 +74,11 @@ function SettingsBody({ instance, runnerUrl }: { instance: InstanceSummary; runn
   const loading = atom(true);
   const loadError = atom<unknown | null>(null);
   const notice = atom<string | null>(null);
-  const actionError = atom<FailureInfo | null>(null);
+  const actionError = atom<Failure | null>(null);
   const toggling = atom(false);
   const confirmRotate = atom(false);
   const rotating = atom(false);
-  const rotateError = atom<FailureInfo | null>(null);
+  const rotateError = atom<Failure | null>(null);
 
   async function loadAll(): Promise<void> {
     if (!canAdmin) {
