@@ -24,7 +24,7 @@
  *   config) and the tailer read one file even when the ENV line is dropped.
  */
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 
 import {
@@ -187,7 +187,13 @@ if (import.meta.main) {
     readFileSync(path.join(root, rel), "utf-8");
 
   const dockerfile = read("docker/Dockerfile");
-  const config = read("apps/runner/src/config.rs");
+
+  // The runner config is a module dir (config/mod.rs + sections); the pins
+  // below live across those files, so read them all as one source.
+  const config = readdirSync(path.join(root, "apps/runner/src/config"))
+    .filter((f) => f.endsWith(".rs"))
+    .map((f) => read(path.join("apps/runner/src/config", f)))
+    .join("\n");
 
   let failed = false;
 
