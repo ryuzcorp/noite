@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use crate::api_error::ApiError;
 use crate::authority::{Access, Scope};
 use crate::host::storage as host_storage;
-use crate::service::storage as svc;
+use crate::service::data::kv as svc;
 use crate::AppState;
 
 use super::farol_data::{resolve_scope, run_mutation, scrub_error, segment, TargetQuery};

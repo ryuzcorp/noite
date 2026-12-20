@@ -800,11 +800,12 @@ async fn live_schema_dump(
     if database.is_empty() || database.starts_with('-') {
         return Err(ApiError::bad("unknown D1 database"));
     }
-    let tables = crate::service::storage::d1_tables(state, &app.id, None, database).await?;
+    let tables = crate::service::data::d1::d1_tables(state, &app.id, None, database).await?;
     let mut creates = Vec::new();
     for table in &tables.tables {
         let schema =
-            crate::service::storage::d1_schema(state, &app.id, None, database, &table.name).await?;
+            crate::service::data::d1::d1_schema(state, &app.id, None, database, &table.name)
+                .await?;
         if let Some(sql) = schema.sql {
             creates.push((table.name.clone(), sql));
         }
@@ -819,7 +820,7 @@ async fn live_schema_dump(
         database,
     )
     .await
-    .map_err(crate::service::storage::error)?;
+    .map_err(crate::service::data::error)?;
     let schema = render_schema_dump(&creates, &applied);
     if schema.len() > MAX_SCHEMA_CHARS {
         return Err(ApiError::bad(

@@ -1653,7 +1653,7 @@ pub async fn patch_settings(
         audit_result(&state.pool, access, "settings.limits", &project, outcome).await?;
     }
     if let Some(enabled) = body.browser_telemetry {
-        let outcome = service::browser_telemetry::set(state, &project, enabled, "admin")
+        let outcome = service::telemetry::browser_set(state, &project, enabled, "admin")
             .await
             .map_err(scrub);
         audit_result(
@@ -1724,7 +1724,7 @@ async fn get_settings_inner(
     let last_request_at = crate::db::last_edge_minute(&state.pool, &app.id)
         .await
         .map_err(|e| scrub(ApiError::internal(format!("activity read failed: {e}"))))?;
-    let browser_telemetry = service::browser_telemetry::get(state, &app.id)
+    let browser_telemetry = service::telemetry::browser_get(state, &app.id)
         .await
         .map_err(scrub)?;
     let mut projects = [Project {

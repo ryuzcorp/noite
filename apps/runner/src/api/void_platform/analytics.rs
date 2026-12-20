@@ -1043,7 +1043,7 @@ pub async fn settings_handler(
             "Set \"enabled\" to true or false.".into(),
         );
     };
-    match service::browser_telemetry::set(&state, &app.id, enabled, &access.principal_id).await {
+    match service::telemetry::browser_set(&state, &app.id, enabled, &access.principal_id).await {
         Ok(enabled) => {
             audit_setting(&state.pool, &access, &app.id, "ok").await;
             (
