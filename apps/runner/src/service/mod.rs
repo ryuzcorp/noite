@@ -5,8 +5,8 @@
 //! plain-text message). Nothing here knows about axum extractors, and nothing
 //! in `crate::api` is imported from here.
 
-pub mod browser_telemetry;
 pub mod builds;
+pub mod data;
 pub mod deployments;
 pub mod deploys;
 pub(crate) mod detached;
@@ -29,14 +29,10 @@ pub mod observe;
 pub(crate) mod project_lock;
 pub mod projects;
 pub mod source;
-pub mod storage;
 pub mod telemetry;
+/// Per-app move (stack spec §7): export, artifact verification, import
+/// (parse/plan, apply, resume) and the read-only verification projection.
 pub mod transfer;
-/// Read-only transfer artifact verification and the importer that installs
-/// a verified artifact into a held, empty destination (stack spec §7).
-pub(crate) mod transfer_artifact;
-pub(crate) mod transfer_import;
-pub(crate) mod transfer_verification;
 pub mod update_check;
 
 #[cfg(test)]

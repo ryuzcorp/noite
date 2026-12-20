@@ -338,7 +338,7 @@ pub async fn set_recording(
     recording: bool,
 ) -> Result<AnalyticsSettings, ApiError> {
     let app = resolve_project(state, access, project, Scope::ProjectDeploy).await?;
-    match service::browser_telemetry::set(state, &app.id, recording, &access.principal_id).await {
+    match service::telemetry::browser_set(state, &app.id, recording, &access.principal_id).await {
         Ok(recording) => {
             audit_settings(state, access, &app.id, "ok").await;
             Ok(AnalyticsSettings { recording })

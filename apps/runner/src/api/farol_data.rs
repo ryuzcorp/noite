@@ -89,7 +89,7 @@ use crate::deployment_target;
 use crate::host::storage as host_storage;
 use crate::host::{exec, storage::r2 as r2_host};
 use crate::models::{App, Environment};
-use crate::service::storage as svc;
+use crate::service::data as svc;
 use crate::AppState;
 
 /// Concurrent R2 transfers (uploads plus streaming downloads) before 503.
@@ -986,7 +986,7 @@ pub async fn d1_tables(
     )
     .await?;
     let database = segment(database, "database")?;
-    svc::d1_tables(state, &resolved.app.id, resolved.env.as_ref(), database)
+    svc::d1::d1_tables(state, &resolved.app.id, resolved.env.as_ref(), database)
         .await
         .map_err(scrub_error)
 }
@@ -1011,7 +1011,7 @@ pub async fn d1_schema(
     .await?;
     let database = segment(database, "database")?;
     let table = segment(table, "table")?;
-    svc::d1_schema(
+    svc::d1::d1_schema(
         state,
         &resolved.app.id,
         resolved.env.as_ref(),
@@ -1051,7 +1051,7 @@ pub async fn d1_rows(
         filters: body.filters,
         search: body.search,
     };
-    svc::d1_rows(
+    svc::d1::d1_rows(
         state,
         &resolved.app.id,
         resolved.env.as_ref(),
@@ -1097,7 +1097,7 @@ pub async fn d1_write_op(
         &resolved.app.user_id,
         resolved.target_id.as_deref(),
         move || async move {
-            svc::d1_write(
+            svc::d1::d1_write(
                 &task_state,
                 &task_app.id,
                 task_env.as_ref(),
@@ -1152,7 +1152,7 @@ pub async fn d1_delete_rows(
         &resolved.app.user_id,
         resolved.target_id.as_deref(),
         move || async move {
-            let deleted = svc::d1_delete_rows(
+            let deleted = svc::d1::d1_delete_rows(
                 &task_state,
                 &task_app.id,
                 task_env.as_ref(),
@@ -1835,7 +1835,7 @@ pub async fn r2_objects(
         cursor: cursor.map(str::to_string),
         limit,
     };
-    svc::r2_list(
+    svc::r2::r2_list(
         state,
         &resolved.app.id,
         resolved.env.as_ref(),
@@ -1874,7 +1874,7 @@ pub async fn r2_object(
     if !r2_host::r2_key_ok(key) {
         return Err(ApiError::bad("invalid key"));
     }
-    svc::r2_get(state, &resolved.app.id, resolved.env.as_ref(), bucket, key)
+    svc::r2::r2_get(state, &resolved.app.id, resolved.env.as_ref(), bucket, key)
         .await
         .map_err(scrub_error)
 }
@@ -1939,7 +1939,7 @@ pub async fn r2_download(
         Err(e) => return e.into_response(),
     };
     let cap = (state.config.farol_r2_upload_cap as i64).max(host_storage::r2::R2_RAW_CAP);
-    let streamed = match svc::r2_raw_stream(
+    let streamed = match svc::r2::r2_raw_stream(
         state,
         &resolved.app.id,
         resolved.env.as_ref(),
@@ -2293,7 +2293,7 @@ pub async fn r2_delete(
         &resolved.app.user_id,
         resolved.target_id.as_deref(),
         move || async move {
-            let deleted = svc::r2_delete_many(
+            let deleted = svc::r2::r2_delete_many(
                 &task_state,
                 &task_app.id,
                 task_env.as_ref(),
@@ -2358,7 +2358,7 @@ pub async fn r2_delete_many(
         &resolved.app.user_id,
         resolved.target_id.as_deref(),
         move || async move {
-            let deleted = svc::r2_delete_many(
+            let deleted = svc::r2::r2_delete_many(
                 &task_state,
                 &task_app.id,
                 task_env.as_ref(),

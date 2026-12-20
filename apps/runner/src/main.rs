@@ -240,14 +240,14 @@ async fn main() -> anyhow::Result<()> {
     }
     // A killed transfer import leaves its spool directory behind; the age
     // sweep reaps those even if no further import arrives.
-    let swept = crate::service::transfer_import::sweep_orphaned_spools(&config).await;
+    let swept = crate::service::transfer::import::sweep_orphaned_spools(&config).await;
     if swept > 0 {
         tracing::info!(swept, "swept orphaned transfer-import spools on boot");
     }
     // A killed transfer export leaves its spool directory (including plaintext
     // `project.json` env) behind; clear orphaned export spools immediately at
     // boot before admitting any requests.
-    let swept = crate::service::transfer::sweep_orphaned_spools_on_boot(&config).await;
+    let swept = crate::service::transfer::export::sweep_orphaned_spools_on_boot(&config).await;
     if swept > 0 {
         tracing::info!(swept, "swept orphaned transfer-export spools on boot");
     }

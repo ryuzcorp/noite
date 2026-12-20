@@ -41,16 +41,18 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+use super::export::{
+    d1_cell_scope, CellView, D1View, ExportReceipt, Manifest, ObjectEntry, ProjectDoc, ProjectHead,
+    SecretsView, SourceView, EXCLUDED, SNAPSHOT_DETAIL,
+};
+use super::{
+    destination_key, normalize_prefix, MANIFEST_FORMAT, MAX_FENCE_ID_BYTES, MAX_OBJECT_KEY_BYTES,
+    MAX_OPERATION_KEY_BYTES, PROJECT_FORMAT,
+};
 use crate::config::canonical_transfer_endpoint;
 use crate::db;
 use crate::host::transfer::{self, Keys, Store};
 use crate::service::limits::LimitsView;
-use crate::service::transfer::{
-    d1_cell_scope, destination_key, normalize_prefix, CellView, D1View, ExportReceipt, Manifest,
-    ObjectEntry, ProjectDoc, ProjectHead, SecretsView, SourceView, EXCLUDED, MANIFEST_FORMAT,
-    MAX_FENCE_ID_BYTES, MAX_OBJECT_KEY_BYTES, MAX_OPERATION_KEY_BYTES, PROJECT_FORMAT,
-    SNAPSHOT_DETAIL,
-};
 
 /// Hard cap on the manifest bytes read into memory. The manifest is a small
 /// inventory document; anything past this is a broken or hostile artifact.
@@ -1708,7 +1710,7 @@ mod tests {
 
     use super::*;
     use crate::service::limits::LimitDefaults;
-    use crate::service::transfer::{
+    use crate::service::transfer::export::{
         CellView, Counts, DestinationView, EnvRecord, ExportReceipt, GitView, Manifest,
         ObjectEntry, ProjectDoc, ProjectHead, SecretsView, SnapshotView, SourceView, WakeView,
         EXCLUDED, SNAPSHOT_DETAIL,

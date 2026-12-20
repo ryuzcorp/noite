@@ -53,7 +53,7 @@ pub fn router_with_github(
             // 16 KiB at the route layer: the `Bytes` extractor can never
             // buffer past the beacon cap (413), whatever the peer sent.
             post(api::edge_beacon::beacon).layer(DefaultBodyLimit::max(
-                crate::service::browser_telemetry::BEACON_MAX_BYTES,
+                crate::service::telemetry::BEACON_MAX_BYTES,
             )),
         )
         .route("/v1/admin/stats", get(api::stats))

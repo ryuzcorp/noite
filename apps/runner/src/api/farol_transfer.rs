@@ -21,14 +21,14 @@ use axum::{
 
 use crate::api_error::ApiError;
 use crate::authority::{Access, Scope};
-use crate::service::transfer::{
-    self, CellView, D1View, DestinationView, ExportBody, ExportDestination, ExportReceipt, GitView,
+use crate::service::transfer::export::{
+    CellView, D1View, DestinationView, ExportBody, ExportDestination, ExportReceipt, GitView,
     SecretsView,
 };
-use crate::service::transfer_import::{
-    self, AbandonBody, AbandonReceipt, ImportBody, ImportReceipt, ImportSource,
+use crate::service::transfer::import::{
+    self as import, AbandonBody, AbandonReceipt, ImportBody, ImportReceipt, ImportSource,
 };
-use crate::service::transfer_verification::{
+use crate::service::transfer::verification::{
     self as verification, D1Binding, DurableObjectBinding, KvBinding, QueueBinding, R2Binding,
     TransferBindings, TransferVerification, VerificationAttempt, VerificationDomain,
     VerificationDomainSeal, VerificationIssue, VerificationManifest, VerificationTarget,
@@ -46,9 +46,7 @@ pub fn router() -> Router<AppState> {
         )
         .farol_route(
             "/projects/{project_id}/transfer/import",
-            post(import_handler).layer(DefaultBodyLimit::max(
-                transfer_import::MAX_IMPORT_BODY_BYTES,
-            )),
+            post(import_handler).layer(DefaultBodyLimit::max(import::MAX_IMPORT_BODY_BYTES)),
         )
         .farol_route(
             "/projects/{project_id}/transfer/import/abandon",
@@ -121,7 +119,7 @@ async fn export_handler(
     Path(project_id): Path<String>,
     Json(body): Json<ExportBody>,
 ) -> Result<Json<ExportReceipt>, ApiError> {
-    transfer::export(&state, &access, &project_id, body)
+    crate::service::transfer::export::export(&state, &access, &project_id, body)
         .await
         .map(Json)
 }
@@ -148,7 +146,7 @@ async fn import_handler(
     Path(project_id): Path<String>,
     Json(body): Json<ImportBody>,
 ) -> Result<Json<ImportReceipt>, ApiError> {
-    transfer_import::import(&state, &access, &project_id, body)
+    import::import(&state, &access, &project_id, body)
         .await
         .map(Json)
 }
@@ -175,7 +173,7 @@ async fn abandon_handler(
     Path(project_id): Path<String>,
     Json(body): Json<AbandonBody>,
 ) -> Result<Json<AbandonReceipt>, ApiError> {
-    transfer_import::abandon(&state, &access, &project_id, body)
+    import::abandon(&state, &access, &project_id, body)
         .await
         .map(Json)
 }
@@ -2027,7 +2025,7 @@ mod tests {
             .await
             .unwrap();
         let inline =
-            crate::service::transfer_verification::project_verification_in(&mut tx, None, &app.id)
+            crate::service::transfer::verification::project_verification_in(&mut tx, None, &app.id)
                 .await
                 .unwrap()
                 .expect("project");

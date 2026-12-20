@@ -1,5 +1,5 @@
 //! Tenant storage: inventory, D1 preview/write, DO, R2 (thin adapters over
-//! `service::storage`; upload/download bodies stay here because they need the
+//! `service::data`; upload/download bodies stay here because they need the
 //! request/response stream).
 use axum::{
     body::Body,
@@ -35,14 +35,14 @@ pub async fn app_storage(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    service::storage::list(&state, &id, None).await.map(Json)
+    service::data::list(&state, &id, None).await.map(Json)
 }
 
 pub async fn app_d1_tables(
     State(state): State<AppState>,
     Path((id, database_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    service::storage::d1_tables(&state, &id, None, &database_id)
+    service::data::d1::d1_tables(&state, &id, None, &database_id)
         .await
         .map(Json)
 }
@@ -51,7 +51,7 @@ pub async fn app_d1_schema(
     State(state): State<AppState>,
     Path((id, database_id, table)): Path<(String, String, String)>,
 ) -> impl IntoResponse {
-    service::storage::d1_schema(&state, &id, None, &database_id, &table)
+    service::data::d1::d1_schema(&state, &id, None, &database_id, &table)
         .await
         .map(Json)
 }
@@ -69,7 +69,7 @@ pub async fn app_d1_rows(
         filters: body.filters,
         search: body.search,
     };
-    service::storage::d1_rows(&state, &id, None, &database_id, &query)
+    service::data::d1::d1_rows(&state, &id, None, &database_id, &query)
         .await
         .map(Json)
 }
@@ -79,7 +79,7 @@ pub async fn app_d1_write(
     Path((id, database_id)): Path<(String, String)>,
     Json(body): Json<storage::d1::D1WriteBody>,
 ) -> impl IntoResponse {
-    service::storage::d1_write(
+    service::data::d1::d1_write(
         &state,
         &id,
         None,
@@ -98,7 +98,7 @@ pub async fn app_d1_delete_rows(
     Path((id, database_id)): Path<(String, String)>,
     Json(body): Json<storage::d1::D1DeleteRowsBody>,
 ) -> impl IntoResponse {
-    service::storage::d1_delete_rows(&state, &id, None, &database_id, &body.table, &body.keys)
+    service::data::d1::d1_delete_rows(&state, &id, None, &database_id, &body.table, &body.keys)
         .await
         .map(|deleted| Json(json!({ "ok": true, "deleted": deleted })))
 }
@@ -107,7 +107,7 @@ pub async fn app_do(
     State(state): State<AppState>,
     Path((id, class_name)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    service::storage::do_instances(&state, &id, None, &class_name)
+    service::data::durable::do_instances(&state, &id, None, &class_name)
         .await
         .map(Json)
 }
@@ -118,7 +118,7 @@ pub async fn app_r2(
     Query(q): Query<R2ListQuery>,
 ) -> impl IntoResponse {
     let limit = q.limit.unwrap_or(storage::r2::R2_PAGE_LIMIT);
-    service::storage::r2_list(
+    service::data::r2::r2_list(
         &state,
         &id,
         None,
@@ -136,7 +136,7 @@ pub async fn app_r2_object(
     Path((id, bucket)): Path<(String, String)>,
     Query(q): Query<R2ObjectQuery>,
 ) -> impl IntoResponse {
-    service::storage::r2_get(&state, &id, None, &bucket, &q.key)
+    service::data::r2::r2_get(&state, &id, None, &bucket, &q.key)
         .await
         .map(Json)
 }
@@ -258,7 +258,7 @@ pub async fn app_r2_put(
             &task_dest,
         )
         .await
-        .map_err(|e| service::storage::error(e).into_response())
+        .map_err(|e| service::data::error(e).into_response())
     })
     .await;
     match result {
@@ -294,13 +294,19 @@ pub async fn app_r2_raw(
     Path((id, bucket)): Path<(String, String)>,
     Query(q): Query<R2ObjectQuery>,
 ) -> Response {
-    let raw =
-        match service::storage::r2_raw(&state, &id, None, &bucket, &q.key, storage::r2::R2_RAW_CAP)
-            .await
-        {
-            Ok(raw) => raw,
-            Err(e) => return e.into_response(),
-        };
+    let raw = match service::data::r2::r2_raw(
+        &state,
+        &id,
+        None,
+        &bucket,
+        &q.key,
+        storage::r2::R2_RAW_CAP,
+    )
+    .await
+    {
+        Ok(raw) => raw,
+        Err(e) => return e.into_response(),
+    };
     let content_type = raw
         .content_type
         .unwrap_or_else(|| "application/octet-stream".to_string());
@@ -339,7 +345,7 @@ async fn detached_delete(
     keys: Vec<String>,
 ) -> Result<usize, ApiError> {
     match tokio::spawn(async move {
-        service::storage::r2_delete_many(&state, &id, None, &bucket, &keys).await
+        service::data::r2::r2_delete_many(&state, &id, None, &bucket, &keys).await
     })
     .await
     {

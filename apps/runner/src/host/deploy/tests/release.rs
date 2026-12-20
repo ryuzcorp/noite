@@ -99,7 +99,7 @@ async fn activation_seal_matches_the_effective_config_read() {
         .expect("record serving sha");
 
     let verification =
-        crate::service::transfer_verification::project_verification(&pool, None, &app.id)
+        crate::service::transfer::verification::project_verification(&pool, None, &app.id)
             .await
             .expect("verification read")
             .expect("project");

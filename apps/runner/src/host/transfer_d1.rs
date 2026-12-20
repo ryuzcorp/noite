@@ -2340,11 +2340,12 @@ mod tests {
         release_transfer_scratch, transfer_scratch_credentials, CredentialProvider, Credentials,
         MintedKey, ProviderSetting, StoreAccess,
     };
-    use crate::service::transfer::{
-        destination_key, CellView, Counts, D1View, DestinationView, ExportReceipt, GitView,
-        Manifest, ObjectEntry, ProjectDoc, ProjectHead, SecretsView, SnapshotView, SourceView,
-        WakeView, EXCLUDED, MANIFEST_FORMAT, PROJECT_FORMAT, SNAPSHOT_DETAIL,
+    use crate::service::transfer::export::{
+        CellView, Counts, D1View, DestinationView, ExportReceipt, GitView, Manifest, ObjectEntry,
+        ProjectDoc, ProjectHead, SecretsView, SnapshotView, SourceView, WakeView, EXCLUDED,
+        SNAPSHOT_DETAIL,
     };
+    use crate::service::transfer::{destination_key, MANIFEST_FORMAT, PROJECT_FORMAT};
     use futures::future::BoxFuture;
     use std::sync::Mutex;
 
@@ -3653,8 +3654,8 @@ mod tests {
 
         // The import's production gate runs the same seeded fixture through
         // the authenticated non-versioned probe and detached verifier. This
-        // is the path `service::transfer_import::install` calls, not a stub.
-        let gate = crate::service::transfer_import::verify_materialized_d1(
+        // is the path `service::transfer::import::install` calls, not a stub.
+        let gate = crate::service::transfer::import_plan::verify_materialized_d1(
             "import-verify".into(),
             artifact.clone(),
             target_scratch.clone(),

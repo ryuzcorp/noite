@@ -19,7 +19,7 @@
 //!
 //! Visitor headers forwarded as-is: `Origin`, `Sec-Fetch-Site`,
 //! `User-Agent`, `Sec-CH-UA`, `Sec-CH-UA-Mobile`, `Cookie`. All enforcement
-//! lives in [`crate::service::browser_telemetry::submit_beacon`]. Country is
+//! lives in [`crate::service::telemetry::submit_beacon`]. Country is
 //! deliberately not read: this intake has no peer-IP trust context for
 //! `Cf-Ipcountry` (the access log's remote-IP rule does).
 
@@ -30,7 +30,7 @@ use axum::response::{IntoResponse, Response};
 use std::net::SocketAddr;
 
 use crate::host::env_gate::cookie_value;
-use crate::service::browser_telemetry::{submit_beacon, BeaconIdentity, BeaconRejection};
+use crate::service::telemetry::{submit_beacon, BeaconIdentity, BeaconRejection};
 use crate::AppState;
 
 /// Header carrying the boot-random edge-to-runner secret. The edge adds it
