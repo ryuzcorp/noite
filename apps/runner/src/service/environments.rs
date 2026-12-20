@@ -26,7 +26,7 @@ use super::env::name_valid;
 use super::projects::app_or_404;
 
 /// Well-formed id for audit-denial gating. Mirrors
-/// `crate::api::farol_data::auditable_id` (the data-route rule): kept as a
+/// `crate::api::v1::data::auditable_id` (the data-route rule): kept as a
 /// local copy so the service layer never imports the API layer.
 pub(crate) fn auditable_id(id: &str) -> bool {
     !id.is_empty()

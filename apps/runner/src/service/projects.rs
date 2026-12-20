@@ -5572,7 +5572,7 @@ async fn attach_last_requested(
 /// Datastore failure mapped for the client: the chain stays in the runner
 /// log (with the query context), the body stays a generic 500.
 pub(crate) fn internal(e: sqlx::Error) -> ApiError {
-    tracing::warn!(error = %format!("{e:#}"), "farol_projects: datastore read failed");
+    tracing::warn!(error = %format!("{e:#}"), "projects: datastore read failed");
     ApiError::internal("internal error")
 }
 
@@ -5754,7 +5754,7 @@ pub(crate) async fn require_mutation(
         Err(ApiError::Forbidden(message)) => {
             if let Some(project_id) = denied_project {
                 // Denials audit only for the grant's own project with a
-                // well-formed id — the data-route rule (`farol_data::auditable_id`
+                // well-formed id — the data-route rule (`crate::api::auditable_id`
                 // plus the resource check) — so a refused attempt cannot mint rows
                 // against arbitrary project strings.
                 if resource_owns_project(access, &project_id)

@@ -18,7 +18,7 @@ pub use common::{is_local_domain, is_localhost_domain};
 pub use edge::{EdgeAuthConfig, EdgeLimits, PublishGateOnError};
 pub use email::{EmailRecipientsPolicy, SmtpSecurity};
 pub use fleet::{APP_UID_MAX_END, APP_UID_MIN};
-pub use sandbox::{ContainerEngine, FarolSandboxPolicy};
+pub use sandbox::{ContainerEngine, SandboxPolicy};
 pub use storage::{TransferDestination, TransferImportLimits, TransferScratch, TransferSourceHost};
 pub use tenancy::Tenancy;
 pub use void_proxy::VoidProxyConfig;
@@ -53,7 +53,7 @@ use fleet::{API_UPSTREAM, APP_UID_RANGE, BUILD_UID_RANGE, FLEET_CPU_MAX_DEFAULT}
 pub struct Config {
     pub bind: String,
     pub runner_token: String,
-    pub(crate) dashboard_origins: crate::api::farol::DashboardOrigins,
+    pub(crate) dashboard_origins: crate::api::v1::DashboardOrigins,
     /// Instance KEK root for sealed rows (stack spec §2, §4.2). `None` until
     /// boot loads it (`master_key::load_or_init`, then set here before any
     /// bucket mutation). [`MasterKey`]'s `Debug` redacts, so this field never
@@ -106,7 +106,7 @@ pub struct Config {
     /// streams chunk by chunk into a spool file, so the runner never holds
     /// the whole object in memory; past the cap the upload is refused with
     /// 413 and the partial spool deleted.
-    pub farol_r2_upload_cap: usize,
+    pub r2_upload_cap: usize,
     /// Fleet port range (SPEC, Ports): two ports per app.
     pub fleet_port_min: u16,
     pub fleet_port_max: u16,
@@ -475,7 +475,7 @@ pub struct Config {
     /// default; opening one additionally needs the project's opt-in row and
     /// an explicit `project:sandbox` grant. This is unrelated to the Void
     /// in-fleet `getSandbox()` plane (`void_sandbox_*` above).
-    pub farol_sandbox: FarolSandboxPolicy,
+    pub sandbox_policy: SandboxPolicy,
     /// Pre-activation canary probe path (`RUNNER_DEPLOY_PROBE_PATH`, `/`):
     /// after staging, the deploy asks the staged generation for
     /// `HEAD <path>` through `cello invoke` before the one activate serves
@@ -768,7 +768,7 @@ pub(crate) fn config_for_tests() -> Config {
     Config {
         bind: "127.0.0.1:0".into(),
         runner_token: "test-token".into(),
-        dashboard_origins: crate::api::farol::DashboardOrigins::default(),
+        dashboard_origins: crate::api::v1::DashboardOrigins::default(),
         master_key: Some(crate::credentials::master_key::test_key()),
         github_api_base: "https://api.github.com".into(),
         database_url: "sqlite::memory:".into(),
@@ -789,7 +789,7 @@ pub(crate) fn config_for_tests() -> Config {
         caddyfile_path: "/tmp/noite-test-bases".into(),
         routes_path: "/tmp/noite-test-routes.json".into(),
         cello_bin: "cello".into(),
-        farol_r2_upload_cap: 104_857_600,
+        r2_upload_cap: 104_857_600,
         fleet_port_min: 20000,
         fleet_port_max: 29999,
         poll_ms: 5000,
@@ -886,7 +886,7 @@ pub(crate) fn config_for_tests() -> Config {
         update_check_disabled: false,
         sandbox_disabled: false,
         sandbox_engine: ContainerEngine::Docker,
-        farol_sandbox: FarolSandboxPolicy::default(),
+        sandbox_policy: SandboxPolicy::default(),
         deploy_probe_path: "/".into(),
         deploy_probe_timeout_s: 30,
         missing_bundle_grace_s: 900,

@@ -52,7 +52,8 @@ sensitive:
   # The /api/v1 boundary: grant middleware, project/MCP/SSE/pairing/ingest
   # routes, the browser-origin check and the OAuth PKCE exchange — what
   # decides who the caller is on the public API.
-  - "apps/runner/src/api/farol*"
+  - "apps/runner/src/api/v1/**"
+  - "apps/runner/src/api/edge/ingest.rs"
   - "apps/runner/src/api/github_webhook.rs"
   # The schema stamp that refuses pre-0.3 lineages: weakening it upgrades
   # (and reshapes) databases the clean break must refuse.

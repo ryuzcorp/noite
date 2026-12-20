@@ -2,7 +2,7 @@
 //! refresh families, consents, CIMD cache — plus the pure validation
 //! primitives (PKCE, redirect matching, SSRF host guard).
 //!
-//! Split of duties with `api::farol_oauth` (handlers + pages + CIMD fetch):
+//! Split of duties with `api::v1::oauth` (handlers + pages + CIMD fetch):
 //! everything here is synchronous SQLite plus pure byte checks, so the
 //! handlers stay thin and the rules stay unit-testable without HTTP.
 

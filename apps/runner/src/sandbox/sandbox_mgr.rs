@@ -19,7 +19,7 @@
 //! Rules this module enforces:
 //!
 //! - Disabled by default: every entry refuses while
-//!   [`FarolSandboxPolicy::enabled`] is false, even for opted-in projects.
+//!   [`SandboxPolicy::enabled`] is false, even for opted-in projects.
 //!   Project opt-in is a row in the existing `instance_setting` kv table
 //!   (`farol_sandbox_optin:<project_id>`); only `instance:admin` sets it
 //!   (see the `sandbox-policy` route), while use needs the exact
@@ -599,7 +599,7 @@ pub async fn open<Fut>(
 where
     Fut: Future<Output = Result<(), String>>,
 {
-    let policy = &mgr.config.farol_sandbox;
+    let policy = &mgr.config.sandbox_policy;
     if !policy.enabled {
         return Err(SandboxError::Disabled);
     }
@@ -858,7 +858,7 @@ pub async fn start_exec(
     pty: bool,
     now: &str,
 ) -> Result<ExecStatus, SandboxError> {
-    if !mgr.config.farol_sandbox.enabled {
+    if !mgr.config.sandbox_policy.enabled {
         return Err(SandboxError::Disabled);
     }
     ensure_schema(&mgr.pool)
@@ -1172,7 +1172,7 @@ pub async fn write_file(
     bytes: &[u8],
     now: &str,
 ) -> Result<u64, SandboxError> {
-    if !mgr.config.farol_sandbox.enabled {
+    if !mgr.config.sandbox_policy.enabled {
         return Err(SandboxError::Disabled);
     }
     ensure_schema(&mgr.pool)
@@ -1223,7 +1223,7 @@ pub async fn read_file(
     sandbox_id: &str,
     rel: &str,
 ) -> Result<Vec<u8>, SandboxError> {
-    if !mgr.config.farol_sandbox.enabled {
+    if !mgr.config.sandbox_policy.enabled {
         return Err(SandboxError::Disabled);
     }
     ensure_schema(&mgr.pool)
@@ -1271,7 +1271,7 @@ pub async fn grant_port(
     ttl_seconds: Option<u64>,
     now: &str,
 ) -> Result<PortGrant, SandboxError> {
-    if !mgr.config.farol_sandbox.enabled {
+    if !mgr.config.sandbox_policy.enabled {
         return Err(SandboxError::Disabled);
     }
     ensure_schema(&mgr.pool)
@@ -1448,7 +1448,7 @@ pub fn select_stale_images<'a>(
 /// (`policy_disabled`): disabling the policy never strands workspaces.
 pub async fn sweep_once(mgr: &SandboxManager, now: &str) -> Result<SweepReport, sqlx::Error> {
     ensure_schema(&mgr.pool).await?;
-    let policy = &mgr.config.farol_sandbox;
+    let policy = &mgr.config.sandbox_policy;
     let mut report = SweepReport::default();
     let rows: Vec<SandboxRow> = sqlx::query_as(
         "SELECT id, project_id, sha, image, status, generation, requested_ttl_s, \
@@ -1605,8 +1605,8 @@ mod tests {
     fn test_config(work: &Path) -> Arc<Config> {
         let mut cfg = crate::config::config_for_tests();
         cfg.work_dir = work.to_string_lossy().into_owned();
-        cfg.farol_sandbox.enabled = true;
-        cfg.farol_sandbox.allowed_images = Vec::from([POLICY_IMAGE.to_string()]);
+        cfg.sandbox_policy.enabled = true;
+        cfg.sandbox_policy.allowed_images = Vec::from([POLICY_IMAGE.to_string()]);
         Arc::new(cfg)
     }
 

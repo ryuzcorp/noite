@@ -43,7 +43,7 @@ impl ContainerEngine {
 /// `project:sandbox` grant. Unrelated to the Void in-fleet `getSandbox()`
 /// plane (`void_sandbox_*` on [`Config`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FarolSandboxPolicy {
+pub struct SandboxPolicy {
     /// Instance kill-switch. `false` (the default) refuses every open, exec,
     /// port grant, and file operation even for opted-in projects.
     pub enabled: bool,
@@ -64,7 +64,7 @@ pub struct FarolSandboxPolicy {
     pub allowed_images: Vec<String>,
 }
 
-impl Default for FarolSandboxPolicy {
+impl Default for SandboxPolicy {
     fn default() -> Self {
         Self {
             enabled: false,
@@ -78,7 +78,7 @@ impl Default for FarolSandboxPolicy {
     }
 }
 
-impl FarolSandboxPolicy {
+impl SandboxPolicy {
     /// `true` when `image` is digest-pinned (`name@sha256:<64 hex>`) and on
     /// the allowlist. An empty allowlist allows nothing.
     pub fn image_allowed(&self, image: &str) -> bool {

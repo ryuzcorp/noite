@@ -329,64 +329,64 @@ pub struct RotatedKeyView {
 // ---------------------------------------------------------------------------
 
 pub(crate) fn router() -> Router<AppState> {
-    use crate::api::farol::FarolRouteExt;
+    use crate::api::v1::V1RouteExt;
     Router::new()
-        .farol_route(
+        .v1_route(
             "/identity/users",
             get(list_users_handler).post(create_user_handler),
         )
-        .farol_route(
+        .v1_route(
             "/identity/users/{id}",
             get(get_user_handler)
                 .patch(update_user_handler)
                 .delete(delete_user_handler),
         )
-        .farol_route("/identity/users/{id}/disable", post(disable_user_handler))
-        .farol_route("/identity/users/{id}/enable", post(enable_user_handler))
-        .farol_route(
+        .v1_route("/identity/users/{id}/disable", post(disable_user_handler))
+        .v1_route("/identity/users/{id}/enable", post(enable_user_handler))
+        .v1_route(
             "/identity/groups",
             get(list_groups_handler).post(create_group_handler),
         )
-        .farol_route(
+        .v1_route(
             "/identity/groups/{id}",
             patch(rename_group_handler).delete(delete_group_handler),
         )
-        .farol_route(
+        .v1_route(
             "/identity/groups/{id}/members",
             get(list_members_handler).post(add_member_handler),
         )
-        .farol_route(
+        .v1_route(
             "/identity/groups/{id}/members/{user_id}",
             delete(remove_member_handler),
         )
-        .farol_route(
+        .v1_route(
             "/identity/clients",
             get(list_clients_handler).post(create_client_handler),
         )
-        .farol_route(
+        .v1_route(
             "/identity/clients/{id}",
             get(get_client_handler)
                 .patch(update_client_handler)
                 .delete(delete_client_handler),
         )
-        .farol_route(
+        .v1_route(
             "/identity/clients/{id}/rotate-secret",
             post(rotate_client_secret_handler),
         )
-        .farol_route(
+        .v1_route(
             "/identity/settings/signup",
             get(get_signup_setting_handler).put(set_signup_setting_handler),
         )
-        .farol_route(
+        .v1_route(
             "/identity/invitations",
             get(list_invitations_handler).post(create_invitation_handler),
         )
-        .farol_route(
+        .v1_route(
             "/identity/invitations/{id}",
             delete(revoke_invitation_handler),
         )
-        .farol_route("/identity/signing-keys", get(list_signing_keys_handler))
-        .farol_route(
+        .v1_route("/identity/signing-keys", get(list_signing_keys_handler))
+        .v1_route(
             "/identity/signing-keys/rotate",
             post(rotate_signing_key_handler),
         )

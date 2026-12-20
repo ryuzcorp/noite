@@ -69,7 +69,7 @@ pub mod status;
 pub mod store;
 
 // The reconciler loop (`crate::fleet::reconcile`) and activation publisher consume
-// the rest; the writers are live via `farol_*` handlers.
+// the rest; the writers are live via `v1::*` handlers.
 #[allow(unused_imports)]
 pub use status::{PinReason, TargetDeployStatus, TargetIntent, TargetKind};
 #[allow(unused_imports)]

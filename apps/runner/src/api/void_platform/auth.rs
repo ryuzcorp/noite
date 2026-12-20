@@ -350,7 +350,7 @@ fn enc(value: &str) -> String {
 /// disabled-principal sessions all read as `None` — the page falls back to
 /// the headless instructions instead of distinguishing session failures.
 async fn browser_session(state: &AppState, headers: &HeaderMap) -> Option<(String, String)> {
-    let token = crate::api::farol_auth::session_token_from(headers)?;
+    let token = crate::api::v1::auth::session_token_from(headers)?;
     let info = crate::authority::load_session(&state.pool, &token)
         .await
         .ok()??;
@@ -493,13 +493,8 @@ pub async fn login_page_handler(
             .path_and_query()
             .map(|p| p.as_str().to_string())
             .unwrap_or_else(|| "/auth/login".to_string());
-        return crate::api::farol_auth::start_operator_handoff(
-            &state,
-            &return_to,
-            "cli_login",
-            None,
-        )
-        .await;
+        return crate::api::v1::auth::start_operator_handoff(&state, &return_to, "cli_login", None)
+            .await;
     }
     if let Err(e) = apply_schema(&state.pool).await {
         tracing::error!(error = %e, "void schema failed");
@@ -1074,7 +1069,7 @@ pub async fn login_decision_handler(
     headers: HeaderMap,
     Form(form): Form<DecisionBody>,
 ) -> impl IntoResponse {
-    if !crate::api::farol_auth::same_origin(&state, &headers) {
+    if !crate::api::v1::auth::same_origin(&state, &headers) {
         return err(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -1735,7 +1730,7 @@ pub async fn revoke_token_handler(
     }
     // Same writer fence as every other state mutation in this process, then
     // a managed `BEGIN IMMEDIATE`: the revoke and its audit row commit
-    // together (farol_pairing's revoke shape).
+    // together (pairing's revoke shape).
     let _guard = authority::ADMIN_MUTATE.lock().await;
     let mut tx = match authority::begin_immediate(&state.pool).await {
         Ok(tx) => tx,

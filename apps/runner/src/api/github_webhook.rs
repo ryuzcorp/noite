@@ -7,7 +7,7 @@
 //! Mount + SQL contract for the parent (boot owns config and routes):
 //! - Add `pub mod github_webhook;` to `api.rs` and merge
 //!   `github_webhook::router(secret, waker)` **outside**
-//!   `auth::require_bearer` (same posture as `farol_ingest`): GitHub signs
+//!   `auth::require_bearer` (same posture as `edge::ingest`): GitHub signs
 //!   with the webhook secret, not a runner bearer.
 //! - Build `WebhookSecret` from the configured webhook secret (config/env in
 //!   the parent — this module never reads env) and keep one `ReconcileWaker`

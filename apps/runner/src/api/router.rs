@@ -42,7 +42,10 @@ pub fn router_with_github(
         .route("/v1/edge/wake", get(crate::edge::edge::wake))
         .route("/v1/edge/env-gate", get(crate::edge::env_gate::env_gate))
         .route("/v1/edge/env-auth", get(crate::edge::env_gate::env_auth))
-        .route("/v1/edge/void-access", get(api::void_access::void_access))
+        .route(
+            "/v1/edge/void-access",
+            get(api::edge::void_access::void_access),
+        )
         .route(
             "/v1/edge/asset-fallback",
             get(api::void_platform::asset_fallback::handler),
@@ -51,7 +54,7 @@ pub fn router_with_github(
             "/v1/edge/beacon",
             // 16 KiB at the route layer: the `Bytes` extractor can never
             // buffer past the beacon cap (413), whatever the peer sent.
-            post(api::edge_beacon::beacon).layer(DefaultBodyLimit::max(
+            post(api::edge::edge_beacon::beacon).layer(DefaultBodyLimit::max(
                 crate::service::telemetry::BEACON_MAX_BYTES,
             )),
         )
@@ -274,15 +277,15 @@ pub fn router_with_github(
         ))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
-        .merge(api::farol::router(
+        .merge(api::v1::router(
             &state,
             state.config.dashboard_origins.clone(),
         ))
         // The large-body commits route carries its own middleware stack
         // (scoped grant, response policy, dashboard CORS + origin check)
         // with a 25 MiB-decoded body budget instead of the `/api/v1` 64 KiB one.
-        .merge(api::farol_commits::commit_router(&state))
-        .merge(api::farol_ingest::router().layer(CorsLayer::permissive()))
+        .merge(api::v1::commits::commit_router(&state))
+        .merge(api::edge::ingest::router().layer(CorsLayer::permissive()))
         // Stock-`void`-CLI compatibility (stack spec §13, spike): Void platform
         // paths live where the CLI expects them, outside the v1 bearer and
         // the grant middleware — the module enforces runner grants itself.
@@ -303,32 +306,32 @@ pub fn router_with_github(
         // form POSTs, which is not a dashboard origin), and an origin
         // allowlist would 403 exactly the navigations it should carry.
         .merge(
-            api::farol_auth::public_router(api::farol_auth::limits_for(&state))
-                .layer(DefaultBodyLimit::max(api::farol_auth::AUTH_BODY_MAX)),
+            api::v1::auth::public_router(api::v1::auth::limits_for(&state))
+                .layer(DefaultBodyLimit::max(api::v1::auth::AUTH_BODY_MAX)),
         )
         .merge(
-            api::farol_auth::session_router(&state, api::farol_auth::limits_for(&state))
-                .layer(DefaultBodyLimit::max(api::farol_auth::AUTH_BODY_MAX)),
+            api::v1::auth::session_router(&state, api::v1::auth::limits_for(&state))
+                .layer(DefaultBodyLimit::max(api::v1::auth::AUTH_BODY_MAX)),
         )
         // OAuth 2.1 fetch surface (stack spec §4.4): metadata, registration,
         // token, and revocation are `fetch`ed cross-origin by the browser
         // dashboard, so they ride the same dashboard-origins CORS +
         // `check_origin` posture as `/api/v1`. (The invites API already rides
-        // it: `authenticated_router` merges inside `farol::router`.) The
+        // it: `authenticated_router` merges inside `v1::router`.) The
         // OAuth session router (authorize/consent navigations) stays
         // unlayered per above.
         .merge(
-            api::farol_oauth::public_oauth_router(state.clone())
-                .layer(DefaultBodyLimit::max(api::farol_auth::AUTH_BODY_MAX))
-                .layer(api::farol::dashboard_cors(&state.config.dashboard_origins))
+            api::v1::oauth::public_oauth_router(state.clone())
+                .layer(DefaultBodyLimit::max(api::v1::auth::AUTH_BODY_MAX))
+                .layer(api::v1::dashboard_cors(&state.config.dashboard_origins))
                 .layer(middleware::from_fn_with_state(
                     state.config.dashboard_origins.clone(),
-                    api::farol::check_origin,
+                    api::v1::check_origin,
                 )),
         )
         .merge(
-            api::farol_oauth::oauth_session_router(state.clone())
-                .layer(DefaultBodyLimit::max(api::farol_auth::AUTH_BODY_MAX)),
+            api::v1::oauth::oauth_session_router(state.clone())
+                .layer(DefaultBodyLimit::max(api::v1::auth::AUTH_BODY_MAX)),
         )
         // Operator surfaces answer only on `api.<base>`; identity surfaces
         // only on `id.<base>`.

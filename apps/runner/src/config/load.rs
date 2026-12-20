@@ -302,7 +302,7 @@ impl super::Config {
         let cfg = Config {
             bind: env_or(&["RUNNER_BIND"], "0.0.0.0:8080"),
             runner_token,
-            dashboard_origins: crate::api::farol::DashboardOrigins::parse(
+            dashboard_origins: crate::api::v1::DashboardOrigins::parse(
                 env::var("NOITE_DASHBOARD_ORIGINS").ok().as_deref(),
             )?,
             database_url,
@@ -343,7 +343,7 @@ impl super::Config {
             caddy_access_log: env::var("CADDY_ACCESS_LOG")
                 .unwrap_or_else(|_| "/data/caddy/access.log".into()),
             cello_bin: env_or(&["CELLO_BIN"], "cello"),
-            farol_r2_upload_cap: env_num(
+            r2_upload_cap: env_num(
                 "RUNNER_FAROL_R2_UPLOAD_CAP",
                 104_857_600usize,
                 "a non-negative integer",
@@ -652,7 +652,7 @@ impl super::Config {
                     ContainerEngine::Docker
                 }
             },
-            farol_sandbox: FarolSandboxPolicy::from_env(&mut env_problems),
+            sandbox_policy: SandboxPolicy::from_env(&mut env_problems),
             // Unset means the default probe path; an explicit empty disables
             // the canary (`env_or` would swallow that empty as unset).
             deploy_probe_path: env::var("RUNNER_DEPLOY_PROBE_PATH").unwrap_or_else(|_| "/".into()),
@@ -837,19 +837,19 @@ impl super::Config {
         // a wider policy on a later enable), and enabling without an image
         // allowlist or with zero quotas refuses: an empty allowlist opens
         // nothing, so `enabled` with nothing openable is a misconfig.
-        if self.farol_sandbox.ttl_s > self.farol_sandbox.max_lifetime_s {
+        if self.sandbox_policy.ttl_s > self.sandbox_policy.max_lifetime_s {
             problems.push(format!(
                 "NOITE_FAROL_SANDBOX_TTL_S ({}) must not exceed NOITE_FAROL_SANDBOX_MAX_LIFETIME_S ({})",
-                self.farol_sandbox.ttl_s, self.farol_sandbox.max_lifetime_s
+                self.sandbox_policy.ttl_s, self.sandbox_policy.max_lifetime_s
             ));
         }
-        if self.farol_sandbox.enabled {
-            if self.farol_sandbox.allowed_images.is_empty() {
+        if self.sandbox_policy.enabled {
+            if self.sandbox_policy.allowed_images.is_empty() {
                 problems.push(
                     "NOITE_FAROL_SANDBOX_ENABLE needs NOITE_FAROL_SANDBOX_IMAGES (empty allows nothing)".into(),
                 );
             }
-            if self.farol_sandbox.max_per_project == 0 || self.farol_sandbox.max_total == 0 {
+            if self.sandbox_policy.max_per_project == 0 || self.sandbox_policy.max_total == 0 {
                 problems.push(
                     "NOITE_FAROL_SANDBOX_MAX_PER_PROJECT and NOITE_FAROL_SANDBOX_MAX_TOTAL must be >= 1 when enabled"
                         .into(),

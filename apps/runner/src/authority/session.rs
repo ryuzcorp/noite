@@ -16,7 +16,7 @@ pub const SESSION_IDLE_SECS: i64 = 12 * 3600;
 pub const SESSION_ABSOLUTE_SECS: i64 = 7 * 86400;
 
 /// The session cookie name. `__Host-` requires Secure + Path=/ + no Domain,
-/// which the setter in `api::farol_auth` always sends together.
+/// which the setter in `api::v1::auth` always sends together.
 pub const SESSION_COOKIE: &str = "__Host-noite_session";
 
 fn mint_session_token() -> String {

@@ -34,7 +34,7 @@ use serde::Deserialize;
 use sqlx::SqlitePool;
 
 use crate::{
-    api::edge_beacon::{EdgeSecret, LoopbackPeer},
+    api::edge::edge_beacon::{EdgeSecret, LoopbackPeer},
     config::Config,
     AppState,
 };
@@ -1166,7 +1166,7 @@ mod tests {
     async fn fetch(state: &AppState, project: &str, path: &str, head: bool) -> Response {
         handler(
             State(state.clone()),
-            crate::api::edge_beacon::LoopbackPeer,
+            crate::api::edge::edge_beacon::LoopbackPeer,
             EdgeSecret,
             headers(project),
             Query(FallbackQuery {
@@ -1187,7 +1187,7 @@ mod tests {
     ) -> Response {
         handler(
             State(state.clone()),
-            crate::api::edge_beacon::LoopbackPeer,
+            crate::api::edge::edge_beacon::LoopbackPeer,
             EdgeSecret,
             headers_for_route(project, route, env),
             Query(FallbackQuery {

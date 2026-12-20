@@ -18,7 +18,7 @@ use base64::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::api::farol_auth::{client_ip, PeerIp};
+use crate::api::v1::auth::{client_ip, PeerIp};
 use crate::authority::webauthn::{self, Rp};
 use crate::models::now_iso;
 use crate::service::limits::KeyRateLimiter;
