@@ -24,7 +24,7 @@ const SANDBOX_SLUG = "e2e-sandbox";
 // Podman fence, DNS and kill paths ride Cello 0.3.8's Podman handling
 // through the engine proxy's scrubbed `GET /version` answer.
 //
-// The fixture (`e2e/sandbox/`) builds with zero deps (plain `bun build.mjs`
+// The fixture (`e2e/sandbox-double/`) builds with zero deps (plain `bun build.mjs`
 // writes Void's `dist/ssr/wrangler.json` shape) and talks to the managed
 // controller through `env.__VOID_SANDBOX` directly, so no `void` npm
 // version is pinned by the lane.
@@ -181,7 +181,11 @@ test.beforeAll(async ({ request }) => {
     slug: SANDBOX_SLUG,
   });
 
-  pushAppDir(grant, new URL("../sandbox", import.meta.url), SANDBOX_SLUG);
+  pushAppDir(
+    grant,
+    new URL("../sandbox-double", import.meta.url),
+    SANDBOX_SLUG
+  );
   // The first deploy builds the sandbox image server-side (node + shim
   // pulls), so it gets the full budget.
   const deploy = await waitForDeploy(request, appId, 10 * 60_000);

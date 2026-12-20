@@ -6,11 +6,11 @@
 # partial stagings, and unrelated worktree edits leaked into commits, and the
 # checks validated the worktree instead of the candidate.
 #
-# This wrapper does no work itself. `docker/precommit-gate.ts` materializes
+# This wrapper does no work itself. `scripts/precommit-gate.ts` materializes
 # the exact staged index (honoring $GIT_INDEX_FILE, including the commit
 # namespace's private index) into temporary isolation, verifies it byte for
 # byte, and runs the CI-strength gates there. Nothing here writes to the
 # worktree or the index.
 set -eu
 root="$(git rev-parse --show-toplevel)"
-exec bun "$root/docker/precommit-gate.ts"
+exec bun "$root/scripts/precommit-gate.ts"

@@ -15,13 +15,13 @@
 # lives on the runner's local admin socket.
 #
 # One Cello, one Caddy, one Node, one jup, one npm, one pnpm, one bun and one
-# docker CLI pin; docker/check-versions.ts asserts they appear exactly once.
+# docker CLI pin; scripts/check-versions.ts asserts they appear exactly once.
 # The esbuild sidecar version lives in docker/install-sidecars.sh.
 # Cello comes from ryuzcorp/cello (docs https://cello.ryuz.eu; SPEC,
 # Cello), published with SLSA provenance attestations. The two
 # ARG lines below are the single source of the pin: a bump changes only
 # these values (the tag, then the digest from the release's publish summary).
-# docker/check-versions.ts asserts the tag format and the digest pin,
+# scripts/check-versions.ts asserts the tag format and the digest pin,
 # and CI verifies the digest is what the tag resolves to plus its
 # attestation. A lab build of an unpublished tip overrides CELLO_IMAGE
 # with a local image.
@@ -33,9 +33,9 @@ ARG CELLO_IMAGE=ghcr.io/ryuzcorp/cello:${CELLO_VERSION}@${CELLO_DIGEST}
 # release build (images.yml passes it), `dev` otherwise.
 ARG NOITE_BUILD_VERSION=dev
 ARG CADDY_VERSION=2.11.9
-# The edge route-table module (edge/, handler `http.handlers.edge_routes`):
+# The edge route-table module (apps/edge/, handler `http.handlers.edge_routes`):
 # a local path, so no version pin — but its go.mod must require exactly
-# CADDY_VERSION above (docker/check-versions.ts asserts it), or Go's
+# CADDY_VERSION above (scripts/check-versions.ts asserts it), or Go's
 # minimum version selection would silently raise the Caddy xcaddy builds.
 # The builder image is digest-pinned like every other FROM below: the
 # multi-arch index digest comes from
@@ -63,7 +63,7 @@ ARG JUP_SHA512=50dd68efc2658649363b58a3e9d4ade2d9df6228ef712c5136ce0286f909772f3
 # npm and pnpm bundled for unpinned tenant projects (SPEC, Package managers):
 # exact releases, with the registry tarballs' sha512 as hex. Bumping is an
 # image release: the runner's BUNDLED_*_VERSION consts must name the same
-# releases (docker/check-versions.ts asserts it).
+# releases (scripts/check-versions.ts asserts it).
 ARG NPM_VERSION=12.2.2
 ARG NPM_SHA512=2a09606d9c9a71fee31fe147b8d46a56e0b3422f15848d9aec9f3b231e3716c3d3b99a065a62175c6759b4150e03bf6fc0bf8825112a511573ba903b3ec41370
 ARG PNPM_VERSION=12.18.0
@@ -72,14 +72,14 @@ ARG PNPM_SHA512=9d7882d5dc82147ecfc4e062aa34834e0ad0296710a1837a1115ae012127d36b
 # `NOITE_INGRESS=tunnel`. Pinned release from
 # github.com/cloudflare/cloudflared releases, per-arch sha256 of the
 # `cloudflared-linux-<arch>` binaries, verified before install below
-# (docker/check-pins.ts owns the rule). The tag carries no `v` prefix.
+# (scripts/check-pins.ts owns the rule). The tag carries no `v` prefix.
 ARG CLOUDFLARED_VERSION=2026.12.0
 ARG CLOUDFLARED_SHA256_AMD64=55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef
 ARG CLOUDFLARED_SHA256_ARM64=113022beb797eb4bb1fa4a32f451aac7ea013dbfad1a55ee22b59c424bf2d373
 # docker CLI: Cello drives tenant Sandbox containers through the host's
 # engine (`cello deploy` pulls images, the fence installs its nftables
 # rules), so the image needs the CLI and the compose file mounts the host
-# socket. Pinned against the signed apt repo (docker/check-versions.ts
+# socket. Pinned against the signed apt repo (scripts/check-versions.ts
 # asserts it); the revision carries the base's Debian release, so a base
 # move needs a repin.
 ARG DOCKER_VERSION=5:29.9.3-1~debian.13~trixie
@@ -97,7 +97,7 @@ FROM --platform=$BUILDPLATFORM docker.io/library/caddy:${CADDY_VERSION}-builder@
  # The builder image is golang-based, so the module's own tests run here and
  # the image job covers them (`go vet`, formatting, `go test -race`). The
  # race detector needs a C compiler the builder image does not carry.
- COPY edge /edge
+ COPY apps/edge /edge
  RUN apk add --no-cache gcc musl-dev \
      && cd /edge && go vet ./... && test -z "$(gofmt -l .)" && CGO_ENABLED=1 go test -race ./...
 RUN GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" CGO_ENABLED=0 xcaddy build \

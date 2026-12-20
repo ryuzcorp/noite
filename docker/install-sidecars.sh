@@ -5,7 +5,7 @@
 #
 # The tarball is verified before it is unpacked: esbuild against the npm
 # registry's sha512 (the per-arch package's `dist.integrity`). A bump needs
-# the version and its per-arch digest together; docker/check-versions.ts
+# the version and its per-arch digest together; scripts/check-versions.ts
 # fails a version whose digest is missing, and the online leg of that check
 # compares both against the publisher's own files.
 #

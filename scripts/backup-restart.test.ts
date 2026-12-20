@@ -25,7 +25,7 @@ import { afterEach, beforeEach, describe, expect, test } from "vite-plus/test";
 //! The engine is a stub `docker` on PATH: no daemon, no sleeps, no retries.
 //! The script runs from a copy in a temp tree (it cd's to its repo root and
 //! loads `./.env`), so an operator's `.env` never leaks into a run.
-const SRC = path.resolve(import.meta.dirname);
+const SRC = path.resolve(import.meta.dirname, "..", "docker");
 
 let dir: string;
 let fakebin: string;

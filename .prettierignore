@@ -4,6 +4,6 @@
 # would collapse short arrays and fight the generator on every run. After
 # regenerating, stage the test's output as-is.
 apps/runner/openapi/v1.json
-# Generated and byte-checked by docker/generate-void-edge.ts.
+# Generated and byte-checked by scripts/generate-void-edge.ts.
 apps/runner/src/api/void_platform/void_edge.gen.js
 apps/void-proxy/isr-vectors.json

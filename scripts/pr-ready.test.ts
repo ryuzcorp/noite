@@ -391,7 +391,7 @@ describe("detectAreas", () => {
       "apps/cli/src/x.rs",
       "e2e/specs/deploy.spec.ts",
       "apps/website/docs/self-hosting/telemetry.mdx",
-      "docker/check-changelog.ts",
+      "scripts/check-changelog.ts",
       ".github/workflows/check.yml",
       "SPEC.md",
     ]);
@@ -404,15 +404,15 @@ describe("detectAreas", () => {
       "SPEC.md",
     ]);
     expect(areas.workflows).toEqual([
-      "docker/check-changelog.ts",
+      "scripts/check-changelog.ts",
       ".github/workflows/check.yml",
     ]);
     expect(areas.other).toEqual([]);
   });
 
   test("sends unknown paths to other", () => {
-    expect(detectAreas(["scripts/scratch.sh"]).other).toEqual([
-      "scripts/scratch.sh",
+    expect(detectAreas(["tooling/scratch.sh"]).other).toEqual([
+      "tooling/scratch.sh",
     ]);
   });
 
@@ -476,13 +476,15 @@ describe("matchSensitive", () => {
     );
 
     const globs = parseSensitiveGlobs(yaml);
-    const edgeRoot = fileURLToPath(new URL("../edge/", import.meta.url));
+    const edgeRoot = fileURLToPath(new URL("../apps/edge/", import.meta.url));
 
     // Enumerate the real module: a renamed or split-out file must fail here,
     // not silently drop out of the gate.
     const files = readdirSync(edgeRoot, { recursive: true })
-      .map((name) => `edge/${name.toString().replaceAll(path.sep, "/")}`)
-      .filter((file) => statSync(path.join(edgeRoot, "..", file)).isFile());
+      .map((name) => `apps/edge/${name.toString().replaceAll(path.sep, "/")}`)
+      .filter((file) =>
+        statSync(path.join(edgeRoot, "..", "..", file)).isFile()
+      );
 
     expect(files.length).toBeGreaterThan(0);
     expect(matchSensitive(files, globs)).toEqual(files);
@@ -572,7 +574,7 @@ describe("image build context coverage", () => {
   });
 
   test("parses the context sources of every build stage", () => {
-    expect(sources).toContain("edge");
+    expect(sources).toContain("apps/edge");
     expect(sources).toContain("apps/void-proxy/src");
     expect(sources).toContain("apps/void-sandbox/package.json");
     expect(sources).toContain("LICENSE");
@@ -582,7 +584,7 @@ describe("image build context coverage", () => {
     expect(sources).not.toContain("/usr/local/bin/node");
     // The push block parsed is the real one, not another `paths:` list.
     expect(imagePaths).toContain("docker/Dockerfile");
-    expect(imagePaths).toContain("edge/**");
+    expect(imagePaths).toContain("apps/edge/**");
     // So is the code filter: the changes job's step, not another block.
     expect(codePaths).toContain("e2e/**");
     expect(codePaths).toContain("docker/**");

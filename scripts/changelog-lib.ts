@@ -276,7 +276,7 @@ export const buildReleaseSection = (
 
 /** Pointer left in an emptied `## [Unreleased]` so editors find where pending notes live. */
 export const UNRELEASED_POINTER =
-  "<!-- Pending release notes live in ## [Unreleased] directly; new notes go in changelog.d/<topic>.md and the release PR assembles both with `bun docker/changelog-release.ts`. -->";
+  "<!-- Pending release notes live in ## [Unreleased] directly; new notes go in changelog.d/<topic>.md and the release PR assembles both with `bun scripts/changelog-release.ts`. -->";
 
 const UNRELEASED_HEADER = /^## \[Unreleased\]\s*$/mu;
 

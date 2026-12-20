@@ -3,8 +3,8 @@
  * `image:tag@sha256:…`, and every downloaded tarball is checked against the
  * publisher's checksum before it is unpacked.
  *
- * Pure functions over file text, so docker/check-versions.test.ts drives them
- * with fixtures. docker/check-versions.ts reads the real files, calls
+ * Pure functions over file text, so scripts/check-versions.test.ts drives them
+ * with fixtures. scripts/check-versions.ts reads the real files, calls
  * checkIntegrityPins, and with `--online` compares every pin with what the
  * publisher serves today (the tag's index digest, Node's signed
  * SHASUMS256.txt, npm's `dist.integrity`).
@@ -62,7 +62,7 @@ export type OnlineProbe =
  * The files whose text carries an image pin: the Dockerfile's FROM lines,
  * compose's rustfs sidecar, CI's rustfs service and the tag platforms.mdx
  * documents. `.github/workflows/check.yml` resolves image tag digests only
- * for a PR that changes one of these, so docker/check-versions.test.ts
+ * for a PR that changes one of these, so scripts/check-versions.test.ts
  * asserts its paths filter lists every entry here.
  */
 export const imagePinFiles = [

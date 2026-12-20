@@ -1,5 +1,5 @@
 //! Golden vectors for the ISR key helpers in this module, generated from the
-//! pinned `@void/isr` by `docker/generate-void-edge.ts` (byte-checked in CI).
+//! pinned `@void/isr` by `scripts/generate-void-edge.ts` (byte-checked in CI).
 //! The cohosted proxy builds keys with the same pinned package; purging here
 //! must keep matching every key shape it can write.
 

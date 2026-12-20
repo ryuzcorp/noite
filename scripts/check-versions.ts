@@ -7,7 +7,7 @@
  * - Every external `FROM` is `image:tag@${DIGEST}` with one `<NAME>_DIGEST`
  *   ARG, every downloaded tarball carries the publisher's per-arch
  *   sha256/sha512 next to its version, and the install verifies with it
- *   (docker/check-pins.ts owns these rules; this script reads the files and
+ *   (scripts/check-pins.ts owns these rules; this script reads the files and
  *   reports). Its `--online` leg, run in CI, compares each immutable pin
  *   with the publisher's own checksum; `--online-images` adds the image tag
  *   digests, which upstream may re-push, so only a pin-changing PR (and the
@@ -299,7 +299,7 @@ if (import.meta.main) {
       ),
     ].map((m) => m.groups?.version ?? "")[0] ?? "";
 
-  const edgeMod = read("edge/go.mod");
+  const edgeMod = read("apps/edge/go.mod");
 
   const edgeCaddy =
     /github.com\/caddyserver\/caddy\/v2 v(?<version>\d+\.\d+\.\d+)/u.exec(
@@ -308,13 +308,13 @@ if (import.meta.main) {
 
   if (!caddyPin || !edgeCaddy) {
     fail(
-      "edge module: could not read CADDY_VERSION from the Dockerfile or the caddy require from edge/go.mod"
+      "edge module: could not read CADDY_VERSION from the Dockerfile or the caddy require from apps/edge/go.mod"
     );
   } else if (caddyPin === edgeCaddy) {
     console.log(`edge module: caddy v${edgeCaddy} (matches image)`);
   } else {
     fail(
-      `edge module: edge/go.mod requires caddy v${edgeCaddy} but the image builds v${caddyPin}`
+      `edge module: apps/edge/go.mod requires caddy v${edgeCaddy} but the image builds v${caddyPin}`
     );
   }
 

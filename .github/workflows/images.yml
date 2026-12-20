@@ -31,7 +31,7 @@ on:
       - "apps/runner/**"
       - "apps/void-proxy/**"
       - "apps/void-sandbox/**"
-      - "edge/**"
+      - "apps/edge/**"
       - "docker/Dockerfile"
       - "docker/Dockerfile.dockerignore"
       - "docker/install-sidecars.sh"

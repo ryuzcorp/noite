@@ -2,7 +2,7 @@
 //! bundled Cello sends the container engine.
 //!
 //! `cello-engine-manifest.json` is the `cello-engine-manifest-<version>.json`
-//! release asset for the pinned Cello (`docker/vendor-cello-manifest.ts`
+//! release asset for the pinned Cello (`scripts/vendor-cello-manifest.ts`
 //! proves it equals the release bytes; CI's pin-check re-proves it every
 //! run). It is compiled in (`include_str!`) and parsed once here; every
 //! security-exact value the proxy admits is compared against — or built

@@ -33,7 +33,7 @@ import { spawnSync } from "node:child_process";
  *   drift from it.
  * - Missing tooling is a loud FAIL naming the tool, never a silent skip.
  *
- * Area mapping mirrors `docker/pr-ready.ts` (runner/cli/e2e under their
+ * Area mapping mirrors `scripts/pr-ready.ts` (runner/cli/e2e under their
  * prefixes, docker/ + .github/scripts/ + .husky/ + lockfiles as the script
  * area); the always-run whole-repo gates (lint, pins, changelog, hygiene,
  * worker rules, client split, shell syntax, schema idempotency + allowlist,
@@ -71,8 +71,9 @@ export type GateArea =
 
 /**
  * Map a staged path to its gate area. Mirrors the AREA_PREFIXES taxonomy in
- * `docker/pr-ready.ts`; `docker/` + `.github/scripts/` + `.husky/` +
- * lockfiles are the script area that runs the docker/CI-script unit tests.
+ * `scripts/pr-ready.ts`; `scripts/` + `docker/` + `.github/scripts/` +
+ * `.husky/` + lockfiles are the script area that runs the repo-tooling unit
+ * tests.
  * Exported for tests.
  */
 export const areaOf = (file: string): GateArea => {
@@ -93,6 +94,7 @@ export const areaOf = (file: string): GateArea => {
   }
 
   if (
+    file.startsWith("scripts/") ||
     file.startsWith("docker/") ||
     file.startsWith(".github/scripts/") ||
     file.startsWith(".husky/")
@@ -583,7 +585,7 @@ const runScriptTestsGate = (ctx: SectionContext): void => {
   if (!has("scripts")) {
     skip(
       "script unit tests",
-      "no docker/**, .github/scripts/**, .husky/**, or lockfile staged (main CI runs them)"
+      "no scripts/**, docker/**, .github/scripts/**, .husky/**, or lockfile staged (main CI runs them)"
     );
 
     return;
@@ -601,7 +603,7 @@ const runScriptTestsGate = (ctx: SectionContext): void => {
 
   gate(
     "script unit tests",
-    [tools.bun, "test", "docker/", "./.github/scripts/"],
+    [tools.bun, "test", "scripts/", "./.github/scripts/"],
     tmp
   );
 };
@@ -1325,11 +1327,11 @@ export const runGate = (options: GateOptions): GateReport => {
     gate("lint + format (ultracite check)", [tools.bun, "run", "check"], tmp);
     gate(
       "version pins (offline)",
-      [tools.bun, "docker/check-versions.ts"],
+      [tools.bun, "scripts/check-versions.ts"],
       tmp
     );
-    gate("changelog", [tools.bun, "docker/check-changelog.ts"], tmp);
-    gate("test hygiene", [tools.bun, "docker/check-tests.ts"], tmp);
+    gate("changelog", [tools.bun, "scripts/check-changelog.ts"], tmp);
+    gate("test hygiene", [tools.bun, "scripts/check-tests.ts"], tmp);
 
     runScriptTestsGate(ctx);
 

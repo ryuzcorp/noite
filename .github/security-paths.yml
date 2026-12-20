@@ -2,7 +2,7 @@
 #
 # `security-gate.yml` reads this file (dorny/paths-filter format, picomatch
 # globs) and requires a `security-reviewed` label on any PR that touches these
-# paths. `docker/pr-ready.ts` (slice B) reads it too, to warn locally.
+# paths. `scripts/pr-ready.ts` (slice B) reads it too, to warn locally.
 #
 # Comment each group with WHY it is here. Keep this list tight: a list that
 # matches everything trains people to rubber-stamp it. A path belongs here
@@ -115,10 +115,10 @@ sensitive:
   # runner and tenant backends. A wrong row exposes an internal service.
   - "apps/runner/src/host/edge.rs"
   - "apps/runner/src/host/edge_table.rs"
-  # The Caddy module built into the image (`edge/`, xcaddy stage): it owns the
+  # The Caddy module built into the image (`apps/edge/`, xcaddy stage): it owns the
   # table, the wildcard/exact match and the per-host rate limits, so a bug
   # there can route a tenant hostname to an internal upstream or lift a limit.
-  - "edge/**"
+  - "apps/edge/**"
   # The static Caddyfile writer that consumes that table: its `handle` blocks,
   # `forward_auth` gate/asleep hops and guard lines define the same behavior,
   # so dropping or reordering one there exposes a backend just as well.
@@ -168,15 +168,15 @@ sensitive:
   # The image-integrity guard: the digest/checksum rules and their tests. A
   # weakened rule lets an unpinned or unverified artifact ship silently, so it
   # needs a review like the Dockerfile it guards.
-  - "docker/check-pins.ts"
-  - "docker/check-versions.ts"
-  - "docker/check-versions.test.ts"
+  - "scripts/check-pins.ts"
+  - "scripts/check-versions.ts"
+  - "scripts/check-versions.test.ts"
 
   # The gates themselves: workflows, this list, and the reviewer config.
   # Weakening review or CI silently weakens every path above.
   - ".github/workflows/**"
   # The workflow drift guard: it encodes the timeout rule every workflow must
   # keep, so deleting the describe block must need a review like the workflows.
-  - "docker/pr-ready.test.ts"
+  - "scripts/pr-ready.test.ts"
   - ".github/security-paths.yml"
   - ".coderabbit.yaml"

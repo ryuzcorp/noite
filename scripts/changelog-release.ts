@@ -13,7 +13,7 @@
  * Non-dry-run also bumps `apps/cli/Cargo.toml` (`[package]` version) and its
  * `Cargo.lock` `noite-cli` package entry to `<version>`.
  *
- *   bun docker/changelog-release.ts <version> [YYYY-MM-DD] [--dry-run]
+ *   bun scripts/changelog-release.ts <version> [YYYY-MM-DD] [--dry-run]
  *
  * `--dry-run` prints the new CHANGELOG to stdout without writing or
  * deleting anything (used to prove the cutover lost no lines).
@@ -33,7 +33,7 @@ const [version, dateArg] = positional;
 
 if (!version) {
   console.error(
-    "usage: bun docker/changelog-release.ts <version> [YYYY-MM-DD] [--dry-run]"
+    "usage: bun scripts/changelog-release.ts <version> [YYYY-MM-DD] [--dry-run]"
   );
   process.exit(1);
 }

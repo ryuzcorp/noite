@@ -15,8 +15,8 @@
  * image), so `SHA256SUMS` from the same release is the anchor here, exactly
  * as for the other download pins.
  *
- *   bun docker/vendor-cello-manifest.ts          # refresh the vendored copy
- *   bun docker/vendor-cello-manifest.ts --check  # CI: vendored == release asset
+ *   bun scripts/vendor-cello-manifest.ts          # refresh the vendored copy
+ *   bun scripts/vendor-cello-manifest.ts --check  # CI: vendored == release asset
  */
 import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -99,7 +99,7 @@ if (process.argv.includes("--check")) {
     const vendoredHash = await sha256Hex(vendored);
 
     fail(
-      `${VENDORED} (sha256 ${vendoredHash}) differs from the v${version} release asset: run bun docker/vendor-cello-manifest.ts`
+      `${VENDORED} (sha256 ${vendoredHash}) differs from the v${version} release asset: run bun scripts/vendor-cello-manifest.ts`
     );
   }
 } else {

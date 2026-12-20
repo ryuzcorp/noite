@@ -240,7 +240,8 @@ describe("areaOf", () => {
   });
 
   test("maps scripts, workflows, and lockfiles", () => {
-    expect(areaOf("docker/precommit-gate.ts")).toBe("scripts");
+    expect(areaOf("scripts/precommit-gate.ts")).toBe("scripts");
+    expect(areaOf("docker/compose.yaml")).toBe("scripts");
     expect(areaOf(".github/scripts/bun-install.sh")).toBe("scripts");
     expect(areaOf(".husky/pre-commit")).toBe("scripts");
     expect(areaOf("bun.lock")).toBe("scripts");

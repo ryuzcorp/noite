@@ -223,9 +223,9 @@ jobs:
         env:
           S3_ENDPOINT: http://localhost:9000
           NOITE_S3_BUCKET: qualify-ci
-        run: bun docker/qualify-store.ts
+        run: bun scripts/qualify-store.ts
 
-  # The Caddy edge module (edge/, a separate Go module): vet, format and
+  # The Caddy edge module (apps/edge/, a separate Go module): vet, format and
   # race-test it on every runtime change. The image job builds it through
   # xcaddy, but this lane is what catches a request-path or hook regression
   # before the gate goes green.
@@ -236,13 +236,13 @@ jobs:
       contents: read
     defaults:
       run:
-        working-directory: edge
+        working-directory: apps/edge
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version-file: edge/go.mod
-          cache-dependency-path: edge/go.sum
+          go-version-file: apps/edge/go.mod
+          cache-dependency-path: apps/edge/go.sum
       - run: go vet ./...
       - run: test -z "$(gofmt -l .)"
       - run: go test -race ./...
@@ -368,7 +368,7 @@ jobs:
               - 'apps/void-proxy/**'
               - 'apps/void-sandbox/**'
               - 'apps/cli/**'
-              - 'edge/**'
+              - 'apps/edge/**'
               - 'docker/**'
               - 'Makefile'
               - 'bun.lock'
@@ -401,7 +401,7 @@ jobs:
             # own `code`/`schema` filters already say so.
             cloud:
               - 'apps/runner/**'
-              - 'edge/**'
+              - 'apps/edge/**'
               - 'docker/**'
               - 'e2e/**'
               - 'Makefile'

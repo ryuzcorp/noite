@@ -11,10 +11,10 @@
  * fragment); new notes may still go in `changelog.d/<unique-topic>.md`
  * (same headings with `- ` bullets), so concurrent PRs stop conflicting on
  * one section. The release PR assembles both with
- * `bun docker/changelog-release.ts <version> [date]`.
+ * `bun scripts/changelog-release.ts <version> [date]`.
  *
- *   bun docker/check-changelog.ts            released sections + pending notes + fragments
- *   bun docker/check-changelog.ts 0.2.0-beta.1
+ *   bun scripts/check-changelog.ts            released sections + pending notes + fragments
+ *   bun scripts/check-changelog.ts 0.2.0-beta.1
  *                                            ...and that version has a dated section
  *
  * `images.yml` runs the second form on a `v*` tag before anything is pushed.
@@ -50,7 +50,7 @@ const wanted = process.argv.slice(2).at(0);
 
 if (wanted && !new RegExp(`^## \\[${wanted}\\]`, "mu").test(changelog)) {
   errors.push(
-    `CHANGELOG.md has no [${wanted}] section: run bun docker/changelog-release.ts ${wanted} before tagging`
+    `CHANGELOG.md has no [${wanted}] section: run bun scripts/changelog-release.ts ${wanted} before tagging`
   );
 }
 

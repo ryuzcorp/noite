@@ -5,7 +5,7 @@
  * reads back at deploy time.
  *
  * `VOID_VERSION` must name the exact `void` npm version in `package.json`
- * (`docker/check-versions.ts` guards the agreement); the protocol check in
+ * (`scripts/check-versions.ts` guards the agreement); the protocol check in
  * `protocol.ts` refuses any app whose `void` major differs from `VOID_MAJOR`.
  */
 

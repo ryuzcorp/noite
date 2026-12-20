@@ -1,12 +1,12 @@
 //! The edge route table: Caddy's config is static after boot, so app
 //! lifecycle events push this table through Caddy's admin API instead of
 //! rewriting the Caddyfile and POSTing /load (every reload drops in-flight
-//! requests). The Go module in edge/ (`http.handlers.edge_routes`) holds
+//! requests). The Go module in apps/edge/ (`http.handlers.edge_routes`) holds
 //! the table and publishes `{http.vars.edge_route}` /
 //! `{http.vars.edge_upstream}`; the static Caddyfile (also written here,
 //! once at boot) branches on them with stock directives.
 //!
-//! This module mirrors edge/table.go field for field; a test pins the wire
+//! This module mirrors apps/edge/table.go field for field; a test pins the wire
 //! shape on both sides.
 
 use std::collections::HashMap;
@@ -31,7 +31,7 @@ fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
-/// One host's edge behavior (mirrors `edge.Route` in edge/table.go).
+/// One host's edge behavior (mirrors `edge.Route` in apps/edge/table.go).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum EdgeKind {
@@ -3017,7 +3017,7 @@ mod tests {
 
     #[test]
     fn wire_shape_matches_the_go_module() {
-        // Kinds serialize exactly as edge/table.go expects (kebab-case).
+        // Kinds serialize exactly as apps/edge/table.go expects (kebab-case).
         let cfg = config_for_tests();
         let t = table(&cfg);
         let raw = serde_json::to_value(&t).expect("table serializes");

@@ -3,7 +3,7 @@
  * Storage-contract qualification for an S3-compatible store, run against
  * the bundled RustFS or any operator bucket:
  *
- *   S3_ENDPOINT=http://127.0.0.1:9000 NOITE_S3_BUCKET=qualify bun docker/qualify-store.ts
+ *   S3_ENDPOINT=http://127.0.0.1:9000 NOITE_S3_BUCKET=qualify bun scripts/qualify-store.ts
  *
  * Every check names the guarantee it exercises. A failure exits non-zero
  * and names the exact guarantee the store broke, with the repro. A store

@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
  * Non-zero exit when any gate fails; warnings (missing fragment, sensitive
  * paths) never fail the run by themselves.
  *
- *   bun docker/pr-ready.ts
+ *   bun scripts/pr-ready.ts
  *
  * Changed areas come from `git merge-base origin/main HEAD`. The Rust
  * toolchain is unpinned on purpose: CI uses dtolnay/rust-toolchain@stable
@@ -39,6 +39,7 @@ const AREA_PREFIXES: { area: Area; prefix: string }[] = [
   { area: "cli", prefix: "apps/cli/" },
   { area: "workflows", prefix: ".github/" },
   { area: "workflows", prefix: "docker/" },
+  { area: "workflows", prefix: "scripts/" },
   { area: "docs", prefix: "apps/website/" },
 ];
 
@@ -215,7 +216,7 @@ const listChanged = async (): Promise<string[]> => {
 
 if (import.meta.main) {
   if (process.argv.includes("--help")) {
-    console.log("usage: bun docker/pr-ready.ts");
+    console.log("usage: bun scripts/pr-ready.ts");
     process.exit(0);
   }
 
@@ -288,22 +289,22 @@ if (import.meta.main) {
 
   results.push(
     await runGate("check-changelog", () =>
-      exec(["bun", "docker/check-changelog.ts"], root, "check-changelog")
+      exec(["bun", "scripts/check-changelog.ts"], root, "check-changelog")
     ),
     await runGate("check-versions", () =>
-      exec(["bun", "docker/check-versions.ts"], root, "check-versions")
+      exec(["bun", "scripts/check-versions.ts"], root, "check-versions")
     )
   );
 
-  if (existsSync(path.join(root, "docker/check-tests.ts"))) {
+  if (existsSync(path.join(root, "scripts/check-tests.ts"))) {
     results.push(
       await runGate("check-tests", () =>
-        exec(["bun", "docker/check-tests.ts"], root, "check-tests")
+        exec(["bun", "scripts/check-tests.ts"], root, "check-tests")
       )
     );
   } else {
     results.push({
-      detail: "docker/check-tests.ts not present yet (slice C)",
+      detail: "scripts/check-tests.ts not present yet (slice C)",
       name: "check-tests",
       status: "skip",
     });

@@ -9,7 +9,7 @@
 # gate every PR. This run does the full online leg and files the drift as an
 # issue, so it is noticed instead of blocking someone else's merge.
 #
-# `docker/check-versions.ts --online-images` prints one `now resolves to`
+# `scripts/check-versions.ts --online-images` prints one `now resolves to`
 # line per moved tag; the fix is to take the new digest deliberately
 # (`docs/agents/pins.md`, "Updating a pin") and rebuild both platforms.
 name: pin-drift
@@ -64,7 +64,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -o pipefail
-          bun docker/check-versions.ts --online --online-images 2>&1 | tee /tmp/pin-drift.log
+          bun scripts/check-versions.ts --online --online-images 2>&1 | tee /tmp/pin-drift.log
       # A 429/5xx or timeout is a red run, not pin drift: only the
       # comparators' own mismatch lines (check-pins.ts) describe a pin.
       - name: is this drift or an unreachable publisher?

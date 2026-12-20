@@ -398,7 +398,7 @@ mod tests {
 
     #[test]
     fn root_normalizes_to_index() {
-        // Shared vector with edge/isr_test.go: both normalize_isr_path
+        // Shared vector with apps/edge/isr_test.go: both normalize_isr_path
         // implementations must agree on every input, including `//`.
         for (input, want) in [
             ("/", "__index__"),

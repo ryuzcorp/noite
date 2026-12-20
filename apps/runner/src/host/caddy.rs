@@ -3,7 +3,7 @@
 //! Caddy's config is static after boot: [`write_static_caddyfile`] renders
 //! two catch-all sites (per scheme) once, and app lifecycle events push the
 //! route table in `host/edge_table.rs` through Caddy's admin API instead of
-//! reloading. The Go module (`edge/`) publishes `{http.vars.edge_route}` /
+//! reloading. The Go module (`apps/edge/`) publishes `{http.vars.edge_route}` /
 //! `{http.vars.edge_upstream}`; this file's directives branch on them.
 
 use std::path::Path;
