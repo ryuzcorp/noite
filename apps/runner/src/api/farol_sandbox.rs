@@ -1,6 +1,6 @@
 //! Typed project-sandbox lifecycle (Farol stack spec §8.2, §10).
 //!
-//! Thin adapters over [`crate::host::sandbox_mgr`], the same shared
+//! Thin adapters over the sandbox service, the same shared
 //! callbacks the MCP tools call, so HTTP and MCP cannot disagree. Every
 //! read and write needs the exact `project:sandbox` scope on the project
 //! (never implied by `preview`, `replay`, `deploy`, or data scopes),
@@ -12,8 +12,8 @@
 //! Payloads are dedicated DTOs, never raw rows: the list route projects
 //! only DTO columns, port listings carry digest prefixes (never bearers),
 //! and nothing invents a desired SHA. The checkout the workspace opens at
-//! is the pinned SHA the caller asked for, materialized through
-//! [`crate::host::source::checkout_worktree`].
+//! is the pinned SHA the caller asked for, materialized through the host
+//! source plane.
 
 use axum::{
     extract::{Extension, Path, Query, State},
@@ -24,10 +24,9 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 
 use crate::api_error::ApiError;
-use crate::authority::{self, Access, Scope};
-use crate::host::sandbox_mgr::{
-    self, ExecStatus, OpenRequest, PortGrant, PortView, SandboxManager, SandboxView, SweepReport,
-};
+use crate::authority::Access;
+use crate::host::sandbox_mgr::{ExecStatus, PortGrant, PortView, SandboxView, SweepReport};
+use crate::service::sandbox;
 use crate::AppState;
 
 /// Route table for this module. The parent merges it into the combined
@@ -208,84 +207,6 @@ struct ReadFileQuery {
     path: String,
 }
 
-fn manager(state: &AppState) -> SandboxManager {
-    sandbox_mgr::manager(state.pool.clone(), &state.config)
-}
-
-fn require_sandbox(access: &Access, project_id: &str) -> Result<(), ApiError> {
-    if access.allows(Scope::ProjectSandbox, Some(project_id), None) {
-        Ok(())
-    } else {
-        Err(ApiError::forbidden(
-            "grant does not allow sandbox access on this project",
-        ))
-    }
-}
-
-fn require_admin(access: &Access) -> Result<(), ApiError> {
-    if access.allows(Scope::InstanceAdmin, None, None) {
-        Ok(())
-    } else {
-        Err(ApiError::forbidden(
-            "sandbox policy needs an instance admin grant",
-        ))
-    }
-}
-
-fn api_error(error: sandbox_mgr::SandboxError, not_found: &str) -> ApiError {
-    match error {
-        sandbox_mgr::SandboxError::Disabled => {
-            ApiError::forbidden("sandboxes are disabled on this install")
-        }
-        sandbox_mgr::SandboxError::NotOptedIn => {
-            ApiError::forbidden("project has not opted in to sandboxes")
-        }
-        sandbox_mgr::SandboxError::Bad(message) => ApiError::bad(message),
-        sandbox_mgr::SandboxError::NotFound => ApiError::not_found(not_found),
-        sandbox_mgr::SandboxError::Conflict(message) => ApiError::conflict(message),
-        sandbox_mgr::SandboxError::Internal(message) => ApiError::internal(message),
-    }
-}
-
-async fn audit(
-    state: &AppState,
-    access: &Access,
-    action: &str,
-    project_id: Option<String>,
-    sha: Option<String>,
-    outcome: &str,
-) {
-    let entry = authority::audit::AuditEntry {
-        actor_id: access.principal_id.clone(),
-        grant_id: access.grant_id.clone(),
-        action: action.to_string(),
-        project_id,
-        target_id: None,
-        sha,
-        scopes: access.scopes.clone(),
-        outcome: outcome.to_string(),
-    };
-    if let Err(e) = authority::audit::write_audit(&state.pool, &entry).await {
-        tracing::warn!(%e, action, "sandbox audit write failed");
-    }
-}
-
-/// Does the caller's grant see this project at all? Scope first (403),
-/// then existence (404) — never a scope oracle.
-async fn project_scope(
-    state: &AppState,
-    access: &Access,
-    project_id: &str,
-) -> Result<crate::models::App, ApiError> {
-    crate::service::projects::resolve_scoped_project(
-        &state.pool,
-        access,
-        project_id,
-        require_sandbox,
-    )
-    .await
-}
-
 #[utoipa::path(
     put,
     path = "/api/v1/projects/{project_id}/sandbox-policy",
@@ -300,22 +221,7 @@ async fn set_policy_handler(
     Path(project_id): Path<String>,
     Json(body): Json<PolicyBody>,
 ) -> Result<Json<PolicyView>, ApiError> {
-    require_admin(&access)?;
-    let project_id = crate::service::projects::resolve_project(&state.pool, project_id.trim())
-        .await?
-        .id;
-    sandbox_mgr::set_project_opt_in(&state.pool, &project_id, body.enabled)
-        .await
-        .map_err(|e| ApiError::internal(format!("sandbox policy store: {}", e)))?;
-    audit(
-        &state,
-        &access,
-        "sandbox.policy",
-        Some(project_id.clone()),
-        None,
-        "ok",
-    )
-    .await;
+    let project_id = sandbox::set_policy(&state, &access, &project_id, body.enabled).await?;
     Ok(Json(PolicyView {
         project_id,
         enabled: body.enabled,
@@ -334,10 +240,7 @@ async fn get_policy_handler(
     Extension(access): Extension<Access>,
     Path(project_id): Path<String>,
 ) -> Result<Json<PolicyView>, ApiError> {
-    let project_id = project_scope(&state, &access, &project_id).await?.id;
-    let enabled = sandbox_mgr::project_opt_in(&state.pool, &project_id)
-        .await
-        .map_err(|e| ApiError::internal(format!("sandbox policy store: {}", e)))?;
+    let (project_id, enabled) = sandbox::get_policy(&state, &access, &project_id).await?;
     Ok(Json(PolicyView {
         project_id,
         enabled,
@@ -358,44 +261,16 @@ async fn open_handler(
     Path(project_id): Path<String>,
     Json(body): Json<OpenBody>,
 ) -> Result<Json<SandboxView>, ApiError> {
-    let app = project_scope(&state, &access, &project_id).await?;
-    let project_id = app.id.clone();
-    let mgr = manager(&state);
-    let config = state.config.clone();
-    let slug = app.slug.clone();
-    let sha = body.sha.trim().to_string();
-    let view = sandbox_mgr::open(
-        &mgr,
-        &project_id,
-        &app.slug,
-        OpenRequest {
-            sha: sha.clone(),
-            image: body.image.clone(),
-            ttl_seconds: body.ttl_seconds,
-        },
-        &crate::models::now_iso(),
-        |dest| {
-            let config = config.clone();
-            let dest = dest.to_path_buf();
-            async move {
-                crate::host::source::checkout_worktree(&config, &slug, &sha, &dest)
-                    .await
-                    .map_err(|e| format!("{:#}", e))
-            }
-        },
-    )
-    .await
-    .map_err(|e| api_error(e, "sandbox not found"))?;
-    audit(
+    sandbox::open_sandbox(
         &state,
         &access,
-        "sandbox.open",
-        Some(project_id),
-        Some(view.sha.clone()),
-        "ok",
+        &project_id,
+        &body.sha,
+        &body.image,
+        body.ttl_seconds,
     )
-    .await;
-    Ok(Json(view))
+    .await
+    .map(Json)
 }
 
 #[utoipa::path(
@@ -410,21 +285,9 @@ async fn list_handler(
     Extension(access): Extension<Access>,
     Path(project_id): Path<String>,
 ) -> Result<Json<Vec<SandboxView>>, ApiError> {
-    let project_id = project_scope(&state, &access, &project_id).await?.id;
-    let mgr = manager(&state);
-    sandbox_mgr::ensure_schema(mgr.pool())
+    sandbox::list_sandboxes(&state, &access, &project_id)
         .await
-        .map_err(|e| ApiError::internal(format!("sandbox store: {}", e)))?;
-    let rows: Vec<sandbox_mgr::SandboxRow> = sqlx::query_as(
-        "SELECT id, project_id, sha, image, status, generation, requested_ttl_s, \
-         expires_at, last_activity_at, created_at, updated_at, closed_at, close_reason \
-         FROM sandbox WHERE project_id = ? AND status != 'closed' ORDER BY created_at DESC",
-    )
-    .bind(&project_id)
-    .fetch_all(mgr.pool())
-    .await
-    .map_err(|e| ApiError::internal(format!("sandbox list: {}", e)))?;
-    Ok(Json(rows.into_iter().map(SandboxView::from).collect()))
+        .map(Json)
 }
 
 #[utoipa::path(
@@ -442,18 +305,9 @@ async fn status_handler(
     Extension(access): Extension<Access>,
     Path((project_id, sandbox_id)): Path<(String, String)>,
 ) -> Result<Json<SandboxView>, ApiError> {
-    let project_id = project_scope(&state, &access, &project_id).await?.id;
-    let mgr = manager(&state);
-    sandbox_mgr::ensure_schema(mgr.pool())
+    sandbox::sandbox_status(&state, &access, &project_id, &sandbox_id)
         .await
-        .map_err(|e| ApiError::internal(format!("sandbox store: {}", e)))?;
-    match sandbox_mgr::get_in_project(mgr.pool(), &project_id, sandbox_id.trim())
-        .await
-        .map_err(|e| ApiError::internal(format!("sandbox lookup: {}", e)))?
-    {
-        Some(row) => Ok(Json(SandboxView::from(row))),
-        None => Err(ApiError::not_found("sandbox not found")),
-    }
+        .map(Json)
 }
 
 #[utoipa::path(
@@ -473,36 +327,10 @@ async fn close_handler(
     Path((project_id, sandbox_id)): Path<(String, String)>,
     body: Option<Json<CloseBody>>,
 ) -> Result<Json<SandboxView>, ApiError> {
-    let project_id = project_scope(&state, &access, &project_id).await?.id;
-    let mgr = manager(&state);
-    let reason = body
-        .map(|body| body.reason.clone().unwrap_or_default())
-        .unwrap_or_default();
-    let reason = reason.trim();
-    let reason = if reason.is_empty() {
-        "operator"
-    } else {
-        reason
-    };
-    let view = sandbox_mgr::close(
-        &mgr,
-        &project_id,
-        sandbox_id.trim(),
-        reason,
-        &crate::models::now_iso(),
-    )
-    .await
-    .map_err(|e| api_error(e, "sandbox not found"))?;
-    audit(
-        &state,
-        &access,
-        "sandbox.close",
-        Some(project_id),
-        None,
-        "ok",
-    )
-    .await;
-    Ok(Json(view))
+    let reason = body.and_then(|body| body.0.reason);
+    sandbox::close_sandbox(&state, &access, &project_id, &sandbox_id, reason)
+        .await
+        .map(Json)
 }
 
 #[utoipa::path(
@@ -522,28 +350,16 @@ async fn exec_handler(
     Path((project_id, sandbox_id)): Path<(String, String)>,
     Json(body): Json<ExecBody>,
 ) -> Result<Json<ExecStatus>, ApiError> {
-    let project_id = project_scope(&state, &access, &project_id).await?.id;
-    let mgr = manager(&state);
-    let status = sandbox_mgr::start_exec(
-        &mgr,
-        &project_id,
-        sandbox_id.trim(),
-        &body.command,
-        body.pty.unwrap_or(false),
-        &crate::models::now_iso(),
-    )
-    .await
-    .map_err(|e| api_error(e, "sandbox not found"))?;
-    audit(
+    sandbox::start_exec(
         &state,
         &access,
-        "sandbox.exec",
-        Some(project_id),
-        None,
-        "ok",
+        &project_id,
+        &sandbox_id,
+        &body.command,
+        body.pty.unwrap_or(false),
     )
-    .await;
-    Ok(Json(status))
+    .await
+    .map(Json)
 }
 
 #[utoipa::path(
@@ -562,14 +378,8 @@ async fn poll_exec_handler(
     Extension(access): Extension<Access>,
     Path((project_id, _sandbox_id, exec_id)): Path<(String, String, String)>,
 ) -> Result<Json<ExecStatus>, ApiError> {
-    let project_id = project_scope(&state, &access, &project_id).await?.id;
-    let mgr = manager(&state);
-    sandbox_mgr::ensure_schema(mgr.pool())
+    sandbox::poll_exec(&state, &access, &project_id, &exec_id)
         .await
-        .map_err(|e| ApiError::internal(format!("sandbox store: {}", e)))?;
-    sandbox_mgr::poll_exec(&mgr, &project_id, exec_id.trim())
-        .await
-        .map_err(|e| api_error(e, "exec not found"))
         .map(Json)
 }
 
@@ -589,21 +399,9 @@ async fn cancel_exec_handler(
     Extension(access): Extension<Access>,
     Path((project_id, _sandbox_id, exec_id)): Path<(String, String, String)>,
 ) -> Result<Json<ExecStatus>, ApiError> {
-    let project_id = project_scope(&state, &access, &project_id).await?.id;
-    let mgr = manager(&state);
-    let status = sandbox_mgr::cancel_exec(&mgr, &project_id, exec_id.trim())
+    sandbox::cancel_exec(&state, &access, &project_id, &exec_id)
         .await
-        .map_err(|e| api_error(e, "exec not found"))?;
-    audit(
-        &state,
-        &access,
-        "sandbox.exec_cancel",
-        Some(project_id),
-        None,
-        "ok",
-    )
-    .await;
-    Ok(Json(status))
+        .map(Json)
 }
 
 #[utoipa::path(
@@ -623,21 +421,18 @@ async fn write_file_handler(
     Path((project_id, sandbox_id)): Path<(String, String)>,
     Json(body): Json<WriteFileBody>,
 ) -> Result<Json<WriteFileResult>, ApiError> {
-    let project_id = project_scope(&state, &access, &project_id).await?.id;
     let bytes = STANDARD
         .decode(body.content_base64.trim())
         .map_err(|_| ApiError::bad("file content must be base64"))?;
-    let mgr = manager(&state);
-    let written = sandbox_mgr::write_file(
-        &mgr,
+    let written = sandbox::write_file(
+        &state,
+        &access,
         &project_id,
-        sandbox_id.trim(),
+        &sandbox_id,
         &body.path,
         &bytes,
-        &crate::models::now_iso(),
     )
-    .await
-    .map_err(|e| api_error(e, "sandbox not found"))?;
+    .await?;
     Ok(Json(WriteFileResult {
         path: body.path,
         bytes: written,
@@ -661,11 +456,7 @@ async fn read_file_handler(
     Path((project_id, sandbox_id)): Path<(String, String)>,
     Query(query): Query<ReadFileQuery>,
 ) -> Result<Json<ReadFileResult>, ApiError> {
-    let project_id = project_scope(&state, &access, &project_id).await?.id;
-    let mgr = manager(&state);
-    let bytes = sandbox_mgr::read_file(&mgr, &project_id, sandbox_id.trim(), &query.path)
-        .await
-        .map_err(|e| api_error(e, "file not found"))?;
+    let bytes = sandbox::read_file(&state, &access, &project_id, &sandbox_id, &query.path).await?;
     Ok(Json(ReadFileResult {
         path: query.path,
         content_base64: STANDARD.encode(&bytes),
@@ -689,27 +480,15 @@ async fn grant_port_handler(
     Path((project_id, sandbox_id)): Path<(String, String)>,
     Json(body): Json<GrantPortBody>,
 ) -> Result<Json<PortGrantView>, ApiError> {
-    let project_id = project_scope(&state, &access, &project_id).await?.id;
-    let mgr = manager(&state);
-    let PortGrant { bearer, expires_at } = sandbox_mgr::grant_port(
-        &mgr,
-        &project_id,
-        sandbox_id.trim(),
-        body.port,
-        body.ttl_seconds,
-        &crate::models::now_iso(),
-    )
-    .await
-    .map_err(|e| api_error(e, "sandbox not found"))?;
-    audit(
+    let PortGrant { bearer, expires_at } = sandbox::grant_port(
         &state,
         &access,
-        "sandbox.port_grant",
-        Some(project_id),
-        None,
-        "ok",
+        &project_id,
+        &sandbox_id,
+        body.port,
+        body.ttl_seconds,
     )
-    .await;
+    .await?;
     Ok(Json(PortGrantView {
         port: i64::from(body.port),
         grant: bearer,
@@ -732,11 +511,8 @@ async fn list_ports_handler(
     Extension(access): Extension<Access>,
     Path((project_id, sandbox_id)): Path<(String, String)>,
 ) -> Result<Json<Vec<PortView>>, ApiError> {
-    let project_id = project_scope(&state, &access, &project_id).await?.id;
-    let mgr = manager(&state);
-    sandbox_mgr::list_ports(&mgr, &project_id, sandbox_id.trim())
+    sandbox::list_ports(&state, &access, &project_id, &sandbox_id)
         .await
-        .map_err(|e| api_error(e, "sandbox not found"))
         .map(Json)
 }
 
@@ -756,26 +532,7 @@ async fn revoke_port_handler(
     Extension(access): Extension<Access>,
     Path((project_id, sandbox_id, port)): Path<(String, String, u16)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let project_id = project_scope(&state, &access, &project_id).await?.id;
-    let mgr = manager(&state);
-    sandbox_mgr::revoke_port(
-        &mgr,
-        &project_id,
-        sandbox_id.trim(),
-        port,
-        &crate::models::now_iso(),
-    )
-    .await
-    .map_err(|e| api_error(e, "port grant not found"))?;
-    audit(
-        &state,
-        &access,
-        "sandbox.port_revoke",
-        Some(project_id),
-        None,
-        "ok",
-    )
-    .await;
+    sandbox::revoke_port(&state, &access, &project_id, &sandbox_id, port).await?;
     Ok(Json(serde_json::json!({ "revoked": port })))
 }
 
@@ -803,44 +560,15 @@ pub mod mcp {
         access: &Access,
         args: OpenArgs,
     ) -> Result<SandboxView, ApiError> {
-        let project_id = args.project_id.trim().to_string();
-        let app = project_scope(state, access, &project_id).await?;
-        let mgr = manager(state);
-        let config = state.config.clone();
-        let slug = app.slug.clone();
-        let sha = args.sha.trim().to_string();
-        let view = sandbox_mgr::open(
-            &mgr,
-            &project_id,
-            &app.slug,
-            OpenRequest {
-                sha: sha.clone(),
-                image: args.image.clone(),
-                ttl_seconds: args.ttl_seconds,
-            },
-            &crate::models::now_iso(),
-            |dest| {
-                let config = config.clone();
-                let dest = dest.to_path_buf();
-                async move {
-                    crate::host::source::checkout_worktree(&config, &slug, &sha, &dest)
-                        .await
-                        .map_err(|e| format!("{:#}", e))
-                }
-            },
-        )
-        .await
-        .map_err(|e| api_error(e, "sandbox not found"))?;
-        audit(
+        super::sandbox::open_sandbox(
             state,
             access,
-            "sandbox.open",
-            Some(project_id),
-            Some(view.sha.clone()),
-            "ok",
+            args.project_id.trim(),
+            &args.sha,
+            &args.image,
+            args.ttl_seconds,
         )
-        .await;
-        Ok(view)
+        .await
     }
 
     /// `sandbox_exec` arguments: `op` is `start` (needs `command`, honors
@@ -863,48 +591,26 @@ pub mod mcp {
         args: ExecArgs,
     ) -> Result<ExecStatus, ApiError> {
         let project_id = args.project_id.trim().to_string();
-        project_scope(state, access, &project_id).await?;
-        let mgr = manager(state);
         match args.op.trim() {
             "start" => {
                 let command = args.command.unwrap_or_default();
-                let status = sandbox_mgr::start_exec(
-                    &mgr,
+                super::sandbox::start_exec(
+                    state,
+                    access,
                     &project_id,
                     args.sandbox_id.trim(),
                     &command,
                     args.pty.unwrap_or(false),
-                    &crate::models::now_iso(),
                 )
                 .await
-                .map_err(|e| api_error(e, "sandbox not found"))?;
-                audit(state, access, "sandbox.exec", Some(project_id), None, "ok").await;
-                Ok(status)
             }
             "poll" => {
-                sandbox_mgr::ensure_schema(mgr.pool())
-                    .await
-                    .map_err(|e| ApiError::internal(format!("sandbox store: {}", e)))?;
                 let exec_id = args.exec_id.unwrap_or_default();
-                sandbox_mgr::poll_exec(&mgr, &project_id, exec_id.trim())
-                    .await
-                    .map_err(|e| api_error(e, "exec not found"))
+                super::sandbox::poll_exec(state, access, &project_id, exec_id.trim()).await
             }
             "cancel" => {
                 let exec_id = args.exec_id.unwrap_or_default();
-                let status = sandbox_mgr::cancel_exec(&mgr, &project_id, exec_id.trim())
-                    .await
-                    .map_err(|e| api_error(e, "exec not found"))?;
-                audit(
-                    state,
-                    access,
-                    "sandbox.exec_cancel",
-                    Some(project_id),
-                    None,
-                    "ok",
-                )
-                .await;
-                Ok(status)
+                super::sandbox::cancel_exec(state, access, &project_id, exec_id.trim()).await
             }
             _ => Err(ApiError::bad(
                 "sandbox_exec op must be start, poll, or cancel",
@@ -932,66 +638,44 @@ pub mod mcp {
         args: PortsArgs,
     ) -> Result<serde_json::Value, ApiError> {
         let project_id = args.project_id.trim().to_string();
-        project_scope(state, access, &project_id).await?;
-        let mgr = manager(state);
         match args.op.trim() {
             "grant" => {
                 let port = args
                     .port
                     .ok_or_else(|| ApiError::bad("sandbox_ports grant needs port"))?;
-                let PortGrant { bearer, expires_at } = sandbox_mgr::grant_port(
-                    &mgr,
+                let grant = super::sandbox::grant_port(
+                    state,
+                    access,
                     &project_id,
                     args.sandbox_id.trim(),
                     port,
                     args.ttl_seconds,
-                    &crate::models::now_iso(),
                 )
-                .await
-                .map_err(|e| api_error(e, "sandbox not found"))?;
-                audit(
-                    state,
-                    access,
-                    "sandbox.port_grant",
-                    Some(project_id),
-                    None,
-                    "ok",
-                )
-                .await;
+                .await?;
                 Ok(serde_json::json!({
                     "port": port,
-                    "grant": bearer,
-                    "expiresAt": expires_at,
+                    "grant": grant.bearer,
+                    "expiresAt": grant.expires_at,
                 }))
             }
             "list" => {
-                let ports = sandbox_mgr::list_ports(&mgr, &project_id, args.sandbox_id.trim())
-                    .await
-                    .map_err(|e| api_error(e, "sandbox not found"))?;
+                let ports =
+                    super::sandbox::list_ports(state, access, &project_id, args.sandbox_id.trim())
+                        .await?;
                 serde_json::to_value(&ports).map_err(|e| ApiError::internal(e.to_string()))
             }
             "revoke" => {
                 let port = args
                     .port
                     .ok_or_else(|| ApiError::bad("sandbox_ports revoke needs port"))?;
-                sandbox_mgr::revoke_port(
-                    &mgr,
+                super::sandbox::revoke_port(
+                    state,
+                    access,
                     &project_id,
                     args.sandbox_id.trim(),
                     port,
-                    &crate::models::now_iso(),
                 )
-                .await
-                .map_err(|e| api_error(e, "port grant not found"))?;
-                audit(
-                    state,
-                    access,
-                    "sandbox.port_revoke",
-                    Some(project_id),
-                    None,
-                    "ok",
-                )
-                .await;
+                .await?;
                 Ok(serde_json::json!({ "revoked": port }))
             }
             _ => Err(ApiError::bad(
@@ -1004,8 +688,10 @@ pub mod mcp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::authority::{self, grants::NewGrant};
+    use crate::authority::{self, grants::NewGrant, Scope};
+    use crate::host::sandbox_mgr;
     use crate::models::new_id;
+    use crate::service::sandbox::{project_scope, require_sandbox};
 
     const POLICY_IMAGE: &str = "registry.example/work@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
 

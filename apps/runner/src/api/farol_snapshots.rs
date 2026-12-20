@@ -38,11 +38,11 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::api::farol_data::{self, D1Access, D1WriteError};
 use crate::api_error::ApiError;
 use crate::authority::{self, Access, Scope};
 use crate::host::s3;
 use crate::models::{new_id, now_iso};
+use crate::service::data::d1::{self, D1Access, D1WriteError};
 use crate::AppState;
 
 /// Presigned snapshot downloads stay valid for one hour: long enough to
@@ -483,7 +483,7 @@ pub async fn create_snapshot(
     let _tmp = TempGuard {
         path: tmp_path.clone(),
     };
-    farol_data::d1_export_snapshot(
+    d1::d1_export_snapshot(
         state,
         access,
         D1Access {
@@ -632,7 +632,7 @@ pub async fn restore_snapshot(
     .inspect_err(|_| {
         tracing::warn!("pre-restore snapshot failed; restore refused");
     })?;
-    if let Err(error) = farol_data::d1_exec_dump_file(
+    if let Err(error) = d1::d1_exec_dump_file(
         state,
         access,
         D1Access {
@@ -1150,7 +1150,7 @@ mod tests {
             writeln!(dump, "INSERT INTO t VALUES ('{i}-{pad}');").expect("dump line");
         }
         assert!(
-            dump.len() > crate::api::farol_data::D1_EXEC_MAX_SQL,
+            dump.len() > crate::service::data::d1::D1_EXEC_MAX_SQL,
             "dump must clear the old 1 MiB wall"
         );
         let stmts: Vec<&str> = dump.lines().collect();
@@ -1222,8 +1222,8 @@ mod tests {
     /// statement fails.
     #[tokio::test]
     async fn snapshot_restore_failure_names_safety_net() {
-        use crate::api::farol_data::D1WriteError;
         use crate::host::storage::d1::reset_statements;
+        use crate::service::data::d1::D1WriteError;
         use axum::response::IntoResponse as _;
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)

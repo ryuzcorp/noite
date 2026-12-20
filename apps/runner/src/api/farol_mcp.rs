@@ -541,10 +541,11 @@ async fn call(state: &AppState, access: &Access, id: Value, params: Value) -> Re
             )
         }
         "d1_query" => {
-            let Ok(args) = serde_json::from_value::<farol_data::mcp::D1QueryArgs>(arguments) else {
+            let Ok(args) = serde_json::from_value::<farol_data::d1::mcp::D1QueryArgs>(arguments)
+            else {
                 return rpc_error(id, -32602, "Expected projectId, database and sql");
             };
-            call_result(farol_data::mcp::d1_query(state, access, args).await)
+            call_result(farol_data::d1::mcp::d1_query(state, access, args).await)
         }
         _ => return rpc_error(id, -32602, "Unknown tool"),
     };
