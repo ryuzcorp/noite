@@ -12,7 +12,7 @@
 //!
 //! The hash covers the script's sources and its rendered config with
 //! secret values substituted by their hashes (see
-//! [`crate::host::void_cohost`]), so a token rotation redeploys the
+//! [`crate::data::void_cohost`]), so a token rotation redeploys the
 //! script. The row holds the digest only — never a secret.
 
 use sqlx::SqlitePool;

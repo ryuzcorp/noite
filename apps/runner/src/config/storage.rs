@@ -3,7 +3,7 @@ use std::env;
 
 use super::common::*;
 use super::Config;
-use crate::host::credentials::{
+use crate::credentials::{
     r2_jurisdiction, ProviderSetting, R2TempConfig, R2TempMinter, R2_DEFAULT_API_BASE,
 };
 
@@ -467,7 +467,7 @@ mod tests {
     use super::super::common::with_env;
     use super::*;
     use crate::config::{config_for_tests, Config};
-    use crate::host::credentials::Credentials;
+    use crate::credentials::Credentials;
     #[test]
     fn transfer_destination_is_blank_or_a_complete_origin() {
         with_env(&[], || {

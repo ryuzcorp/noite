@@ -784,7 +784,7 @@ esac
         let bin = script.to_string_lossy().into_owned();
         let h = Harness::with_config(|cfg| {
             cfg.cello_bin = bin;
-            cfg.credentials = crate::host::credentials::Credentials::Root {
+            cfg.credentials = crate::credentials::Credentials::Root {
                 reason: "fake kv cello".into(),
             };
         })

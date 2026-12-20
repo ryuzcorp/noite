@@ -9,7 +9,10 @@
 //! refuses builds). In `single` checks run and warn, nothing is refused.
 
 use crate::config::{Config, Tenancy};
-use crate::host::{cgroups, exec, netisolation};
+use crate::{
+    fleet::cgroups,
+    host::{exec, netisolation},
+};
 
 /// One isolation capability's state. It used to be a bare `bool` with a reason
 /// string next to it, so "the probe never ran" (dev image), "this install never
@@ -226,7 +229,7 @@ pub async fn self_check(cfg: &Config, nft_installed: bool) -> IsolationStatus {
     // doctor — never per dial.
     if sandbox_unattributed(
         &cfg.tenancy,
-        crate::host::cgroups::anchor().is_some(),
+        crate::fleet::cgroups::anchor().is_some(),
         cfg.sandbox_disabled,
     ) {
         problems.push("sandbox dials not attributed per app: no per-fleet cgroups".to_string());

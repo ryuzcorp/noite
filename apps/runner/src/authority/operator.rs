@@ -21,7 +21,7 @@ use super::{
     bearer_digest, create_entitlement, create_principal, write_audit, AuditEntry, NewEntitlement,
     Resource, Scope,
 };
-use crate::host::master_key::MasterKey;
+use crate::credentials::master_key::MasterKey;
 use crate::models::{new_id, now_iso};
 
 /// Handoff code lifetime on `id.<base>`.

@@ -85,7 +85,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-use crate::host::storage as host_storage;
+use crate::data::storage as host_storage;
 use crate::AppState;
 
 /// `?target=` (alias `?target_id=`): the addressed `deployment_target` row.
@@ -590,7 +590,7 @@ pub(crate) mod test_support {
     pub(crate) async fn harness_with_fake(fake: &FakeBackend) -> Harness {
         Harness::with_config(|cfg| {
             cfg.cello_bin = fake.bin();
-            cfg.credentials = crate::host::credentials::Credentials::Root {
+            cfg.credentials = crate::credentials::Credentials::Root {
                 reason: "the fake cello owns the backend".into(),
             };
         })
@@ -659,7 +659,7 @@ mod tests {
         // Production needs no lock.
         assert!(guard(&harness, &app, None).await.expect("prod").is_none());
         // The teardown mark refuses even with the row present.
-        crate::host::supervisor::mark_env_teardown(&harness.state.procs, &env.id).await;
+        crate::fleet::supervisor::mark_env_teardown(&harness.state.procs, &env.id).await;
         assert!(matches!(
             guard(&harness, &app, Some(&env)).await,
             Err(ApiError::NotFound(_))

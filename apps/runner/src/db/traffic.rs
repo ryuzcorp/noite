@@ -6,7 +6,7 @@
 //! (`errors` is the 5xx count) and the merged latency histogram from
 //! `app_hour_lat` — Noite's fixed log-scale buckets (bucket 0 is `< 1 ms`,
 //! bucket `k` is `[2^(k-1), 2^k)` ms), read with the same rank rule as
-//! `host::metrics::hourly::percentile`. This module owns only what those
+//! `crate::telemetry::metrics::hourly::percentile`. This module owns only what those
 //! counters cannot answer, in additive tables (see the fragment at the
 //! end of `schema.metrics.sql`):
 //!
@@ -67,7 +67,7 @@ pub const UNKNOWN_COUNTRY: &str = "(unknown)";
 /// Most entries one traffic top list carries.
 pub const MAX_TRAFFIC_TOP: usize = 10;
 
-use crate::host::metrics::hourly::{percentile, LAT_BUCKETS};
+use crate::telemetry::metrics::hourly::{percentile, LAT_BUCKETS};
 
 /// One per-hour point of the metrics view.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

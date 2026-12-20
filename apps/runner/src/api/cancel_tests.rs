@@ -87,7 +87,7 @@ async fn stopping_a_live_run_signals_it_and_leaves_the_row_to_the_pipeline() {
         "def5678",
     )
     .await;
-    let token = crate::host::cancel::CANCELS.register(&deploy_id);
+    let token = crate::deploy::cancel::CANCELS.register(&deploy_id);
 
     let (status, body) = h
         .rest(
@@ -107,7 +107,7 @@ async fn stopping_a_live_run_signals_it_and_leaves_the_row_to_the_pipeline() {
         .expect("deploy row");
     assert_eq!(row.status, crate::models::DeployStatus::Deploying);
 
-    crate::host::cancel::CANCELS.release(&deploy_id);
+    crate::deploy::cancel::CANCELS.release(&deploy_id);
     h.finish().await;
 }
 
@@ -122,7 +122,7 @@ async fn a_run_past_its_activation_cannot_be_stopped() {
         "ccc3333",
     )
     .await;
-    let token = crate::host::cancel::CANCELS.register(&deploy_id);
+    let token = crate::deploy::cancel::CANCELS.register(&deploy_id);
     token.commit();
 
     let (status, body) = h
@@ -140,7 +140,7 @@ async fn a_run_past_its_activation_cannot_be_stopped() {
         .expect("deploy row");
     assert_eq!(row.status, crate::models::DeployStatus::Deploying);
 
-    crate::host::cancel::CANCELS.release(&deploy_id);
+    crate::deploy::cancel::CANCELS.release(&deploy_id);
     h.finish().await;
 }
 

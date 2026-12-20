@@ -103,7 +103,7 @@ pub async fn app_logs_stream(
         Err(e) => return e.into_response(),
     };
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, anyhow::Error>>(16);
-    crate::host::stats::sse_enter("logs");
+    crate::telemetry::stats::sse_enter("logs");
     let mut notify = state.log_notify.subscribe();
     // Mark seen so snapshots that predate the subscription don't replay.
     let _ = notify.borrow_and_update();
@@ -152,7 +152,7 @@ pub async fn app_logs_stream(
                 () = tx.closed() => break,
             }
         }
-        crate::host::stats::sse_exit("logs");
+        crate::telemetry::stats::sse_exit("logs");
     });
     Sse::new(ReceiverStream::new(rx))
         .keep_alive(KeepAlive::default())

@@ -258,7 +258,7 @@ async fn beacon_gated_preview_needs_the_env_cookie() {
     };
     let (status, _) = beacon(&h, Some(loopback()), &forged, &error_body("gated boom")).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    let minted = crate::host::env_gate::mint_cookie(&h.state.config, &env.id);
+    let minted = crate::edge::env_gate::mint_cookie(&h.state.config, &env.id);
     let admitted: Vec<(&str, String)> = {
         let mut v = headers.clone();
         v.push(("cookie", format!("__noite_preview={minted}")));

@@ -3,9 +3,12 @@
 use std::path::PathBuf;
 
 use crate::api_error::ApiError;
-use crate::host::{forge, git_identity, source, web_commit};
 use crate::models::App;
 use crate::AppState;
+use crate::{
+    deploy::{source, web_commit},
+    git::{forge, git_identity},
+};
 
 use super::projects::app_or_404;
 

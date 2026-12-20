@@ -2219,7 +2219,7 @@ pub(crate) async fn app_serves_host(
         return Ok(true);
     }
     if let Some(route) =
-        crate::host::preview_auth::resolve_environment_route(pool, &bases, &host).await
+        crate::edge::preview_auth::resolve_environment_route(pool, &bases, &host).await
     {
         if route.app_id == app.id {
             return Ok(true);

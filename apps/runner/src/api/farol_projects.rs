@@ -46,7 +46,6 @@ use serde::Deserialize;
 
 use crate::api_error::ApiError;
 use crate::authority::Access;
-use crate::protection::{self, ProjectProtection};
 use crate::service::deployments::{
     DeploymentLog, ProjectSyncStatus, TargetAttempt, TriggerDeploymentBody, TriggerRollbackBody,
 };
@@ -55,6 +54,7 @@ use crate::service::projects::{
     CreateProjectBody, LastDeployment, PageRequest, PatchLabelsBody, Project, ProjectLabels,
     ProjectPage,
 };
+use crate::void::protection::{self, ProjectProtection};
 use crate::AppState;
 
 /// Route table for this module. The parent merges it into the combined
@@ -2078,7 +2078,7 @@ mod tests {
             .expect("targets schema");
         // `project_sync_status` also reads the reconciler's observation row
         // and the delivery pending set: same idempotent ensures boot runs.
-        crate::host::reconcile::ensure_schema(pool)
+        crate::fleet::reconcile::ensure_schema(pool)
             .await
             .expect("reconcile schema");
         crate::api::github_webhook::ensure_schema(pool)

@@ -37,7 +37,7 @@ impl ContainerEngine {
     }
 }
 /// Instance policy for Farol project sandboxes (stack spec §8.2): quotas and
-/// reclamation for the opt-in container workspaces in `host::sandbox_mgr`.
+/// reclamation for the opt-in container workspaces in `crate::sandbox::sandbox_mgr`.
 /// Disabled by default (`NOITE_FAROL_SANDBOX_ENABLE`): opening a workspace
 /// additionally needs the project's opt-in row and an explicit
 /// `project:sandbox` grant. Unrelated to the Void in-fleet `getSandbox()`

@@ -924,16 +924,16 @@ mod tests {
             .into_owned();
         cfg.caddy_admin_url = caddy_admin_stub().await;
         cfg.routes_path = format!("{}/routes.json", cfg.work_dir);
-        let (tip_tx, _tip_rx) = crate::host::tips::channel();
+        let (tip_tx, _tip_rx) = crate::git::tips::channel();
         let (log_notify, _log_rx) = tokio::sync::watch::channel(0u64);
         AppState {
             pool,
             config: std::sync::Arc::new(cfg),
-            procs: crate::host::supervisor::new_procs(),
-            logs: crate::host::logs::new_state(),
-            deploying: crate::host::deploy::new_deploying(),
+            procs: crate::fleet::supervisor::new_procs(),
+            logs: crate::telemetry::logs::new_state(),
+            deploying: crate::deploy::new_deploying(),
             log_notify,
-            wal: crate::host::git_store::build_wal(&crate::config::config_for_tests()),
+            wal: crate::git::git_store::build_wal(&crate::config::config_for_tests()),
             tip_tx,
             ready: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             isolation: std::sync::Arc::new(tokio::sync::RwLock::new(
@@ -1497,7 +1497,7 @@ mod tests {
             "The operator request failed. Inspect platform events before retrying a mutation."
         );
         assert!(
-            !crate::protection::get(&state.pool, "p1")
+            !crate::void::protection::get(&state.pool, "p1")
                 .await
                 .unwrap()
                 .protected,

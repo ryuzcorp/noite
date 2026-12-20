@@ -1,7 +1,7 @@
 //! Tenant build/release sandbox and the runner's command runner: explicit
 //! environments, uid/gid drop, rlimits, and the process-group kill that keeps
 //! a step from outliving its timeout. S3 lives in `host::s3`; git tip bundles
-//! in `host::tips`.
+//! in `crate::git::tips`.
 
 use anyhow::{bail, Context};
 #[cfg(unix)]
@@ -92,8 +92,8 @@ pub(crate) fn build_node_heap_max_mb(memory_mb: u64, swap_mb: u64) -> Option<u64
 /// leaf's real budget instead of V8's default half-of-cgroup.
 pub(crate) fn node_heap_flag() -> Option<String> {
     node_heap_flag_for(
-        crate::host::cgroups::build_memory_mb()?,
-        crate::host::cgroups::build_swap_mb().unwrap_or(0),
+        crate::fleet::cgroups::build_memory_mb()?,
+        crate::fleet::cgroups::build_swap_mb().unwrap_or(0),
     )
 }
 
@@ -133,8 +133,8 @@ pub(crate) fn build_pnpm_workers_max(memory_mb: u64, cpu_cores: u64) -> Option<u
 /// real budget instead of the host's CPU count.
 pub(crate) fn pnpm_workers_flag() -> Option<String> {
     pnpm_workers_flag_for(
-        crate::host::cgroups::build_memory_mb()?,
-        crate::host::cgroups::build_cpu_cores(),
+        crate::fleet::cgroups::build_memory_mb()?,
+        crate::fleet::cgroups::build_cpu_cores(),
     )
 }
 
@@ -375,7 +375,7 @@ pub async fn run_sandboxed(
     sb: &Sandbox<'_>,
     timeout: Duration,
 ) -> anyhow::Result<String> {
-    super::stats::count_spawn(program);
+    crate::telemetry::stats::count_spawn(program);
     use std::os::unix::process::CommandExt;
     let tmp = cwd.join(".tmp-sandbox");
     let _ = std::fs::create_dir_all(&tmp);
@@ -410,7 +410,7 @@ pub async fn run_sandboxed(
         ),
         None => None,
     };
-    let oom_kills_before = sb.cgroup.and_then(crate::host::cgroups::build_oom_kills);
+    let oom_kills_before = sb.cgroup.and_then(crate::fleet::cgroups::build_oom_kills);
     let credentials = sb.uid.map(|uid| (uid, sb.gid.unwrap_or(uid)));
     let mut cmd = Command::new(program);
     cmd.args(args)
@@ -506,7 +506,7 @@ pub async fn run_sandboxed(
     // no `memory.max` to pin against, so skip the sampler entirely.
     let watchdog = sb
         .cgroup
-        .filter(|_| crate::host::cgroups::build_memory_mb().is_some_and(|mb| mb > 0))
+        .filter(|_| crate::fleet::cgroups::build_memory_mb().is_some_and(|mb| mb > 0))
         .map(|leaf| {
             let leaf = leaf.to_path_buf();
             let thrash = thrash.clone();
@@ -514,7 +514,7 @@ pub async fn run_sandboxed(
                 let mut pinned = 0u32;
                 loop {
                     tokio::time::sleep(THRASH_SAMPLE).await;
-                    pinned = if crate::host::cgroups::build_thrash_pinned(&leaf) {
+                    pinned = if crate::fleet::cgroups::build_thrash_pinned(&leaf) {
                         pinned + 1
                     } else {
                         0
@@ -535,7 +535,7 @@ pub async fn run_sandboxed(
     // carried out of the select as a value, never as a `bail!`, so the
     // thrash watchdog is aborted and the group killed by the one shared
     // cleanup below — a leaked watchdog would later `killpg` a recycled pid.
-    let (result, stopped) = match super::cancel::current() {
+    let (result, stopped) = match crate::deploy::cancel::current() {
         Some(token) => tokio::select! {
             r = tokio::time::timeout(timeout, child.wait_with_output()) => (r, false),
             () = token.cancelled() => (
@@ -570,7 +570,7 @@ pub async fn run_sandboxed(
     if thrash.load(std::sync::atomic::Ordering::SeqCst)
         && !matches!(&result, Ok(Ok(output)) if output.status.success())
     {
-        let swap = crate::host::cgroups::build_swap_mb().unwrap_or(0);
+        let swap = crate::fleet::cgroups::build_swap_mb().unwrap_or(0);
         let swap_note = if swap > 0 {
             format!(" and {swap} MiB swap (RUNNER_BUILD_SWAP_MB)")
         } else {
@@ -578,7 +578,7 @@ pub async fn run_sandboxed(
         };
         bail!(
             "the build is not making progress inside its {} MiB memory budget (RUNNER_BUILD_MEMORY_MB{swap_note}): it stays pinned and stalls on reclaim, so it would only end at the step timeout. Raise the budget (if the box has the RAM for it) or deploy a prebuilt dist from CI; the runner and the apps kept serving",
-            crate::host::cgroups::build_memory_mb().unwrap_or(0)
+            crate::fleet::cgroups::build_memory_mb().unwrap_or(0)
         );
     }
     // A rise in the leaf's OOM counter is this step outgrowing its budget:
@@ -587,10 +587,10 @@ pub async fn run_sandboxed(
     if let Some(before) = oom_kills_before {
         if sb
             .cgroup
-            .and_then(crate::host::cgroups::build_oom_kills)
+            .and_then(crate::fleet::cgroups::build_oom_kills)
             .is_some_and(|after| after > before)
         {
-            let swap = crate::host::cgroups::build_swap_mb().unwrap_or(0);
+            let swap = crate::fleet::cgroups::build_swap_mb().unwrap_or(0);
             let swap_note = if swap > 0 {
                 format!(" plus {swap} MiB swap")
             } else {
@@ -608,7 +608,7 @@ pub async fn run_sandboxed(
             };
             bail!(
                 "the build exceeded its memory budget ({} MiB, RUNNER_BUILD_MEMORY_MB{swap_note}) and the kernel killed it inside its own cgroup. {way_out}; the runner and the apps kept serving",
-                crate::host::cgroups::build_memory_mb().unwrap_or(0)
+                crate::fleet::cgroups::build_memory_mb().unwrap_or(0)
             );
         }
     }
@@ -624,8 +624,8 @@ pub async fn run_sandboxed(
                 // below: the convert step strips it (its argv carries the
                 // whole converter script), and the header must survive that.
                 if v8_heap_oom(&out, &err) {
-                    let memory = crate::host::cgroups::build_memory_mb().unwrap_or(0);
-                    let swap = crate::host::cgroups::build_swap_mb().unwrap_or(0);
+                    let memory = crate::fleet::cgroups::build_memory_mb().unwrap_or(0);
+                    let swap = crate::fleet::cgroups::build_swap_mb().unwrap_or(0);
                     let heap = match build_node_heap_max_mb(memory, swap) {
                         Some(heap) => format!("{heap} MiB"),
                         None => "unset".to_string(),
@@ -774,7 +774,7 @@ async fn finish_bounded(
             )),
         }
     });
-    let (result, stopped) = match super::cancel::current() {
+    let (result, stopped) = match crate::deploy::cancel::current() {
         Some(token) => tokio::select! {
             r = tokio::time::timeout_at(deadline, child.wait()) => (r, false),
             () = token.cancelled() => (
@@ -844,7 +844,7 @@ impl RawChildStream {
         cwd: Option<&Path>,
         env: &[(&str, &str)],
     ) -> anyhow::Result<Self> {
-        super::stats::count_spawn(program);
+        crate::telemetry::stats::count_spawn(program);
         let mut cmd = Command::new(program);
         cmd.args(args)
             .env_clear()
@@ -974,7 +974,7 @@ pub async fn run_cmd_output_stdin(
     timeout: Duration,
 ) -> anyhow::Result<CmdOutput> {
     use tokio::io::AsyncWriteExt;
-    super::stats::count_spawn(program);
+    crate::telemetry::stats::count_spawn(program);
     let mut cmd = Command::new(program);
     cmd.args(args)
         .env_clear()
@@ -1055,7 +1055,7 @@ pub async fn run_cmd_output_file_stdin_at(
     timeout: Duration,
 ) -> anyhow::Result<CmdOutput> {
     use tokio::io::{AsyncSeekExt, SeekFrom};
-    super::stats::count_spawn(program);
+    crate::telemetry::stats::count_spawn(program);
     let mut file = tokio::fs::File::open(stdin_path)
         .await
         .with_context(|| format!("open push spool {}", stdin_path.display()))?;
@@ -1202,10 +1202,10 @@ mod tests {
     /// the join's branches in order) — so the stop lands mid-step.
     #[tokio::test]
     async fn a_cancelled_run_ends_at_once_with_the_operator_line() {
-        let cancels = super::super::cancel::Cancels::default();
+        let cancels = crate::deploy::cancel::Cancels::default();
         let token = cancels.register("deploy-test");
         let started = std::time::Instant::now();
-        let run = super::super::cancel::with(
+        let run = crate::deploy::cancel::with(
             token,
             run_cmd_output("sleep", &["30"], None, &[], Duration::from_secs(60)),
         );
@@ -1213,7 +1213,7 @@ mod tests {
             tokio::task::yield_now().await;
             assert_eq!(
                 cancels.cancel("deploy-test"),
-                super::super::cancel::CancelOutcome::Signalled
+                crate::deploy::cancel::CancelOutcome::Signalled
             );
         };
         let (result, ()) = tokio::join!(run, stop);
@@ -1234,7 +1234,7 @@ mod tests {
         cancels.release("deploy-test");
         assert_eq!(
             cancels.cancel("deploy-test"),
-            super::super::cancel::CancelOutcome::Missing
+            crate::deploy::cancel::CancelOutcome::Missing
         );
     }
 
@@ -1242,22 +1242,22 @@ mod tests {
     /// one deploy's stop can never touch another's.
     #[test]
     fn the_registry_trips_only_the_registered_deploy() {
-        let cancels = super::super::cancel::Cancels::default();
+        let cancels = crate::deploy::cancel::Cancels::default();
         let token = cancels.register("a");
         assert!(!token.is_cancelled());
         assert_eq!(
             cancels.cancel("b"),
-            super::super::cancel::CancelOutcome::Missing
+            crate::deploy::cancel::CancelOutcome::Missing
         );
         assert_eq!(
             cancels.cancel("a"),
-            super::super::cancel::CancelOutcome::Signalled
+            crate::deploy::cancel::CancelOutcome::Signalled
         );
         assert!(token.is_cancelled());
         cancels.release("a");
         assert_eq!(
             cancels.cancel("a"),
-            super::super::cancel::CancelOutcome::Missing
+            crate::deploy::cancel::CancelOutcome::Missing
         );
 
         // Past the point of no return the stop is refused, not half-applied.
@@ -1265,7 +1265,7 @@ mod tests {
         committed.commit();
         assert_eq!(
             cancels.cancel("c"),
-            super::super::cancel::CancelOutcome::Committed
+            crate::deploy::cancel::CancelOutcome::Committed
         );
         assert!(!committed.is_cancelled());
     }
@@ -1422,7 +1422,7 @@ mod tests {
     /// `NODE_OPTIONS` is dropped in `db::env`, so the runner owns it.
     #[tokio::test]
     async fn run_sandboxed_sets_the_runner_heap_ceiling() {
-        crate::host::cgroups::set_build_budgets_for_tests(613, 0);
+        crate::fleet::cgroups::set_build_budgets_for_tests(613, 0);
         let dir = crate::testutil::TempDir::new("noite-node-heap");
         let sb = Sandbox {
             uid: None,
@@ -1465,7 +1465,7 @@ mod tests {
     /// `PNPM_MAX_WORKERS` is dropped in `db::env`, so the runner owns it.
     #[tokio::test]
     async fn run_sandboxed_sets_the_runner_worker_cap() {
-        crate::host::cgroups::set_build_budgets_for_tests(613, 0);
+        crate::fleet::cgroups::set_build_budgets_for_tests(613, 0);
         let dir = crate::testutil::TempDir::new("noite-pnpm-workers");
         let sb = Sandbox {
             uid: None,
@@ -1491,7 +1491,7 @@ mod tests {
     /// sit on line two to survive — first-line strippers then keep it too.
     #[tokio::test]
     async fn run_sandboxed_heap_abort_keeps_invocation_first() {
-        crate::host::cgroups::set_build_budgets_for_tests(613, 0);
+        crate::fleet::cgroups::set_build_budgets_for_tests(613, 0);
         let dir = crate::testutil::TempDir::new("noite-heap-shape");
         let sb = Sandbox {
             uid: None,

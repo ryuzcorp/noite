@@ -458,7 +458,7 @@ pub async fn logs_handler(
             let key = match scope.env.as_ref() {
                 Some(env) if scope.preview => {
                     preview_tail_key =
-                        crate::host::supervisor::env_fleet_key(&app.slug, &env.label);
+                        crate::fleet::supervisor::env_fleet_key(&app.slug, &env.label);
                     preview_tail_key.as_str()
                 }
                 _ => &app.slug,
@@ -562,7 +562,8 @@ pub async fn logs_handler(
         // skips lines the persistent journal already returned (same fleet
         // pipe feeds both; only the writer's short batch lag can diverge).
         if serving {
-            let tail = crate::host::logs::tail(&state.logs, tail_key, limit as usize * 2).await;
+            let tail =
+                crate::telemetry::logs::tail(&state.logs, tail_key, limit as usize * 2).await;
             for line in tail {
                 if let Some(remaining) = journal_bodies.get_mut(&line) {
                     if *remaining > 0 {

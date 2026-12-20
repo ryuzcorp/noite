@@ -5,7 +5,7 @@
 //! and lives in the snapshotted runner database, so it survives container
 //! recreation. `telemetry_enabled` (absent = enabled) and
 //! `telemetry_last_sent_at` back the opt-out instance heartbeat
-//! (`host::telemetry_report`).
+//! (`crate::telemetry::telemetry_report`).
 
 use sqlx::SqlitePool;
 
@@ -15,7 +15,7 @@ pub const INSTALL_ID: &str = "install_id";
 pub const INSTALLED_AT: &str = "installed_at";
 pub const TELEMETRY_ENABLED: &str = "telemetry_enabled";
 pub const TELEMETRY_LAST_SENT_AT: &str = "telemetry_last_sent_at";
-/// Opt-out update check (`host::update_check`): `"0"` = the admin turned the
+/// Opt-out update check (`crate::telemetry::update_check`): `"0"` = the admin turned the
 /// daily release-list fetch off (absent = on), the last successful fetch time,
 /// and the cached newest release (`{"latest","checked_at","notes_url"}` or
 /// empty when nothing newer was seen).

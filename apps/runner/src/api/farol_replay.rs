@@ -1,6 +1,6 @@
 //! Typed Replay reads and run lifecycle (Farol stack spec §7, §10).
 //!
-//! Thin adapters over [`crate::replay_scenario::service`], the same shared
+//! Thin adapters over [`crate::replay::service`], the same shared
 //! callbacks the MCP tools call, so HTTP and MCP cannot disagree. Payloads
 //! are dedicated DTOs; fixtures, bodies, and secrets never cross this
 //! boundary in either direction.
@@ -19,8 +19,8 @@ use axum::{
 
 use crate::api_error::ApiError;
 use crate::authority::Access;
-use crate::replay_scenario::diff::{StepDiff, TableDiff};
-use crate::replay_scenario::service::{self, DiffView, ReportLink, RunSummary, SchemaDump};
+use crate::replay::diff::{StepDiff, TableDiff};
+use crate::replay::service::{self, DiffView, ReportLink, RunSummary, SchemaDump};
 use crate::AppState;
 
 /// Route table for this module. The parent merges it into the combined
@@ -373,7 +373,7 @@ pub fn render_display(
 ) -> ReplayDisplay {
     let mut banners = Vec::new();
     let mut stubs = Vec::new();
-    match crate::replay_scenario::scenario::Scenario::parse_yaml(scenario_text) {
+    match crate::replay::scenario::Scenario::parse_yaml(scenario_text) {
         Ok(scenario) => {
             for stub in &scenario.stubs {
                 stubs.push(StubView {
@@ -479,7 +479,7 @@ async fn display_handler(
     Path(replay_id): Path<String>,
 ) -> Result<Json<ReplayDisplay>, ApiError> {
     let summary = service::run_status(&state, &access, replay_id.trim()).await?;
-    let store = crate::replay_scenario::store::ReplayStore::new(state.pool.clone());
+    let store = crate::replay::store::ReplayStore::new(state.pool.clone());
     let row = store
         .get_run(replay_id.trim())
         .await

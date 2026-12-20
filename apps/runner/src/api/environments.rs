@@ -11,7 +11,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::host::git_identity::Actor;
+use crate::git::git_identity::Actor;
 use crate::service;
 use crate::AppState;
 

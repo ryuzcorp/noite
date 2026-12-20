@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use crate::api_error::ApiError;
 use crate::authority::{Access, Scope};
-use crate::host::storage as host_storage;
+use crate::data::storage as host_storage;
 use crate::models::{App, Environment};
 use crate::service::data as svc;
 use crate::AppState;
@@ -993,7 +993,7 @@ mod tests {
             "refs/heads/feat",
         )
         .await;
-        crate::host::supervisor::mark_env_teardown(&harness.state.procs, &env.id).await;
+        crate::fleet::supervisor::mark_env_teardown(&harness.state.procs, &env.id).await;
         let access = grant_access(
             &harness.state.pool,
             &[Scope::ProjectDataWrite],
@@ -1043,7 +1043,7 @@ mod tests {
         fake.hold();
         let h = harness_with_fake(&fake).await;
         let app = seed_owned_app(&h.state.pool, "drain-upload", "drain-upload-owner", 31100).await;
-        crate::host::supervisor::test_insert_child(
+        crate::fleet::supervisor::test_insert_child(
             &h.state.procs,
             &app.slug,
             drain_child().await,
@@ -1132,7 +1132,7 @@ mod tests {
         fake.hold();
         let h = harness_with_fake(&fake).await;
         let app = seed_owned_app(&h.state.pool, "drain-legacy", "drain-legacy-owner", 31140).await;
-        crate::host::supervisor::test_insert_child(
+        crate::fleet::supervisor::test_insert_child(
             &h.state.procs,
             &app.slug,
             drain_child().await,
@@ -1206,7 +1206,7 @@ mod tests {
         fake.hold();
         let h = harness_with_fake(&fake).await;
         let app = seed_owned_app(&h.state.pool, "drain-delete", "drain-delete-owner", 31110).await;
-        crate::host::supervisor::test_insert_child(
+        crate::fleet::supervisor::test_insert_child(
             &h.state.procs,
             &app.slug,
             drain_child().await,
@@ -1278,7 +1278,7 @@ mod tests {
         let app = seed_owned_app(&h.state.pool, "post-fence", "post-fence-owner", 31120).await;
         let other =
             seed_owned_app(&h.state.pool, "post-fence-other", "post-fence-other", 31130).await;
-        crate::host::supervisor::test_insert_child(
+        crate::fleet::supervisor::test_insert_child(
             &h.state.procs,
             &app.slug,
             drain_child().await,
@@ -1385,7 +1385,7 @@ mod tests {
             31220,
         )
         .await;
-        crate::host::supervisor::test_insert_child(
+        crate::fleet::supervisor::test_insert_child(
             &h.state.procs,
             &app.slug,
             drain_child().await,

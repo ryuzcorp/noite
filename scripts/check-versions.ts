@@ -263,9 +263,9 @@ if (import.meta.main) {
 
   // The bundled package managers: the Dockerfile pins must name the same
   // exact releases the runner resolves unpinned projects to
-  // (`BUNDLED_*_VERSION` in apps/runner/src/host/package_manager.rs), or an
+  // (`BUNDLED_*_VERSION` in apps/runner/src/deploy/package_manager.rs), or an
   // unpinned deploy seeds one release and asks jup for another.
-  const packageManager = read("apps/runner/src/host/package_manager.rs");
+  const packageManager = read("apps/runner/src/deploy/package_manager.rs");
 
   for (const [name, dockerPattern, runnerPattern] of [
     [

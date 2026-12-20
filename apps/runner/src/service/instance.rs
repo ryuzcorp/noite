@@ -31,7 +31,7 @@ pub(crate) fn fleet_limits_status(cfg: &crate::config::Config) -> serde_json::Va
         "cpu_max": cfg.fleet_cpu_max,
         "cpu_max_percent": cpu_default,
         "cpu_max_percent_max": cpu_default.unwrap_or(MAX_FLEET_CPU_PERCENT as u32),
-        "pids_max": crate::host::cgroups::FLEET_PIDS_MAX,
+        "pids_max": crate::fleet::cgroups::FLEET_PIDS_MAX,
     })
 }
 
@@ -54,7 +54,7 @@ pub(crate) fn edge_ingress_value(uids: &[u32], bind: &str, ok: bool) -> serde_js
 pub async fn health(state: &AppState) -> serde_json::Value {
     // Busy when a deploy holds the runner: informational for operators
     // (in-process gates read the deploy map directly, not this endpoint).
-    let busy = !crate::host::deploy::snapshot_claimed(&state.deploying)
+    let busy = !crate::deploy::snapshot_claimed(&state.deploying)
         .await
         .is_empty();
     json!({ "busy": busy, "ok": true, "service": "noite-runner" })
@@ -122,13 +122,13 @@ pub async fn readiness(state: &AppState) -> (bool, serde_json::Value) {
     // while `single` keeps warning. Reported on both answers so
     // `make doctor` and the e2e lane can assert containment is live, not
     // just "not failing".
-    let (cgroups_active, cgroups_detail) = crate::host::cgroups::status();
+    let (cgroups_active, cgroups_detail) = crate::fleet::cgroups::status();
     if let Some(failure) = cgroup_readiness(&state.config.tenancy, cgroups_active, &cgroups_detail)
     {
         failures.push(failure);
     }
     {
-        let (ok, detail) = crate::host::caddy::admin_status();
+        let (ok, detail) = crate::edge::caddy::admin_status();
         if !ok {
             failures.push(ReadyFailure::Caddy(detail));
         }
@@ -140,7 +140,7 @@ pub async fn readiness(state: &AppState) -> (bool, serde_json::Value) {
     // a 409. No recorded report is not a failure here: the boot gate records
     // one before the server starts, and test harnesses that never run `main`
     // keep their readiness surface.
-    if let Some(report) = crate::host::sandbox::engine::manifest::boot::report() {
+    if let Some(report) = crate::sandbox::engine::manifest::boot::report() {
         if !report.drain_proof {
             failures.push(ReadyFailure::DrainProof(report.drain_proof_detail.clone()));
         }
@@ -149,9 +149,9 @@ pub async fn readiness(state: &AppState) -> (bool, serde_json::Value) {
     let failing = readiness.failing();
     let credentials = state.isolation.read().await.credentials.clone();
     let snapshot = state.state_sync.snapshot_status();
-    let credential_sweep = crate::host::credentials::orphan_sweep_status();
+    let credential_sweep = crate::credentials::orphan_sweep_status();
     // Sandbox plane: informational only, never fails the gate.
-    let sandbox = crate::host::sandbox::plane::sandbox_status(state.config.sandbox_disabled);
+    let sandbox = crate::sandbox::plane::sandbox_status(state.config.sandbox_disabled);
     let cloud_without_isolation = state.config.tenancy.is_cloud() && !state.config.cookie_isolation;
     let body = json!({ "ok": failing.is_empty(), "service": "noite-runner",
         "tenancy": state.config.tenancy.as_str(),
@@ -175,10 +175,10 @@ pub async fn readiness(state: &AppState) -> (bool, serde_json::Value) {
         "sandbox": sandbox,
         // Informational: never fails the gate, but an operator reading
         // `make doctor` sees the charge and how close it is to the limit.
-        "memory": crate::host::memory::usage().unwrap_or(serde_json::Value::Null),
+        "memory": crate::fleet::memory::usage().unwrap_or(serde_json::Value::Null),
         // The capped build leaf: a null here means cgroups were unavailable
         // and builds are uncapped, which `cgroups.detail` already explains.
-        "build": crate::host::cgroups::build_status(),
+        "build": crate::fleet::cgroups::build_status(),
         "failing": failing });
     (readiness.ok(), body)
 }

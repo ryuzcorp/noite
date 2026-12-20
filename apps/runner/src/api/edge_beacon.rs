@@ -29,7 +29,7 @@ use axum::http::{header, request::Parts, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use std::net::SocketAddr;
 
-use crate::host::env_gate::cookie_value;
+use crate::edge::env_gate::cookie_value;
 use crate::service::telemetry::{submit_beacon, BeaconIdentity, BeaconRejection};
 use crate::AppState;
 

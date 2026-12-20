@@ -18,4 +18,4 @@ The stack runs through `docker compose` when present, else `podman compose` (`CO
 
 ## Probing the live stack
 
-**The live stack is reachable from this machine**: probe the runner via `curl -H "Host: api.noite.localhost" -H "Authorization: Bearer $RUNNER_TOKEN" http://127.0.0.1:9080/...` (token from `.env`). Fleet telemetry Parquet can be read in place (`apps/runner/src/host/metrics/plan.rs` owns the prefix mapping).
+**The live stack is reachable from this machine**: probe the runner via `curl -H "Host: api.noite.localhost" -H "Authorization: Bearer $RUNNER_TOKEN" http://127.0.0.1:9080/...` (token from `.env`). Fleet telemetry Parquet can be read in place (`apps/runner/src/telemetry/metrics/plan.rs` owns the prefix mapping).

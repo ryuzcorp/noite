@@ -10,10 +10,16 @@ use crate::api_error::ApiError;
 use crate::authority::{self, Access, Resource, Scope};
 use crate::db;
 use crate::db::labels as project_labels;
-use crate::host::{deploy, git_http, import, logs, purge, rename, sleep, supervisor};
-use crate::lifecycle::slug_ok;
+use crate::deploy::lifecycle::slug_ok;
 use crate::models::{App, AppSource, AppStateFrame, AppStatus, DesiredState, WriteGuard};
 use crate::AppState;
+use crate::{
+    deploy,
+    fleet::{sleep, supervisor},
+    git::git_http,
+    telemetry::logs,
+    transfer::{import, purge, rename},
+};
 
 /// Serializes the per-account quota decision with the row insert (NOITE-APPS-001):
 /// the quota is a count-then-insert, so two creates for one account could both
@@ -74,14 +80,14 @@ fn failure_class(detail: &str) -> &'static str {
 /// the API and the state stream cannot disagree about whether an app is
 /// held or paused.
 async fn with_hold(state: &AppState, mut app: App) -> App {
-    crate::host::supervisor::annotate_holds(&state.procs, std::slice::from_mut(&mut app)).await;
+    crate::fleet::supervisor::annotate_holds(&state.procs, std::slice::from_mut(&mut app)).await;
     annotate_auto_deploy(state, std::slice::from_mut(&mut app)).await;
     app
 }
 
 /// Fill each app's automatic-deploy state from its production deploy rows.
 async fn annotate_auto_deploy(state: &AppState, apps: &mut [App]) {
-    crate::host::auto_deploy::annotate_apps(&state.pool, apps).await;
+    crate::deploy::auto_deploy::annotate_apps(&state.pool, apps).await;
 }
 
 /// The single "load the app or answer 404" helper every domain uses, so the
@@ -101,7 +107,7 @@ pub async fn list(state: &AppState) -> Result<Vec<App>, ApiError> {
         .into_iter()
         .filter(|app| !deleting(&app.id))
         .collect();
-    crate::host::supervisor::annotate_holds(&state.procs, &mut apps).await;
+    crate::fleet::supervisor::annotate_holds(&state.procs, &mut apps).await;
     annotate_auto_deploy(state, &mut apps).await;
     Ok(apps)
 }
@@ -269,8 +275,8 @@ async fn create_inner(
     // them. Refuse with a distinct conflict that names the way out — the
     // owner's own app can retry that rename or cancel it, another account's
     // marker is simply not theirs to resolve.
-    if crate::host::rename::target_reserved(&state.config, slug).await {
-        let label = match crate::host::rename::reserved_target(&state.config, slug).await {
+    if crate::transfer::rename::target_reserved(&state.config, slug).await {
+        let label = match crate::transfer::rename::reserved_target(&state.config, slug).await {
             Some(marker) => {
                 let owner = user_id
                     .map(str::trim)
@@ -459,7 +465,7 @@ async fn create_inner(
     // same table, and a failed push must not turn a committed create into an
     // error (the row and its state are already authoritative).
     if initial_state.is_some_and(|state| state != "active") {
-        if let Err(e) = crate::host::edge_table::push_routes(&state.pool, &state.config).await {
+        if let Err(e) = crate::edge::edge_table::push_routes(&state.pool, &state.config).await {
             tracing::warn!(
                 slug = %app.slug,
                 error = %format!("{e:#}"),
@@ -565,7 +571,7 @@ pub async fn patch(state: &AppState, id: &str, desired: Option<&str>) -> Result<
             ));
         }
         // A stop parks the route (and a start restores it): push now.
-        if let Err(e) = crate::host::edge_table::push_routes(&state.pool, &state.config).await {
+        if let Err(e) = crate::edge::edge_table::push_routes(&state.pool, &state.config).await {
             tracing::warn!(app_id = %id, error = %format!("{e:#}"), "edge push after desired-state patch");
         }
     }
@@ -659,7 +665,7 @@ async fn rename_inner(
         // so the routes cannot drift on it.
         Err(e) => {
             let msg = format!("{e:#}");
-            if msg.contains(crate::host::rename::FENCE_BLOCKED) {
+            if msg.contains(crate::transfer::rename::FENCE_BLOCKED) {
                 Err(ApiError::conflict_code(
                     crate::service::fence::CODE_QUIESCED,
                     "the project is fenced for migration; resume it before renaming",
@@ -1005,9 +1011,9 @@ async fn delete_inner(state: &AppState, id: &str) -> Result<(), ApiError> {
         supervisor::wait_for_inflight_spawns(key).await;
     }
     logs::clear(&state.logs, &app.slug).await;
-    crate::host::metrics::forget_fleet(&app.slug);
+    crate::telemetry::metrics::forget_fleet(&app.slug);
     for key in &env_keys {
-        crate::host::metrics::forget_fleet(key);
+        crate::telemetry::metrics::forget_fleet(key);
     }
     // Row first. Every edge path resolves a host from the row (`app_for_host`,
     // `app_for_slug`), so from this moment the slug answers "no app" — the
@@ -1038,7 +1044,7 @@ async fn delete_inner(state: &AppState, id: &str) -> Result<(), ApiError> {
     // them). Keyed by the never-reused app id, so a re-created slug is
     // unaffected. Best-effort: the purge resume pass retries whatever a crash
     // leaves behind.
-    crate::host::logs::tombstone_app(&app.id).await;
+    crate::telemetry::logs::tombstone_app(&app.id).await;
     // The dead ids never sleep or wake again; evict their transition locks
     // so the map does not grow with every delete.
     sleep::evict_lock(&app.id);
@@ -1121,7 +1127,7 @@ async fn delete_inner(state: &AppState, id: &str) -> Result<(), ApiError> {
     // below and by the periodic sweep.
     match tokio::time::timeout(
         REVOKE_BEFORE_RELEASE_WITHIN,
-        crate::host::credentials::revoke_app(&state.pool, &state.config, id),
+        crate::credentials::revoke_app(&state.pool, &state.config, id),
     )
     .await
     {
@@ -1183,7 +1189,7 @@ async fn delete_inner(state: &AppState, id: &str) -> Result<(), ApiError> {
     // The edge stops routing the slug on this push, not on the next reconcile
     // tick. Best-effort: the row is already gone, so an unanswered push only
     // leaves a stale route (Caddy's upstream probe) until the tick retries.
-    if let Err(e) = crate::host::edge_table::push_routes(&state.pool, &state.config).await {
+    if let Err(e) = crate::edge::edge_table::push_routes(&state.pool, &state.config).await {
         tracing::warn!(app_id = %id, error = %format!("{e:#}"), "edge push after app delete");
     }
     // The wipe itself: local dirs and `git/`, `fleets/`, `envs/` prefixes. It
@@ -1282,14 +1288,13 @@ async fn delete_inner(state: &AppState, id: &str) -> Result<(), ApiError> {
         // Revoke the app's keys and its environments' (SPEC, Scoped
         // credentials). R-10: a revoke failure must not vanish — warn loudly
         // so the orphaned credential row is visible instead of silently kept.
-        if let Err(e) = crate::host::credentials::revoke_app(&state.pool, &state.config, id).await {
+        if let Err(e) = crate::credentials::revoke_app(&state.pool, &state.config, id).await {
             tracing::warn!(app_id = %id, error = %format!("{e:#}"), "app deleted but credential revoke failed");
         }
         // The fleets' operator tokens go with the app (rows and process
         // cache), so a recreated slug mints fresh ones instead of inheriting
         // the dead fleets' tokens.
-        if let Err(e) = crate::host::credentials::delete_app_operator_tokens(&state.pool, id).await
-        {
+        if let Err(e) = crate::credentials::delete_app_operator_tokens(&state.pool, id).await {
             tracing::warn!(app_id = %id, error = %e, "app deleted but operator token rows remain");
         }
     };
@@ -1434,16 +1439,16 @@ mod tests {
         let pool = crate::db::connect(&config.database_url)
             .await
             .expect("connect db");
-        let (tip_tx, _tip_rx) = crate::host::tips::channel();
+        let (tip_tx, _tip_rx) = crate::git::tips::channel();
         let (log_notify, _log_rx) = tokio::sync::watch::channel(0u64);
         let state = AppState {
             pool,
             config: config.clone(),
-            procs: crate::host::supervisor::new_procs(),
-            logs: crate::host::logs::new_state(),
-            deploying: crate::host::deploy::new_deploying(),
+            procs: crate::fleet::supervisor::new_procs(),
+            logs: crate::telemetry::logs::new_state(),
+            deploying: crate::deploy::new_deploying(),
             log_notify,
-            wal: crate::host::git_store::build_wal(&config),
+            wal: crate::git::git_store::build_wal(&config),
             tip_tx,
             ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             isolation: Arc::new(tokio::sync::RwLock::new(
@@ -1591,7 +1596,7 @@ mod tests {
             "the winner's push mirror survived the loser's create"
         );
         assert!(
-            crate::host::source::bare_repo(&state.config, &app.slug)
+            crate::deploy::source::bare_repo(&state.config, &app.slug)
                 .join("HEAD")
                 .exists(),
             "the winner's source mirror survived the loser's create"
@@ -2128,7 +2133,7 @@ mod tests {
         // update (which still names `rr-old`).
         store.insert("git/rr-new/already-moved.bundle");
         store.insert("git/rr-old/still-there.bundle");
-        crate::host::rename::write_rename_marker_for_test(
+        crate::transfer::rename::write_rename_marker_for_test(
             &state.config,
             &app.id,
             "rr-old",
@@ -2172,7 +2177,7 @@ mod tests {
         .await
         .expect("app A");
         // A's first attempt at ab-old → ab-target failed and left its marker.
-        crate::host::rename::write_rename_marker_for_test(
+        crate::transfer::rename::write_rename_marker_for_test(
             &state.config,
             &a.id,
             "ab-old",
@@ -2231,7 +2236,7 @@ mod tests {
         )
         .await
         .expect("app row");
-        crate::host::rename::write_rename_marker_for_test(
+        crate::transfer::rename::write_rename_marker_for_test(
             &state.config,
             &app.id,
             "rs-old",
@@ -2240,11 +2245,11 @@ mod tests {
         .await
         .expect("failed attempt marker");
         assert!(
-            crate::host::rename::target_reserved(&state.config, "rs-new").await,
+            crate::transfer::rename::target_reserved(&state.config, "rs-new").await,
             "the target is reserved until the rename resolves"
         );
 
-        let resumed = crate::host::rename::resume_pending_renames(
+        let resumed = crate::transfer::rename::resume_pending_renames(
             &state.config,
             &state.pool,
             &state.procs,
@@ -2261,7 +2266,7 @@ mod tests {
             .expect("row");
         assert_eq!(now.slug, "rs-new");
         assert!(
-            !crate::host::rename::target_reserved(&state.config, "rs-new").await,
+            !crate::transfer::rename::target_reserved(&state.config, "rs-new").await,
             "the reservation is released once the row commits"
         );
         drop(dir);
@@ -2303,7 +2308,7 @@ mod tests {
         )
         .await
         .expect("competing row");
-        crate::host::rename::write_rename_marker_with_attempts_for_test(
+        crate::transfer::rename::write_rename_marker_with_attempts_for_test(
             &state.config,
             &app.id,
             "st-old",
@@ -2314,7 +2319,7 @@ mod tests {
         .await
         .expect("stuck marker");
 
-        let resumed = crate::host::rename::resume_pending_renames(
+        let resumed = crate::transfer::rename::resume_pending_renames(
             &state.config,
             &state.pool,
             &state.procs,
@@ -2325,7 +2330,7 @@ mod tests {
         .await;
         assert_eq!(resumed, 0, "the pass failed, so nothing was resumed");
 
-        let marker = crate::host::rename::pending_renames(&state.config)
+        let marker = crate::transfer::rename::pending_renames(&state.config)
             .await
             .into_iter()
             .find(|marker| marker.to == "st-new")
@@ -2345,7 +2350,7 @@ mod tests {
         );
 
         // At the bound the pass is skipped entirely: no new attempt, no event.
-        crate::host::rename::resume_pending_renames(
+        crate::transfer::rename::resume_pending_renames(
             &state.config,
             &state.pool,
             &state.procs,
@@ -2354,13 +2359,13 @@ mod tests {
             state.wal.sync(),
         )
         .await;
-        let marker = crate::host::rename::pending_renames(&state.config)
+        let marker = crate::transfer::rename::pending_renames(&state.config)
             .await
             .into_iter()
             .find(|marker| marker.to == "st-new")
             .expect("the stuck marker is still there");
         assert_eq!(marker.attempts, 12, "a stuck marker is not retried");
-        assert!(crate::host::rename::target_reserved(&state.config, "st-new").await);
+        assert!(crate::transfer::rename::target_reserved(&state.config, "st-new").await);
         assert_eq!(
             db::list_app_events(&state.pool, &app.id, Some("rename"), 10)
                 .await
@@ -2396,7 +2401,7 @@ mod tests {
         )
         .await
         .expect("app row");
-        crate::host::rename::write_rename_marker_with_attempts_for_test(
+        crate::transfer::rename::write_rename_marker_with_attempts_for_test(
             &state.config,
             &app.id,
             "mr-old",
@@ -2414,7 +2419,7 @@ mod tests {
             matches!(&failed, ApiError::Internal(message) if message.contains("could not move the app")),
             "the retry did attempt the move, got {failed:?}"
         );
-        let marker = crate::host::rename::pending_renames(&state.config)
+        let marker = crate::transfer::rename::pending_renames(&state.config)
             .await
             .into_iter()
             .find(|marker| marker.to == "mr-new")
@@ -2449,7 +2454,7 @@ mod tests {
         )
         .await
         .expect("app row");
-        crate::host::rename::write_rename_marker_with_attempts_for_test(
+        crate::transfer::rename::write_rename_marker_with_attempts_for_test(
             &state.config,
             &app.id,
             "cx-old",
@@ -2470,7 +2475,7 @@ mod tests {
             .expect("a rename back to the source cancels");
         assert_eq!(cancelled.slug, "cx-old", "the app keeps its slug");
         assert!(
-            !crate::host::rename::target_reserved(&state.config, "cx-new").await,
+            !crate::transfer::rename::target_reserved(&state.config, "cx-new").await,
             "the marker is dropped"
         );
         assert!(
@@ -2508,7 +2513,7 @@ mod tests {
         )
         .await
         .expect("app row");
-        crate::host::rename::write_cancelling_marker_for_test(
+        crate::transfer::rename::write_cancelling_marker_for_test(
             &state.config,
             &app.id,
             "ic-old",
@@ -2521,7 +2526,7 @@ mod tests {
         std::fs::create_dir_all(&moved).expect("moved target dir");
         std::fs::write(moved.join("object.bin"), "moved").expect("moved object");
 
-        let resumed = crate::host::rename::resume_pending_renames(
+        let resumed = crate::transfer::rename::resume_pending_renames(
             &state.config,
             &state.pool,
             &state.procs,
@@ -2546,7 +2551,7 @@ mod tests {
         );
         assert!(!moved.exists());
         assert!(
-            !crate::host::rename::target_reserved(&state.config, "ic-new").await,
+            !crate::transfer::rename::target_reserved(&state.config, "ic-new").await,
             "the cancelled target is free"
         );
         drop(dir);
@@ -2608,7 +2613,7 @@ mod tests {
         )
         .await
         .expect("app row");
-        crate::host::rename::write_rename_marker_with_attempts_for_test(
+        crate::transfer::rename::write_rename_marker_with_attempts_for_test(
             &state.config,
             &app.id,
             "co-old",
@@ -2651,7 +2656,7 @@ mod tests {
             "the owner's data is untouched"
         );
         assert!(
-            crate::host::rename::target_reserved(&state.config, "co-new").await,
+            crate::transfer::rename::target_reserved(&state.config, "co-new").await,
             "the marker is left for the resume pass to resolve"
         );
         drop(dir);
@@ -2679,7 +2684,7 @@ mod tests {
         .await
         .expect("app row");
         // A's attempt at rn-old → rn-new failed before the row update.
-        crate::host::rename::write_rename_marker_for_test(
+        crate::transfer::rename::write_rename_marker_for_test(
             &state.config,
             &app.id,
             "rn-old",
@@ -2734,7 +2739,7 @@ mod tests {
         )
         .await
         .expect("app row");
-        crate::host::rename::write_rename_marker_for_test(
+        crate::transfer::rename::write_rename_marker_for_test(
             &state.config,
             &app.id,
             "ob-old",
@@ -2756,7 +2761,7 @@ mod tests {
             .expect("the delete's detached work finished");
 
         assert!(
-            crate::host::rename::target_reserved(&state.config, "ob-new").await,
+            crate::transfer::rename::target_reserved(&state.config, "ob-new").await,
             "the delete leaves the pending marker in place"
         );
         assert!(
@@ -2771,7 +2776,7 @@ mod tests {
             "the create names the reservation, got {refused:?}"
         );
 
-        let resumed = crate::host::rename::resume_pending_renames(
+        let resumed = crate::transfer::rename::resume_pending_renames(
             &state.config,
             &state.pool,
             &state.procs,
@@ -2783,7 +2788,7 @@ mod tests {
         assert_eq!(resumed, 0, "there is no app left to rename");
         assert!(!moved.exists(), "the orphaned target's data is wiped");
         assert!(
-            !crate::host::rename::target_reserved(&state.config, "ob-new").await,
+            !crate::transfer::rename::target_reserved(&state.config, "ob-new").await,
             "the marker is dropped only after the wipe"
         );
         create(&state, "B", "ob-new", Some("u1"), None)
@@ -2820,7 +2825,7 @@ mod tests {
             .expect("uid")
             .expect("a uid is allocated");
         assert_eq!(uid, 51000);
-        crate::host::rename::write_rename_marker_for_test(
+        crate::transfer::rename::write_rename_marker_for_test(
             &state.config,
             &app.id,
             "uid-old",
@@ -2868,7 +2873,7 @@ mod tests {
             "the dead app's uid is not allocatable while its target is unwiped"
         );
 
-        crate::host::rename::resume_pending_renames(
+        crate::transfer::rename::resume_pending_renames(
             &state.config,
             &state.pool,
             &state.procs,
@@ -2884,7 +2889,7 @@ mod tests {
                 .contains(&"uid-old".to_string()),
             "the rename resume never clears the source's tombstone"
         );
-        crate::host::purge::resume_pending(
+        crate::transfer::purge::resume_pending(
             &state.pool,
             &state.config,
             &state.procs,
@@ -2943,7 +2948,7 @@ mod tests {
         )
         .await
         .expect("app row");
-        crate::host::rename::write_rename_marker_for_test(
+        crate::transfer::rename::write_rename_marker_for_test(
             &state.config,
             &old.id,
             "fm-old",
@@ -2965,11 +2970,11 @@ mod tests {
             .await
             .expect("the third app's rename");
         assert!(
-            crate::host::rename::target_reserved(&state.config, "fm-target").await,
+            crate::transfer::rename::target_reserved(&state.config, "fm-target").await,
             "the dead app's marker and its target survive the source slug's reuse"
         );
 
-        crate::host::rename::resume_pending_renames(
+        crate::transfer::rename::resume_pending_renames(
             &state.config,
             &state.pool,
             &state.procs,
@@ -2979,7 +2984,7 @@ mod tests {
         )
         .await;
         assert!(
-            !crate::host::rename::target_reserved(&state.config, "fm-target").await,
+            !crate::transfer::rename::target_reserved(&state.config, "fm-target").await,
             "the dead app's target is wiped and its marker resolved"
         );
         drop(dir);
@@ -3777,7 +3782,7 @@ mod tests {
             .execute(&state.pool)
             .await
             .expect("heal app_hour");
-        let report = crate::host::purge::resume_pending(
+        let report = crate::transfer::purge::resume_pending(
             &state.pool,
             &state.config,
             &state.procs,
@@ -4579,7 +4584,7 @@ pub async fn create_project(
         )
         .await;
         if out.is_ok() && push_edge {
-            if let Err(e) = crate::host::edge_table::push_routes(&state.pool, &state.config).await {
+            if let Err(e) = crate::edge::edge_table::push_routes(&state.pool, &state.config).await {
                 tracing::warn!(
                     slug = %slug,
                     error = %format!("{e:#}"),
@@ -5125,7 +5130,7 @@ pub async fn patch_project_labels(
 /// app delete — fleets stop, the row goes with its purge tombstone and
 /// revoking scoped keys, and the background wipe clears local dirs plus the
 /// `git/`, `fleets/`, and `envs/` S3 prefixes, telemetry, and edge routes
-/// (see `crate::service::projects::delete` and `host::purge::purge_slug`).
+/// (see `crate::service::projects::delete` and `crate::transfer::purge::purge_slug`).
 pub async fn delete_project(
     state: &AppState,
     access: &Access,
@@ -5350,7 +5355,7 @@ pub(crate) async fn attach_project_extras(
         .map_err(internal)?;
         project.last_deployment = match row {
             Some((id, status, sha, created_at, updated_at)) => {
-                let mirror = crate::host::forge::read_mirror(state, &project.slug)
+                let mirror = crate::git::forge::read_mirror(state, &project.slug)
                     .await
                     .ok();
                 let commit_message = match mirror.as_deref() {
@@ -5404,7 +5409,7 @@ pub(crate) fn public_git_origin(config: &crate::config::Config) -> String {
 /// disables the remote.
 fn public_git_base(config: &crate::config::Config) -> Option<String> {
     if ((config.external_ingress || config.tunnel_ingress)
-        && config.tunnel_public_api == crate::host::tunnel::PublicApiMode::TailscaleOnly)
+        && config.tunnel_public_api == crate::edge::tunnel::PublicApiMode::TailscaleOnly)
         || config.git_public_base.trim().is_empty()
     {
         return None;
@@ -6094,7 +6099,7 @@ pub async fn project_state_frame(state: &AppState, app_id: &str) -> Option<Strin
     };
     // The frame carries the hold too, so a badge that flips to
     // "crashed, retrying" no longer waits for a refetch.
-    crate::host::supervisor::annotate_holds(procs, std::slice::from_mut(&mut app)).await;
+    crate::fleet::supervisor::annotate_holds(procs, std::slice::from_mut(&mut app)).await;
     let mut environments = match db::list_environments(pool, app_id).await {
         Ok(rows) => rows,
         Err(e) => {
@@ -6102,7 +6107,7 @@ pub async fn project_state_frame(state: &AppState, app_id: &str) -> Option<Strin
             return None;
         }
     };
-    crate::host::auto_deploy::annotate_frame(pool, &mut app, &mut environments).await;
+    crate::deploy::auto_deploy::annotate_frame(pool, &mut app, &mut environments).await;
     match serde_json::to_string(&AppStateFrame { app, environments }) {
         Ok(json) => Some(json),
         Err(e) => {

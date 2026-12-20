@@ -7,8 +7,11 @@
 
 use crate::api_error::ApiError;
 use crate::db;
-use crate::host::{logs, metrics, supervisor};
 use crate::AppState;
+use crate::{
+    fleet::supervisor,
+    telemetry::{logs, metrics},
+};
 
 /// One observability target: the app id the metric tables key on and the slug
 /// the in-memory log tail keys on. Both come from the app's `app` row;

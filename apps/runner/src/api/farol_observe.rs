@@ -520,7 +520,7 @@ async fn serving_manifest(state: &AppState, app: &App) -> Option<Value> {
             }
         }
     }
-    crate::host::storage::deployed_wrangler(&state.config, app)
+    crate::data::storage::deployed_wrangler(&state.config, app)
         .await
         .ok()
         .flatten()

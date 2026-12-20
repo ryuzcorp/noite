@@ -10,7 +10,7 @@ use crate::{
     api::tests::Harness,
     authority,
     identity::{edge as identity_edge, store as identity_store},
-    protection::{self, ProjectProtection},
+    void::protection::{self, ProjectProtection},
 };
 
 use super::void_access::{void_access, SESSION_COOKIE, STATE_COOKIE};
@@ -1004,7 +1004,7 @@ async fn protected_project_preview_hosts_sign_in_through_noite_id() {
             .unwrap();
         token
     };
-    let flat = crate::host::preview_auth::flat_preview_hostname(
+    let flat = crate::edge::preview_auth::flat_preview_hostname(
         &app.slug,
         &app.id,
         "refs/heads/feat",
@@ -1089,12 +1089,12 @@ async fn members_only_preview_of_protected_project_requires_both_gates() {
         void_ok.headers().get("void-access-email").unwrap(),
         "ada@example.com"
     );
-    let gate = crate::host::env_gate::env_gate(State(h.state.clone()), with_access).await;
+    let gate = crate::edge::env_gate::env_gate(State(h.state.clone()), with_access).await;
     assert_eq!(gate.status(), StatusCode::FOUND);
     let expected_prefix = format!(
         "{}{}",
         h.state.config.public_api_origin(),
-        crate::host::preview_auth::PREVIEW_AUTH_PATH
+        crate::edge::preview_auth::PREVIEW_AUTH_PATH
     );
     assert!(
         gate.headers()
@@ -1111,8 +1111,8 @@ async fn members_only_preview_of_protected_project_requires_both_gates() {
     // access on the protected project.
     let env_cookie = format!(
         "{}={}",
-        crate::host::env_gate::COOKIE_NAME,
-        crate::host::env_gate::mint_cookie(&h.state.config, &env.id)
+        crate::edge::env_gate::COOKIE_NAME,
+        crate::edge::env_gate::mint_cookie(&h.state.config, &env.id)
     );
     let gate_only = headers_for_host(
         host,
@@ -1120,7 +1120,7 @@ async fn members_only_preview_of_protected_project_requires_both_gates() {
         "text/html",
         &[("x-noite-project", &app.id), ("cookie", &env_cookie)],
     );
-    let gate_ok = crate::host::env_gate::env_gate(State(h.state.clone()), gate_only.clone()).await;
+    let gate_ok = crate::edge::env_gate::env_gate(State(h.state.clone()), gate_only.clone()).await;
     assert_eq!(gate_ok.status(), StatusCode::OK);
     let void_redirect = call(&h, gate_only).await;
     assert_eq!(void_redirect.status(), StatusCode::FOUND);
@@ -1151,7 +1151,7 @@ async fn members_only_preview_of_protected_project_requires_both_gates() {
         void_both.headers().get("void-access-email").unwrap(),
         "ada@example.com"
     );
-    let gate_both = crate::host::env_gate::env_gate(State(h.state.clone()), both).await;
+    let gate_both = crate::edge::env_gate::env_gate(State(h.state.clone()), both).await;
     assert_eq!(gate_both.status(), StatusCode::OK);
     h.finish().await;
 }

@@ -9,14 +9,14 @@
 //! project gets 403 whether or not the row exists, and a sibling project
 //! reads another project's workspace as 404, never as a scope oracle. The
 //! checkout a workspace opens at is the pinned SHA the caller asked for,
-//! materialized through [`crate::host::source::checkout_worktree`].
+//! materialized through [`crate::deploy::source::checkout_worktree`].
 
 use crate::api_error::ApiError;
 use crate::authority::{self, Access, Scope};
-use crate::host::sandbox_mgr::{
+use crate::models::App;
+use crate::sandbox::sandbox_mgr::{
     self, ExecStatus, OpenRequest, PortGrant, PortView, SandboxManager, SandboxView,
 };
-use crate::models::App;
 use crate::AppState;
 
 fn manager(state: &AppState) -> SandboxManager {
@@ -165,7 +165,7 @@ pub async fn open_sandbox(
             let config = config.clone();
             let dest = dest.to_path_buf();
             async move {
-                crate::host::source::checkout_worktree(&config, &slug, &sha, &dest)
+                crate::deploy::source::checkout_worktree(&config, &slug, &sha, &dest)
                     .await
                     .map_err(|e| format!("{:#}", e))
             }

@@ -30,9 +30,9 @@ use serde::Serialize;
 
 use crate::api_error::ApiError;
 use crate::authority::{self, Access, Resource, Scope};
+use crate::credentials;
 use crate::db::{self, fence as fence_db};
-use crate::host::credentials;
-use crate::host::supervisor::{self, StopOutcome};
+use crate::fleet::supervisor::{self, StopOutcome};
 use crate::models::{AppStatus, DesiredState, WriteGuard};
 use crate::AppState;
 
@@ -527,10 +527,10 @@ async fn quiesce_inner(
     supervisor::mark_app_fenced(&state.procs, &app.id).await;
     // The hold is what makes the edge serve the state page; rebuild now and
     // never report a push-refused hold as applied.
-    crate::host::edge_table::push_routes(&state.pool, &state.config)
+    crate::edge::edge_table::push_routes(&state.pool, &state.config)
         .await
         .map_err(|_| ApiError::internal("edge push failed"))?;
-    crate::host::cf_purge::purge_project_hosts(&state.config, &state_hosts(state, app).await).await;
+    crate::edge::cf_purge::purge_project_hosts(&state.config, &state_hosts(state, app).await).await;
 
     // The durable row already refuses new admission, but a request it
     // admitted before the row can still spool and only reach an R2 backend
@@ -581,7 +581,7 @@ async fn quiesce_inner(
 
     // One deploy at a time. A running deploy owns the app claim; do not wait
     // on a build inside this call, and do not hold the claim across one.
-    let Some(_claim) = crate::host::deploy::claim_owned(&state.deploying, &app.id).await else {
+    let Some(_claim) = crate::deploy::claim_owned(&state.deploying, &app.id).await else {
         let detail = "a deploy is in flight; the fence refuses it and a retry stops the fleet";
         let _ = fence_db::note_pending(&state.pool, &app.id, &row.fence_id, detail).await;
         return Ok(QuiesceOutcome::Pending(receipt(
@@ -849,10 +849,10 @@ async fn stop_project_fleets(state: &AppState, app: &crate::models::App) -> Stop
 /// request that raced the release must still see the fence. Idempotent, so a
 /// replay after a failed push runs it again.
 async fn restore_released(state: &AppState, app: &crate::models::App) -> Result<(), ApiError> {
-    crate::host::edge_table::push_routes(&state.pool, &state.config)
+    crate::edge::edge_table::push_routes(&state.pool, &state.config)
         .await
         .map_err(|_| ApiError::internal("edge push failed"))?;
-    crate::host::cf_purge::purge_project_hosts(&state.config, &state_hosts(state, app).await).await;
+    crate::edge::cf_purge::purge_project_hosts(&state.config, &state_hosts(state, app).await).await;
     supervisor::clear_app_fenced(&state.procs, &app.id).await;
     Ok(())
 }

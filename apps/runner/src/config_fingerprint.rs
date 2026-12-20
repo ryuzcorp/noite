@@ -8,7 +8,7 @@
 //! only the resulting association word is exposed.
 //!
 //! The digest covers the exact canonical JSON string the deploy pipeline
-//! records (`host::deploy::effective_config` serializes the parsed config).
+//! records (`crate::deploy::effective_config` serializes the parsed config).
 //! `None` has its own domain-separated value so "the deploy expected no
 //! config" is distinguishable from "this row predates the fingerprint" and
 //! from an empty config file.

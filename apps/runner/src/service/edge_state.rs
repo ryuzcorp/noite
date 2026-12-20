@@ -93,13 +93,13 @@ pub async fn set(
     }
     // The edge enforces from the pushed table: rebuild it now so the state
     // lands within one push, and never report success on a refused push.
-    crate::host::edge_table::push_routes(&state.pool, &state.config)
+    crate::edge::edge_table::push_routes(&state.pool, &state.config)
         .await
         .map_err(|_| ApiError::internal("edge push failed"))?;
     // The served variant flipped (app <-> state page): purge the project's
     // hosts so edge caches stop serving the stale one. Best-effort — a
     // failed purge warns, the write already landed.
-    crate::host::cf_purge::purge_project_hosts(&state.config, &state_hosts(state, &app).await)
+    crate::edge::cf_purge::purge_project_hosts(&state.config, &state_hosts(state, &app).await)
         .await;
     let updated_at = crate::models::now_iso();
     Ok(ProjectState {

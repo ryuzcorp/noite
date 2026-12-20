@@ -61,12 +61,12 @@ pub async fn snapshot(State(state): State<AppState>) -> impl IntoResponse {
 /// live SSE loops, plus RSS and CPU time. `make usage` diffs this over a
 /// window for the before/after harness.
 pub async fn stats(State(state): State<AppState>) -> impl IntoResponse {
-    let mut value = crate::host::stats::snapshot();
+    let mut value = crate::telemetry::stats::snapshot();
     let fleet_memory: serde_json::Map<String, serde_json::Value> = {
         let keys: Vec<String> = state.procs.lock().await.keys().cloned().collect();
         keys.into_iter()
             .filter_map(|key| {
-                crate::host::cgroups::fleet_usage_bytes(&key)
+                crate::fleet::cgroups::fleet_usage_bytes(&key)
                     .map(|bytes| (key, serde_json::Value::from(bytes)))
             })
             .collect()
@@ -78,7 +78,7 @@ pub async fn stats(State(state): State<AppState>) -> impl IntoResponse {
         // which fleet holds it.
         obj.insert(
             "memory".to_string(),
-            crate::host::memory::usage().unwrap_or(serde_json::Value::Null),
+            crate::fleet::memory::usage().unwrap_or(serde_json::Value::Null),
         );
         obj.insert(
             "fleet_memory".to_string(),

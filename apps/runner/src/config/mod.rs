@@ -43,8 +43,8 @@ pub(crate) use storage::{
     transfer_source_is_configured,
 };
 
-use crate::host::credentials::Credentials;
-use crate::host::master_key::MasterKey;
+use crate::credentials::master_key::MasterKey;
+use crate::credentials::Credentials;
 use common::is_loopback_host;
 use fleet::cpu_max_parts;
 #[cfg(test)]
@@ -366,7 +366,7 @@ pub struct Config {
     /// Rendered for both `tunnel` and `external` ingress: `tailscale-only`
     /// 404s the `api`/`git`/`id` routes there, `grants` serves them too
     /// (every route still enforces its own grant).
-    pub tunnel_public_api: crate::host::tunnel::PublicApiMode,
+    pub tunnel_public_api: crate::edge::tunnel::PublicApiMode,
     /// External ingress (stack spec §4.1, `NOITE_INGRESS=external`): the edge
     /// serves the loopback bind only, no `cloudflared` is supervised, and no
     /// public site is rendered — the co-located product reaches the edge on
@@ -464,14 +464,14 @@ pub struct Config {
     /// (`0`/`false`/`off`) locks it off.
     pub update_check_disabled: bool,
     /// Sandbox containers off for the install (`NOITE_SANDBOX=off`): see
-    /// `parse_sandbox_disabled` and `host::sandbox`.
+    /// `parse_sandbox_disabled` and `crate::sandbox::sandbox`.
     pub sandbox_disabled: bool,
     /// Container engine for the sandbox plane (`NOITE_ENGINE`, `docker` by
     /// default): which socket the installer mounted and what `/ready`
     /// reports. See `ContainerEngine::parse`.
     pub sandbox_engine: ContainerEngine,
     /// Farol project sandboxes (stack spec §8.2): instance policy for the
-    /// opt-in container workspaces in `host::sandbox_mgr`. Disabled by
+    /// opt-in container workspaces in `crate::sandbox::sandbox_mgr`. Disabled by
     /// default; opening one additionally needs the project's opt-in row and
     /// an explicit `project:sandbox` grant. This is unrelated to the Void
     /// in-fleet `getSandbox()` plane (`void_sandbox_*` above).
@@ -635,7 +635,7 @@ impl Config {
     }
 
     /// The origin that serves the API under every tenant base
-    /// (`api.<base>`, routed by [`crate::host::edge_table::platform_routes`]):
+    /// (`api.<base>`, routed by [`crate::edge::edge_table::platform_routes`]):
     /// what discovery advertises as `apiUrl`/`proxyUrl` and what upload-URL
     /// minting and the login page build on. The API never serves on the bare
     /// base or an extra host (those fall through to the fallback page), so
@@ -769,7 +769,7 @@ pub(crate) fn config_for_tests() -> Config {
         bind: "127.0.0.1:0".into(),
         runner_token: "test-token".into(),
         dashboard_origins: crate::api::farol::DashboardOrigins::default(),
-        master_key: Some(crate::host::master_key::test_key()),
+        master_key: Some(crate::credentials::master_key::test_key()),
         github_api_base: "https://api.github.com".into(),
         database_url: "sqlite::memory:".into(),
         s3_endpoint: "http://rustfs:9000".into(),
@@ -856,8 +856,8 @@ pub(crate) fn config_for_tests() -> Config {
         fleet_uid: None,
         fleet_gid: None,
         tunnel_ingress: false,
-        tunnel_edge_bind: crate::host::tunnel::TUNNEL_EDGE_BIND.to_string(),
-        tunnel_public_api: crate::host::tunnel::PublicApiMode::TailscaleOnly,
+        tunnel_edge_bind: crate::edge::tunnel::TUNNEL_EDGE_BIND.to_string(),
+        tunnel_public_api: crate::edge::tunnel::PublicApiMode::TailscaleOnly,
         external_ingress: false,
         external_ingress_uids: Vec::new(),
         state_path_prefix: "/.noite".into(),

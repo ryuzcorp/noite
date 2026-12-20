@@ -1,6 +1,6 @@
 //! Persistent per-project fleet stdout/stderr journal.
 //!
-//! The fleet supervisor's readers (`host::logs`) hand each captured line to
+//! The fleet supervisor's readers (`crate::telemetry::logs`) hand each captured line to
 //! a writer task that batches inserts here, so a slow or broken database
 //! never blocks a pipe drain. `seq` is a real SQLite `AUTOINCREMENT` key:
 //! globally monotone and never reused, even after pruning, so a reader's
@@ -112,7 +112,7 @@ pub const MAX_Q_CHARS: usize = 200;
 pub const KEEP_LINES_PER_SCOPE: i64 = 2_000;
 /// Hard bound on one stored line's body bytes. A fleet emitting a single
 /// endless line must not become an unbounded allocation or DB row: lines
-/// past this are cut at a char boundary (capture-side too, in host::logs).
+/// past this are cut at a char boundary (capture-side too, in crate::telemetry::logs).
 pub const MAX_LINE_BYTES: usize = 16 * 1024;
 
 impl LogQuery {

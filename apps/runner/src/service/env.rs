@@ -1,7 +1,7 @@
 //! Tenant env vars (`.dev.vars` model): list/set/delete. Values are injected
 //! into build, release-command, and fleet env (reserved platform names
 //! filtered at inject time, see db::tenant_env) and merged into the deployed
-//! config's Worker `vars` (see host::worker_vars); a change takes effect on
+//! config's Worker `vars` (see crate::deploy::worker_vars); a change takes effect on
 //! the next deploy.
 
 use crate::api_error::ApiError;
@@ -110,7 +110,7 @@ pub async fn set_secret(
         .require_master_key()
         .map_err(|e| ApiError::internal(e.to_string()))?;
     let aad = seal_aad(owner, owner_id, &name);
-    let sealed = crate::host::master_key::seal(master, SEAL_CTX, &aad, value.as_bytes())
+    let sealed = crate::credentials::master_key::seal(master, SEAL_CTX, &aad, value.as_bytes())
         .map_err(|e| ApiError::internal(e.to_string()))?;
     db::set_sealed_env(
         &state.pool,
@@ -129,7 +129,7 @@ pub async fn set_secret(
 /// (the deploy fails): shipping a missing or wrong secret would misconfigure
 /// the app silently.
 fn open_sealed(
-    master: &crate::host::master_key::MasterKey,
+    master: &crate::credentials::master_key::MasterKey,
     owner: db::SecretOwner,
     owner_id: &str,
     row: &db::SealedEnv,
@@ -144,7 +144,7 @@ fn open_sealed(
         );
     }
     let aad = seal_aad(owner, owner_id, &row.name);
-    let sealed = crate::host::master_key::Sealed {
+    let sealed = crate::credentials::master_key::Sealed {
         nonce: row
             .nonce
             .as_slice()
@@ -152,7 +152,7 @@ fn open_sealed(
             .map_err(|_| anyhow::anyhow!("sealed env {} is not 96-bit", row.name))?,
         ciphertext: row.ciphertext.clone(),
     };
-    let plaintext = crate::host::master_key::open(master, SEAL_CTX, &aad, &sealed)
+    let plaintext = crate::credentials::master_key::open(master, SEAL_CTX, &aad, &sealed)
         .map_err(|e| anyhow::anyhow!("cannot unseal env {}: {e}", row.name))?;
     let value = String::from_utf8(plaintext)
         .map_err(|_| anyhow::anyhow!("sealed env {} is not UTF-8", row.name))?;
@@ -165,7 +165,7 @@ fn open_sealed(
 /// plaintext twins (a sealed `VOID_PROXY_TOKEN` never reaches process
 /// env). Unseal failures fail the deploy, never ship empty.
 fn overlay_sealed(
-    master: Option<&crate::host::master_key::MasterKey>,
+    master: Option<&crate::credentials::master_key::MasterKey>,
     owner: db::SecretOwner,
     owner_id: &str,
     pairs: Vec<(String, String)>,
@@ -195,7 +195,7 @@ fn overlay_sealed(
 /// deploy.
 pub async fn tenant_env_resolved_parts(
     pool: &sqlx::SqlitePool,
-    master: Option<&crate::host::master_key::MasterKey>,
+    master: Option<&crate::credentials::master_key::MasterKey>,
     app_id: &str,
 ) -> anyhow::Result<Vec<(String, String)>> {
     let pairs = db::tenant_env(pool, app_id).await;
@@ -209,7 +209,7 @@ pub async fn tenant_env_resolved_parts(
 /// `db::worker_settings` where secrets may exist.
 pub async fn worker_settings_resolved_parts(
     pool: &sqlx::SqlitePool,
-    master: Option<&crate::host::master_key::MasterKey>,
+    master: Option<&crate::credentials::master_key::MasterKey>,
     app_id: &str,
 ) -> anyhow::Result<Vec<(String, String)>> {
     let pairs = db::worker_settings(pool, app_id)
@@ -226,7 +226,7 @@ pub async fn worker_settings_resolved_parts(
 /// the app's rows never enter — only the environment's own overrides).
 pub async fn environment_tenant_env_resolved(
     pool: &sqlx::SqlitePool,
-    master: Option<&crate::host::master_key::MasterKey>,
+    master: Option<&crate::credentials::master_key::MasterKey>,
     environment_id: &str,
 ) -> anyhow::Result<Vec<(String, String)>> {
     let mut merged: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
@@ -263,7 +263,7 @@ pub async fn environment_tenant_env_resolved(
 /// sealed values unsealed. The app's rows never enter (stack spec §4.2).
 pub async fn environment_worker_settings_resolved(
     pool: &sqlx::SqlitePool,
-    master: Option<&crate::host::master_key::MasterKey>,
+    master: Option<&crate::credentials::master_key::MasterKey>,
     environment_id: &str,
 ) -> anyhow::Result<Vec<(String, String)>> {
     let mut merged: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();

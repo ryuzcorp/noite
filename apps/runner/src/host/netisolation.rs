@@ -26,7 +26,7 @@
 //! toward Cello's bridges is redirected (nft `nat` output, the
 //! `noite_gateway` table) to the runner's gateway listener on
 //! 127.0.0.1:8071, which admits only dials to containers the connecting
-//! fleet owns (`host::sandbox::gateway`), and those flows pass on the
+//! fleet owns (`crate::sandbox::gateway`), and those flows pass on the
 //! chain's accept policy. In cloud tenancy the output chain explicitly
 //! allows the app uid range TCP to that exact IPv4 loopback port ahead of
 //! the loopback reject, because the filter hook sees the post-NAT
@@ -130,7 +130,7 @@ pub fn ingress_edge(uids: &[u32], raw_bind: &str) -> Result<IngressEdge, String>
             "ingress edge has no trusted uid (NOITE_EXTERNAL_INGRESS_UID is not set)".to_string(),
         );
     }
-    let bind = crate::host::tunnel::parse_edge_bind(Some(raw_bind))?;
+    let bind = crate::edge::tunnel::parse_edge_bind(Some(raw_bind))?;
     let host = bind
         .host
         .parse::<IpAddr>()
@@ -432,7 +432,7 @@ fn ruleset(policy: &Policy, storage: &Storage) -> String {
     if let Some(id) = &app_id {
         rules.push(format!(
             "    meta skuid {id} ip daddr 127.0.0.1 tcp dport {} accept",
-            crate::host::sandbox::GATEWAY_PORT
+            crate::sandbox::GATEWAY_PORT
         ));
     }
     // No mail submission from cloud tenants: apps send email through an
@@ -1148,7 +1148,7 @@ mod tests {
     /// gateway port ahead of the loopback reject, and never widen it.
     #[test]
     fn cloud_gateway_port_is_allowed_before_the_loopback_reject() {
-        let gateway_port = crate::host::sandbox::GATEWAY_PORT;
+        let gateway_port = crate::sandbox::GATEWAY_PORT;
         let policy = Policy {
             build: BUILD,
             app: APP,

@@ -14,7 +14,6 @@ use tower_http::trace::TraceLayer;
 
 use crate::api;
 use crate::auth;
-use crate::host;
 use crate::AppState;
 
 /// Test constructor: an empty webhook secret (fail-closed) and a parked
@@ -38,11 +37,11 @@ pub fn router_with_github(
         .route("/health", get(api::health))
         .route("/ready", get(api::ready))
         .route("/v1/admin/snapshot", post(api::snapshot))
-        .route("/v1/edge/fallback", get(host::edge::edge_fallback))
-        .route("/v1/edge/tls-ask", get(host::edge::tls_ask))
-        .route("/v1/edge/wake", get(host::edge::wake))
-        .route("/v1/edge/env-gate", get(host::env_gate::env_gate))
-        .route("/v1/edge/env-auth", get(host::env_gate::env_auth))
+        .route("/v1/edge/fallback", get(crate::edge::edge::edge_fallback))
+        .route("/v1/edge/tls-ask", get(crate::edge::edge::tls_ask))
+        .route("/v1/edge/wake", get(crate::edge::edge::wake))
+        .route("/v1/edge/env-gate", get(crate::edge::env_gate::env_gate))
+        .route("/v1/edge/env-auth", get(crate::edge::env_gate::env_auth))
         .route("/v1/edge/void-access", get(api::void_access::void_access))
         .route(
             "/v1/edge/asset-fallback",
@@ -187,7 +186,7 @@ pub fn router_with_github(
         .route(
             "/v1/apps/{id}/source/commit",
             post(api::app_source_commit).layer(DefaultBodyLimit::max(
-                crate::host::web_commit::MAX_COMMIT_BODY_BYTES,
+                crate::deploy::web_commit::MAX_COMMIT_BODY_BYTES,
             )),
         )
         .route("/v1/apps/{id}/storage/do/{class_name}", get(api::app_do))
@@ -234,16 +233,19 @@ pub fn router_with_github(
         .route("/v1/apps/{id}/env/{name}", delete(api::delete_env))
         .route(
             "/v1/preview-host-shadowed",
-            get(host::preview_auth::preview_host_shadowed),
+            get(crate::edge::preview_auth::preview_host_shadowed),
         )
-        .route("/v1/git/{slug}/info/refs", get(host::git_http::info_refs))
+        .route(
+            "/v1/git/{slug}/info/refs",
+            get(crate::git::git_http::info_refs),
+        )
         .route(
             "/v1/git/{slug}/git-upload-pack",
-            post(host::git_http::upload_pack),
+            post(crate::git::git_http::upload_pack),
         )
         .route(
             "/v1/git/{slug}/git-receive-pack",
-            post(host::git_http::receive_pack).layer(DefaultBodyLimit::disable()),
+            post(crate::git::git_http::receive_pack).layer(DefaultBodyLimit::disable()),
         )
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -290,7 +292,7 @@ pub fn router_with_github(
         // browser flow (passkey session + one-time codes): both mount outside
         // the v1 bearer middleware, same posture as the ingest routes.
         .merge(api::github_webhook::router(webhook_secret, reconcile_waker))
-        .merge(crate::host::preview_auth::router(&state))
+        .merge(crate::edge::preview_auth::router(&state))
         // Human authentication (stack spec §4.4): runner-rendered pages plus
         // the passkey ceremony endpoints. Same-origin by construction (the
         // pages and their `fetch` calls share the API origin), so they mount

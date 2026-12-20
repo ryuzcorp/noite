@@ -13,7 +13,7 @@ use p256::ecdsa::{
 };
 use sqlx::SqlitePool;
 
-use crate::host::master_key::{self, MasterKey};
+use crate::credentials::master_key::{self, MasterKey};
 
 use super::store::{self, SigningKeyRow};
 

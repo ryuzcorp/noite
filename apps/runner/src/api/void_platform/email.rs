@@ -4038,16 +4038,16 @@ mod tests {
             ..crate::config::VoidProxyConfig::default()
         };
         let dns = Arc::new(crate::dns::FakeResolver::default());
-        let (tip_tx, _tip_rx) = crate::host::tips::channel();
+        let (tip_tx, _tip_rx) = crate::git::tips::channel();
         let (log_notify, _log_rx) = tokio::sync::watch::channel(0u64);
         let state = AppState {
             pool,
             config: Arc::new(cfg),
-            procs: crate::host::supervisor::new_procs(),
-            logs: crate::host::logs::new_state(),
-            deploying: crate::host::deploy::new_deploying(),
+            procs: crate::fleet::supervisor::new_procs(),
+            logs: crate::telemetry::logs::new_state(),
+            deploying: crate::deploy::new_deploying(),
             log_notify,
-            wal: crate::host::git_store::build_wal(&crate::config::config_for_tests()),
+            wal: crate::git::git_store::build_wal(&crate::config::config_for_tests()),
             tip_tx,
             ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             isolation: Arc::new(tokio::sync::RwLock::new(

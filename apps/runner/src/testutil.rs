@@ -335,7 +335,7 @@ pub async fn spawn_stateful_s3_stub() -> (
                 let raw_body = &request[body_start.min(request.len())..];
                 let body = text.get(body_start..).unwrap_or("").to_string();
                 // Headers the transfer copy carries: exactly the set
-                // `host::transfer::keeps_header` preserves — content type, the
+                // `crate::transfer::transfer::keeps_header` preserves — content type, the
                 // standard content headers, and every `x-amz-meta-*`. The stub
                 // keeps them beside the body under a reserved companion key,
                 // invisible to LIST, so a test can prove a copy preserved every
@@ -346,7 +346,7 @@ pub async fn spawn_stateful_s3_stub() -> (
                         continue;
                     };
                     let name = name.trim().to_ascii_lowercase();
-                    if crate::host::transfer::keeps_header(&name) {
+                    if crate::transfer::transfer::keeps_header(&name) {
                         headers.insert(name, value.trim().to_string());
                     }
                 }

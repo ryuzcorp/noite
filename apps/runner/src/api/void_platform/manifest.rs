@@ -666,7 +666,7 @@ pub fn validate_manifest_with_capabilities(
                 }
             }
             if let Some(service) = entry.get("service") {
-                if service.as_str() != Some(crate::host::void_deploy::PROXY_SCRIPT_NAME) {
+                if service.as_str() != Some(crate::void::void_deploy::PROXY_SCRIPT_NAME) {
                     return Err(malformed(&format!(
                         "invalid manifest shape: send_email[{index}].service is platform-owned"
                     )));
@@ -1144,7 +1144,7 @@ fn validate_sandbox(
     // The runner-owned injection: a tenant binding under that name would
     // alias the controller's pointer, so it fails the deploy like the
     // script-name reservation in `void_sandbox`.
-    if binding == crate::host::void_sandbox::SANDBOX_BINDING {
+    if binding == crate::sandbox::void_sandbox::SANDBOX_BINDING {
         return Err(malformed(format!(
             "manifest sandbox.bindingName {binding:?} is reserved for the platform"
         )));
@@ -2075,7 +2075,7 @@ pub fn cello_config_with_version(
             "ai".into(),
             serde_json::json!({
                 "binding": binding,
-                "service": crate::host::void_deploy::PROXY_SCRIPT_NAME,
+                "service": crate::void::void_deploy::PROXY_SCRIPT_NAME,
             }),
         );
     }
@@ -2088,7 +2088,7 @@ pub fn cello_config_with_version(
                 out.insert("name".into(), entry.get("name")?.clone());
                 out.insert(
                     "service".into(),
-                    Value::String(crate::host::void_deploy::PROXY_SCRIPT_NAME.to_string()),
+                    Value::String(crate::void::void_deploy::PROXY_SCRIPT_NAME.to_string()),
                 );
                 for field in [
                     "destination_address",

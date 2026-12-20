@@ -95,7 +95,7 @@ impl Drop for BridgeChild {
 }
 
 async fn launch_bridge(config: &VoidProxyConfig) -> Result<BridgeChild, String> {
-    let token = crate::host::void_deploy::mint_proxy_token();
+    let token = crate::void::void_deploy::mint_proxy_token();
     let dir = std::env::temp_dir().join(format!("noite-ai-bridge-{}", crate::models::new_id()));
     tokio::fs::create_dir_all(&dir)
         .await
@@ -106,7 +106,7 @@ async fn launch_bridge(config: &VoidProxyConfig) -> Result<BridgeChild, String> 
         let _ = tokio::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).await;
     }
     let sources = async {
-        for source in crate::host::void_proxy::PROXY_SCRIPT.sources {
+        for source in crate::void::void_proxy::PROXY_SCRIPT.sources {
             let path = dir.join(source.path);
             if let Some(parent) = path.parent() {
                 tokio::fs::create_dir_all(parent)

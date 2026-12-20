@@ -404,7 +404,7 @@ pub(crate) fn env_reserved(name: &str) -> bool {
 }
 
 /// All settings as stored, unfiltered: the Worker-vars merge
-/// (`host::worker_vars`) refuses its own reserved names loudly instead of
+/// (`crate::deploy::worker_vars`) refuses its own reserved names loudly instead of
 /// dropping them, and allows every process-reserved prefix there. A read
 /// failure is an error, not an empty list: deploying without the app's
 /// settings would ship a Worker missing its secrets.

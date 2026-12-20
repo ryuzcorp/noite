@@ -178,7 +178,7 @@ mod tests {
     /// A bare push mirror carrying `branch` at a fresh commit, the way a
     /// native-git push leaves it. Returns the tip SHA.
     async fn seed_branch(harness: &Harness, slug: &str, branch: &str) -> String {
-        let bare = crate::host::git_http::http_bare(&harness.state.config, slug);
+        let bare = crate::git::git_http::http_bare(&harness.state.config, slug);
         let work = harness.dir.join(format!("work-{branch}"));
         std::fs::create_dir_all(&work).expect("worktree");
         std::fs::write(work.join("index.ts"), "export const a = 1;\n").expect("source");
@@ -378,7 +378,7 @@ mod tests {
         let app = harness.seed_app("shadow-victim").await;
         let bases = harness.state.config.tenant_bases();
         let base = bases.first().cloned().expect("tenant base");
-        let flat = crate::host::preview_auth::flat_preview_hostname(
+        let flat = crate::edge::preview_auth::flat_preview_hostname(
             &app.slug,
             &app.id,
             "refs/heads/feat",

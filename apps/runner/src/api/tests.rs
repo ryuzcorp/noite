@@ -61,16 +61,16 @@ impl Harness {
         crate::deployment_target::store::apply_schema(&pool)
             .await
             .expect("targets schema");
-        let (tip_tx, _tip_rx) = crate::host::tips::channel();
+        let (tip_tx, _tip_rx) = crate::git::tips::channel();
         let (log_notify, _log_rx) = tokio::sync::watch::channel(0u64);
         let state = AppState {
             pool,
             config: config.clone(),
-            procs: crate::host::supervisor::new_procs(),
-            logs: crate::host::logs::new_state(),
-            deploying: crate::host::deploy::new_deploying(),
+            procs: crate::fleet::supervisor::new_procs(),
+            logs: crate::telemetry::logs::new_state(),
+            deploying: crate::deploy::new_deploying(),
             log_notify,
-            wal: crate::host::git_store::build_wal(&config),
+            wal: crate::git::git_store::build_wal(&config),
             tip_tx,
             ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             isolation: Arc::new(tokio::sync::RwLock::new(
@@ -331,12 +331,12 @@ async fn apps_report_a_held_fleet() {
         let mut map = h.state.procs.lock().await;
         map.insert(
             held.slug.clone(),
-            crate::host::supervisor::FleetEntry::test_entry(child),
+            crate::fleet::supervisor::FleetEntry::test_entry(child),
         );
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while std::time::Instant::now() < deadline {
-        if crate::host::supervisor::note_exit(&h.state.procs, &held.slug, 256)
+        if crate::fleet::supervisor::note_exit(&h.state.procs, &held.slug, 256)
             .await
             .is_some()
         {
@@ -345,7 +345,7 @@ async fn apps_report_a_held_fleet() {
         tokio::task::yield_now().await;
     }
     assert!(
-        crate::host::supervisor::hold_until(&h.state.procs, &held.slug)
+        crate::fleet::supervisor::hold_until(&h.state.procs, &held.slug)
             .await
             .is_some(),
         "the fleet took its crash hold"
@@ -991,7 +991,7 @@ async fn telemetry_status() {
 /// Update check: off by default, and the stored preference moves through the
 /// API. Only the disabled direction is exercised here — enabling runs a live
 /// fetch against the release list (covered with a stub feed in
-/// `host::update_check` tests).
+/// `crate::telemetry::update_check` tests).
 #[tokio::test]
 async fn update_status() {
     let h = Harness::new().await;
@@ -1039,7 +1039,7 @@ async fn caller_refs_refuse_hidden_preview_refs() {
 
     // A push mirror with one commit on `main`, plus a hidden preview ref on
     // the same commit (what another user's workspace preview writes).
-    let bare = crate::host::git_http::http_bare(&h.state.config, &app.slug);
+    let bare = crate::git::git_http::http_bare(&h.state.config, &app.slug);
     let work = h.dir.join("ref-guard-work");
     std::fs::create_dir_all(work.join("src")).expect("worktree");
     std::fs::write(work.join("src/index.ts"), "export const a = 1;\n").expect("source");
@@ -1219,7 +1219,7 @@ async fn caller_refs_refuse_hidden_preview_refs() {
         .await;
     assert!(status.is_client_error(), "branch create: {status} {body}");
     assert!(body.to_string().contains("invalid ref"), "{body}");
-    let refs = crate::host::git_http::list_refs(&bare).await.expect("refs");
+    let refs = crate::git::git_http::list_refs(&bare).await.expect("refs");
     assert!(!refs.contains_key("refs/heads/leak"), "nothing published");
     // A branch and a sha still start a branch (no publish happens on refusal;
     // the accepted forms are covered by the forge tests, whose S3 stub can
@@ -1259,7 +1259,7 @@ async fn caller_refs_refuse_hidden_preview_refs() {
         .await;
     assert!(status.is_client_error(), "web commit tip: {status} {body}");
     assert!(body.to_string().contains("invalid ref"), "{body}");
-    let refs = crate::host::git_http::list_refs(&bare).await.expect("refs");
+    let refs = crate::git::git_http::list_refs(&bare).await.expect("refs");
     assert!(!refs.contains_key("refs/heads/leak-commit"));
     assert!(!refs.contains_key("refs/heads/tip-commit"));
     // The accepted branch/sha forms are covered by the forge web-commit test,
@@ -1295,7 +1295,7 @@ async fn branch_deploy_resolves_that_branchs_tip() {
     let h = Harness::new().await;
     let app = h.seed_app("branch-deploy").await;
 
-    let bare = crate::host::git_http::http_bare(&h.state.config, &app.slug);
+    let bare = crate::git::git_http::http_bare(&h.state.config, &app.slug);
     let work = h.dir.join("branch-deploy-work");
     std::fs::create_dir_all(&work).expect("worktree");
     std::fs::write(work.join("index.ts"), "export const a = 1;\n").expect("source");
@@ -1517,23 +1517,23 @@ async fn a_watched_environment_deploy_waits_for_the_apps_other_deploy() {
     .expect("queued row")
     .id;
     // Production holds the app's lock.
-    let prod_lock = crate::host::deploy::claim_owned(&h.state.deploying, &app.id)
+    let prod_lock = crate::deploy::claim_owned(&h.state.deploying, &app.id)
         .await
         .expect("production takes the claim");
     let state = h.state.clone();
     let (task_app, task_id) = (app.clone(), deploy_id.clone());
     let mut task = tokio::spawn(async move {
-        crate::host::deploy::deploy_app(
+        crate::deploy::deploy_app(
             &state.pool,
             &state.config,
             &state.procs,
             &state.logs,
             &state.deploying,
             task_app,
-            crate::host::deploy::DeployTarget::Environment(Box::new(env)),
+            crate::deploy::DeployTarget::Environment(Box::new(env)),
             "git/env-wait/refs/heads/feature/missing.bundle",
             Some("0123456789abcdef0123456789abcdef01234567"),
-            crate::host::deploy::DeployTrigger::Explicit,
+            crate::deploy::DeployTrigger::Explicit,
             Some(&task_id),
         )
         .await;
@@ -1590,7 +1590,7 @@ async fn rollback_queues_behind_the_apps_in_flight_deploy() {
     .expect("seed success row");
     // The previous deploy still holds the app's lock: its success row is
     // written, but the tail (health gate, prune) still owns the claim.
-    let previous = crate::host::deploy::claim_owned(&h.state.deploying, &app.id)
+    let previous = crate::deploy::claim_owned(&h.state.deploying, &app.id)
         .await
         .expect("previous deploy takes the claim");
     let prepared = crate::service::deploys::prepare_rollback(&h.state, &app.id, sha, None)
@@ -1821,7 +1821,7 @@ async fn deploys_filter_by_environment() {
 /// preview's label carries its owner.
 #[tokio::test]
 async fn environment_caps_and_labels() {
-    use crate::host::env_label;
+    use crate::edge::env_label;
     let h = Harness::new().await;
     let app = h.seed_app("env-caps").await;
     assert_eq!(h.state.config.max_environments_per_app, 5);
@@ -1859,7 +1859,7 @@ async fn environment_create_suffixes_a_label_a_retired_row_holds() {
     let h = Harness::new().await;
     let app = h.seed_app("env-legacy-label").await;
     // A mirror carrying `feature`, the ref the create checks.
-    let bare = crate::host::git_http::http_bare(&h.state.config, &app.slug);
+    let bare = crate::git::git_http::http_bare(&h.state.config, &app.slug);
     let work = h.dir.join("env-legacy-label-work");
     std::fs::create_dir_all(&work).expect("worktree");
     std::fs::write(work.join("index.ts"), "export const a = 1;\n").expect("source");
@@ -1927,10 +1927,10 @@ async fn logs_scope_to_environment() {
     let other = h.seed_app("other-logs").await;
     let other_env = seed_env(&h, &other, "staging", "refs/heads/staging").await;
 
-    crate::host::logs::append(&h.state.logs, &app.slug, "prod line".into()).await;
-    crate::host::logs::append(
+    crate::telemetry::logs::append(&h.state.logs, &app.slug, "prod line".into()).await;
+    crate::telemetry::logs::append(
         &h.state.logs,
-        &crate::host::supervisor::env_fleet_key(&app.slug, &env.label),
+        &crate::fleet::supervisor::env_fleet_key(&app.slug, &env.label),
         "env line".into(),
     )
     .await;
@@ -2116,7 +2116,7 @@ async fn retry_import_refuses_an_app_that_is_already_deployed() {
         reference: None,
         squash: true,
         path: None,
-        actor: crate::host::git_identity::Actor {
+        actor: crate::git::git_identity::Actor {
             user_id: "user_1".to_string(),
             name: "User One".to_string(),
         },

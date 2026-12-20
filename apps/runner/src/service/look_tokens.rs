@@ -66,7 +66,7 @@ pub async fn mint(
         .map_err(|_| ApiError::internal("look-token mint failed"))?;
     // Rebuild the table now so the token admits from this push, and never
     // report success on a refused push.
-    crate::host::edge_table::push_routes(&state.pool, &state.config)
+    crate::edge::edge_table::push_routes(&state.pool, &state.config)
         .await
         .map_err(|_| ApiError::internal("edge push failed"))?;
     Ok(LookTokenMint {

@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 use uuid::Uuid;
 
-use crate::host::git_identity::Actor;
+use crate::git::git_identity::Actor;
 
 /// Operator intent: only running|stopped. Removal is hard DELETE, not a state.
 ///
@@ -387,7 +387,7 @@ pub struct App {
     pub imported: bool,
     /// Why the supervisor is holding this app's next spawn (a crash or an OOM
     /// backoff), `None` when it is not held. Filled by the service layer from
-    /// the supervisor's [`crate::host::supervisor::FleetState`] — process
+    /// the supervisor's [`crate::fleet::supervisor::FleetState`] — process
     /// state, never a column, and it never changes [`AppStatus`].
     #[sqlx(skip)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -514,7 +514,7 @@ impl DeployIntent {
 /// own.
 ///
 /// The state is derived from the persisted `deploy` rows on every read
-/// (`host::auto_deploy`), so it survives a restart; nothing here is a column.
+/// (`crate::deploy::auto_deploy`), so it survives a restart; nothing here is a column.
 ///
 /// ```mermaid
 /// stateDiagram-v2
@@ -563,7 +563,7 @@ impl AutoDeploy {
         match self {
             Self::Eligible | Self::Failing { .. } => false,
             Self::Exhausted { sha: blocked, .. } | Self::Stopped { sha: blocked } => {
-                crate::lifecycle::sha_same(blocked, sha)
+                crate::deploy::lifecycle::sha_same(blocked, sha)
             }
         }
     }
@@ -1027,7 +1027,7 @@ pub struct AppInsight {
 
 /// A public GitHub repo cloned once into a new app (A2). `squash` collapses
 /// the history into one root commit of the fetched tree (A3 templates); the
-/// clone URL itself is validated by `host::import::github_url`.
+/// clone URL itself is validated by `crate::transfer::import::github_url`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitSource {
@@ -1040,7 +1040,7 @@ pub struct GitSource {
     /// Repository subdirectory to import instead of the whole tree (a
     /// monorepo package). Its tree becomes the app's root as one squashed
     /// commit: the subdirectory has no history of its own to keep. Validated
-    /// by `host::import::import_path`.
+    /// by `crate::transfer::import::import_path`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     /// Who the squashed commit is authored as (the shared commit actor).

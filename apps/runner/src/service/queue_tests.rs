@@ -189,7 +189,7 @@ async fn an_environment_deploy_records_a_redeploy() {
 
     // A push mirror carrying the environment's branch: `deploy` resolves the
     // ref before it creates the row.
-    let bare = crate::host::git_http::http_bare(&h.state.config, &app.slug);
+    let bare = crate::git::git_http::http_bare(&h.state.config, &app.slug);
     let work = h.dir.join("redeploy-work");
     std::fs::create_dir_all(&work).expect("worktree");
     std::fs::write(work.join("index.ts"), "export const a = 1;\n").expect("source");
@@ -262,7 +262,7 @@ async fn a_rollback_works_while_automatic_deploys_are_paused() {
     seed(&h, &app.id, DeployStatus::Failed, "bbb2222").await;
     seed(&h, &app.id, DeployStatus::Failed, "bbb2222").await;
 
-    let state = crate::host::auto_deploy::for_target(&h.state.pool, &app.id, None)
+    let state = crate::deploy::auto_deploy::for_target(&h.state.pool, &app.id, None)
         .await
         .expect("auto deploy");
     assert!(

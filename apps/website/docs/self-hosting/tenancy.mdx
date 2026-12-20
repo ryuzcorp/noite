@@ -62,7 +62,7 @@ Apps built on the agent template run tools (or the whole agent) in Sandbox conta
 
 ### Engine-manifest validation
 
-The engine proxy only forwards the exact engine calls the pinned Cello sends — every security-exact value (the installer rulesets, the AppArmor profile, the bridge-create bodies) is compared against the vendored engine manifest (`apps/runner/src/host/sandbox/engine/cello-engine-manifest.json`, the `cello-engine-manifest` release asset for the pinned Cello) instead of a hand copy. Anything else refuses closed, including `POST /images/load` and bridge deletes, which Cello sends but fleets must never use.
+The engine proxy only forwards the exact engine calls the pinned Cello sends — every security-exact value (the installer rulesets, the AppArmor profile, the bridge-create bodies) is compared against the vendored engine manifest (`apps/runner/src/sandbox/engine/cello-engine-manifest.json`, the `cello-engine-manifest` release asset for the pinned Cello) instead of a hand copy. Anything else refuses closed, including `POST /images/load` and bridge deletes, which Cello sends but fleets must never use.
 
 Two gates bind the file to reality. At boot the runner runs `{cello} engine-manifest` and refuses to boot when its output differs from the vendored file (unknown manifest version or any byte skew); with sandboxes off a missing binary only warns and `/ready` reports the pin `unverified`. In CI `bun scripts/vendor-cello-manifest.ts --check` proves the vendored file still equals the pinned release's asset. `/ready`'s `sandbox.engineManifest` reports the verified cello version, manifest version, sha256 and detail.
 

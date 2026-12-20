@@ -10,7 +10,7 @@
 use serde::Serialize;
 
 use crate::api_error::ApiError;
-use crate::host::env_gate;
+use crate::edge::env_gate;
 use crate::AppState;
 
 use super::projects::app_or_404;

@@ -32,7 +32,7 @@ use serde::Serialize;
 use sqlx::{FromRow, SqliteConnection, SqlitePool};
 use utoipa::ToSchema;
 
-use crate::host::transfer::sha256_hex;
+use crate::transfer::transfer::sha256_hex;
 
 const STATUS_OK: &str = "ok";
 const STATUS_NO_TARGET: &str = "no_target";

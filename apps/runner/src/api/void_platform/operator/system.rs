@@ -110,7 +110,7 @@ pub(super) async fn health(
         db_latency,
         (!db_ok).then_some("Database query failed."),
     ));
-    let (edge_ok, edge_detail) = crate::host::caddy::admin_status();
+    let (edge_ok, edge_detail) = crate::edge::caddy::admin_status();
     checks.push(health_check(
         "edge",
         edge_ok,

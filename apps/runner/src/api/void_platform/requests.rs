@@ -45,8 +45,10 @@ use serde_json::json;
 use crate::{
     authority::{Access, Scope},
     db,
-    host::edge::{normalize_edge_host, parse_edge_slug, parse_env_host},
-    host::preview_auth::{flat_host_shadowed, unique_flat_hosts, FlatHostEnv},
+    edge::{
+        edge::{normalize_edge_host, parse_edge_slug, parse_env_host},
+        preview_auth::{flat_host_shadowed, unique_flat_hosts, FlatHostEnv},
+    },
     models, AppState,
 };
 
@@ -219,7 +221,7 @@ pub(crate) fn parse_access_record_with_cfg(
         first_header(&value, "User-Agent").map(|ua| ua.chars().take(1024).collect::<String>());
     let (country, colo, served) = match cfg {
         Some(cfg) => {
-            let trusted = crate::host::accesslog::remote_ip_trusted(cfg, &value);
+            let trusted = crate::telemetry::accesslog::remote_ip_trusted(cfg, &value);
             let country = trusted
                 .then(|| first_header(&value, "Cf-Ipcountry"))
                 .flatten()
@@ -235,7 +237,7 @@ pub(crate) fn parse_access_record_with_cfg(
                     colo.len() == 3 && colo.bytes().all(|byte| byte.is_ascii_alphanumeric())
                 })
                 .map(|colo| colo.to_ascii_uppercase());
-            let served = crate::host::accesslog::served_by_fleet(&value, cfg);
+            let served = crate::telemetry::accesslog::served_by_fleet(&value, cfg);
             (country, colo, served)
         }
         None => (None, None, true),
@@ -433,7 +435,7 @@ fn request_entry(
 /// Read the last bounded chunk of the Caddy access log off the async workers.
 /// A missing/unreadable log reads as empty, never a request failure.
 pub(crate) async fn read_access_log(cfg: &crate::config::Config) -> Vec<u8> {
-    let path = crate::host::accesslog::access_log_path(cfg);
+    let path = crate::telemetry::accesslog::access_log_path(cfg);
     tokio::task::spawn_blocking(move || -> Vec<u8> {
         let meta = std::fs::metadata(&path).ok();
         let len = meta.map(|m| m.len()).unwrap_or(0);
@@ -732,19 +734,19 @@ mod tests {
     fn flat_host_attributes_only_when_it_is_this_apps_own() {
         let bases = vec!["localhost".to_string()];
         let base = bases.first().expect("base");
-        let own = crate::host::preview_auth::flat_preview_hostname(
+        let own = crate::edge::preview_auth::flat_preview_hostname(
             "my-app",
             "app-1",
             "refs/heads/feat-x",
             base,
         );
-        let sibling = crate::host::preview_auth::flat_preview_hostname(
+        let sibling = crate::edge::preview_auth::flat_preview_hostname(
             "other",
             "app-2",
             "refs/heads/feat-x",
             base,
         );
-        let unknown = crate::host::preview_auth::flat_preview_hostname(
+        let unknown = crate::edge::preview_auth::flat_preview_hostname(
             "my-app",
             "app-1",
             "refs/heads/nope",
@@ -798,7 +800,7 @@ mod tests {
         // though it is the canonical hostname for our own environment row.
         let bases = vec!["localhost".to_string()];
         let base = bases.first().expect("base");
-        let shadowed = crate::host::preview_auth::flat_preview_hostname(
+        let shadowed = crate::edge::preview_auth::flat_preview_hostname(
             "my-app",
             "app-1",
             "refs/heads/feat-x",

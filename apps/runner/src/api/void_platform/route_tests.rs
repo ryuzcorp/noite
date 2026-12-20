@@ -61,16 +61,16 @@ async fn void_test_state() -> AppState {
         .into_owned();
     cfg.caddy_admin_url = caddy_admin_stub().await;
     cfg.routes_path = format!("{}/routes.json", cfg.work_dir);
-    let (tip_tx, _tip_rx) = crate::host::tips::channel();
+    let (tip_tx, _tip_rx) = crate::git::tips::channel();
     let (log_notify, _log_rx) = tokio::sync::watch::channel(0u64);
     AppState {
         pool,
         config: std::sync::Arc::new(cfg),
-        procs: crate::host::supervisor::new_procs(),
-        logs: crate::host::logs::new_state(),
-        deploying: crate::host::deploy::new_deploying(),
+        procs: crate::fleet::supervisor::new_procs(),
+        logs: crate::telemetry::logs::new_state(),
+        deploying: crate::deploy::new_deploying(),
         log_notify,
-        wal: crate::host::git_store::build_wal(&crate::config::config_for_tests()),
+        wal: crate::git::git_store::build_wal(&crate::config::config_for_tests()),
         tip_tx,
         ready: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
         isolation: std::sync::Arc::new(tokio::sync::RwLock::new(
@@ -659,7 +659,7 @@ async fn zero_trust_non_accepted_route_push_is_an_error() {
     // Fail closed: the failed edge purge/push rolls the DB change back so
     // the row and the edge never disagree.
     assert!(
-        !crate::protection::get(&state.pool, "app_2")
+        !crate::void::protection::get(&state.pool, "app_2")
             .await
             .unwrap()
             .protected
@@ -775,7 +775,7 @@ async fn zero_trust_change_purges_edge_and_rolls_back_on_purge_failure() {
     let (status, body) = roundtrip(router_app(&state), put(true)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(
-        crate::protection::get(&state.pool, "app_2")
+        crate::void::protection::get(&state.pool, "app_2")
             .await
             .unwrap()
             .protected
@@ -788,7 +788,7 @@ async fn zero_trust_change_purges_edge_and_rolls_back_on_purge_failure() {
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     assert_eq!(body["message"], "edge route update failed");
     assert!(
-        crate::protection::get(&state.pool, "app_2")
+        crate::void::protection::get(&state.pool, "app_2")
             .await
             .unwrap()
             .protected,
@@ -1200,19 +1200,19 @@ async fn requests_feed_attributes_own_flat_preview_host() {
     .execute(&state.pool)
     .await
     .expect("sibling env row");
-    let own = crate::host::preview_auth::flat_preview_hostname(
+    let own = crate::edge::preview_auth::flat_preview_hostname(
         "void-test",
         "app_1",
         "refs/heads/feat",
         &base,
     );
-    let sibling = crate::host::preview_auth::flat_preview_hostname(
+    let sibling = crate::edge::preview_auth::flat_preview_hostname(
         "void-other",
         "app_2",
         "refs/heads/feat",
         &base,
     );
-    let unknown = crate::host::preview_auth::flat_preview_hostname(
+    let unknown = crate::edge::preview_auth::flat_preview_hostname(
         "void-test",
         "app_1",
         "refs/heads/nope",
@@ -1318,19 +1318,19 @@ async fn requests_feed_drops_a_flat_host_two_environment_rows_render() {
         .first()
         .cloned()
         .expect("tenant base");
-    let ambiguous = crate::host::preview_auth::flat_preview_hostname(
+    let ambiguous = crate::edge::preview_auth::flat_preview_hostname(
         "dup-a",
         "app_dup",
         "refs/heads/feat",
         &base,
     );
-    let solo = crate::host::preview_auth::flat_preview_hostname(
+    let solo = crate::edge::preview_auth::flat_preview_hostname(
         "dup-a",
         "app_dup",
         "refs/heads/solo",
         &base,
     );
-    let sibling = crate::host::preview_auth::flat_preview_hostname(
+    let sibling = crate::edge::preview_auth::flat_preview_hostname(
         "dup-b",
         "app_sibling",
         "refs/heads/feat",
@@ -1428,7 +1428,7 @@ async fn requests_feed_excludes_a_flat_host_a_tenant_owns() {
         .cloned()
         .expect("tenant base");
     seed_env(&state, "env-own", "feat", "refs/heads/feat").await;
-    let flat = crate::host::preview_auth::flat_preview_hostname(
+    let flat = crate::edge::preview_auth::flat_preview_hostname(
         "void-test",
         "app_1",
         "refs/heads/feat",

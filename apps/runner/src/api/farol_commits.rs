@@ -51,10 +51,14 @@ use sha2::{Digest, Sha256};
 
 use crate::api_error::ApiError;
 use crate::authority::{Access, Scope};
-use crate::host::{exec, forge, git_http, git_identity, source, web_commit};
 use crate::models::{now_iso, App};
 use crate::service::git::{Archive, ArchiveBody};
 use crate::AppState;
+use crate::{
+    deploy::{source, web_commit},
+    git::{forge, git_http, git_identity},
+    host::exec,
+};
 
 /// Max `idempotencyKey` length, in bytes (project-create parity).
 const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
@@ -2084,7 +2088,7 @@ mod tests {
         git(&work, &["add", "-A"]).await;
         git(&work, &["commit", "-qm", "init"]).await;
         let sha = git(&work, &["rev-parse", "HEAD"]).await.trim().to_string();
-        let bare = crate::host::forge::read_mirror(&h.state, &app.slug)
+        let bare = crate::git::forge::read_mirror(&h.state, &app.slug)
             .await
             .expect("mirror");
         git(
@@ -2097,7 +2101,7 @@ mod tests {
             ],
         )
         .await;
-        crate::host::forge::publish_ref(&h.state, &app, "main", None, Some(&sha))
+        crate::git::forge::publish_ref(&h.state, &app, "main", None, Some(&sha))
             .await
             .expect("publish main");
         sha
@@ -2889,15 +2893,15 @@ mod tests {
         // Even an admin push of the draft ref is refused: drafts move only
         // through the commits API (CAS + idempotency + audit).
         for role in ["push", "admin"] {
-            let cmds = vec![crate::host::git_policy::PushCommand {
+            let cmds = vec![crate::git::git_policy::PushCommand {
                 old: "0000000000000000000000000000000000000000".to_string(),
                 new: "1111111111111111111111111111111111111111".to_string(),
                 refname: "refs/drafts/h1".to_string(),
             }];
             assert!(
                 matches!(
-                    crate::host::git_policy::check_push_policy(role, &cmds),
-                    crate::host::git_policy::PolicyDecision::Deny(_)
+                    crate::git::git_policy::check_push_policy(role, &cmds),
+                    crate::git::git_policy::PolicyDecision::Deny(_)
                 ),
                 "role {role}"
             );
@@ -3231,7 +3235,7 @@ mod tests {
         git(&work, &["add", "-A"]).await;
         git(&work, &["commit", "-qm", "init"]).await;
         let sha = git(&work, &["rev-parse", "HEAD"]).await.trim().to_string();
-        let bare = crate::host::forge::read_mirror(&h.state, &app.slug)
+        let bare = crate::git::forge::read_mirror(&h.state, &app.slug)
             .await
             .expect("mirror");
         git(
@@ -3244,7 +3248,7 @@ mod tests {
             ],
         )
         .await;
-        crate::host::forge::publish_ref(&h.state, &app, "main", None, Some(&sha))
+        crate::git::forge::publish_ref(&h.state, &app, "main", None, Some(&sha))
             .await
             .expect("publish main");
         let before = git(&bare, &["ls-tree", "HEAD", "--", "link.ts"]).await;
@@ -3423,7 +3427,7 @@ mod tests {
     async fn delete_app_beyond_answer_budget_answers_202_and_finishes() {
         let h = Harness::new().await;
         let app = h.seed_app("busy-del-app").await;
-        let claim = crate::host::deploy::claim_owned(&h.state.deploying, &app.id)
+        let claim = crate::deploy::claim_owned(&h.state.deploying, &app.id)
             .await
             .expect("fake deploy takes the claim");
         let freed = crate::service::detached::finished(&format!("app:{}", app.id));

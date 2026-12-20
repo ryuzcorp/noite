@@ -17,7 +17,7 @@ pub mod scope;
 use super::projects::app_or_404;
 use crate::api_error::ApiError;
 use crate::authority::Access;
-use crate::host::storage::{self, StorageItem};
+use crate::data::storage::{self, StorageItem};
 use crate::models::Environment;
 use crate::AppState;
 use futures::FutureExt as _;
@@ -73,7 +73,7 @@ pub fn error(e: anyhow::Error) -> ApiError {
 /// hold the locks in the mandated order. The decisive check always runs
 /// under [`live_env_guard`].
 pub(crate) async fn env_live_check(
-    procs: &crate::host::supervisor::ProcMap,
+    procs: &crate::fleet::supervisor::ProcMap,
     pool: &sqlx::SqlitePool,
     app_id: &str,
     env: Option<&Environment>,
@@ -81,7 +81,7 @@ pub(crate) async fn env_live_check(
     let Some(env) = env else {
         return Ok(());
     };
-    if crate::host::supervisor::env_teardown_began(procs, &env.id).await {
+    if crate::fleet::supervisor::env_teardown_began(procs, &env.id).await {
         return Err(ApiError::not_found("preview storage is being torn down"));
     }
     match crate::db::get_environment(pool, &env.id).await {
@@ -102,7 +102,7 @@ pub(crate) async fn env_live_check(
 /// (`'static`) permit, so `run_mutation` closures can move it into their
 /// spawned tasks.
 pub(crate) async fn live_env_guard(
-    procs: &crate::host::supervisor::ProcMap,
+    procs: &crate::fleet::supervisor::ProcMap,
     pool: &sqlx::SqlitePool,
     app_id: &str,
     env: Option<&Environment>,
@@ -110,7 +110,7 @@ pub(crate) async fn live_env_guard(
     let Some(env) = env else {
         return Ok(None);
     };
-    let guard = crate::host::supervisor::env_mut_lock(procs, &env.id)
+    let guard = crate::fleet::supervisor::env_mut_lock(procs, &env.id)
         .await
         .read_owned()
         .await;

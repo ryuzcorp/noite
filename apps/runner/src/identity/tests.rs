@@ -4728,7 +4728,7 @@ async fn oauth_consent_and_void_login_issue_grants_after_handoff() {
 
 #[tokio::test]
 async fn handoff_state_carries_tamper_proof_max_age() {
-    let master = crate::host::master_key::test_key();
+    let master = crate::credentials::master_key::test_key();
     let return_to = "https://api.example/auth/account";
     let (state, _nonce, _sid) = crate::authority::operator::create_handoff_state(
         &master,

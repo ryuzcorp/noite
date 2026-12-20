@@ -489,10 +489,10 @@ describe("matchSensitive", () => {
     expect(files.length).toBeGreaterThan(0);
     expect(matchSensitive(files, globs)).toEqual(files);
     expect(
-      matchSensitive(["apps/runner/src/host/edge_table.rs"], globs)
-    ).toEqual(["apps/runner/src/host/edge_table.rs"]);
-    expect(matchSensitive(["apps/runner/src/host/caddy.rs"], globs)).toEqual([
-      "apps/runner/src/host/caddy.rs",
+      matchSensitive(["apps/runner/src/edge/edge_table.rs"], globs)
+    ).toEqual(["apps/runner/src/edge/edge_table.rs"]);
+    expect(matchSensitive(["apps/runner/src/edge/caddy.rs"], globs)).toEqual([
+      "apps/runner/src/edge/caddy.rs",
     ]);
   });
 
@@ -501,22 +501,22 @@ describe("matchSensitive", () => {
     const globs = parseSensitiveGlobs(yaml);
 
     const files = [
-      "apps/runner/src/lifecycle.rs",
+      "apps/runner/src/deploy/lifecycle.rs",
       "apps/runner/src/service/domains.rs",
       "apps/runner/src/dns.rs",
-      "apps/runner/src/host/env_label.rs",
+      "apps/runner/src/edge/env_label.rs",
       "apps/runner/src/service/environments.rs",
-      "apps/runner/src/host/git_http.rs",
-      "apps/runner/src/host/forge.rs",
-      "apps/runner/src/host/web_commit.rs",
+      "apps/runner/src/git/git_http.rs",
+      "apps/runner/src/git/forge.rs",
+      "apps/runner/src/deploy/web_commit.rs",
       "apps/runner/src/service/source.rs",
       "apps/runner/src/service/git.rs",
-      "apps/runner/src/authority.rs",
+      "apps/runner/src/authority/mod.rs",
       "apps/runner/src/authority/admin.rs",
       "apps/runner/src/authority/approve.rs",
       "apps/runner/src/authority/audit.rs",
       "apps/runner/src/authority/grants.rs",
-      "apps/runner/src/host/master_key.rs",
+      "apps/runner/src/credentials/master_key.rs",
       "apps/runner/src/api/farol.rs",
       "apps/runner/src/api/farol_ingest.rs",
       "apps/runner/src/api/farol_mcp.rs",
@@ -526,13 +526,13 @@ describe("matchSensitive", () => {
       "apps/runner/src/api/farol_replay.rs",
       "apps/runner/src/api/github_webhook.rs",
       "apps/runner/src/schema_version.rs",
-      "apps/runner/src/deployment_target.rs",
+      "apps/runner/src/deployment_target/mod.rs",
       "apps/runner/src/deployment_target/store.rs",
       "apps/runner/src/deployment_target/status.rs",
-      "apps/runner/src/host/target_fence.rs",
-      "apps/runner/src/host/preview_auth.rs",
-      "apps/runner/src/host/tunnel.rs",
-      "apps/runner/src/host/container_image.rs",
+      "apps/runner/src/edge/target_fence.rs",
+      "apps/runner/src/edge/preview_auth.rs",
+      "apps/runner/src/edge/tunnel.rs",
+      "apps/runner/src/deploy/container_image.rs",
       "docker/Dockerfile.dockerignore",
     ];
 

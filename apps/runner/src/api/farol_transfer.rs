@@ -723,7 +723,7 @@ mod tests {
             assert_eq!(object["size"].as_u64().unwrap(), body.len() as u64, "{key}");
             assert_eq!(
                 object["sha256"].as_str().unwrap(),
-                crate::host::transfer::sha256_hex(body.as_bytes()),
+                crate::transfer::transfer::sha256_hex(body.as_bytes()),
                 "{key}"
             );
             // The manifest binds every header the destination actually
@@ -1434,7 +1434,7 @@ mod tests {
             assert_eq!(entry["size"].as_u64().unwrap(), body.len() as u64);
             assert_eq!(
                 entry["sha256"].as_str().unwrap(),
-                crate::host::transfer::sha256_hex(body.as_bytes())
+                crate::transfer::transfer::sha256_hex(body.as_bytes())
             );
         }
         let kinds: Vec<&str> = manifest["objects"]
@@ -1518,7 +1518,7 @@ mod tests {
         assert_eq!(entry["size"].as_u64().unwrap(), 9);
         assert_eq!(
             entry["sha256"].as_str().unwrap(),
-            crate::host::transfer::sha256_hex(b"ltx-bytes")
+            crate::transfer::transfer::sha256_hex(b"ltx-bytes")
         );
     }
 

@@ -33,7 +33,7 @@
 //! (truncated to 512 bytes) — that is what `--by ua` groups by. It never
 //! leaves the database except through the granted analytics routes.
 //!
-//! Writes ride the access-log transaction (`host::accesslog::apply_line`) for
+//! Writes ride the access-log transaction (`crate::telemetry::accesslog::apply_line`) for
 //! served requests (plus browser beacons for SPA navigations) and only while
 //! the project's analytics switch (`project_browser_telemetry`) is on. Reads
 //! are production-only (`environment_id = ''`), matching Void, which excludes
@@ -400,7 +400,7 @@ fn truncate_bytes(text: String, max: usize) -> String {
 /// Normalize a request host: lowercase, no port, no trailing dot.
 pub fn normalize_visit_host(raw: &str) -> String {
     let trimmed = raw.trim();
-    if let Some(host) = crate::host::edge::normalize_edge_host(trimmed) {
+    if let Some(host) = crate::edge::edge::normalize_edge_host(trimmed) {
         return truncate_bytes(host, MAX_VISIT_HOST_BYTES);
     }
     let lower = trimmed.to_ascii_lowercase();

@@ -355,7 +355,7 @@ pub async fn append_log(pool: &sqlx::SqlitePool, run_id: &str, lines: &str) -> R
         .map_err(|e| format!("db: {e}"))?;
     let Some((mut log,)) = row else { return Ok(()) };
     log.push_str(lines);
-    let kept = crate::lifecycle::tail_utf8(&log, MAX_RUN_LOG_BYTES).to_string();
+    let kept = crate::deploy::lifecycle::tail_utf8(&log, MAX_RUN_LOG_BYTES).to_string();
     sqlx::query("UPDATE workflow_run SET log = ?, updated_at = ? WHERE id = ?")
         .bind(&kept)
         .bind(crate::models::now_iso())
@@ -575,12 +575,12 @@ async fn run_claimed(
     .map_err(|e| anyhow::anyhow!("{e}"))?;
     // The shared heavy pool (SPEC §9.2): standalone CI shares the preview
     // lane, so a production deploy always preempts queued checks.
-    let _permit = crate::host::deploy::shared_heavy_gate(cfg)
-        .acquire(crate::host::deploy::HeavyPriority::Preview)
+    let _permit = crate::deploy::shared_heavy_gate(cfg)
+        .acquire(crate::deploy::HeavyPriority::Preview)
         .await;
-    let cores = crate::host::memory::cores().max(1);
+    let cores = crate::fleet::memory::cores().max(1);
     let (memory_mb, cpu_cores) =
-        crate::host::deploy::ci_container_budgets(cfg.build_memory_mb, cores as u64);
+        crate::deploy::ci_container_budgets(cfg.build_memory_mb, cores as u64);
     let settings = ryuz_workflow::Settings {
         docker_bin: cfg.ci_docker_bin.clone(),
         default_image: cfg.ci_default_image.clone(),
@@ -590,7 +590,7 @@ async fn run_claimed(
         cpus: cpu_cores as f64,
         uid: 0,
         gid: 0,
-        cache_volume: Some(crate::host::deploy::ci_cache_volume(cfg, &app.id)),
+        cache_volume: Some(crate::deploy::ci_cache_volume(cfg, &app.id)),
         // Scoped secrets: preview/local CI never gets production secrets.
         // Only workflow-declared env reaches the container; tenant env and
         // build secrets stay out.
@@ -684,17 +684,17 @@ async fn post_run_statuses(
         Ok(master) => master,
         Err(_) => return,
     };
-    let app = match crate::host::reconcile::load_app(pool, master).await {
+    let app = match crate::fleet::reconcile::load_app(pool, master).await {
         Ok(Some(app)) => app,
         Ok(None) | Err(_) => return,
     };
-    let binding = match crate::host::reconcile::binding_for_app(pool, &claim.project_id).await {
+    let binding = match crate::fleet::reconcile::binding_for_app(pool, &claim.project_id).await {
         Ok(binding) => binding,
         Err(_) => return,
     };
     let Some(binding) = binding else { return };
     let api =
-        match crate::host::reconcile::GithubApi::new(&cfg.github_api_base, app.app_id, app.pem) {
+        match crate::fleet::reconcile::GithubApi::new(&cfg.github_api_base, app.app_id, app.pem) {
             Ok(api) => api,
             Err(_) => return,
         };

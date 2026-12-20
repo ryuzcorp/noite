@@ -73,32 +73,31 @@ pub fn aws_env(cfg: &Config) -> Vec<(&'static str, String)> {
 pub async fn cello_cli_env_scoped(
     pool: &sqlx::SqlitePool,
     cfg: &Config,
-    store: crate::host::storage::TargetStore<'_>,
+    store: crate::data::storage::TargetStore<'_>,
 ) -> anyhow::Result<Vec<(&'static str, String)>> {
     let scope = store.scope();
-    let mut env =
-        match crate::host::credentials::tenant_process_credentials(pool, cfg, &scope).await? {
-            Some(creds) => {
-                let mut scoped = vec![
-                    ("AWS_ACCESS_KEY_ID", creds.access_key),
-                    ("AWS_SECRET_ACCESS_KEY", creds.secret_key),
-                    ("AWS_REGION", cfg.aws_region.clone()),
-                    ("AWS_DEFAULT_REGION", cfg.aws_region.clone()),
-                    ("AWS_EC2_METADATA_DISABLED", "true".into()),
-                    ("AWS_MAX_ATTEMPTS", "2".into()),
-                ];
-                // R2 temporary credentials are unusable without their
-                // session token; IAM keys carry none.
-                if let Some(token) = creds.session_token {
-                    scoped.push(("AWS_SESSION_TOKEN", token));
-                }
-                scoped
+    let mut env = match crate::credentials::tenant_process_credentials(pool, cfg, &scope).await? {
+        Some(creds) => {
+            let mut scoped = vec![
+                ("AWS_ACCESS_KEY_ID", creds.access_key),
+                ("AWS_SECRET_ACCESS_KEY", creds.secret_key),
+                ("AWS_REGION", cfg.aws_region.clone()),
+                ("AWS_DEFAULT_REGION", cfg.aws_region.clone()),
+                ("AWS_EC2_METADATA_DISABLED", "true".into()),
+                ("AWS_MAX_ATTEMPTS", "2".into()),
+            ];
+            // R2 temporary credentials are unusable without their
+            // session token; IAM keys carry none.
+            if let Some(token) = creds.session_token {
+                scoped.push(("AWS_SESSION_TOKEN", token));
             }
-            None => aws_env(cfg),
-        };
+            scoped
+        }
+        None => aws_env(cfg),
+    };
     env.push(("S3_ENDPOINT", cfg.s3_endpoint.clone()));
-    if let Some(token) = crate::host::credentials::cached_operator_token(&scope.key()) {
-        env.push((crate::host::credentials::OPERATOR_TOKEN_ENV, token));
+    if let Some(token) = crate::credentials::cached_operator_token(&scope.key()) {
+        env.push((crate::credentials::OPERATOR_TOKEN_ENV, token));
     }
     Ok(env)
 }
@@ -108,8 +107,8 @@ pub async fn cello_cli_env_scoped(
 pub fn cello_cli_env(cfg: &Config, scope_key: &str) -> Vec<(&'static str, String)> {
     let mut env = aws_env(cfg);
     env.push(("S3_ENDPOINT", cfg.s3_endpoint.clone()));
-    if let Some(token) = crate::host::credentials::cached_operator_token(scope_key) {
-        env.push((crate::host::credentials::OPERATOR_TOKEN_ENV, token));
+    if let Some(token) = crate::credentials::cached_operator_token(scope_key) {
+        env.push((crate::credentials::OPERATOR_TOKEN_ENV, token));
     }
     env
 }
@@ -395,7 +394,7 @@ pub async fn ensure_buckets(cfg: &Config) -> anyhow::Result<()> {
 /// Used for readiness, the required head-bucket check, and `/ready`.
 pub async fn s3_head_bucket(cfg: &Config) -> bool {
     let bucket = cfg.s3_bucket.clone();
-    super::stats::count_s3("head", 0, 0);
+    crate::telemetry::stats::count_s3("head", 0, 0);
     let Ok((handle, creds)) = s3_bucket(cfg, &bucket) else {
         return false;
     };
@@ -418,7 +417,7 @@ pub async fn s3_head_bucket(cfg: &Config) -> bool {
 /// (a store still starting) do not.
 async fn s3_endpoint_up(cfg: &Config) -> bool {
     let bucket = cfg.s3_bucket.clone();
-    super::stats::count_s3("head", 0, 0);
+    crate::telemetry::stats::count_s3("head", 0, 0);
     let Ok((handle, creds)) = s3_bucket(cfg, &bucket) else {
         return false;
     };
@@ -681,7 +680,7 @@ async fn get_once(
     file.flush()
         .await
         .map_err(|e| S3Fail::Final(anyhow::anyhow!("flush download: {e:#}")))?;
-    super::stats::count_s3("download", 0, bytes);
+    crate::telemetry::stats::count_s3("download", 0, bytes);
     Ok(bytes)
 }
 
@@ -778,7 +777,7 @@ async fn put_once(
         let body = bounded_text_or_empty(resp, timeout).await;
         return Err(classify_status("upload", key, status, &body));
     }
-    super::stats::count_s3("upload", len, 0);
+    crate::telemetry::stats::count_s3("upload", len, 0);
     Ok(len)
 }
 
@@ -898,7 +897,7 @@ pub(crate) async fn s3_list_page(
     continuation: Option<&str>,
 ) -> anyhow::Result<S3Page> {
     let (handle, creds) = s3_bucket(cfg, bucket_name)?;
-    super::stats::count_s3("list", 0, 0);
+    crate::telemetry::stats::count_s3("list", 0, 0);
     let mut action = handle.list_objects_v2(Some(&creds));
     action.with_prefix(prefix.to_string());
     action.with_max_keys(max_keys.clamp(1, 1000));
@@ -941,7 +940,7 @@ pub(crate) struct S3Head {
 /// `HEAD` one object: `None` when it does not exist (or the store refused).
 pub(crate) async fn s3_head_object(cfg: &Config, bucket: &str, key: &str) -> Option<S3Head> {
     let (handle, creds) = s3_bucket(cfg, bucket).ok()?;
-    super::stats::count_s3("head", 0, 0);
+    crate::telemetry::stats::count_s3("head", 0, 0);
     let url = handle
         .head_object(Some(&creds), key)
         .sign(Duration::from_secs(300));
@@ -1031,7 +1030,7 @@ async fn list_page(
     continuation: Option<String>,
 ) -> Result<(Vec<S3Object>, Vec<String>, Option<String>), S3Fail> {
     let (handle, creds) = s3_bucket(cfg, bucket_name).map_err(S3Fail::Final)?;
-    super::stats::count_s3("list", 0, 0);
+    crate::telemetry::stats::count_s3("list", 0, 0);
     let mut action = handle.list_objects_v2(Some(&creds));
     action.with_prefix(prefix.to_string());
     if let Some(d) = delimiter {
@@ -1200,7 +1199,7 @@ async fn get_object_once(
         }
         out.extend_from_slice(&chunk);
     }
-    super::stats::count_s3("download", 0, out.len() as u64);
+    crate::telemetry::stats::count_s3("download", 0, out.len() as u64);
     Ok(out.freeze())
 }
 
@@ -1209,7 +1208,7 @@ pub async fn s3_object_exists(cfg: &Config, bucket: &str, key: &str) -> bool {
     let Ok((handle, creds)) = s3_bucket(cfg, bucket) else {
         return false;
     };
-    super::stats::count_s3("head", 0, 0);
+    crate::telemetry::stats::count_s3("head", 0, 0);
     let url = handle
         .head_object(Some(&creds), key)
         .sign(Duration::from_secs(300));
@@ -1231,7 +1230,7 @@ async fn s3_delete_keys(cfg: &Config, bucket_name: &str, keys: &[String]) -> any
     if keys.is_empty() {
         return Ok(());
     }
-    super::stats::count_s3("delete", 0, 0);
+    crate::telemetry::stats::count_s3("delete", 0, 0);
     let (handle, creds) = s3_bucket(cfg, bucket_name)?;
     for chunk in keys.chunks(1000) {
         s3_delete_keys_chunk(&handle, &creds, bucket_name, chunk.to_vec()).await?;
@@ -1582,7 +1581,7 @@ async fn list_versions_page(
         .into_iter()
         .filter(|e| e.version_id == "null")
         .collect();
-    super::stats::count_s3("list", 0, 0);
+    crate::telemetry::stats::count_s3("list", 0, 0);
     Ok(out)
 }
 
@@ -1647,7 +1646,7 @@ async fn s3_delete_versioned(
     if versions.is_empty() {
         return Ok(());
     }
-    super::stats::count_s3("delete", 0, 0);
+    crate::telemetry::stats::count_s3("delete", 0, 0);
     let (handle, creds) = s3_bucket(cfg, bucket_name)?;
     for chunk in versions.chunks(1000) {
         s3_delete_versioned_chunk(&handle, &creds, bucket_name, chunk.to_vec()).await?;
@@ -2029,11 +2028,11 @@ mod tests {
         assert!(
             !bare
                 .iter()
-                .any(|(k, _)| *k == crate::host::credentials::OPERATOR_TOKEN_ENV),
+                .any(|(k, _)| *k == crate::credentials::OPERATOR_TOKEN_ENV),
             "no token before the fleet was ensured"
         );
         let master = cfg.require_master_key().expect("test master key");
-        let token = crate::host::credentials::operator_token(&pool, master, &scope_key, &app_id)
+        let token = crate::credentials::operator_token(&pool, master, &scope_key, &app_id)
             .await
             .expect("mint");
         let guarded_owned = cello_cli_env(&cfg, &scope_key);
@@ -2044,7 +2043,7 @@ mod tests {
         assert!(
             guarded
                 .iter()
-                .any(|(k, v)| *k == crate::host::credentials::OPERATOR_TOKEN_ENV && *v == token),
+                .any(|(k, v)| *k == crate::credentials::OPERATOR_TOKEN_ENV && *v == token),
             "the ensured fleet's token rides along"
         );
         pool.close().await;

@@ -15,7 +15,7 @@
 //! - Apply `schema.github.sql` at boot next to `schema.sql` (idempotent
 //!   CREATEs; `ensure_schema` does it on any pool).
 //!
-//! Reconcile consumer contract (`host::reconcile::run_forever`, spawned at
+//! Reconcile consumer contract (`crate::fleet::reconcile::run_forever`, spawned at
 //! boot):
 //! - Boot: call `requeue_claims` (crash recovery for rows orphaned between
 //!   claim and mark), then drain `claim_pending` before serving.
@@ -44,7 +44,7 @@ use sha2::Sha256;
 use sqlx::SqlitePool;
 use tokio::sync::watch;
 
-use crate::host::reconcile;
+use crate::fleet::reconcile;
 use crate::service::github_sync;
 use crate::AppState;
 
@@ -629,14 +629,14 @@ async fn handle(
                             installation_id,
                             repository_id,
                         ));
-                    } else if let Some(tip) = crate::host::mirror::parse_fork_tip(&json) {
+                    } else if let Some(tip) = crate::git::mirror::parse_fork_tip(&json) {
                         // Fork watch (stack spec §6.2, v2.1): fork PRs never
                         // execute, but their tips are watched so the
                         // reconnect pass reconciles them. Fire-and-forget —
                         // the delivery is already durable.
                         let pool = state.pool.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = crate::host::mirror::note_fork_tip(
+                            if let Err(e) = crate::git::mirror::note_fork_tip(
                                 &pool,
                                 &tip.repo,
                                 &tip.refname,

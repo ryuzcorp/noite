@@ -16,7 +16,7 @@ services:
       - "127.0.0.1:${RUNNER_PORT:-9173}:8080"
     volumes:
       - ../apps/runner:/src:z
-      # The Void proxy sources `src/host/void_proxy.rs` embeds via
+      # The Void proxy sources `src/void/void_proxy.rs` embeds via
       # `include_str!("../../../void-proxy/...")`: `/void-proxy` from `/src`.
       - ../apps/void-proxy:/void-proxy:z
       # The Void sandbox controller package (SPEC, Void sandbox controller).

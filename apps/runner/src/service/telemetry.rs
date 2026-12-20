@@ -26,10 +26,10 @@ use chrono::{DateTime, Utc};
 
 use crate::api_error::ApiError;
 use crate::db;
-use crate::host::accesslog::{device_classify, ref_source};
-use crate::host::errors::{ingest_browser, BrowserEvent};
-use crate::host::metrics::now_us;
-use crate::host::telemetry_report::{self, TelemetryStatus};
+use crate::telemetry::accesslog::{device_classify, ref_source};
+use crate::telemetry::errors::{ingest_browser, BrowserEvent};
+use crate::telemetry::metrics::now_us;
+use crate::telemetry::telemetry_report::{self, TelemetryStatus};
 use crate::AppState;
 
 pub async fn get(state: &AppState) -> Result<TelemetryStatus, ApiError> {
@@ -296,7 +296,7 @@ async fn env_cookie_admits(
     let Some(value) = cookie.map(str::trim).filter(|v| !v.is_empty()) else {
         return false;
     };
-    if crate::host::env_gate::verify_cookie(&state.config, value).as_deref()
+    if crate::edge::env_gate::verify_cookie(&state.config, value).as_deref()
         == Some(env.id.as_str())
     {
         return true;
@@ -313,7 +313,7 @@ async fn env_cookie_admits(
         asleep_since: env.asleep_since.clone(),
         last_deployed_at: env.last_deployed_at.clone(),
     };
-    crate::host::preview_auth::verify_preview_session(&state.pool, &route, value).await
+    crate::edge::preview_auth::verify_preview_session(&state.pool, &route, value).await
 }
 
 /// The loopback beacon intake. `origin`/`sec_fetch_site`/`user_agent`/
@@ -460,8 +460,8 @@ async fn submit_error(
         .await
         .map_err(|_| BeaconRejection::Internal)?;
     if inserted > 0 && environment_id.is_empty() {
-        let now = crate::host::error_alerts::now_ms();
-        if let Err(err) = crate::host::error_alerts::record_occurrences(
+        let now = crate::telemetry::error_alerts::now_ms();
+        if let Err(err) = crate::telemetry::error_alerts::record_occurrences(
             &state.pool,
             app_id,
             inserted,

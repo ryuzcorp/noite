@@ -62,10 +62,10 @@ use crate::authority::{self, Access, Scope};
 use crate::config::{canonical_transfer_endpoint, TransferDestination};
 use crate::db;
 use crate::db::fence as fence_db;
-use crate::host::{exec, transfer};
 use crate::models::App;
 use crate::service;
 use crate::AppState;
+use crate::{host::exec, transfer::transfer};
 
 use super::{
     destination_key, idem_key, normalize_prefix, MANIFEST_FORMAT, MAX_FENCE_ID_BYTES,
@@ -1441,7 +1441,7 @@ async fn run_inner(
     // would defeat the fence. The importer restores a detached copy of those
     // exact bytes and verifies it there. Validated before the first PUT so a
     // refused declaration cannot leave a partial prefix.
-    let deployed = crate::host::storage::deployed_wrangler(&state.config, app)
+    let deployed = crate::data::storage::deployed_wrangler(&state.config, app)
         .await
         .map_err(Failure::Internal)?;
     let deployed = deployed.unwrap_or(serde_json::Value::Null);

@@ -16,8 +16,8 @@ use tower::ServiceExt as _;
 
 use crate::api::tests::Harness;
 use crate::authority::{self, Resource, Scope};
-use crate::host::env_gate;
-use crate::host::preview_auth::{
+use crate::edge::env_gate;
+use crate::edge::preview_auth::{
     flat_host_shadowed, flat_preview_hostname, resolve_environment_route,
 };
 use crate::models::{App, Environment, EnvironmentKind};
@@ -74,7 +74,7 @@ fn cookie_header(value: &str) -> HeaderValue {
 }
 
 async fn tls_ask(state: &AppState, domain: &str) -> StatusCode {
-    crate::host::edge::tls_ask(
+    crate::edge::edge::tls_ask(
         State(state.clone()),
         Query(HashMap::from([("domain".to_string(), domain.to_string())])),
     )
@@ -453,7 +453,7 @@ async fn wake_and_fallback_resolve_environment_hosts() {
             HeaderName::from_static("x-forwarded-host"),
             HeaderValue::from_str(host).expect("host"),
         );
-        crate::host::edge::wake(State(state.clone()), headers)
+        crate::edge::edge::wake(State(state.clone()), headers)
     };
     assert_eq!(
         wake(ENV_HOST).await.status(),
@@ -473,7 +473,7 @@ async fn wake_and_fallback_resolve_environment_hosts() {
             HeaderName::from_static("host"),
             HeaderValue::from_str(host).expect("host"),
         );
-        crate::host::edge::edge_fallback(State(state.clone()), headers)
+        crate::edge::edge::edge_fallback(State(state.clone()), headers)
     };
     let body = |resp: Response| async move {
         let status = resp.status();
@@ -552,13 +552,13 @@ async fn flat_preview_hostname_serves_through_gate_and_auth() {
         .first()
         .cloned()
         .expect("tenant base");
-    let flat = crate::host::preview_auth::flat_preview_hostname(
+    let flat = crate::edge::preview_auth::flat_preview_hostname(
         &app.slug,
         &app.id,
         "refs/heads/feat-x",
         &base,
     );
-    let unknown = crate::host::preview_auth::flat_preview_hostname(
+    let unknown = crate::edge::preview_auth::flat_preview_hostname(
         &app.slug,
         &app.id,
         "refs/heads/nope",

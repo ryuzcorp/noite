@@ -5,7 +5,7 @@
 
 use super::{error, live_env_guard};
 use crate::api_error::ApiError;
-use crate::host::storage::{
+use crate::data::storage::{
     self,
     r2::{R2File, R2Preview, R2Raw},
 };
@@ -23,7 +23,7 @@ pub async fn r2_list(
     limit: usize,
 ) -> Result<R2Preview, ApiError> {
     let app = app_or_404(state, id).await?;
-    let store = crate::host::storage::TargetStore { app: &app, env };
+    let store = crate::data::storage::TargetStore { app: &app, env };
     storage::r2_list(
         &state.config,
         &state.pool,
@@ -45,7 +45,7 @@ pub async fn r2_get(
     key: &str,
 ) -> Result<R2File, ApiError> {
     let app = app_or_404(state, id).await?;
-    let store = crate::host::storage::TargetStore { app: &app, env };
+    let store = crate::data::storage::TargetStore { app: &app, env };
     storage::r2_get(&state.config, &state.pool, store, bucket, key)
         .await
         .map_err(error)
@@ -66,7 +66,7 @@ pub async fn r2_delete_many(
     // released only when the backend call returns (or fails) inside this
     // task, including when the caller already dropped its wait.
     let _mutation = crate::service::mutation_gate::acquire(&state.pool, &app.id).await?;
-    let store = crate::host::storage::TargetStore { app: &app, env };
+    let store = crate::data::storage::TargetStore { app: &app, env };
     // Mutation gate first, environment lock second; teardown takes no gate,
     // so the two orders cannot deadlock.
     let _live = live_env_guard(&state.procs, &state.pool, &app.id, env).await?;
@@ -86,7 +86,7 @@ pub async fn r2_raw(
     cap: i64,
 ) -> Result<R2Raw, ApiError> {
     let app = app_or_404(state, id).await?;
-    let store = crate::host::storage::TargetStore { app: &app, env };
+    let store = crate::data::storage::TargetStore { app: &app, env };
     storage::r2_raw(&state.config, &state.pool, store, bucket, key, cap)
         .await
         .map_err(error)
@@ -94,32 +94,32 @@ pub async fn r2_raw(
 
 /// Dashboard contract constants, re-exported so the REST layer validates
 /// against the same values the backend enforces without importing host.
-pub const RAW_CAP: i64 = crate::host::storage::r2::R2_RAW_CAP;
-pub const LIST_PAGE_LIMIT: usize = crate::host::storage::r2::R2_PAGE_LIMIT;
-pub const DELETE_LIMIT: usize = crate::host::storage::r2::R2_DELETE_LIMIT;
+pub const RAW_CAP: i64 = crate::data::storage::r2::R2_RAW_CAP;
+pub const LIST_PAGE_LIMIT: usize = crate::data::storage::r2::R2_PAGE_LIMIT;
+pub const DELETE_LIMIT: usize = crate::data::storage::r2::R2_DELETE_LIMIT;
 
 /// Pure R2 address validation, owned by the backend: the REST layer calls
 /// these instead of reaching into host.
 pub fn bucket_ok(bucket: &str) -> bool {
-    crate::host::storage::r2::r2_bucket_ok(bucket)
+    crate::data::storage::r2::r2_bucket_ok(bucket)
 }
 
 /// Pure R2 address validation, owned by the backend: the REST layer calls
 /// these instead of reaching into host.
 pub fn key_ok(key: &str) -> bool {
-    crate::host::storage::r2::r2_key_ok(key)
+    crate::data::storage::r2::r2_key_ok(key)
 }
 
 /// Pure R2 address validation, owned by the backend: the REST layer calls
 /// these instead of reaching into host.
 pub fn prefix_ok(prefix: &str) -> bool {
-    crate::host::storage::r2::r2_prefix_ok(prefix)
+    crate::data::storage::r2::r2_prefix_ok(prefix)
 }
 
 /// Pure R2 content-type validation, owned by the backend: the REST layer
 /// calls this instead of reaching into host.
 pub fn header_ok(value: &str) -> bool {
-    crate::host::storage::r2::r2_header_ok(value)
+    crate::data::storage::r2::r2_header_ok(value)
 }
 
 /// Directory uploads spool into: the work volume, never the repo. The REST
@@ -141,7 +141,7 @@ pub async fn put_object(
     dest: &std::path::Path,
 ) -> Result<(), ApiError> {
     let app = app_or_404(state, id).await?;
-    let store = crate::host::storage::TargetStore { app: &app, env };
+    let store = crate::data::storage::TargetStore { app: &app, env };
     storage::r2_put(
         &state.config,
         &state.pool,
@@ -166,7 +166,7 @@ pub async fn r2_raw_stream(
     cap: i64,
 ) -> Result<storage::R2Stream, ApiError> {
     let app = app_or_404(state, id).await?;
-    let store = crate::host::storage::TargetStore { app: &app, env };
+    let store = crate::data::storage::TargetStore { app: &app, env };
     storage::r2_get_stream(&state.config, &state.pool, store, bucket, key, cap)
         .await
         .map_err(error)

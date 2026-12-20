@@ -41,7 +41,7 @@ use crate::{
     authority,
     config::is_localhost_domain,
     identity::edge::{self as identity_edge, EdgeIdentity},
-    protection::{self, ProjectProtection},
+    void::protection::{self, ProjectProtection},
     AppState,
 };
 

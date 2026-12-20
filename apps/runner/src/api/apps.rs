@@ -252,8 +252,8 @@ mod tests {
     #[test]
     fn tripped_containment_blocks_multi_but_warns_single() {
         // A fleet limit refused after boot trips install-wide containment.
-        crate::host::cgroups::note_limit_failed("fleet-a", "memory.max refused".into());
-        let (active, detail) = crate::host::cgroups::status();
+        crate::fleet::cgroups::note_limit_failed("fleet-a", "memory.max refused".into());
+        let (active, detail) = crate::fleet::cgroups::status();
         assert!(!active, "tripped status is not active");
         assert!(
             crate::service::instance::cgroup_readiness(&Tenancy::Multi, active, &detail).is_some(),
@@ -284,7 +284,7 @@ mod tests {
         assert_eq!(status["cpu_max"], "50000 100000");
         assert_eq!(status["cpu_max_percent"], 50);
         assert_eq!(status["cpu_max_percent_max"], 50);
-        assert_eq!(status["pids_max"], crate::host::cgroups::FLEET_PIDS_MAX);
+        assert_eq!(status["pids_max"], crate::fleet::cgroups::FLEET_PIDS_MAX);
         // An uncapped install reports no default but the absolute ceiling.
         cfg.fleet_cpu_max = "max 100000".into();
         let status = crate::service::instance::fleet_limits_status(&cfg);

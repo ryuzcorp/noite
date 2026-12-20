@@ -13,7 +13,7 @@
 //! 2. Refuse while an import runs here (409) and while the branch is
 //!    protected for the caller's role (409, same rule as a web commit).
 //! 3. Clone the origin (size-capped, https-only, no redirects — the import's
-//!    [`crate::host::import`] path) and resolve the tree to publish (the
+//!    [`crate::transfer::import`] path) and resolve the tree to publish (the
 //!    whole tree, or the imported subdirectory's tree).
 //! 4. If the trees are already equal, it is a no-op answering `upToDate`
 //!    (the last-synced sha is still recorded).
@@ -21,12 +21,12 @@
 //!    confirm, refuse with the count (409) — the UI turns that into its
 //!    "will be overwritten in the tree; they stay in history" confirmation.
 //! 6. Commit the origin tree on top of the current tip and move `main` with
-//!    [`crate::host::forge::publish_ref`]'s compare-and-swap: a push that
+//!    [`crate::git::forge::publish_ref`]'s compare-and-swap: a push that
 //!    raced the sync keeps its tip and the sync is refused with "tip moved"
 //!    instead of clobbering it. The move publishes exactly like a push, so
 //!    the normal deploy pipeline, branch rules and environments apply.
 //!
-//! `file://` clones exist only behind [`crate::host::import::Protocols`]'s
+//! `file://` clones exist only behind [`crate::transfer::import::Protocols`]'s
 //! test seam, which the REST path never enables.
 
 use std::path::Path;
@@ -35,9 +35,13 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::api_error::ApiError;
-use crate::host::{exec, forge, git_identity, import};
 use crate::models::{new_id, now_iso, App, AppSource, GitSource};
 use crate::AppState;
+use crate::{
+    git::{forge, git_identity},
+    host::exec,
+    transfer::import,
+};
 
 use super::projects::app_or_404;
 
@@ -171,7 +175,7 @@ fn git_dir_arg(mirror: &Path) -> String {
 }
 
 async fn current_tip(mirror: &Path) -> anyhow::Result<Option<String>> {
-    Ok(crate::host::git_http::list_refs(mirror)
+    Ok(crate::git::git_http::list_refs(mirror)
         .await?
         .get("refs/heads/main")
         .cloned())
@@ -317,7 +321,7 @@ pub(crate) async fn status_with(
 }
 
 /// A sync that would overwrite Noite commits without `confirm`. Carried as a
-/// typed error (like [`crate::host::forge::RefConflict]`), so the 409 survives
+/// typed error (like [`crate::git::forge::RefConflict]`), so the 409 survives
 /// [`sync_error`]'s string mapping instead of collapsing into a 500.
 #[derive(Debug)]
 struct ConfirmRequired {
@@ -402,7 +406,7 @@ pub(crate) async fn sync_with(
     // race guard.
     let tip = {
         let _push = state.wal.lock(&app.slug).await;
-        crate::host::git_http::init_repos(state, &app.slug)
+        crate::git::git_http::init_repos(state, &app.slug)
             .await
             .map_err(ApiError::from_anyhow)?;
         let bare = state
@@ -583,8 +587,8 @@ pub async fn pr_opened(
     app_id: &str,
     branch: &str,
     pr_number: i64,
-) -> anyhow::Result<crate::host::reconcile::PrTriggerOutcome> {
-    use crate::host::reconcile as trigger;
+) -> anyhow::Result<crate::fleet::reconcile::PrTriggerOutcome> {
+    use crate::fleet::reconcile as trigger;
     let master = state
         .config
         .require_master_key()
@@ -624,7 +628,7 @@ pub async fn pr_opened(
 /// Detach PR metadata on PR close. Local-only: needs no App credentials
 /// and deletes only the metadata row, never the branch target itself.
 pub async fn pr_closed(state: &AppState, app_id: &str, branch: &str) -> anyhow::Result<bool> {
-    crate::host::reconcile::detach_pr_on_close(&state.pool, app_id, branch)
+    crate::fleet::reconcile::detach_pr_on_close(&state.pool, app_id, branch)
         .await
         .map_err(|e| anyhow::anyhow!("pr metadata detach failed: {e:#}"))
 }
@@ -666,16 +670,16 @@ mod tests {
             let pool = crate::db::connect(&config.database_url)
                 .await
                 .expect("connect db");
-            let (tip_tx, _tip_rx) = crate::host::tips::channel();
+            let (tip_tx, _tip_rx) = crate::git::tips::channel();
             let (log_notify, _log_rx) = tokio::sync::watch::channel(0u64);
             let state = AppState {
                 pool,
                 config: config.clone(),
-                procs: crate::host::supervisor::new_procs(),
-                logs: crate::host::logs::new_state(),
-                deploying: crate::host::deploy::new_deploying(),
+                procs: crate::fleet::supervisor::new_procs(),
+                logs: crate::telemetry::logs::new_state(),
+                deploying: crate::deploy::new_deploying(),
                 log_notify,
-                wal: crate::host::git_store::build_wal(&config),
+                wal: crate::git::git_store::build_wal(&config),
                 tip_tx,
                 ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 isolation: Arc::new(tokio::sync::RwLock::new(
@@ -991,15 +995,15 @@ mod tests {
         };
 
         // The push wins: a web commit on top of the synced tip.
-        let pushed = crate::host::web_commit::web_commit(
+        let pushed = crate::deploy::web_commit::web_commit(
             &h.state,
             &app,
             &git_identity::noreply(&h.state.config, "user_1", "User One"),
             "push wins",
-            crate::host::web_commit::WebChanges {
-                files: &[crate::host::web_commit::WebFile {
+            crate::deploy::web_commit::WebChanges {
+                files: &[crate::deploy::web_commit::WebFile {
                     path: "pushed.txt".to_string(),
-                    content: crate::host::web_commit::WebContent::Text("push".to_string()),
+                    content: crate::deploy::web_commit::WebContent::Text("push".to_string()),
                 }],
                 moves: &[],
                 deletes: &[],
@@ -1046,15 +1050,15 @@ mod tests {
             .expect("first sync");
         assert!(matches!(first, GithubSyncOutcome::Synced(_)));
 
-        crate::host::web_commit::web_commit(
+        crate::deploy::web_commit::web_commit(
             &h.state,
             &app,
             &git_identity::noreply(&h.state.config, "user_1", "User One"),
             "noite-side edit",
-            crate::host::web_commit::WebChanges {
-                files: &[crate::host::web_commit::WebFile {
+            crate::deploy::web_commit::WebChanges {
+                files: &[crate::deploy::web_commit::WebFile {
                     path: "noite.txt".to_string(),
-                    content: crate::host::web_commit::WebContent::Text("mine".to_string()),
+                    content: crate::deploy::web_commit::WebContent::Text("mine".to_string()),
                 }],
                 moves: &[],
                 deletes: &[],
@@ -1175,15 +1179,15 @@ mod tests {
             panic!("a fresh app always syncs, got {first:?}");
         };
 
-        let pushed = crate::host::web_commit::web_commit(
+        let pushed = crate::deploy::web_commit::web_commit(
             &h.state,
             &app,
             &git_identity::noreply(&h.state.config, "user_1", "User One"),
             "noite-side edit",
-            crate::host::web_commit::WebChanges {
-                files: &[crate::host::web_commit::WebFile {
+            crate::deploy::web_commit::WebChanges {
+                files: &[crate::deploy::web_commit::WebFile {
                     path: "noite.txt".to_string(),
-                    content: crate::host::web_commit::WebContent::Text("mine".to_string()),
+                    content: crate::deploy::web_commit::WebContent::Text("mine".to_string()),
                 }],
                 moves: &[],
                 deletes: &[],
@@ -1248,15 +1252,15 @@ mod tests {
         .expect("second sync needs no confirmation");
         assert!(matches!(second, GithubSyncOutcome::UpToDate(_)));
 
-        crate::host::web_commit::web_commit(
+        crate::deploy::web_commit::web_commit(
             &h.state,
             &app,
             &git_identity::noreply(&h.state.config, "user_1", "User One"),
             "noite-side edit",
-            crate::host::web_commit::WebChanges {
-                files: &[crate::host::web_commit::WebFile {
+            crate::deploy::web_commit::WebChanges {
+                files: &[crate::deploy::web_commit::WebFile {
                     path: "noite.txt".to_string(),
-                    content: crate::host::web_commit::WebContent::Text("mine".to_string()),
+                    content: crate::deploy::web_commit::WebContent::Text("mine".to_string()),
                 }],
                 moves: &[],
                 deletes: &[],

@@ -50,9 +50,9 @@ use crate::api_error::ApiError;
 use crate::authority::{self, Access, Scope};
 use crate::config::Config;
 use crate::host::exec;
-use crate::host::transfer::{self as storage};
 use crate::models::App;
 use crate::service::project_lock;
+use crate::transfer::transfer::{self as storage};
 use crate::AppState;
 
 /// Hard cap on one import request body. The receipt mirrors its manifest's
@@ -701,7 +701,7 @@ pub(crate) mod test_support {
     use super::*;
     use crate::api::tests::Harness;
     use crate::config::TransferDestination;
-    use crate::host::credentials::{CredentialProvider, MintedKey};
+    use crate::credentials::{CredentialProvider, MintedKey};
     use crate::models::{AppLimit, EnvSource, ProjectEdge};
     use crate::testutil::{seed_s3_object_with_headers, spawn_stateful_s3_stub};
 
@@ -881,7 +881,7 @@ pub(crate) mod test_support {
     }
 
     pub(crate) async fn seed_git(h: &Harness, app: &App) -> String {
-        let bare = crate::host::git_http::http_bare(&h.state.config, &app.slug);
+        let bare = crate::git::git_http::http_bare(&h.state.config, &app.slug);
         std::fs::create_dir_all(bare.parent().expect("mirror parent")).unwrap();
         let empty = h.dir.join("git-empty");
         std::fs::create_dir_all(&empty).unwrap();

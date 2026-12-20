@@ -78,9 +78,9 @@ pub async fn get_instance(state: &AppState) -> Result<InstanceView, ApiError> {
         .fetch_one(&state.pool)
         .await
         .map_err(internal)?;
-    let cello_version = crate::host::sandbox::engine::manifest::boot::report()
+    let cello_version = crate::sandbox::engine::manifest::boot::report()
         .map(|report| report.cello_version.clone())
-        .unwrap_or_else(crate::host::telemetry_report::cello_version);
+        .unwrap_or_else(crate::telemetry::telemetry_report::cello_version);
     let channel = std::env::var("NOITE_CHANNEL")
         .ok()
         .map(|value| value.trim().to_string())
@@ -100,7 +100,7 @@ pub async fn get_instance(state: &AppState) -> Result<InstanceView, ApiError> {
             .map(|map| map.len())
             .unwrap_or(0);
     Ok(InstanceView {
-        version: crate::host::telemetry_report::build_version(),
+        version: crate::telemetry::telemetry_report::build_version(),
         cello_version,
         platform_version: super::void_platform::discovery::PLATFORM_VERSION.to_string(),
         schema_version: crate::schema_version::SCHEMA_VERSION,
@@ -1259,7 +1259,7 @@ mod tests {
         git(&work, &["add", "-A"]).await;
         git(&work, &["commit", "-qm", message]).await;
         let sha = git(&work, &["rev-parse", "HEAD"]).await.trim().to_string();
-        let bare = crate::host::forge::read_mirror(&h.state, &app.slug)
+        let bare = crate::git::forge::read_mirror(&h.state, &app.slug)
             .await
             .expect("mirror");
         git(
@@ -1272,7 +1272,7 @@ mod tests {
             ],
         )
         .await;
-        crate::host::forge::publish_ref(&h.state, &app, "main", None, Some(&sha))
+        crate::git::forge::publish_ref(&h.state, &app, "main", None, Some(&sha))
             .await
             .expect("publish main");
         sha

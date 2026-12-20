@@ -118,7 +118,7 @@ fn auto_deploy_sql() -> String {
 }
 
 /// The newest deploy rows of one target, newest first (the caller reverses
-/// them for [`crate::host::auto_deploy::evaluate`]). Only the three columns
+/// them for [`crate::deploy::auto_deploy::evaluate`]). Only the three columns
 /// the rule reads are selected — never the build logs.
 pub async fn auto_deploy_rows(
     pool: &SqlitePool,
@@ -209,8 +209,8 @@ pub async fn mark_deploy_cancelled(
         status_list(IN_FLIGHT),
     )))
     .bind(DeployStatus::Cancelled.as_str())
-    .bind(format!("ERROR: {}\n", crate::host::cancel::CANCELLED))
-    .bind(crate::host::cancel::CANCELLED)
+    .bind(format!("ERROR: {}\n", crate::deploy::cancel::CANCELLED))
+    .bind(crate::deploy::cancel::CANCELLED)
     .bind(&ts)
     .bind(deploy_id)
     .bind(app_id)
@@ -338,7 +338,7 @@ pub async fn upsert_deploy(
             // Keep the tail — deploy logs grow with every push and the UI
             // collapsible must stay cheap.
             let combined = format!("{}{append_log}", existing.log);
-            let log = crate::lifecycle::tail_utf8(&combined, 64 * 1024).to_string();
+            let log = crate::deploy::lifecycle::tail_utf8(&combined, 64 * 1024).to_string();
             let sql = format!(
                 "UPDATE deploy SET status = ?, sha = COALESCE(?, sha), log = ?, error = ?, \
                  updated_at = ? \
@@ -924,7 +924,7 @@ mod tests {
             .expect("read")
             .expect("row");
         assert!(
-            fresh.log.contains(crate::host::cancel::CANCELLED),
+            fresh.log.contains(crate::deploy::cancel::CANCELLED),
             "the stop's line survives: {}",
             fresh.log
         );

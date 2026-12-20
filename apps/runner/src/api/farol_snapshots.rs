@@ -1133,7 +1133,7 @@ mod tests {
     /// wipe-then-replay round-trips the rows exactly.
     #[tokio::test]
     async fn snapshot_restore_replays_over_existing_tables() {
-        use crate::host::storage::d1::reset_statements;
+        use crate::data::storage::d1::reset_statements;
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect(":memory:")
@@ -1222,7 +1222,7 @@ mod tests {
     /// statement fails.
     #[tokio::test]
     async fn snapshot_restore_failure_names_safety_net() {
-        use crate::host::storage::d1::reset_statements;
+        use crate::data::storage::d1::reset_statements;
         use crate::service::data::d1::D1WriteError;
         use axum::response::IntoResponse as _;
         let pool = sqlx::sqlite::SqlitePoolOptions::new()

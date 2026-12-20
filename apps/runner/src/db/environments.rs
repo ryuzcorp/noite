@@ -25,7 +25,7 @@ pub(super) const ENV_COLS: &str = r#"e.id, e.app_id, e.label, e.kind, e.git_ref,
 /// SQL predicate matching only the kinds [`EnvironmentKind`] can decode. A
 /// boot teardown that failed leaves retired `kind='workspace'` rows behind, and
 /// one such row must not break every listing; the teardown itself reads its
-/// rows field by field (`host::env_teardown`) and deletes them by id
+/// rows field by field (`crate::transfer::env_teardown`) and deletes them by id
 /// ([`delete_environment_row`]).
 fn decodable_kinds() -> String {
     let kinds = EnvironmentKind::ALL
@@ -820,7 +820,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A failed boot teardown (`host::env_teardown`) leaves its retired
+    /// A failed boot teardown (`crate::transfer::env_teardown`) leaves its retired
     /// `kind='workspace'` row behind for the next boot: the schema still
     /// accepts the value, so upgraded installs carry such rows. Every model
     /// read must skip it rather than fail to decode it, while the teardown's

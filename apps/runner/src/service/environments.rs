@@ -13,13 +13,13 @@ use serde::{Deserialize, Serialize};
 use crate::api_error::ApiError;
 use crate::authority::{Access, Scope};
 use crate::db;
+use crate::deploy::{self, DeployTarget, DeployTrigger};
 use crate::deployment_target::TargetKind;
-use crate::host::deploy::{self, DeployTarget, DeployTrigger};
-use crate::host::env_label;
-use crate::host::git_identity::Actor;
-use crate::host::{env_teardown, forge};
+use crate::edge::env_label;
+use crate::git::git_identity::Actor;
 use crate::models::{App, AppEnv, Environment, EnvironmentKind};
 use crate::AppState;
+use crate::{git::forge, transfer::env_teardown};
 
 use super::deployments::{TargetAttempt, TargetSummary};
 use super::env::name_valid;
@@ -78,7 +78,7 @@ pub async fn list(
 /// Fill each environment's automatic-deploy state from its own deploy rows.
 /// An environment's budget is its own: production's failures never pause it.
 async fn annotate_auto_deploy(state: &AppState, envs: &mut [Environment]) {
-    crate::host::auto_deploy::annotate_environments(&state.pool, envs).await;
+    crate::deploy::auto_deploy::annotate_environments(&state.pool, envs).await;
 }
 
 /// Load one environment of one app, or 404.
@@ -215,7 +215,7 @@ pub async fn create(
     drop(ports);
     // The new site has to exist before the fleet does, so the first request
     // reaches a route instead of the app's wildcard fallback.
-    if let Err(e) = crate::host::edge_table::push_routes(&state.pool, &state.config).await {
+    if let Err(e) = crate::edge::edge_table::push_routes(&state.pool, &state.config).await {
         tracing::warn!(error = %format!("{e:#}"), "caddy rewrite after environment create");
     }
     spawn_deploy(state, &app, env.clone(), &sha, None).await?;
@@ -274,7 +274,7 @@ async fn delete_inner(
     }
     // Sealed override values and the row were removed by the teardown's
     // fenced delete (one transaction, so the pair cannot split).
-    if let Err(e) = crate::host::edge_table::push_routes(&state.pool, &state.config).await {
+    if let Err(e) = crate::edge::edge_table::push_routes(&state.pool, &state.config).await {
         tracing::warn!(error = %format!("{e:#}"), "caddy rewrite after environment delete");
     }
     Ok(())
@@ -295,7 +295,7 @@ pub async fn update(
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
         .ok_or_else(|| ApiError::not_found("environment not found"))?;
-    if let Err(e) = crate::host::edge_table::push_routes(&state.pool, &state.config).await {
+    if let Err(e) = crate::edge::edge_table::push_routes(&state.pool, &state.config).await {
         tracing::warn!(error = %format!("{e:#}"), "caddy rewrite after environment update");
     }
     let mut envs = [env];
@@ -1022,7 +1022,7 @@ fn preview_urls(
         .map(|base| {
             format!(
                 "https://{}",
-                crate::host::preview_auth::flat_preview_hostname(
+                crate::edge::preview_auth::flat_preview_hostname(
                     slug, project_id, source_ref, base
                 )
             )
@@ -1067,8 +1067,8 @@ async fn audit_mutation(
 /// the draft, not a branch.
 fn normalize_branch(raw: &str) -> Result<(String, String), ApiError> {
     let trimmed = raw.trim();
-    if let Some(id) = trimmed.strip_prefix(crate::host::git_http::DRAFT_REF_PREFIX) {
-        if !crate::host::forge::valid_draft_id(id) {
+    if let Some(id) = trimmed.strip_prefix(crate::git::git_http::DRAFT_REF_PREFIX) {
+        if !crate::git::forge::valid_draft_id(id) {
             return Err(ApiError::bad(format!("invalid draft ref {trimmed:?}")));
         }
         return Ok((format!("draft-{id}"), trimmed.to_string()));
@@ -1082,7 +1082,7 @@ fn normalize_branch(raw: &str) -> Result<(String, String), ApiError> {
             "sourceRef must not be main (production owns refs/heads/main)",
         ));
     }
-    match crate::host::reconcile::branch_source_ref(&branch) {
+    match crate::fleet::reconcile::branch_source_ref(&branch) {
         Some(source_ref) => Ok((branch, source_ref)),
         None => Err(ApiError::bad(
             "sourceRef must be a branch name (refs/heads/<branch>) or a draft ref (refs/drafts/<id>); production is not a preview",
@@ -1133,8 +1133,8 @@ pub(crate) async fn ensure_preview_environment(
     {
         return Ok(env);
     }
-    let label = crate::host::env_label::unique_label(
-        &crate::host::env_label::sanitize_label(branch),
+    let label = crate::edge::env_label::unique_label(
+        &crate::edge::env_label::sanitize_label(branch),
         &crate::service::environments::taken_labels(state, app_id).await?,
     );
     let env = crate::db::create_environment(
@@ -1156,7 +1156,7 @@ pub(crate) async fn ensure_preview_environment(
     drop(ports);
     // The new site has to exist before the fleet does, so the first request
     // reaches a route instead of the app's wildcard fallback.
-    if let Err(e) = crate::host::edge_table::push_routes(&state.pool, &state.config).await {
+    if let Err(e) = crate::edge::edge_table::push_routes(&state.pool, &state.config).await {
         tracing::warn!(error = %format!("{e:#}"), "caddy rewrite after preview environment create");
     }
     Ok(env)
@@ -1206,13 +1206,13 @@ pub async fn create_preview(
         // stays idempotent: the collision postdates the row there, and the
         // resolvers already skip the lost host).
         for base in state.config.tenant_bases() {
-            let flat = crate::host::preview_auth::flat_preview_hostname(
+            let flat = crate::edge::preview_auth::flat_preview_hostname(
                 &app.slug,
                 &app.id,
                 &source_ref,
                 &base,
             );
-            let taken = crate::host::preview_auth::flat_host_shadowed(
+            let taken = crate::edge::preview_auth::flat_host_shadowed(
                 &state.pool,
                 &state.config.tenant_bases(),
                 &flat,
@@ -1231,10 +1231,10 @@ pub async fn create_preview(
     // through the draft-aware resolver (invalid ids are a 400, never a
     // probe); branches keep the caller-side resolver, which refuses the
     // runner's hidden namespaces.
-    let bare = crate::host::forge::read_mirror(state, &app.slug)
+    let bare = crate::git::forge::read_mirror(state, &app.slug)
         .await
         .map_err(|e| ApiError::internal(format!("preview mirror unavailable: {e:#}")))?;
-    let sha = crate::host::forge::resolve_api_ref(&bare, &source_ref)
+    let sha = crate::git::forge::resolve_api_ref(&bare, &source_ref)
         .await
         .map_err(|e| {
             let msg = format!("{e:#}");
@@ -1474,12 +1474,12 @@ pub async fn delete_preview(
             .await
             .map_err(|e| ApiError::internal(e.to_string()))?
         {
-            crate::host::env_teardown::teardown_env_by_id(&work_state, &work_app, &env.id)
+            crate::transfer::env_teardown::teardown_env_by_id(&work_state, &work_app, &env.id)
                 .await
                 .map_err(|e| ApiError::internal(format!("preview teardown failed: {e:#}")))?;
         }
         if let Err(e) =
-            crate::host::edge_table::push_routes(&work_state.pool, &work_state.config).await
+            crate::edge::edge_table::push_routes(&work_state.pool, &work_state.config).await
         {
             tracing::warn!(error = %format!("{e:#}"), "caddy rewrite after preview delete");
         }

@@ -822,7 +822,7 @@ pub async fn project_sync_status(
         super::projects::require_project_read,
     )
     .await?;
-    let status = crate::host::reconcile::sync_status(&state.pool, &app.id)
+    let status = crate::fleet::reconcile::sync_status(&state.pool, &app.id)
         .await
         .map_err(internal)?;
     // Read-only: an unobserved project simply reports no pointers, it
@@ -873,7 +873,7 @@ pub(crate) async fn commit_meta_in(
     if sha.len() != 40 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return None;
     }
-    let log = crate::host::forge::log_at(mirror, sha, None, 0, Some(1))
+    let log = crate::git::forge::log_at(mirror, sha, None, 0, Some(1))
         .await
         .ok()?;
     let commit = log.commits.into_iter().next()?;
@@ -959,7 +959,7 @@ pub(crate) async fn enrich_attempts(
         if !sha.is_empty() {
             if !cache.contains_key(&sha) {
                 if mirror.is_none() {
-                    mirror = Some(crate::host::forge::read_mirror(state, &app.slug).await.ok());
+                    mirror = Some(crate::git::forge::read_mirror(state, &app.slug).await.ok());
                 }
                 let meta = match mirror.as_ref().and_then(|m| m.as_deref()) {
                     Some(path) => commit_meta_in(path, &sha).await,

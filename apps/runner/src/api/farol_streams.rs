@@ -267,7 +267,7 @@ where
     S: Future<Output = Gated> + Send + 'static,
 {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, anyhow::Error>>(16);
-    crate::host::stats::sse_enter(scope);
+    crate::telemetry::stats::sse_enter(scope);
     let mut gated = gated;
     tokio::spawn(async move {
         let mut machine = StreamMachine::new();
@@ -278,7 +278,7 @@ where
         let mut pending_id: Option<String> = resumed_id;
         for frame in initial {
             if tx.send(Ok(frame)).await.is_err() {
-                crate::host::stats::sse_exit(scope);
+                crate::telemetry::stats::sse_exit(scope);
                 return;
             }
         }
@@ -337,7 +337,7 @@ where
                 }
             }
         }
-        crate::host::stats::sse_exit(scope);
+        crate::telemetry::stats::sse_exit(scope);
     });
     Sse::new(yield_checked_stream(rx, yield_gate))
         .keep_alive(KeepAlive::default())
@@ -707,7 +707,7 @@ async fn logs_stream(
         return unauthorized();
     };
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, anyhow::Error>>(16);
-    crate::host::stats::sse_enter("farol-logs");
+    crate::telemetry::stats::sse_enter("farol-logs");
     let mut notify = state.log_notify.subscribe();
     // Mark seen so snapshots that predate the subscription don't replay.
     let _ = notify.borrow_and_update();
@@ -774,7 +774,7 @@ async fn logs_stream(
                 () = tx.closed() => break,
             }
         }
-        crate::host::stats::sse_exit("farol-logs");
+        crate::telemetry::stats::sse_exit("farol-logs");
     });
     Sse::new(yield_checked_stream(rx, yield_gate))
         .keep_alive(KeepAlive::default())
@@ -1364,7 +1364,7 @@ mod tests {
         )
         .await;
         let router = combined(&harness.state);
-        let slug = crate::host::control::SLUG;
+        let slug = crate::fleet::control::SLUG;
         for uri in [
             format!("/api/v1/events/stream?project_id={slug}"),
             format!("/api/v1/projects/{slug}/logs/stream"),

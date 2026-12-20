@@ -13,9 +13,9 @@ use crate::api_error::ApiError;
 use crate::authority::{Access, Scope};
 use crate::db;
 use crate::host::exec;
-use crate::host::transfer::{self as storage, Fetched, Keys, Store};
 use crate::models::App;
 use crate::service::project_lock;
+use crate::transfer::transfer::{self as storage, Fetched, Keys, Store};
 use crate::AppState;
 
 use super::export::ProjectDoc;
@@ -1144,7 +1144,7 @@ mod tests {
             .unwrap();
         assert_eq!(deploys, 0, "an import never deploys");
         assert!(
-            !crate::host::supervisor::has_process(&h.state.procs, "shop").await,
+            !crate::fleet::supervisor::has_process(&h.state.procs, "shop").await,
             "an import never starts a fleet"
         );
         assert_eq!(
@@ -1461,7 +1461,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(h.dir.join("git-work"));
         let _ = std::fs::remove_dir_all(h.dir.join("git-empty"));
         seed_git(&h, &dest).await;
-        let bare = crate::host::git_http::http_bare(&h.state.config, &dest.slug);
+        let bare = crate::git::git_http::http_bare(&h.state.config, &dest.slug);
         assert!(bare.exists());
 
         let mut no_git = receipt.clone();

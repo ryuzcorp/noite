@@ -391,7 +391,7 @@ impl StateSync {
         let uploaded = s3::s3_cp_upload(cfg, &src, STATE_KEY).await;
         let _ = tokio::fs::remove_file(&src).await;
         uploaded?;
-        crate::host::stats::count_snapshot(packed_len);
+        crate::telemetry::stats::count_snapshot(packed_len);
         let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
         let meta = serde_json::json!({
             "generation": generation,

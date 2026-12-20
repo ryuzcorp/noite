@@ -9,7 +9,7 @@ use super::scope::resolve_scope;
 use super::{error, live_env_guard, run_mutation, scrub_error, segment};
 use crate::api_error::ApiError;
 use crate::authority::{Access, Scope};
-use crate::host::storage::{
+use crate::data::storage::{
     self,
     d1::{D1Rows, D1RowsQuery, D1TableSchemaRaw, D1Tables, RawQueryResult},
 };
@@ -24,7 +24,7 @@ pub async fn d1_tables(
     database_id: &str,
 ) -> Result<D1Tables, ApiError> {
     let app = app_or_404(state, id).await?;
-    let store = crate::host::storage::TargetStore { app: &app, env };
+    let store = crate::data::storage::TargetStore { app: &app, env };
     // Serialized per app: materializing the project runs `git checkout -f`
     // on the shared bare repo, and two concurrent checkouts race on its
     // index.lock (one fails with 32603). The same guard a purge holds, so a
@@ -43,7 +43,7 @@ pub async fn d1_schema(
     table: &str,
 ) -> Result<D1TableSchemaRaw, ApiError> {
     let app = app_or_404(state, id).await?;
-    let store = crate::host::storage::TargetStore { app: &app, env };
+    let store = crate::data::storage::TargetStore { app: &app, env };
     let _push = state.wal.sync().lock(&app.slug).await;
     storage::d1_schema(&state.config, &state.pool, store, database_id, table)
         .await
@@ -58,7 +58,7 @@ pub async fn d1_rows(
     query: &D1RowsQuery,
 ) -> Result<D1Rows, ApiError> {
     let app = app_or_404(state, id).await?;
-    let store = crate::host::storage::TargetStore { app: &app, env };
+    let store = crate::data::storage::TargetStore { app: &app, env };
     let _push = state.wal.sync().lock(&app.slug).await;
     storage::d1_rows(&state.config, &state.pool, store, database_id, query)
         .await
@@ -78,7 +78,7 @@ pub async fn d1_write(
 ) -> Result<(), ApiError> {
     let app = app_or_404(state, id).await?;
     crate::service::fence::require_writable(&state.pool, &app.id).await?;
-    let store = crate::host::storage::TargetStore { app: &app, env };
+    let store = crate::data::storage::TargetStore { app: &app, env };
     let _push = state.wal.sync().lock(&app.slug).await;
     // Slug lock first, environment lock second (see `live_env_guard`).
     let _live = live_env_guard(&state.procs, &state.pool, &app.id, env).await?;
@@ -106,7 +106,7 @@ pub async fn d1_delete_rows(
 ) -> Result<u64, ApiError> {
     let app = app_or_404(state, id).await?;
     crate::service::fence::require_writable(&state.pool, &app.id).await?;
-    let store = crate::host::storage::TargetStore { app: &app, env };
+    let store = crate::data::storage::TargetStore { app: &app, env };
     let _push = state.wal.sync().lock(&app.slug).await;
     // Slug lock first, environment lock second (see `live_env_guard`).
     let _live = live_env_guard(&state.procs, &state.pool, &app.id, env).await?;

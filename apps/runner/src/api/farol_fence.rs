@@ -687,13 +687,13 @@ mod tests {
         let fence_id = body["fenceId"].as_str().expect("fence").to_string();
 
         // A fresh process has no in-memory mark; the durable row is the gate.
-        crate::host::supervisor::clear_app_fenced(&h.state.procs, &app.id).await;
+        crate::fleet::supervisor::clear_app_fenced(&h.state.procs, &app.id).await;
         assert!(
             crate::service::fence::require_writable(&h.state.pool, &app.id)
                 .await
                 .is_err()
         );
-        let err = crate::host::supervisor::ensure_fleet(
+        let err = crate::fleet::supervisor::ensure_fleet(
             &h.state.pool,
             &h.state.config,
             &h.state.procs,
@@ -703,7 +703,7 @@ mod tests {
         .await
         .expect_err("fenced fleet must not start");
         assert!(format!("{err:#}").contains("quiescing"));
-        let err = crate::host::sleep::wake_app(
+        let err = crate::fleet::sleep::wake_app(
             &h.state.pool,
             &h.state.config,
             &h.state.procs,
@@ -762,17 +762,17 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
-        crate::host::deploy::deploy_app(
+        crate::deploy::deploy_app(
             &h.state.pool,
             &h.state.config,
             &h.state.procs,
             &h.state.logs,
             &h.state.deploying,
             app.clone(),
-            crate::host::deploy::DeployTarget::Production,
+            crate::deploy::DeployTarget::Production,
             "git/fence-queue/main/0123456789abcdef0123456789abcdef01234567.bundle",
             Some("0123456789abcdef0123456789abcdef01234567"),
-            crate::host::deploy::DeployTrigger::Tip,
+            crate::deploy::DeployTrigger::Tip,
             Some(&deploy_id),
         )
         .await;
@@ -784,7 +784,7 @@ mod tests {
                 .expect("deploy row");
         assert_eq!(status, "failed");
         assert!(log.unwrap_or_default().contains("quiesced"));
-        assert!(crate::host::deploy::snapshot_claimed(&h.state.deploying)
+        assert!(crate::deploy::snapshot_claimed(&h.state.deploying)
             .await
             .is_empty());
         h.finish().await;
@@ -797,7 +797,7 @@ mod tests {
         let admin = instance_grant(&h.state.pool, &[crate::authority::Scope::InstanceAdmin]).await;
         // A deploy holds the app claim: the fence applies, the stop waits,
         // and the answer is a retryable 202 (never a certified 200).
-        let claim = crate::host::deploy::claim_owned(&h.state.deploying, &app.id)
+        let claim = crate::deploy::claim_owned(&h.state.deploying, &app.id)
             .await
             .expect("claim");
         let (status, body) = http(
@@ -833,7 +833,7 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(body["code"], "fence_incomplete");
         assert_eq!(body["process"], "absent");
-        assert!(crate::host::deploy::snapshot_claimed(&h.state.deploying)
+        assert!(crate::deploy::snapshot_claimed(&h.state.deploying)
             .await
             .is_empty());
         h.finish().await;
@@ -867,7 +867,7 @@ mod tests {
         let h = Harness::new().await;
         let app = h.seed_app("fence-interleave").await;
         let admin = instance_grant(&h.state.pool, &[crate::authority::Scope::InstanceAdmin]).await;
-        crate::host::supervisor::test_insert_child(
+        crate::fleet::supervisor::test_insert_child(
             &h.state.procs,
             &app.slug,
             drain_child(0).await,
@@ -931,7 +931,7 @@ mod tests {
         let h = Harness::new().await;
         let app = h.seed_app("fence-queued-delete").await;
         let admin = instance_grant(&h.state.pool, &[crate::authority::Scope::InstanceAdmin]).await;
-        crate::host::supervisor::test_insert_child(
+        crate::fleet::supervisor::test_insert_child(
             &h.state.procs,
             &app.slug,
             drain_child(0).await,
@@ -978,7 +978,7 @@ mod tests {
         let bad = h.seed_app("fence-drain-cut").await;
         let admin = instance_grant(&h.state.pool, &[crate::authority::Scope::InstanceAdmin]).await;
 
-        crate::host::supervisor::test_insert_child(
+        crate::fleet::supervisor::test_insert_child(
             &h.state.procs,
             &app.slug,
             drain_child(0).await,
@@ -998,7 +998,7 @@ mod tests {
         assert_eq!(body["durability"], "certified");
         assert_eq!(body["code"], Value::Null);
 
-        crate::host::supervisor::test_insert_child(
+        crate::fleet::supervisor::test_insert_child(
             &h.state.procs,
             &bad.slug,
             drain_child(4).await,

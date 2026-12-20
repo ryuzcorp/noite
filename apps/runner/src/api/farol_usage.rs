@@ -27,7 +27,7 @@
 //!   the stored bodies. The aggregates prune with the other hourly
 //!   counters (`telemetry_retention_days`, per-project retention aside).
 //! - `d1_bytes`: the authoritative D1 byte gauge for a project, read from the
-//!   durable row the bounded background sampler writes (`host::d1_usage`),
+//!   durable row the bounded background sampler writes (`crate::telemetry::d1_usage`),
 //!   never measured on this request. Window and `sampledAt` name the last
 //!   complete sample (not necessarily the current hour); a stored sample
 //!   whose serving-config revision no longer matches the app, or that could
@@ -1045,7 +1045,7 @@ mod tests {
             cfg.cello_bin = bin;
             // The sampler only ever uses store credentials; a root single
             // install issues them without an IAM round trip.
-            cfg.credentials = crate::host::credentials::Credentials::Root {
+            cfg.credentials = crate::credentials::Credentials::Root {
                 reason: "test".into(),
             };
         })
@@ -1150,7 +1150,7 @@ mod tests {
             r#"{"version":1,"bytes":0,"materialized":false}"#,
         )
         .unwrap();
-        let report = crate::host::d1_usage::sample_tick(&h.state.pool, &h.state.config).await;
+        let report = crate::telemetry::d1_usage::sample_tick(&h.state.pool, &h.state.config).await;
         assert_eq!((report.sampled, report.omitted), (1, 0));
         let page = d1_records(&h, &token, &app.id).await;
         assert_eq!(page["feedVersion"], 3);
@@ -1193,7 +1193,7 @@ mod tests {
         );
 
         // A complete remeasurement sums the zero and the measured database.
-        let report = crate::host::d1_usage::sample_tick(&h.state.pool, &h.state.config).await;
+        let report = crate::telemetry::d1_usage::sample_tick(&h.state.pool, &h.state.config).await;
         assert_eq!(report.sampled, 1);
         let page = d1_records(&h, &token, &app.id).await;
         assert_eq!(page["records"][0]["value"], 4096);
@@ -1206,7 +1206,7 @@ mod tests {
             r#"{"version":1,"bytes":8192,"materialized":true}"#,
         )
         .unwrap();
-        let report = crate::host::d1_usage::sample_tick(&h.state.pool, &h.state.config).await;
+        let report = crate::telemetry::d1_usage::sample_tick(&h.state.pool, &h.state.config).await;
         assert_eq!((report.sampled, report.omitted), (0, 1));
         let page = d1_records(&h, &token, &app.id).await;
         assert_eq!(page["records"][0]["value"], 4096, "no partial total");
@@ -1226,7 +1226,7 @@ mod tests {
             r#"{"version":1,"bytes":8192,"materialized":true}"#,
         )
         .unwrap();
-        crate::host::d1_usage::sample_tick(&h.state.pool, &h.state.config).await;
+        crate::telemetry::d1_usage::sample_tick(&h.state.pool, &h.state.config).await;
         let page = d1_records(&h, &token, &app.id).await;
         assert_eq!(page["records"][0]["value"], 8192);
 
@@ -1235,7 +1235,7 @@ mod tests {
             r#"{"version":1,"bytes":4096,"materialized":true}"#,
         )
         .unwrap();
-        crate::host::d1_usage::sample_tick(&h.state.pool, &h.state.config).await;
+        crate::telemetry::d1_usage::sample_tick(&h.state.pool, &h.state.config).await;
         let page = d1_records(&h, &token, &app.id).await;
         assert_eq!(page["records"][0]["value"], 4096, "downward correction");
 
@@ -1268,7 +1268,7 @@ mod tests {
         let (h, _fx) = harness_with_fake("activation").await;
         let app = serving_app(&h, "d1-activation", &["main"]).await;
         let (_, token) = instance_grant(&h.state.pool, &[Scope::InstanceUsage]).await;
-        crate::host::d1_usage::sample_tick(&h.state.pool, &h.state.config).await;
+        crate::telemetry::d1_usage::sample_tick(&h.state.pool, &h.state.config).await;
         let page = d1_records(&h, &token, &app.id).await;
         assert_eq!(page["records"][0]["value"], 4096);
 
@@ -1283,7 +1283,7 @@ mod tests {
         );
 
         // A fresh complete sample under the new activation serves again.
-        crate::host::d1_usage::sample_tick(&h.state.pool, &h.state.config).await;
+        crate::telemetry::d1_usage::sample_tick(&h.state.pool, &h.state.config).await;
         let page = d1_records(&h, &token, &app.id).await;
         assert_eq!(page["records"].as_array().map(Vec::len), Some(1));
 
@@ -1315,7 +1315,7 @@ mod tests {
             fx.path().join("size-b.json"),
             r#"{"version":1,"bytes":4096,"materialized":true}"#,
         );
-        let first = crate::host::d1_usage::sample_tick(&h.state.pool, &h.state.config).await;
+        let first = crate::telemetry::d1_usage::sample_tick(&h.state.pool, &h.state.config).await;
         assert_eq!((first.sampled, first.omitted), (1, 1));
         let next = |id: String| {
             let pool = h.state.pool.clone();
@@ -1339,7 +1339,7 @@ mod tests {
         // project first despite the first tick's ordering.
         let log = fx.path().join("argv.log");
         std::fs::write(&log, "").unwrap();
-        crate::host::d1_usage::sample_tick(&h.state.pool, &h.state.config).await;
+        crate::telemetry::d1_usage::sample_tick(&h.state.pool, &h.state.config).await;
         let argv = std::fs::read_to_string(&log).unwrap();
         let first_line = argv.lines().next().expect("one size call");
         assert!(
@@ -1357,7 +1357,7 @@ mod tests {
         let _a = serving_app(&h, "d1-pages-a", &["main"]).await;
         let _b = serving_app(&h, "d1-pages-b", &["main"]).await;
         let (_, token) = instance_grant(&h.state.pool, &[Scope::InstanceUsage]).await;
-        let report = crate::host::d1_usage::sample_tick(&h.state.pool, &h.state.config).await;
+        let report = crate::telemetry::d1_usage::sample_tick(&h.state.pool, &h.state.config).await;
         assert_eq!(report.sampled, 2);
         let mut cursor: Option<String> = None;
         let mut seen: Vec<String> = Vec::new();
@@ -1532,7 +1532,7 @@ mod tests {
         let h = Harness::with_config(|cfg| {
             cfg.cello_bin = bin;
             cfg.aws_secret_access_key = SECRET.into();
-            cfg.credentials = crate::host::credentials::Credentials::Root {
+            cfg.credentials = crate::credentials::Credentials::Root {
                 reason: "test".into(),
             };
         })
@@ -1544,7 +1544,7 @@ mod tests {
             first.get_or_insert(app);
         }
         std::fs::write(dir.path().join("leak-env"), "1").unwrap();
-        let report = crate::host::d1_usage::sample_tick(&h.state.pool, &h.state.config).await;
+        let report = crate::telemetry::d1_usage::sample_tick(&h.state.pool, &h.state.config).await;
         assert_eq!(report.considered, 8, "tick cap");
         assert_eq!(report.sampled, 8);
         let argv = std::fs::read_to_string(dir.path().join("argv.log")).expect("argv log");

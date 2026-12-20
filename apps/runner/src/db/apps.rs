@@ -1198,7 +1198,7 @@ pub async fn rename_app_slug(
 /// (`{slug}.{base}`), so a dev install that moved from `localhost` to
 /// `noite.localhost` would otherwise keep linking to `test.localhost` — a host
 /// the edge no longer serves. Rows whose suffix is not a local domain are left
-/// alone: changing a public base is the operator's call, and `host::rename` is
+/// alone: changing a public base is the operator's call, and `crate::transfer::rename` is
 /// the supported path there. Returns how many rows were rewritten.
 pub async fn rebind_local_subdomains(pool: &SqlitePool, base_domain: &str) -> sqlx::Result<u64> {
     let rows: Vec<(String, String, String)> = sqlx::query_as("SELECT id, slug, subdomain FROM app")
@@ -1237,7 +1237,7 @@ pub async fn rebind_local_subdomains(pool: &SqlitePool, base_domain: &str) -> sq
 ///   the cascade would miss them) — first, while their deployment ids still
 ///   resolve to this app;
 /// - `DELETE FROM app` (its environments/deploys cascade);
-/// - `INSERT INTO app_purge` — the durable tombstone [`crate::host::purge`]
+/// - `INSERT INTO app_purge` — the durable tombstone [`crate::transfer::purge`]
 ///   resumes at boot and on the reconcile loop. Before it, the wipe lived
 ///   only in the process, so a crash, an S3 failure or a wipe stopped by a
 ///   re-create that then aborted left the tenant's bucket data behind with
@@ -1418,7 +1418,7 @@ pub async fn app_ids(pool: &SqlitePool) -> sqlx::Result<Vec<String>> {
 /// than one when a freed slug was re-created and deleted again).
 ///
 /// Test-only: production paths clear through
-/// [`crate::host::purge::clear_purges_if_no_rename`], which also keeps a
+/// [`crate::transfer::purge::clear_purges_if_no_rename`], which also keeps a
 /// tombstone whose app still has an unfinished rename.
 #[cfg(test)]
 pub async fn clear_app_purges(pool: &SqlitePool, slug: &str) -> sqlx::Result<u64> {
@@ -1439,7 +1439,7 @@ pub async fn purge_app_ids(pool: &SqlitePool, slug: &str) -> sqlx::Result<Vec<St
 }
 
 /// Drop every tombstone of one deleted app, whatever slug it names. Only
-/// [`crate::host::purge::clear_purges_if_no_rename`] calls it, after the
+/// [`crate::transfer::purge::clear_purges_if_no_rename`] calls it, after the
 /// slug's wipe finished and no unfinished rename of the app holds its uid.
 pub async fn clear_app_purges_for_app(pool: &SqlitePool, app_id: &str) -> sqlx::Result<u64> {
     let done = sqlx::query("DELETE FROM main.app_purge WHERE app_id = ?")

@@ -69,7 +69,7 @@ rusty-s3 = "0.11.0"
 # SQLite is linked.
 rusqlite = { version = "0.39", features = ["bundled", "hooks"] }
 instant-xml = "0.7.7"
-# Per-deploy source maps for error symbolication (host/sourcemaps.rs):
+# Per-deploy source maps for error symbolication (telemetry/sourcemaps.rs):
 # getsentry's parser/composer (BSD-3-Clause, like the repo's other permissive
 # deps). Pinned by the lockfile; `cargo build --locked` enforces it.
 sourcemap = "9"
@@ -81,7 +81,7 @@ argon2 = "0.6.0"
 tokio-rustls = "0.26"
 rustls = "0.23"
 rustls-native-certs = "0.8"
-# Per-fleet engine proxy (`host::sandbox::engine`): a unix-socket HTTP/1.1
+# Per-fleet engine proxy (`sandbox::engine`): a unix-socket HTTP/1.1
 # forwarder with exec-stream upgrades. Already transitive via axum/reqwest;
 # pinned to the locked versions so `cargo build --locked` holds.
 hyper = { version = "1.12", features = ["client", "server", "http1"] }

@@ -95,7 +95,7 @@ mod tests {
     use super::super::fleet::APP_UID_BASE;
     use super::*;
     use crate::config::{config_for_tests, Config};
-    use crate::host::credentials::{Credentials, ProviderSetting, StoreAccess};
+    use crate::credentials::{Credentials, ProviderSetting, StoreAccess};
     #[test]
     fn tenancy_defaults_single_on_the_localhost_family() {
         assert_eq!(parse_tenancy(None, "localhost"), Ok(Tenancy::Single));

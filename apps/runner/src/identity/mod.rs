@@ -189,7 +189,7 @@ pub(crate) fn fresh_ref_scope_matches(
 /// path+query. The reference binds origin, purpose, request scope, `max_age`
 /// and start time with the instance master key.
 pub(crate) fn add_fresh_ref(
-    master: &crate::host::master_key::MasterKey,
+    master: &crate::credentials::master_key::MasterKey,
     origin: &str,
     flow: &str,
     path_and_query: &str,
@@ -230,7 +230,7 @@ pub(crate) fn add_fresh_ref(
 /// includes it), matching origin, purpose, request scope and `max_age`.
 /// Returns the request start time it attests.
 pub(crate) fn verify_fresh_ref(
-    master: &crate::host::master_key::MasterKey,
+    master: &crate::credentials::master_key::MasterKey,
     origin: &str,
     flow: &str,
     path_and_query: &str,
@@ -243,7 +243,7 @@ pub(crate) fn verify_fresh_ref(
 /// Verify a raw `auth_ref` token against the scope path+query it was issued
 /// for. Used by the consent POST, where the token travels in a form field.
 pub(crate) fn verify_fresh_ref_token(
-    master: &crate::host::master_key::MasterKey,
+    master: &crate::credentials::master_key::MasterKey,
     origin: &str,
     flow: &str,
     path_and_query: &str,

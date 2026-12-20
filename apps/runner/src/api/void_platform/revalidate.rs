@@ -105,7 +105,7 @@ async fn cello_kv(
 ) -> anyhow::Result<String> {
     // Same scope key as the deploy plane (`app:{id}`): the fleet operator
     // token the runner cached at deploy time authenticates the KV calls.
-    let scope = crate::host::credentials::Scope::app(app).key();
+    let scope = crate::credentials::Scope::app(app).key();
     let env_owned = s3::cello_cli_env(&state.config, &scope);
     let env: Vec<(&str, &str)> = env_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let full: Vec<&str> = std::iter::once(state.config.cello_bin.as_str())
@@ -249,7 +249,7 @@ async fn purge(
     app: &crate::models::App,
     body: RevalidateBody,
 ) -> axum::response::Response {
-    let namespace = crate::host::void_deploy::ISR_CACHE_NAMESPACE_ID;
+    let namespace = crate::void::void_deploy::ISR_CACHE_NAMESPACE_ID;
     let bucket = app.fleet_bucket.clone();
     let all_requested = body.all == Some(true);
     let (prefixes, wanted, edge_paths): (
@@ -333,7 +333,7 @@ async fn purge(
             "cache purge failed".to_string(),
         );
     }
-    match crate::host::edge_table::purge_edge_isr(
+    match crate::edge::edge_table::purge_edge_isr(
         &state.config,
         &app.id,
         all_requested,
@@ -499,16 +499,16 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         tweak(&mut cfg);
-        let (tip_tx, _tip_rx) = crate::host::tips::channel();
+        let (tip_tx, _tip_rx) = crate::git::tips::channel();
         let (log_notify, _log_rx) = tokio::sync::watch::channel(0u64);
         AppState {
             pool,
             config: std::sync::Arc::new(cfg),
-            procs: crate::host::supervisor::new_procs(),
-            logs: crate::host::logs::new_state(),
-            deploying: crate::host::deploy::new_deploying(),
+            procs: crate::fleet::supervisor::new_procs(),
+            logs: crate::telemetry::logs::new_state(),
+            deploying: crate::deploy::new_deploying(),
             log_notify,
-            wal: crate::host::git_store::build_wal(&crate::config::config_for_tests()),
+            wal: crate::git::git_store::build_wal(&crate::config::config_for_tests()),
             tip_tx,
             ready: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             isolation: std::sync::Arc::new(tokio::sync::RwLock::new(

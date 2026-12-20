@@ -874,22 +874,22 @@ async fn d1_gauges(
     since: &str,
     floor: &str,
 ) -> Vec<UsageRecord> {
-    let gauges = crate::host::d1_usage::stored_gauges(&state.pool, project).await;
+    let gauges = crate::telemetry::d1_usage::stored_gauges(&state.pool, project).await;
     if gauges.is_empty() {
         return Vec::new();
     }
-    let serving: std::collections::HashMap<String, crate::host::d1_usage::ServingId> = match project
-    {
-        Some(id) => match crate::host::d1_usage::serving_id(&state.pool, id).await {
-            Some(found) => {
-                let mut map = std::collections::HashMap::new();
-                map.insert(id.to_string(), found);
-                map
-            }
-            None => std::collections::HashMap::new(),
-        },
-        None => crate::host::d1_usage::serving_ids(&state.pool).await,
-    };
+    let serving: std::collections::HashMap<String, crate::telemetry::d1_usage::ServingId> =
+        match project {
+            Some(id) => match crate::telemetry::d1_usage::serving_id(&state.pool, id).await {
+                Some(found) => {
+                    let mut map = std::collections::HashMap::new();
+                    map.insert(id.to_string(), found);
+                    map
+                }
+                None => std::collections::HashMap::new(),
+            },
+            None => crate::telemetry::d1_usage::serving_ids(&state.pool).await,
+        };
     let apps: Vec<crate::models::App> = match project {
         Some(id) => match crate::db::get_app(&state.pool, id).await {
             Ok(Some(app)) => vec![app],
@@ -915,7 +915,7 @@ async fn d1_gauges(
         {
             continue;
         }
-        let current = crate::host::d1_usage::current_revision(app);
+        let current = crate::telemetry::d1_usage::current_revision(app);
         if current.as_deref() != Some(gauge.revision.as_str()) {
             continue;
         }

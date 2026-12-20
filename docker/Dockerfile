@@ -114,7 +114,7 @@ COPY apps/runner/src ./src
 # The schemas are `include_str!`-embedded: needed to build, never shipped.
 COPY apps/runner/schema*.sql ./
 # The Void proxy worker is `include_str!`-embedded the same way:
-# `src/host/void_proxy.rs` includes `../../../void-proxy/...`, which is
+# `src/void/void_proxy.rs` includes `../../../void-proxy/...`, which is
 # `/void-proxy/...` from this stage's `/src` crate root. Only the shipped
 # tree (worker.ts + src/): tests never enter the build.
 COPY apps/void-proxy/worker.ts /void-proxy/worker.ts

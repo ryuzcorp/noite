@@ -28,8 +28,8 @@
 use crate::api_error::ApiError;
 use crate::config::{normalize_host, Config, Tenancy};
 use crate::db;
+use crate::deploy::lifecycle::hostname_ok;
 use crate::dns;
-use crate::lifecycle::hostname_ok;
 use crate::models::{AppDomain, DomainStatus};
 use crate::AppState;
 
@@ -80,7 +80,7 @@ pub async fn list(
 }
 
 async fn push_edge(state: &AppState, what: &str) {
-    if let Err(e) = crate::host::edge_table::push_routes(&state.pool, &state.config).await {
+    if let Err(e) = crate::edge::edge_table::push_routes(&state.pool, &state.config).await {
         tracing::warn!(error = %format!("{e:#}"), "edge push after domain {what}");
     }
 }
@@ -109,7 +109,7 @@ async fn register_cf(
     state: &AppState,
     app_id: &str,
     hostname: &str,
-) -> Result<crate::host::cf_hostnames::CustomHostname, ApiError> {
+) -> Result<crate::edge::cf_hostnames::CustomHostname, ApiError> {
     // A previous remove whose CF delete failed retains its tracking row:
     // reap that orphan first, so the upsert below never drops a live CF id.
     // A reap failure fails the claim — fail-closed and retried by the user —
@@ -128,7 +128,7 @@ async fn register_cf(
             ));
         }
     }
-    let created = crate::host::cf_hostnames::create_custom_hostname(&state.config, hostname)
+    let created = crate::edge::cf_hostnames::create_custom_hostname(&state.config, hostname)
         .await
         .map_err(|e| ApiError::internal(format!("cloudflare registration failed: {e:#}")))?;
     // The tracking stays keyed by our normalized hostname (every later
@@ -157,7 +157,7 @@ pub(super) async fn delete_cf_best_effort(
     hostname: &str,
     context: &str,
 ) -> bool {
-    if let Err(e) = crate::host::cf_hostnames::delete_custom_hostname(&state.config, cf_id).await {
+    if let Err(e) = crate::edge::cf_hostnames::delete_custom_hostname(&state.config, cf_id).await {
         tracing::warn!(
             error = %format!("{e:#}"),
             hostname, context,
@@ -359,7 +359,7 @@ pub async fn verify(
             }
             Err(e) => return Err(ApiError::internal(e.to_string())),
         };
-        let polled = crate::host::cf_hostnames::get_custom_hostname(&state.config, &tracked.cf_id)
+        let polled = crate::edge::cf_hostnames::get_custom_hostname(&state.config, &tracked.cf_id)
             .await
             .map_err(|e| ApiError::internal(format!("cloudflare poll failed: {e:#}")))?;
         // The previous poll state is debug context only (statuses travel,
@@ -483,16 +483,16 @@ mod tests {
         let pool = crate::db::connect(&config.database_url)
             .await
             .expect("connect db");
-        let (tip_tx, _tip_rx) = crate::host::tips::channel();
+        let (tip_tx, _tip_rx) = crate::git::tips::channel();
         let (log_notify, _log_rx) = tokio::sync::watch::channel(0u64);
         let state = AppState {
             pool,
             config: config.clone(),
-            procs: crate::host::supervisor::new_procs(),
-            logs: crate::host::logs::new_state(),
-            deploying: crate::host::deploy::new_deploying(),
+            procs: crate::fleet::supervisor::new_procs(),
+            logs: crate::telemetry::logs::new_state(),
+            deploying: crate::deploy::new_deploying(),
             log_notify,
-            wal: crate::host::git_store::build_wal(&config),
+            wal: crate::git::git_store::build_wal(&config),
             tip_tx,
             ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             isolation: Arc::new(tokio::sync::RwLock::new(
@@ -795,9 +795,9 @@ mod tests {
         AppState,
         Arc<crate::dns::FakeResolver>,
         crate::testutil::TempDir,
-        crate::host::cf_hostnames::test_stub::Stub,
+        crate::edge::cf_hostnames::test_stub::Stub,
     ) {
-        use crate::host::cf_hostnames::test_stub::Stub;
+        use crate::edge::cf_hostnames::test_stub::Stub;
         let stub = Stub::start().await;
         let guard = crate::testutil::TempDir::new("noite-domains-cf");
         let mut cfg = stub.cfg();

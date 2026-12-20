@@ -192,7 +192,7 @@ pub(crate) fn staging_intent_id(
     digest.update(effect.as_bytes());
     format!(
         "staging-{}",
-        crate::replay_scenario::hex_digest(digest.finalize().as_slice())
+        crate::replay::hex_digest(digest.finalize().as_slice())
     )
 }
 

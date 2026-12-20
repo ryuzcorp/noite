@@ -5,7 +5,7 @@
 //! - `POST .../builds` body `{ref, idempotencyKey}`: `ref` must be a named
 //!   draft (`refs/drafts/<id>`); the tip SHA is resolved once and pinned at
 //!   admission into a runner-owned per-build bundle (see
-//!   [`crate::host::builds`]), so the accepted work can never drift to newer
+//!   [`crate::deploy::builds`]), so the accepted work can never drift to newer
 //!   bytes. Same key + same body replays the first build (`200`); the same
 //!   key with a different body is `409 idempotency_key_mismatch`; a fresh
 //!   admission answers `202`. All three routes need `project:deploy` on the
@@ -13,14 +13,14 @@
 //!   every read is project-confined (a foreign id is a 404), and admission is
 //!   audited (`build.start`).
 //! - `GET .../builds/{build_id}`: the receipt. Terminal rows expose the
-//!   documented [`crate::host::builds::RECEIPT_TTL_SECS`] horizon; past it
+//!   documented [`crate::deploy::builds::RECEIPT_TTL_SECS`] horizon; past it
 //!   the read is a typed `410 build_receipt_expired` instead of a silent 404.
 //! - `GET .../builds/{build_id}/log?offset=N`: the bounded log, byte-paged so
 //!   a poller resumes exactly where it stopped. `eof` is true once the row is
 //!   terminal and the caller read to the end.
 //!
 //! A build never creates a target, environment, deploy row, fleet or host,
-//! and never moves desired/serving state: `host::builds` stops at the same
+//! and never moves desired/serving state: `crate::deploy::builds` stops at the same
 //! deploy-root validation the deploy pipeline uses, before its release step.
 
 use axum::{
@@ -139,7 +139,7 @@ async fn build_log_handler(
 
 #[cfg(test)]
 mod tests {
-    use crate::host::builds;
+    use crate::deploy::builds;
     use crate::models::now_iso;
 
     use crate::api::tests::Harness;
@@ -176,7 +176,7 @@ mod tests {
         git(&work, &["add", "-A"]).await;
         git(&work, &["commit", "-qm", "init"]).await;
         let sha = git(&work, &["rev-parse", "HEAD"]).await.trim().to_string();
-        let bare = crate::host::forge::read_mirror(&h.state, &app.slug)
+        let bare = crate::git::forge::read_mirror(&h.state, &app.slug)
             .await
             .expect("mirror");
         git(
@@ -190,7 +190,7 @@ mod tests {
         )
         .await;
         let refname = format!("refs/drafts/{draft}");
-        crate::host::forge::publish_refname(&h.state, &app, &refname, None, Some(&sha))
+        crate::git::forge::publish_refname(&h.state, &app, &refname, None, Some(&sha))
             .await
             .expect("publish draft");
         (app, sha)
@@ -387,7 +387,7 @@ mod tests {
                 .contains(&sha),
             "pinned bundle does not carry the accepted sha"
         );
-        crate::host::forge::publish_refname(&h.state, &app, "refs/drafts/d1", Some(&sha), None)
+        crate::git::forge::publish_refname(&h.state, &app, "refs/drafts/d1", Some(&sha), None)
             .await
             .expect("delete draft");
 
@@ -428,13 +428,13 @@ mod tests {
         let token = grant_token(&h, r#"["project:deploy"]"#, &app.id).await;
         let base = format!("/api/v1/projects/{}/builds", app.id);
         // Publish d2 on the same app.
-        let bare = crate::host::forge::read_mirror(&h.state, &app.slug)
+        let bare = crate::git::forge::read_mirror(&h.state, &app.slug)
             .await
             .unwrap();
-        let sha = crate::host::forge::resolve_ref(&bare, "refs/drafts/d1")
+        let sha = crate::git::forge::resolve_ref(&bare, "refs/drafts/d1")
             .await
             .unwrap();
-        crate::host::forge::publish_refname(&h.state, &app, "refs/drafts/d2", None, Some(&sha))
+        crate::git::forge::publish_refname(&h.state, &app, "refs/drafts/d2", None, Some(&sha))
             .await
             .unwrap();
 
@@ -587,7 +587,7 @@ mod tests {
     /// vacuously.
     #[tokio::test]
     async fn heavy_gate_bounds_cross_app_contention() {
-        use crate::host::deploy::{HeavyGate, HeavyPriority};
+        use crate::deploy::{HeavyGate, HeavyPriority};
         let h = Harness::new().await;
         let app = h.seed_app("builds-gate").await;
         let now = now_iso();
@@ -607,7 +607,7 @@ mod tests {
         .unwrap();
         let gate: &'static HeavyGate = Box::leak(Box::new(HeavyGate::new(1)));
         let held = gate.acquire(HeavyPriority::Preview).await;
-        let pass = crate::host::builds::drive_one(
+        let pass = crate::deploy::builds::drive_one(
             &h.state.pool,
             &h.state.config,
             &h.state.deploying,

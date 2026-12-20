@@ -202,7 +202,7 @@ where
     S: Future<Output = Option<String>> + Send + 'static,
 {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, anyhow::Error>>(16);
-    crate::host::stats::sse_enter(scope);
+    crate::telemetry::stats::sse_enter(scope);
     let mut snapshot = snapshot;
     tokio::spawn(async move {
         // `tokio::time::Instant` (not the wall clock): paused test time
@@ -249,7 +249,7 @@ where
                 }
             }
         }
-        crate::host::stats::sse_exit(scope);
+        crate::telemetry::stats::sse_exit(scope);
     });
     Sse::new(ReceiverStream::new(rx))
         .keep_alive(KeepAlive::default())

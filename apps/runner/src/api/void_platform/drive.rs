@@ -222,12 +222,12 @@ pub(super) async fn drive_upload(
             !crate::deployment_target::orphan_eligible(
                 active,
                 chrono::Utc::now().timestamp_millis(),
-                crate::lifecycle::DEPLOY_STUCK_MS,
+                crate::deploy::lifecycle::DEPLOY_STUCK_MS,
                 Some(crate::deployment_target::queued_orphan_budget_ms(
-                    crate::lifecycle::DEPLOY_STUCK_MS,
+                    crate::deploy::lifecycle::DEPLOY_STUCK_MS,
                     state.config.missing_bundle_grace_s,
                 )),
-            ) || crate::host::cancel::CANCELS.contains(&active.id)
+            ) || crate::deploy::cancel::CANCELS.contains(&active.id)
         })
     {
         return Err(conflict_in_progress(&active.id));
@@ -339,12 +339,12 @@ pub(super) async fn drive_upload(
     // transaction shares the pre-check's orphan rule, so a dead attempt the
     // sweep has not reached yet closes here instead of 409ing.
     let orphan = crate::deployment_target::OrphanRule {
-        older_than_ms: crate::lifecycle::DEPLOY_STUCK_MS,
+        older_than_ms: crate::deploy::lifecycle::DEPLOY_STUCK_MS,
         queued_older_than_ms: Some(crate::deployment_target::queued_orphan_budget_ms(
-            crate::lifecycle::DEPLOY_STUCK_MS,
+            crate::deploy::lifecycle::DEPLOY_STUCK_MS,
             state.config.missing_bundle_grace_s,
         )),
-        has_token: &|id| crate::host::cancel::CANCELS.contains(id),
+        has_token: &|id| crate::deploy::cancel::CANCELS.contains(id),
     };
     let outcome = advance_desired_unless_in_flight_assigned(
         &state.pool,

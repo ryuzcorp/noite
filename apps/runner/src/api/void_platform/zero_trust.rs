@@ -23,7 +23,7 @@ use sqlx::SqlitePool;
 use crate::{
     authority::{self, Access, AuditEntry, Scope},
     models::App,
-    protection::{self, ProjectProtection},
+    void::protection::{self, ProjectProtection},
     AppState,
 };
 
@@ -105,13 +105,13 @@ async fn audit(
 
 async fn push_after_change(state: &AppState, app_id: &str) -> Result<(), ()> {
     if let Err(error) =
-        crate::host::edge_table::purge_edge_isr(&state.config, app_id, true, &[]).await
+        crate::edge::edge_table::purge_edge_isr(&state.config, app_id, true, &[]).await
     {
         tracing::warn!(%error, project = %app_id, "edge ISR purge after zero trust change failed");
         return Err(());
     }
-    match crate::host::edge_table::push_routes(&state.pool, &state.config).await {
-        Ok(crate::host::edge_table::Pushed::Accepted) => Ok(()),
+    match crate::edge::edge_table::push_routes(&state.pool, &state.config).await {
+        Ok(crate::edge::edge_table::Pushed::Accepted) => Ok(()),
         Ok(other) => {
             tracing::warn!(?other, project = %app_id, "edge route push after zero trust change failed");
             Err(())
@@ -443,7 +443,7 @@ pub(crate) async fn operator_reconcile(
     Extension(auth): Extension<OperatorAuth>,
     Extension(body): Extension<OperatorBody>,
 ) -> Response {
-    if let Err(error) = crate::host::edge_table::push_routes(&state.pool, &state.config).await {
+    if let Err(error) = crate::edge::edge_table::push_routes(&state.pool, &state.config).await {
         tracing::warn!(%error, "operator zero trust reconcile route push failed");
     }
     let config = platform_configuration();

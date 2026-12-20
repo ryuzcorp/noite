@@ -5,7 +5,7 @@
 
 use super::error;
 use crate::api_error::ApiError;
-use crate::host::storage::{self, durable::DoPreview};
+use crate::data::storage::{self, durable::DoPreview};
 use crate::models::Environment;
 use crate::service::projects::app_or_404;
 use crate::AppState;
@@ -30,7 +30,7 @@ pub async fn inspect(
     class_name: &str,
 ) -> Result<(DoPreview, bool), ApiError> {
     let app = app_or_404(state, id).await?;
-    let store = crate::host::storage::TargetStore { app: &app, env };
+    let store = crate::data::storage::TargetStore { app: &app, env };
     storage::do_instances(
         &state.config,
         &state.pool,

@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::api_error::ApiError;
-use crate::host::error_alerts::{self, AlertSetting};
+use crate::telemetry::error_alerts::{self, AlertSetting};
 use crate::AppState;
 
 /// Why error alerts cannot be sent on this runner.

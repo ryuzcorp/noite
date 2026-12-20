@@ -14,7 +14,7 @@ pub(crate) fn parse_cf_fallback_host(raw: Option<&str>) -> Result<Option<String>
     if host.is_empty() {
         return Ok(None);
     }
-    if !crate::lifecycle::hostname_ok(&host) {
+    if !crate::deploy::lifecycle::hostname_ok(&host) {
         return Err(format!(
             "NOITE_CF_FALLBACK_HOST={raw:?} must be a DNS hostname (e.g. fallback.example.com)"
         ));

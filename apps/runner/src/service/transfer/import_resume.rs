@@ -13,10 +13,10 @@ use sha2::{Digest, Sha256};
 use crate::api_error::ApiError;
 use crate::authority::{self, Access};
 use crate::db;
-use crate::host::transfer::{self as storage, Keys, Store};
-use crate::host::transfer_d1::{self, ScratchGrant};
 use crate::host::{exec, s3};
 use crate::models::{App, AppLimit, ProjectEdge};
+use crate::transfer::transfer::{self as storage, Keys, Store};
+use crate::transfer::transfer_d1::{self, ScratchGrant};
 use crate::AppState;
 
 use super::export::ProjectDoc;
@@ -416,8 +416,7 @@ pub(crate) async fn settle_cleanup_claim(
         .await
         .map_err(db_internal)?;
     if let Some(row) = &existing {
-        if let Err(error) = crate::host::credentials::transfer_scratch_identity(&state.config, row)
-        {
+        if let Err(error) = crate::credentials::transfer_scratch_identity(&state.config, row) {
             audit(state, access, &app.id, "failed").await;
             return Err(ApiError::conflict_code(
                 "transfer_d1_cleanup_pending",
@@ -438,8 +437,7 @@ pub(crate) async fn settle_cleanup_claim(
                 "another transfer scratch scope reaches this operation prefix; keeping both; restore the prior NOITE_TRANSFER_SCRATCH_* values before retrying",
             ));
         }
-        if let Err(error) = crate::host::credentials::transfer_scratch_identity(&state.config, &row)
-        {
+        if let Err(error) = crate::credentials::transfer_scratch_identity(&state.config, &row) {
             audit(state, access, &app.id, "failed").await;
             return Err(ApiError::conflict_code(
                 "transfer_d1_cleanup_pending",
@@ -486,8 +484,7 @@ pub(crate) async fn settle_cleanup_claim(
     if cleaned {
         // The exact scope release is the first definitive acknowledgement.
         if let Err(error) =
-            crate::host::credentials::release_transfer_scratch(&state.pool, &state.config, &scope)
-                .await
+            crate::credentials::release_transfer_scratch(&state.pool, &state.config, &scope).await
         {
             tracing::warn!(error = %format!("{error:#}"), "transfer scratch key release failed");
             scratch_settled = false;
@@ -512,7 +509,7 @@ pub(crate) async fn settle_cleanup_claim(
                     };
                 }
                 Ok(_) => {
-                    let _ = crate::host::credentials::sweep(&state.pool, &state.config).await;
+                    let _ = crate::credentials::sweep(&state.pool, &state.config).await;
                     scratch_settled = match (
                         crate::db::scoped_credentials_for_prefix(&state.pool, &prefix).await,
                         crate::db::scoped_credential(&state.pool, &scope).await,
@@ -898,7 +895,7 @@ pub(crate) async fn complete(
     let json = serde_json::to_string(receipt).map_err(|error| Failure::Internal(error.into()))?;
     let mut hasher = Sha256::new();
     hasher.update(json.as_bytes());
-    let receipt_sha256 = crate::replay_scenario::hex_digest(hasher.finalize().as_slice());
+    let receipt_sha256 = crate::replay::hex_digest(hasher.finalize().as_slice());
     let staged = crate::db::embargo::mark_staged_tx(
         &mut tx,
         project_id,
@@ -1019,7 +1016,7 @@ pub(crate) async fn clear_destination(
             remaining.len()
         )));
     }
-    let mirror = crate::host::git_http::http_bare(&state.config, &app.slug);
+    let mirror = crate::git::git_http::http_bare(&state.config, &app.slug);
     if mirror.exists() {
         return Err(Failure::Internal(anyhow::anyhow!(
             "the destination git mirror was not removed"
@@ -1088,7 +1085,7 @@ mod tests {
     use crate::api::tests::Harness;
     use crate::authority::{Resource, Scope};
     use crate::config::{TransferDestination, TransferScratch};
-    use crate::host::credentials::Credentials;
+    use crate::credentials::Credentials;
     use crate::testutil::spawn_stateful_s3_stub;
 
     #[tokio::test]
@@ -1565,7 +1562,7 @@ mod tests {
         assert_eq!(status_row.0, "failed");
         assert!(fleet_keys(&h).is_empty(), "partial fleet objects cleared");
         assert!(
-            !crate::host::git_http::http_bare(&h.state.config, "shop").exists(),
+            !crate::git::git_http::http_bare(&h.state.config, "shop").exists(),
             "partial mirror cleared"
         );
 

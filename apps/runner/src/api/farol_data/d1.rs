@@ -15,7 +15,7 @@ use serde::Deserialize;
 
 use crate::api_error::ApiError;
 use crate::authority::{Access, Scope};
-use crate::host::storage as host_storage;
+use crate::data::storage as host_storage;
 use crate::service::data as svc;
 use crate::AppState;
 
@@ -857,7 +857,7 @@ mod tests {
         drop(held);
         // Teardown mid-wipe: the env lock held exclusive (the slug guard it
         // also holds is irrelevant here — nothing else runs yet).
-        let write = crate::host::supervisor::env_mut_lock(&harness.state.procs, &env.id).await;
+        let write = crate::fleet::supervisor::env_mut_lock(&harness.state.procs, &env.id).await;
         let _held_write = write.write_owned().await;
         // The mutation side must pend on the env lock, never sail through:
         // that pending is what serializes it behind the wipe.
@@ -914,7 +914,7 @@ mod tests {
                 .await
                 .expect("env read")
                 .expect("env row");
-        crate::host::supervisor::mark_env_teardown(&harness.state.procs, &env.id).await;
+        crate::fleet::supervisor::mark_env_teardown(&harness.state.procs, &env.id).await;
         let access = grant_access(
             &harness.state.pool,
             &[Scope::ProjectDataWrite],

@@ -12,9 +12,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::api_error::ApiError;
 use crate::authority::Access;
+use crate::git::forge::{self, GitBranch, GitCommitDetail, GitCompare, GitLog, GitRefs};
+use crate::git::git_http::list_refs;
 use crate::host::exec;
-use crate::host::forge::{self, GitBranch, GitCommitDetail, GitCompare, GitLog, GitRefs};
-use crate::host::git_http::list_refs;
 use crate::models::App;
 use crate::AppState;
 
@@ -94,7 +94,7 @@ pub async fn log(
 ) -> Result<GitLog, ApiError> {
     let (_app, bare) = app_repo(state, id).await?;
     let path = match path {
-        Some(path) if !crate::host::source::valid_path(path) => {
+        Some(path) if !crate::deploy::source::valid_path(path) => {
             return Err(ApiError::bad("invalid path"));
         }
         other => other,
@@ -203,7 +203,7 @@ mod tests {
         state: AppState,
         app: App,
         dir: PathBuf,
-        _tip_rx: crate::host::tips::TipReceiver,
+        _tip_rx: crate::git::tips::TipReceiver,
     }
 
     impl Harness {
@@ -222,16 +222,16 @@ mod tests {
             let pool = crate::db::connect(&config.database_url)
                 .await
                 .expect("connect db");
-            let (tip_tx, tip_rx) = crate::host::tips::channel();
+            let (tip_tx, tip_rx) = crate::git::tips::channel();
             let (log_notify, _log_rx) = tokio::sync::watch::channel(0u64);
             let state = AppState {
                 pool,
                 config: config.clone(),
-                procs: crate::host::supervisor::new_procs(),
-                logs: crate::host::logs::new_state(),
-                deploying: crate::host::deploy::new_deploying(),
+                procs: crate::fleet::supervisor::new_procs(),
+                logs: crate::telemetry::logs::new_state(),
+                deploying: crate::deploy::new_deploying(),
                 log_notify,
-                wal: crate::host::git_store::build_wal(&config),
+                wal: crate::git::git_store::build_wal(&config),
                 tip_tx,
                 ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 isolation: Arc::new(tokio::sync::RwLock::new(
@@ -271,7 +271,7 @@ mod tests {
 
         /// A bare mirror holding one commit on `main`, published like a push.
         async fn seed_main(&self) -> String {
-            let bare = crate::host::git_http::http_bare(&self.state.config, &self.app.slug);
+            let bare = crate::git::git_http::http_bare(&self.state.config, &self.app.slug);
             let root = crate::host::exec::work_root(&self.state.config);
             std::fs::create_dir_all(&root).expect("work root");
             std::fs::create_dir_all(bare.parent().expect("parent")).expect("mirror parent");
@@ -319,7 +319,7 @@ mod tests {
 
     fn commit_body(branch: &str) -> super::super::source::SourceCommitBody {
         super::super::source::SourceCommitBody {
-            actor: crate::host::git_identity::Actor {
+            actor: crate::git::git_identity::Actor {
                 user_id: "user_1".into(),
                 name: "Ada".into(),
             },
@@ -353,7 +353,7 @@ mod tests {
                 "unexpected error for {name:?}: {err:?}"
             );
         }
-        let refs = list_refs(&crate::host::git_http::http_bare(
+        let refs = list_refs(&crate::git::git_http::http_bare(
             &h.state.config,
             &h.app.slug,
         ))
@@ -411,7 +411,7 @@ mod tests {
         branch_delete(&h.state, &h.app.id, "refs/previews/x")
             .await
             .expect("legacy refs-shaped branch deletes");
-        let refs = list_refs(&crate::host::git_http::http_bare(
+        let refs = list_refs(&crate::git::git_http::http_bare(
             &h.state.config,
             &h.app.slug,
         ))

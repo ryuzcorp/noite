@@ -29,9 +29,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::api_error::ApiError;
-use crate::host::errors::{SdkEvent, SdkFrame};
 use crate::service;
 use crate::service::limits::KeyRateLimiter;
+use crate::telemetry::errors::{SdkEvent, SdkFrame};
 use crate::AppState;
 
 /// Largest envelope the browser-error ingest reads: one exception event is a
@@ -43,7 +43,7 @@ const ENVELOPE_MAX_BYTES: usize = 200 * 1024;
 const INGEST_EVENT_MAX_BYTES: usize = 64 * 1024;
 /// Clip for every stored envelope string: event payloads can embed whole
 /// request bodies. Matches the worker's `MAX_TEXT` and the runner's
-/// `host::errors::MAX_MESSAGE`.
+/// `crate::telemetry::errors::MAX_MESSAGE`.
 const MAX_TEXT: usize = 2000;
 /// Sustained per-key intake rate (requests per 60 s window). Matches the
 /// worker's `DEFAULT_RPM`: the gate for an open-CORS endpoint is the key

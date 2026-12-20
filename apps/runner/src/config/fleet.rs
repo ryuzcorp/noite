@@ -180,7 +180,7 @@ pub const BUILD_UID_BASE: u32 = 10030;
 /// spec §4.4). One uid per project covers its fleets AND its builds — the
 /// shared fleet uid plus cgroup attribution is not enough against hostile
 /// tenants. Must not overlap the build range or a system user; unlike the
-/// baked build range it is operator-configured, so `host::cloud_uids`
+/// baked build range it is operator-configured, so `crate::fleet::cloud_uids`
 /// materializes it into `/etc/passwd`/`/etc/group` at boot (Node's
 /// `os.userInfo()` throws for a uid with no passwd entry).
 pub const APP_UID_BASE: u32 = 200_000;
@@ -379,7 +379,7 @@ mod tests {
             // Derived from detected memory, like the other machine-sized knobs.
             assert_eq!(
                 cfg.sleep_after_s,
-                sleep_after_default_s(crate::host::memory::total_bytes())
+                sleep_after_default_s(crate::fleet::memory::total_bytes())
             );
             assert_eq!(cfg.sleep_sweep_s, sleep_sweep_default_s(cfg.sleep_after_s));
             assert_eq!(cfg.wake_timeout_s, 120);
@@ -524,7 +524,7 @@ mod tests {
 
     #[test]
     fn sleep_after_settings_beat_the_derived_default() {
-        let derived = sleep_after_default_s(crate::host::memory::total_bytes());
+        let derived = sleep_after_default_s(crate::fleet::memory::total_bytes());
         with_env(&[("RUNNER_SLEEP_AFTER_H", "0")], || {
             let cfg = Config::from_env().expect("explicit zero must boot");
             assert!(cfg.env_problems.is_empty());

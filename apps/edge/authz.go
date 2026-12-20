@@ -70,7 +70,7 @@ const (
 )
 
 // Authz is the wire config the runner renders into the table (mirrors
-// `EdgeAuthWire` in apps/runner/src/host/edge_table.rs). It is operator
+// `EdgeAuthWire` in apps/runner/src/edge/edge_table.rs). It is operator
 // config, never tenant env or a log line.
 type Authz struct {
 	// Socket is an absolute path to the operator's Unix socket. There is no

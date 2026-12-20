@@ -126,7 +126,7 @@ pub(crate) fn build_summary(row: &ProjectBuildRow) -> Value {
 
 /// Best available millisecond timestamp for a line in an un-timestamped
 /// aggregate build log.
-fn build_time_ms(row: &crate::host::builds::BuildRow) -> i64 {
+fn build_time_ms(row: &crate::deploy::builds::BuildRow) -> i64 {
     row.finished_at
         .as_deref()
         .and_then(models::parse_time)
@@ -162,7 +162,7 @@ pub(crate) async fn build_logs_page(
     build_id: &str,
     since: i64,
 ) -> sqlx::Result<Option<Value>> {
-    let Some(row) = crate::host::builds::get(pool, project_id, build_id).await? else {
+    let Some(row) = crate::deploy::builds::get(pool, project_id, build_id).await? else {
         return Ok(None);
     };
     let status = void_build_status(&row.status);
@@ -430,16 +430,16 @@ mod tests {
             .join(format!("void-builds-test-{}", models::new_id()))
             .to_string_lossy()
             .into_owned();
-        let (tip_tx, _tip_rx) = crate::host::tips::channel();
+        let (tip_tx, _tip_rx) = crate::git::tips::channel();
         let (log_notify, _log_rx) = tokio::sync::watch::channel(0u64);
         let state = AppState {
             pool,
             config: std::sync::Arc::new(cfg),
-            procs: crate::host::supervisor::new_procs(),
-            logs: crate::host::logs::new_state(),
-            deploying: crate::host::deploy::new_deploying(),
+            procs: crate::fleet::supervisor::new_procs(),
+            logs: crate::telemetry::logs::new_state(),
+            deploying: crate::deploy::new_deploying(),
             log_notify,
-            wal: crate::host::git_store::build_wal(&crate::config::config_for_tests()),
+            wal: crate::git::git_store::build_wal(&crate::config::config_for_tests()),
             tip_tx,
             ready: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             isolation: std::sync::Arc::new(tokio::sync::RwLock::new(
@@ -640,8 +640,8 @@ mod tests {
             .await
             .expect("otel row");
         }
-        crate::host::logs::append(&state.logs, "demo", "cello listening".into()).await;
-        crate::host::logs::append(&state.logs, "demo", "fresh tail".into()).await;
+        crate::telemetry::logs::append(&state.logs, "demo", "cello listening".into()).await;
+        crate::telemetry::logs::append(&state.logs, "demo", "fresh tail".into()).await;
         // One throw produces two app_error_event rows sharing the trace id
         // (framework + logged throw), covering the edge 500 on /boom.
         for (fingerprint, kind) in [("f1", "Error"), ("f2", "Error")] {

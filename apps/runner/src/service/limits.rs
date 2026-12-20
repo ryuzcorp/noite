@@ -118,7 +118,7 @@ pub const MAX_FLEET_CPU_PERCENT: i64 = 6_400;
 /// crash-looping the fleet. The install ceiling is the same
 /// `FLEET_PIDS_MAX` every fleet carries today.
 pub const MIN_FLEET_PIDS: i64 = 64;
-pub const MAX_FLEET_PIDS: i64 = crate::host::cgroups::FLEET_PIDS_MAX as i64;
+pub const MAX_FLEET_PIDS: i64 = crate::fleet::cgroups::FLEET_PIDS_MAX as i64;
 
 /// Bounds on `log_retention_days` through limits: at least a day (the sweep
 /// below coarsens to whole days), at most a year. `None` keeps the platform
@@ -285,8 +285,8 @@ fn limits_view(
             cpu_max_percent_max: cfg
                 .fleet_cpu_percent()
                 .unwrap_or(MAX_FLEET_CPU_PERCENT as u32),
-            pids_max: crate::host::cgroups::FLEET_PIDS_MAX,
-            pids_max_max: crate::host::cgroups::FLEET_PIDS_MAX,
+            pids_max: crate::fleet::cgroups::FLEET_PIDS_MAX,
+            pids_max_max: crate::fleet::cgroups::FLEET_PIDS_MAX,
             default_sleep_after_s: cfg.sleep_after_s,
         },
     }
@@ -533,7 +533,7 @@ pub async fn set(
     tx.commit()
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    if let Err(e) = crate::host::edge_table::push_routes(&state.pool, &state.config).await {
+    if let Err(e) = crate::edge::edge_table::push_routes(&state.pool, &state.config).await {
         tracing::warn!(app_id = %app.id, error = %format!("{e:#}"), "edge push after limits change");
     }
     let retention = Retention {
@@ -612,16 +612,16 @@ mod tests {
         let pool = crate::db::connect(&config.database_url)
             .await
             .expect("connect db");
-        let (tip_tx, _tip_rx) = crate::host::tips::channel();
+        let (tip_tx, _tip_rx) = crate::git::tips::channel();
         let (log_notify, _log_rx) = tokio::sync::watch::channel(0u64);
         let state = AppState {
             pool,
             config: config.clone(),
-            procs: crate::host::supervisor::new_procs(),
-            logs: crate::host::logs::new_state(),
-            deploying: crate::host::deploy::new_deploying(),
+            procs: crate::fleet::supervisor::new_procs(),
+            logs: crate::telemetry::logs::new_state(),
+            deploying: crate::deploy::new_deploying(),
             log_notify,
-            wal: crate::host::git_store::build_wal(&config),
+            wal: crate::git::git_store::build_wal(&config),
             tip_tx,
             ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             isolation: Arc::new(tokio::sync::RwLock::new(

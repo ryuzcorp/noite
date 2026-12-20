@@ -299,15 +299,15 @@ pub(crate) async fn cancel_attempt(
         audit_cancel(&state.pool, access, &app.id, target_id, &row.sha, "refused").await;
         return Ok(CancelAttemptOutcome::Refused { word, message });
     }
-    let trip = crate::host::cancel::CANCELS.cancel(&row.id);
-    if matches!(trip, crate::host::cancel::CancelOutcome::Committed) {
+    let trip = crate::deploy::cancel::CANCELS.cancel(&row.id);
+    if matches!(trip, crate::deploy::cancel::CancelOutcome::Committed) {
         audit_cancel(&state.pool, access, &app.id, target_id, &row.sha, "refused").await;
         return Ok(CancelAttemptOutcome::Refused {
             word: status_word(row.status),
             message: "the deployment is already activating; wait for it to finish".to_string(),
         });
     }
-    let tripped = matches!(trip, crate::host::cancel::CancelOutcome::Signalled);
+    let tripped = matches!(trip, crate::deploy::cancel::CancelOutcome::Signalled);
     match transition(
         &state.pool,
         target_id,

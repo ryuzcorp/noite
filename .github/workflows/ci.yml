@@ -193,8 +193,8 @@ jobs:
           # child key refused). Each exact test proves its own name and
           # count so a missing or skipped test is red.
           for test in \
-            host::transfer_d1::tests::real_pinned_cello_scratch_round_trip \
-            host::transfer_d1::tests::real_import_installs_materialized_d1_and_replays; do
+            transfer::transfer_d1::tests::real_pinned_cello_scratch_round_trip \
+            transfer::transfer_d1::tests::real_import_installs_materialized_d1_and_replays; do
             log="/tmp/$(printf '%s' "$test" | tr ':/' '__').log"
             cargo test --locked --bin noite-runner "$test" \
               -- --ignored --exact --nocapture --test-threads=1 2>&1 | tee "$log"

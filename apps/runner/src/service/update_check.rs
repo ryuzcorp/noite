@@ -4,7 +4,7 @@
 //! served by `GET`/`PUT /v1/admin/update`.
 
 use crate::api_error::ApiError;
-use crate::host::update_check::{self, UpdateStatus};
+use crate::telemetry::update_check::{self, UpdateStatus};
 use crate::AppState;
 
 pub async fn get(state: &AppState) -> Result<UpdateStatus, ApiError> {

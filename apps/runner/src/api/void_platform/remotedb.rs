@@ -58,11 +58,12 @@ use serde_json::{json, Value};
 
 use crate::{
     authority::{Access, Scope},
-    host::{
-        deploy, s3,
+    data::{
         storage::{self as host_storage},
         void_migrate,
     },
+    deploy,
+    host::s3,
     models,
     service::data::d1,
     AppState,

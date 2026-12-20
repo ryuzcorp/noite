@@ -12,8 +12,8 @@ use super::telemetry::*;
 use super::tenancy::*;
 use super::void_proxy::*;
 use super::Config;
-use crate::host::credentials::{Credentials, ProviderSetting, StoreAccess};
-use crate::host::master_key::MasterKey;
+use crate::credentials::master_key::MasterKey;
+use crate::credentials::{Credentials, ProviderSetting, StoreAccess};
 
 impl super::Config {
     pub(crate) fn from_env_inner() -> anyhow::Result<Config> {
@@ -84,8 +84,8 @@ impl super::Config {
         // The same detection sizes the resident set: one budget for the
         // per-fleet caches and the shared-cgroup shed threshold, and the
         // core count for how many fleets and builds may start at once.
-        let total_memory = crate::host::memory::total_bytes();
-        let cores = crate::host::memory::cores();
+        let total_memory = crate::fleet::memory::total_bytes();
+        let cores = crate::fleet::memory::cores();
         let fleet_local_cache_default = fleet_local_cache_default_mb(total_memory);
         let container_shed_default = container_shed_default_mb(total_memory);
         let fleet_spawn_batch_default = fleet_spawn_batch_default(cores);
@@ -108,7 +108,7 @@ impl super::Config {
         );
         let build_memory_default = build_memory_default_mb(total_memory, build_concurrency);
         let build_swap_default =
-            build_swap_default_mb(crate::host::memory::swap_total_bytes(), build_concurrency);
+            build_swap_default_mb(crate::fleet::memory::swap_total_bytes(), build_concurrency);
         // An explicit threshold (minutes or hours, including 0 = never)
         // always wins; only an unset/blank pair derives from detected memory,
         // so a small host sleeps sooner without the operator sizing anything.
@@ -137,38 +137,38 @@ impl super::Config {
         }
         let ci_network = env_or(&["RUNNER_CI_NETWORK"], "bridge");
         let tunnel_ingress =
-            crate::host::tunnel::ingress_enabled(std::env::var("NOITE_INGRESS").ok().as_deref())
+            crate::edge::tunnel::ingress_enabled(std::env::var("NOITE_INGRESS").ok().as_deref())
                 .unwrap_or(false);
         // The one tunnel edge address (see `tunnel_edge_bind`): parsed here
         // for the Caddy listener and by `TunnelConfig::from_map` for the
         // cloudflared target, from the same env var through the same parse.
         // Recorded as an env problem (never a silent default) so `validate`
         // refuses the boot naming the var.
-        let tunnel_edge_bind = match crate::host::tunnel::parse_edge_bind(
+        let tunnel_edge_bind = match crate::edge::tunnel::parse_edge_bind(
             std::env::var("NOITE_TUNNEL_EDGE_UPSTREAM").ok().as_deref(),
         ) {
             Ok(bind) => bind.authority(),
             Err(e) => {
                 env_problems.push(e);
-                crate::host::tunnel::TUNNEL_EDGE_BIND.to_string()
+                crate::edge::tunnel::TUNNEL_EDGE_BIND.to_string()
             }
         };
         // Unknown values refuse the boot (fail closed); the default keeps
         // the API off the public tunnel. `TunnelConfig::from_map` parses
         // the same var for the child, so the two cannot disagree.
         let tunnel_public_api = match std::env::var("NOITE_TUNNEL_PUBLIC_API") {
-            Err(_) => crate::host::tunnel::PublicApiMode::TailscaleOnly,
-            Ok(raw) if raw.trim().is_empty() => crate::host::tunnel::PublicApiMode::TailscaleOnly,
-            Ok(raw) => match crate::host::tunnel::PublicApiMode::parse(&raw) {
+            Err(_) => crate::edge::tunnel::PublicApiMode::TailscaleOnly,
+            Ok(raw) if raw.trim().is_empty() => crate::edge::tunnel::PublicApiMode::TailscaleOnly,
+            Ok(raw) => match crate::edge::tunnel::PublicApiMode::parse(&raw) {
                 Ok(mode) => mode,
                 Err(e) => {
                     env_problems.push(e);
-                    crate::host::tunnel::PublicApiMode::TailscaleOnly
+                    crate::edge::tunnel::PublicApiMode::TailscaleOnly
                 }
             },
         };
         let external_ingress =
-            crate::host::tunnel::external_ingress(std::env::var("NOITE_INGRESS").ok().as_deref())
+            crate::edge::tunnel::external_ingress(std::env::var("NOITE_INGRESS").ok().as_deref())
                 .unwrap_or(false);
         let external_ingress_uids = env_external_ingress_uids(&mut env_problems);
         // Reserved state-page prefix (stack spec §4.5): must name a real
@@ -533,7 +533,7 @@ impl super::Config {
                         .unwrap_or_else(|_| DEV_S3_SECRET_KEY.into()),
                 },
                 // The install tag derives from the configured store (see
-                // `host::credentials::install_tag`); read the same var as
+                // `crate::credentials::install_tag`); read the same var as
                 // `s3_bucket` above so the two cannot drift.
                 &env_or(&["NOITE_S3_BUCKET"], "noite"),
                 // Cloudflare temporary-credential inputs for `r2` (and
@@ -685,7 +685,7 @@ impl super::Config {
     /// fleet spawn (existing installs mint their keys lazily from there).
     pub async fn resolve_credentials(&mut self) -> anyhow::Result<()> {
         if matches!(self.credentials, Credentials::Detect) {
-            self.credentials = crate::host::credentials::detect(
+            self.credentials = crate::credentials::detect(
                 &StoreAccess::from_config(self),
                 &self.s3_bucket.clone(),
             )

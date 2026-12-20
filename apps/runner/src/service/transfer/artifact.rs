@@ -51,8 +51,8 @@ use super::{
 };
 use crate::config::canonical_transfer_endpoint;
 use crate::db;
-use crate::host::transfer::{self, Keys, Store};
 use crate::service::limits::LimitsView;
+use crate::transfer::transfer::{self, Keys, Store};
 
 /// Hard cap on the manifest bytes read into memory. The manifest is a small
 /// inventory document; anything past this is a broken or hostile artifact.

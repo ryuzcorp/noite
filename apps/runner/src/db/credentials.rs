@@ -337,7 +337,7 @@ pub async fn delete_scoped_credential(pool: &SqlitePool, handle: &str) -> sqlx::
 }
 
 /// Every key row reaching `prefix`, `live` or `revoking`, whatever app it was
-/// minted for. [`crate::host::credentials::ensure`] reads it before it mints:
+/// minted for. [`crate::credentials::ensure`] reads it before it mints:
 /// a key whose app row is gone is a previous owner of the prefix (a delete
 /// that never reached its revoke) and must be revoked before a new owner gets
 /// the same objects.
@@ -397,7 +397,7 @@ pub async fn all_scoped_credential_handles(pool: &SqlitePool) -> sqlx::Result<Ve
 }
 
 /// Whether any `scoped_credential` row names `handle`: the orphan sweep's
-/// per-key re-check under the mint fence (see `host::credentials::orphan_sweep`).
+/// per-key re-check under the mint fence (see `crate::credentials::orphan_sweep`).
 pub async fn scoped_credential_handle_exists(
     pool: &SqlitePool,
     handle: &str,
@@ -413,7 +413,7 @@ pub async fn scoped_credential_handle_exists(
 /// The stored token row for `scope` (`app:<id>`, `env:<id>`, `control`),
 /// as nonce + ciphertext over the token, if any. Sealed under a
 /// context-separated subkey of the instance master key (see
-/// `host::credentials`), so the bucket snapshot is not a token dump.
+/// `crate::credentials::credentials`), so the bucket snapshot is not a token dump.
 pub async fn get_operator_token(
     pool: &SqlitePool,
     scope: &str,
@@ -448,7 +448,7 @@ pub async fn insert_operator_token(
     Ok(())
 }
 
-/// Drop one fleet's token row. The caller (`host::credentials`) must also
+/// Drop one fleet's token row. The caller (`crate::credentials::credentials`) must also
 /// evict the process cache, or a live caller keeps presenting a dead token.
 pub async fn remove_operator_token_row(pool: &SqlitePool, scope: &str) -> sqlx::Result<()> {
     sqlx::query("DELETE FROM main.fleet_operator_token WHERE scope = ?")
@@ -480,10 +480,10 @@ pub async fn operator_token_scopes_for_app(
 }
 
 /// Every still-handed-out scoped row. The explicit reissue path
-/// (`host::credentials::reissue_undecryptable`) opens each one under the
+/// (`crate::credentials::reissue_undecryptable`) opens each one under the
 /// instance master key and marks whatever no longer opens `revoking`.
 // REMAINDER (Authority): consumed only by the reissue path above until the
-// operator command lands (see `host::credentials::ReissueReport`).
+// operator command lands (see `crate::credentials::ReissueReport`).
 pub async fn live_scoped_credentials(pool: &SqlitePool) -> sqlx::Result<Vec<ScopedCredential>> {
     sqlx::query_as(
         "SELECT scope, app_id, handle, prefix, store, state, nonce, ciphertext \

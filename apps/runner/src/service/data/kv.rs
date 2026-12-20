@@ -5,7 +5,7 @@
 
 use super::live_env_guard;
 use crate::api_error::ApiError;
-use crate::host::storage;
+use crate::data::storage;
 use crate::models::Environment;
 use crate::service::projects::app_or_404;
 use crate::AppState;
@@ -26,7 +26,7 @@ fn kv_error(error: anyhow::Error) -> ApiError {
 /// instead of reaching into host. The message is already tenant-safe (it
 /// names the key rule, never internals).
 pub fn valid_key(key: &str) -> Result<(), &'static str> {
-    crate::host::storage::kv::valid_key(key)
+    crate::data::storage::kv::valid_key(key)
 }
 
 /// KV namespaces bound in the target's deployed config.
@@ -69,7 +69,7 @@ pub async fn kv_keys(
     limit: usize,
 ) -> Result<storage::kv::KvPage, ApiError> {
     let (app, namespace_id) = kv_namespace(state, id, env, binding).await?;
-    let store = crate::host::storage::TargetStore { app: &app, env };
+    let store = crate::data::storage::TargetStore { app: &app, env };
     storage::kv::kv_list(
         &state.config,
         &state.pool,
@@ -92,7 +92,7 @@ pub async fn kv_get(
     key: &str,
 ) -> Result<Vec<u8>, ApiError> {
     let (app, namespace_id) = kv_namespace(state, id, env, binding).await?;
-    let store = crate::host::storage::TargetStore { app: &app, env };
+    let store = crate::data::storage::TargetStore { app: &app, env };
     storage::kv::kv_get(&state.config, &state.pool, store, &namespace_id, key)
         .await
         .map_err(kv_error)
@@ -110,7 +110,7 @@ pub async fn kv_put(
 ) -> Result<(), ApiError> {
     let (app, namespace_id) = kv_namespace(state, id, env, binding).await?;
     crate::service::fence::require_writable(&state.pool, &app.id).await?;
-    let store = crate::host::storage::TargetStore { app: &app, env };
+    let store = crate::data::storage::TargetStore { app: &app, env };
     let _mutation = crate::service::mutation_gate::acquire(&state.pool, &app.id).await?;
     let _live = live_env_guard(&state.procs, &state.pool, &app.id, env).await?;
     storage::kv::kv_put(&state.config, &state.pool, store, &namespace_id, key, value)
@@ -128,7 +128,7 @@ pub async fn kv_delete(
 ) -> Result<(), ApiError> {
     let (app, namespace_id) = kv_namespace(state, id, env, binding).await?;
     crate::service::fence::require_writable(&state.pool, &app.id).await?;
-    let store = crate::host::storage::TargetStore { app: &app, env };
+    let store = crate::data::storage::TargetStore { app: &app, env };
     let _mutation = crate::service::mutation_gate::acquire(&state.pool, &app.id).await?;
     let _live = live_env_guard(&state.procs, &state.pool, &app.id, env).await?;
     storage::kv::kv_delete(&state.config, &state.pool, store, &namespace_id, key)

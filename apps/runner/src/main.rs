@@ -11,23 +11,29 @@ mod auth;
 mod authority;
 mod config;
 mod config_fingerprint;
+mod credentials;
+mod data;
 mod db;
+mod deploy;
 mod deployment_target;
 mod dns;
+mod edge;
 mod email;
+mod fleet;
+mod git;
 mod host;
 mod identity;
-mod lifecycle;
 mod migrate;
 mod models;
-mod protection;
-mod replay_scenario;
+mod replay;
+mod sandbox;
 mod schema_version;
 mod service;
 mod telemetry;
 #[cfg(test)]
 mod testutil;
-mod void_cmd;
+mod transfer;
+mod void;
 mod workflows;
 
 use std::collections::HashSet;
@@ -36,9 +42,9 @@ use std::sync::{atomic::AtomicBool, Arc};
 use sqlx::SqlitePool;
 
 use crate::config::Config;
-use crate::host::logs::LogState;
-use crate::host::supervisor::ProcMap;
-use crate::lifecycle::DEPLOY_STUCK_MS;
+use crate::deploy::lifecycle::DEPLOY_STUCK_MS;
+use crate::fleet::supervisor::ProcMap;
+use crate::telemetry::logs::LogState;
 
 /// Why `/ready` answers 503. One closed type so the four independent signals
 /// cannot be combined into an unrepresentable mix: the gate is `Ready` only
@@ -131,14 +137,14 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub procs: ProcMap,
     pub logs: LogState,
-    pub deploying: host::deploy::Deploying,
+    pub deploying: crate::deploy::Deploying,
     /// Broadcast when the ingest tick appends OTel log rows: the log stream
     /// wakes on this instead of polling (spec T3.3).
     pub log_notify: tokio::sync::watch::Sender<u64>,
-    pub wal: host::git_store::GitWal,
+    pub wal: crate::git::git_store::GitWal,
     /// Push-driven tip notifications (T2.2): the Git adapter and web commits
     /// send here, the reconcile loop drains every tick and deploys.
-    pub tip_tx: host::tips::TipSender,
+    pub tip_tx: crate::git::tips::TipSender,
     /// Set after the first successful reconcile pass (fleets spawned,
     /// Caddyfile written). Gates /ready so the edge never routes to a
     /// runner whose tenants are still cold-booting.
@@ -156,8 +162,8 @@ pub struct AppState {
     /// Process start (whole hours of uptime go into the instance heartbeat).
     pub started_at: chrono::DateTime<chrono::Utc>,
     /// Parsed per-deploy source maps for error symbolication, bounded
-    /// (`host::sourcemaps::SourceMapCache`).
-    pub source_maps: host::sourcemaps::SourceMapCache,
+    /// (`crate::telemetry::sourcemaps::SourceMapCache`).
+    pub source_maps: crate::telemetry::sourcemaps::SourceMapCache,
 }
 
 /// Sleep `duration`, waking early when `shutdown` fires: true when the full
@@ -193,16 +199,16 @@ async fn main() -> anyhow::Result<()> {
     // `recover`/`setup-code` CLIs are gone with the control worker.
     if argv.first().map(String::as_str) == Some("telemetry") {
         let config = Config::from_env()?;
-        return telemetry::run(&config, &argv[1..]).await;
+        return telemetry::cli::run(&config, &argv[1..]).await;
     }
     if argv.first().map(String::as_str) == Some("void") {
         let config = Config::from_env()?;
-        return void_cmd::run(&config, &argv[1..]).await;
+        return void::void_cmd::run(&config, &argv[1..]).await;
     }
     // The sandbox relay runs from this same binary in its own container: no
     // config, no logging setup, nothing started — it must not need runner env.
     if argv.first().map(String::as_str) == Some("sandbox-relay") {
-        return host::sandbox::relay::run_standalone(&argv[1..]).await;
+        return crate::sandbox::relay::run_standalone(&argv[1..]).await;
     }
     // GitHub outage cutover gate (stack spec §6.2): drain the mirror
     // queue exactly once, run one reconcile tick, and exit with the pass
@@ -212,7 +218,7 @@ async fn main() -> anyhow::Result<()> {
         && argv.get(1).map(String::as_str) == Some("--once")
     {
         let config = Config::from_env()?;
-        std::process::exit(host::mirror::reconcile_once(&config).await);
+        std::process::exit(crate::git::mirror::reconcile_once(&config).await);
     }
 
     tracing_subscriber::fmt()
@@ -226,14 +232,14 @@ async fn main() -> anyhow::Result<()> {
     // Cloud project uids must resolve in /etc/passwd before any tenant build
     // or fleet starts (Node's `os.userInfo()` throws without an entry), and
     // before the API reports ready. Root only; a non-root dev runner no-ops.
-    host::cloud_uids::materialize_for_boot(&config)?;
+    crate::fleet::cloud_uids::materialize_for_boot(&config)?;
     let _volume_lock = schema_version::lock_volume(&config.database_url)?;
     schema_version::check_existing(&config.database_url).await?;
     tokio::fs::create_dir_all(&config.work_dir).await.ok();
     // A killed runner skips every spool `Drop`: clear the push-spool
     // leftovers before serving, so they cannot pile up across crashes.
     let swept =
-        crate::host::git_http::sweep_orphaned_spools(&crate::host::git_http::spool_dir(&config))
+        crate::git::git_http::sweep_orphaned_spools(&crate::git::git_http::spool_dir(&config))
             .await;
     if swept > 0 {
         tracing::info!(swept, "swept orphaned push spools on boot");
@@ -297,11 +303,11 @@ async fn main() -> anyhow::Result<()> {
         .map(|m| m.len() == 0)
         .unwrap_or(true);
     let prior = if fresh_db {
-        host::master_key::PriorState::Fresh
+        crate::credentials::master_key::PriorState::Fresh
     } else {
-        host::master_key::PriorState::HasEncryptedData
+        crate::credentials::master_key::PriorState::HasEncryptedData
     };
-    let loaded_key = host::master_key::load_or_init(&data_dir, prior)?;
+    let loaded_key = crate::credentials::master_key::load_or_init(&data_dir, prior)?;
     tracing::info!(
         created = loaded_key.created,
         from_env = loaded_key.from_env,
@@ -368,11 +374,11 @@ async fn main() -> anyhow::Result<()> {
     // standalone. Idempotent CREATEs on every boot, like the metrics schema.
     crate::deployment_target::store::apply_schema(&pool).await?;
     crate::api::github_webhook::ensure_schema(&pool).await?;
-    host::reconcile::ensure_schema(&pool).await?;
+    crate::fleet::reconcile::ensure_schema(&pool).await?;
     // Farol project sandboxes (stack spec §8.2): the two tables `sandbox_mgr`
     // owns. Idempotent CREATEs, like the schemas above; entry points also
     // re-apply it so no request depends on boot order.
-    host::sandbox_mgr::ensure_schema(&pool).await?;
+    crate::sandbox::sandbox_mgr::ensure_schema(&pool).await?;
     // One-time durable `log_bytes` aggregates from the surviving log rings
     // (rows captured before the aggregate table existed). Runs before any
     // fleet log reader or metrics tick spawns, so no writer can interleave
@@ -412,7 +418,7 @@ async fn main() -> anyhow::Result<()> {
     // A missing binary refuses only when sandboxes are enabled (fleets
     // spawn through it); with sandboxes off the boot warns and `/ready`
     // reports the pin unverified.
-    match host::sandbox::engine::manifest::boot::run_boot_check(&config.cello_bin) {
+    match crate::sandbox::engine::manifest::boot::run_boot_check(&config.cello_bin) {
         Ok(report) => {
             tracing::info!(
                 cello = %report.cello_version,
@@ -425,21 +431,21 @@ async fn main() -> anyhow::Result<()> {
                     "cello does not advertise --require-drain-proof; /ready will refuse and migration quiesce cannot certify"
                 );
             }
-            host::sandbox::engine::manifest::boot::record(report);
+            crate::sandbox::engine::manifest::boot::record(report);
         }
-        Err(host::sandbox::engine::manifest::boot::BootError::Rejected(detail)) => {
+        Err(crate::sandbox::engine::manifest::boot::BootError::Rejected(detail)) => {
             anyhow::bail!("engine manifest rejected: refusing boot: {detail}");
         }
-        Err(host::sandbox::engine::manifest::boot::BootError::Missing(detail)) => {
+        Err(crate::sandbox::engine::manifest::boot::BootError::Missing(detail)) => {
             if config.sandbox_disabled {
                 tracing::warn!("{detail}: sandboxes disabled, continuing unverified");
-                host::sandbox::engine::manifest::boot::record(
-                    host::sandbox::engine::manifest::boot::BootReport {
+                crate::sandbox::engine::manifest::boot::record(
+                    crate::sandbox::engine::manifest::boot::BootReport {
                         cello_version: "unknown".to_string(),
-                        manifest_version: host::sandbox::engine::manifest::MANIFEST_VERSION
+                        manifest_version: crate::sandbox::engine::manifest::MANIFEST_VERSION
                             .to_string(),
-                        sha256: host::sandbox::engine::manifest::sha256_of(
-                            host::sandbox::engine::manifest::VENDORED.as_bytes(),
+                        sha256: crate::sandbox::engine::manifest::sha256_of(
+                            crate::sandbox::engine::manifest::VENDORED.as_bytes(),
                         ),
                         verified: false,
                         detail: detail.clone(),
@@ -483,20 +489,20 @@ async fn main() -> anyhow::Result<()> {
     if !swept.is_empty() {
         tracing::info!(swept = swept.len(), "swept stalled deploys on boot");
         // A stalled row spends the automatic-deploy budget like a failure.
-        crate::host::auto_deploy::note_stalled(&pool, &swept).await;
+        crate::deploy::auto_deploy::note_stalled(&pool, &swept).await;
     }
     // A restart mid-divert left the route hold in the database but not in
     // memory: reactivate the captured pins before the first tick rebuilds
     // the edge table, so the fleet boots the previous version instead of
     // the new, unmigrated generation. Runs before the orphan sweep below —
     // the sweep then closes the interrupted attempt row as usual.
-    crate::host::deploy::restore_interrupted_diverts(&pool, &config).await;
+    crate::deploy::restore_interrupted_diverts(&pool, &config).await;
     // Attempts the dead process left in-flight: no live run owns them (the
     // cancel registry starts empty), so every non-queued one closes as
     // failed here instead of 409ing every later upload forever. Queued
     // rows are spared — the driver below claims them on this boot.
     let orphaned = crate::deployment_target::sweep_orphaned_attempts(&pool, 0, None, &|id| {
-        crate::host::cancel::CANCELS.contains(id)
+        crate::deploy::cancel::CANCELS.contains(id)
     })
     .await
     .unwrap_or_default();
@@ -507,7 +513,7 @@ async fn main() -> anyhow::Result<()> {
     // deploy rows, mark the target failed, and give a Void deployment's
     // event stream its terminal error event. The attempt rows are already
     // failed by the sweep, so the deploy ends failed-and-retryable.
-    crate::host::deploy::recover_orphaned_deployments(&pool, &orphaned).await;
+    crate::deploy::recover_orphaned_deployments(&pool, &orphaned).await;
 
     // Install identity for the instance heartbeat: created on first boot and
     // snapshotted with the database, so a container recreation keeps the same
@@ -571,17 +577,17 @@ async fn main() -> anyhow::Result<()> {
     // 30 s, jittered; only the storage allowance refreshes separately.
     // Remove a replay egress table left by a previous runner process before
     // any replay worker starts; a missing table is normal.
-    host::replay_egress::reset_on_boot().await;
+    crate::replay::nft_egress::reset_on_boot().await;
     // This install's id scopes the sandbox container labels, so the sweeps
     // below never touch another install's containers on a shared engine.
-    host::sandbox::set_install(host::credentials::install_tag(
+    crate::sandbox::set_install(crate::credentials::install_tag(
         &config.s3_endpoint,
         &config.s3_bucket,
         &config.aws_region,
     ));
     // What `/ready` reports as `sandbox.engineName`: the operator's engine
     // choice (`NOITE_ENGINE`), so lanes can skip engine-specific cases.
-    host::sandbox::plane::set_engine_name(config.sandbox_engine.as_str());
+    crate::sandbox::plane::set_engine_name(config.sandbox_engine.as_str());
     // Before any fleet starts (so it cannot remove a container a fresh fleet
     // just created): the previous run's fleet containers are orphans now —
     // their fleets died with the runner. Also with sandboxing switched off,
@@ -589,9 +595,9 @@ async fn main() -> anyhow::Result<()> {
     // delays boot by at most the bound. Reading this container's image here
     // too lets the engine proxy run Cello's fence from it from the start.
     let boot_pass = async {
-        let swept = host::sandbox::engine::sweep_boot().await;
+        let swept = crate::sandbox::engine::sweep_boot().await;
         if !config.sandbox_disabled {
-            host::sandbox::plane::own_container().await;
+            crate::sandbox::plane::own_container().await;
         }
         swept
     };
@@ -618,31 +624,31 @@ async fn main() -> anyhow::Result<()> {
         // share the fleet uid; dev fleets run as the runner user.
         let gateway_source = if config.tenancy.is_cloud() {
             match config.app_uid_base {
-                Some(base) => host::sandbox::gateway::SourceMatch::AppRange {
+                Some(base) => crate::sandbox::gateway::SourceMatch::AppRange {
                     base,
                     range: config.app_uid_range,
                 },
-                None => host::sandbox::gateway::SourceMatch::Deny,
+                None => crate::sandbox::gateway::SourceMatch::Deny,
             }
         } else {
             match fleet_ids {
-                Some((uid, gid)) => host::sandbox::gateway::SourceMatch::Fleet { uid, gid },
-                None => host::sandbox::gateway::SourceMatch::Any,
+                Some((uid, gid)) => crate::sandbox::gateway::SourceMatch::Fleet { uid, gid },
+                None => crate::sandbox::gateway::SourceMatch::Any,
             }
         };
         Some(tokio::spawn(async move {
-            let first = host::sandbox::plane::ensure_networks().await;
+            let first = crate::sandbox::plane::ensure_networks().await;
             if first.engine {
                 tracing::info!(subnets = ?first.subnets, "sandbox plane ensured");
-                let relay_ok = host::sandbox::relay::ensure().await;
-                host::sandbox::gateway::spawn(gateway_source, single);
+                let relay_ok = crate::sandbox::relay::ensure().await;
+                crate::sandbox::gateway::spawn(gateway_source, single);
                 let table_ok =
-                    host::sandbox::gateway::ensure_table(&first.subnets, gateway_source).await;
-                let relay_healthy = relay_ok && host::sandbox::relay::healthy().await;
-                host::sandbox::plane::record(true, first.subnets, relay_healthy, table_ok);
+                    crate::sandbox::gateway::ensure_table(&first.subnets, gateway_source).await;
+                let relay_healthy = relay_ok && crate::sandbox::relay::healthy().await;
+                crate::sandbox::plane::record(true, first.subnets, relay_healthy, table_ok);
             } else {
                 tracing::debug!("no engine; sandbox plane not ensured");
-                host::sandbox::plane::record(false, Vec::new(), false, false);
+                crate::sandbox::plane::record(false, Vec::new(), false, false);
             }
             loop {
                 if sandbox_shutdown.load(std::sync::atomic::Ordering::Relaxed) {
@@ -657,16 +663,16 @@ async fn main() -> anyhow::Result<()> {
                 if !paced || sandbox_shutdown.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
                 }
-                let nets = host::sandbox::plane::ensure_networks().await;
+                let nets = crate::sandbox::plane::ensure_networks().await;
                 if !nets.engine {
-                    host::sandbox::plane::record(false, Vec::new(), false, false);
+                    crate::sandbox::plane::record(false, Vec::new(), false, false);
                     continue;
                 }
-                let relay_ok = host::sandbox::relay::ensure().await;
+                let relay_ok = crate::sandbox::relay::ensure().await;
                 let table_ok =
-                    host::sandbox::gateway::ensure_table(&nets.subnets, gateway_source).await;
-                let relay_healthy = relay_ok && host::sandbox::relay::healthy().await;
-                host::sandbox::plane::record(true, nets.subnets, relay_healthy, table_ok);
+                    crate::sandbox::gateway::ensure_table(&nets.subnets, gateway_source).await;
+                let relay_healthy = relay_ok && crate::sandbox::relay::healthy().await;
+                crate::sandbox::plane::record(true, nets.subnets, relay_healthy, table_ok);
             }
         }))
     } else {
@@ -676,11 +682,11 @@ async fn main() -> anyhow::Result<()> {
     // runner's own cgroup (tini stays reaped, cgroups do not affect that)
     // into a leaf, so children spawned after it inherit the leaf and tenant
     // fleets can each move to their own group (SPEC, Tenant isolation).
-    host::cgroups::setup(&config.cgroup_root);
+    crate::fleet::cgroups::setup(&config.cgroup_root);
     // Builds move into their own capped leaf: a Vite/Rolldown build peaks
     // above a small box's spare memory, and the build — not a fleet — must be
     // the thing that dies when it outgrows its budget.
-    host::cgroups::setup_build(
+    crate::fleet::cgroups::setup_build(
         config.build_memory_mb,
         config.build_swap_mb,
         config.build_concurrency,
@@ -695,27 +701,27 @@ async fn main() -> anyhow::Result<()> {
     // one). It starts before the fleets, so the route a visitor hits is live
     // — or answering the starting page — for the whole boot, and nothing
     // below it can hold the tenants up.
-    host::children::ensure_bootstrap_caddyfile(&config.caddyfile_path).await?;
+    crate::fleet::children::ensure_bootstrap_caddyfile(&config.caddyfile_path).await?;
     // The edge config is static after boot: write it from platform config
     // (never from app rows), then start Caddy from it. App events push the
     // route table through the admin API and never reload. No `/load` here:
     // Caddy boots from the file just written.
-    host::caddy::write_static_caddyfile(&config).await?;
+    crate::edge::caddy::write_static_caddyfile(&config).await?;
     // A routes file written by an older runner can carry a kind this build's
     // closed set no longer knows (the retired `preview` pod route). Caddy
     // validates the file when it provisions, so it would refuse the whole
     // table and answer 503 for every host until the first push. Rebuild the
     // file from the rows first; a failure here leaves the old file for the
     // reconcile loop's first tick.
-    if let Err(e) = host::edge_table::push_routes(&pool, &config).await {
+    if let Err(e) = crate::edge::edge_table::push_routes(&pool, &config).await {
         tracing::warn!(error = %format!("{e:#}"), "edge routes rebuild before Caddy boot");
     }
-    let caddy_child = host::children::supervise_caddy(&config);
+    let caddy_child = crate::fleet::children::supervise_caddy(&config);
     // Outbound Cloudflare Tunnel (stack spec §5.1): dumb pipe to the loopback
     // edge Caddy just started; every routing/TLS/grant decision stays in
     // Caddy and the runner. Off unless `NOITE_INGRESS=tunnel`; a bad tunnel
     // config fails the boot closed rather than serving half an edge.
-    let tunnel_child = match host::tunnel::TunnelConfig::from_env() {
+    let tunnel_child = match crate::edge::tunnel::TunnelConfig::from_env() {
         Err(e) => {
             return Err(anyhow::anyhow!("tunnel ingress misconfigured: {e}"));
         }
@@ -734,12 +740,12 @@ async fn main() -> anyhow::Result<()> {
                     config.tunnel_edge_bind
                 ));
             }
-            Some(host::tunnel::supervise_tunnel(&cfg).await?)
+            Some(crate::edge::tunnel::supervise_tunnel(&cfg).await?)
         }
     };
 
-    let procs = host::supervisor::new_procs();
-    let logs = host::logs::new_state();
+    let procs = crate::fleet::supervisor::new_procs();
+    let logs = crate::telemetry::logs::new_state();
     // Before the first fleet spawns (the loop's first tick spawns them all):
     // reap the previous run's fleet processes. A runner restart without a
     // container restart — dev's
@@ -749,25 +755,25 @@ async fn main() -> anyhow::Result<()> {
     // EADDRINUSE. Bounded and never fatal: a failure only logs, and the
     // existing crash-restart path still reports. This mirrors the sandbox
     // boot sweep above, which reaps the previous run's fleet containers.
-    host::fleet_orphans::reap_previous_run(&config).await;
+    crate::fleet::fleet_orphans::reap_previous_run(&config).await;
     // Rebuild bare mirrors from S3 tip bundles when the work dir is fresh.
-    host::rehydrate::rehydrate_all(&pool, &config).await;
-    let deploying = host::deploy::new_deploying();
-    let mut metrics = host::metrics::new_state();
+    crate::transfer::rehydrate::rehydrate_all(&pool, &config).await;
+    let deploying = crate::deploy::new_deploying();
+    let mut metrics = crate::telemetry::metrics::new_state();
     // Resume telemetry aggregation where the last snapshot left off.
     match db::get_metric_watermarks(&pool).await {
-        Ok(marks) => host::metrics::set_watermarks(&mut metrics, marks),
+        Ok(marks) => crate::telemetry::metrics::set_watermarks(&mut metrics, marks),
         Err(e) => tracing::warn!(error = %e, "watermark restore"),
     }
     // Resume compaction where it left off (spec T3.5): hours due while the
     // runner was down compact on the next passes, bounded per pass.
     match db::get_compacted_hours(&pool).await {
-        Ok(marks) => host::metrics::set_compacted(&mut metrics, marks),
+        Ok(marks) => crate::telemetry::metrics::set_compacted(&mut metrics, marks),
         Err(e) => tracing::warn!(error = %e, "compaction restore"),
     }
     let ready = Arc::new(AtomicBool::new(false));
     // Push-driven tips (T2.2): the Git adapter notifies, the loop drains.
-    let (tip_tx, tip_rx) = host::tips::channel();
+    let (tip_tx, tip_rx) = crate::git::tips::channel();
     // Ingest "new logs" signal for the log stream (spec T3.3).
     let (log_tx, _log_rx) = tokio::sync::watch::channel(0u64);
     let log_tx_loop = log_tx.clone();
@@ -778,7 +784,7 @@ async fn main() -> anyhow::Result<()> {
         procs: procs.clone(),
         logs: logs.clone(),
         deploying: deploying.clone(),
-        wal: host::git_store::build_wal(&config),
+        wal: crate::git::git_store::build_wal(&config),
         tip_tx: tip_tx.clone(),
         log_notify: log_tx.clone(),
         ready: ready.clone(),
@@ -791,7 +797,7 @@ async fn main() -> anyhow::Result<()> {
             std::time::Instant::now(),
         ))),
         started_at,
-        source_maps: host::sourcemaps::SourceMapCache::new(),
+        source_maps: crate::telemetry::sourcemaps::SourceMapCache::new(),
     };
 
     // Retired workspace previews (`source.preview`, removed): an upgraded
@@ -800,12 +806,12 @@ async fn main() -> anyhow::Result<()> {
     // reconcile loop (or any request) lists environments; a failure aborts the
     // boot so the next start retries instead of running on a database whose
     // next environment read would fail.
-    let retired = host::env_teardown::retire_workspace_environments(&state).await?;
+    let retired = crate::transfer::env_teardown::retire_workspace_environments(&state).await?;
     if retired > 0 {
         tracing::info!(retired, "removed retired workspace preview environments");
         // The route table is rebuilt from the rows; land the removal before
         // the first request instead of waiting for the loop's first tick.
-        if let Err(e) = host::edge_table::push_routes(&state.pool, &state.config).await {
+        if let Err(e) = crate::edge::edge_table::push_routes(&state.pool, &state.config).await {
             tracing::warn!(error = %format!("{e:#}"), "edge push after retiring workspace previews");
         }
     }
@@ -815,10 +821,10 @@ async fn main() -> anyhow::Result<()> {
     // whose ref is gone; the reconcile loop would otherwise respawn its fleet
     // for a deleted branch. Non-fatal: a failed read or wipe logs and leaves
     // the row for the next boot.
-    let swept = host::env_teardown::sweep_orphan_branch_environments(&state).await;
+    let swept = crate::transfer::env_teardown::sweep_orphan_branch_environments(&state).await;
     if swept > 0 {
         tracing::info!(swept, "removed branch environments whose ref is gone");
-        if let Err(e) = host::edge_table::push_routes(&state.pool, &state.config).await {
+        if let Err(e) = crate::edge::edge_table::push_routes(&state.pool, &state.config).await {
             tracing::warn!(error = %format!("{e:#}"), "edge push after the orphan environment sweep");
         }
     }
@@ -832,7 +838,7 @@ async fn main() -> anyhow::Result<()> {
     {
         let state = state.clone();
         service::detached::spawn("purge:resume".to_string(), async move {
-            let report = host::purge::resume_pending(
+            let report = crate::transfer::purge::resume_pending(
                 &state.pool,
                 &state.config,
                 &state.procs,
@@ -858,7 +864,7 @@ async fn main() -> anyhow::Result<()> {
     {
         let state = state.clone();
         service::detached::spawn("rename:resume".to_string(), async move {
-            let resumed = host::rename::resume_pending_renames(
+            let resumed = crate::transfer::rename::resume_pending_renames(
                 &state.config,
                 &state.pool,
                 &state.procs,
@@ -878,7 +884,8 @@ async fn main() -> anyhow::Result<()> {
     {
         let state = state.clone();
         service::detached::spawn("ci-cache:sweep".to_string(), async move {
-            let removed = host::purge::reconcile_ci_caches(&state.config, &state.pool).await;
+            let removed =
+                crate::transfer::purge::reconcile_ci_caches(&state.config, &state.pool).await;
             if removed > 0 {
                 tracing::info!(removed, "removed orphaned CI cache volumes");
             }
@@ -888,7 +895,7 @@ async fn main() -> anyhow::Result<()> {
     // atomic mark, or a database from an older build) are marked/dropped
     // before anything can be minted on a re-created slug's prefix. Local-only
     // and non-fatal: the loop's first `sweep` does the store side.
-    match host::credentials::reconcile_orphans(&state.pool).await {
+    match crate::credentials::reconcile_orphans(&state.pool).await {
         Ok(rows) if !rows.nothing() => tracing::info!(
             keys_marked = rows.keys_marked,
             tokens_dropped = rows.tokens_dropped,
@@ -902,7 +909,7 @@ async fn main() -> anyhow::Result<()> {
 
     let cfg_loop = (*config).clone();
     let shutdown_loop = shutdown.clone();
-    tokio::spawn(host::loop_::run_forever(
+    tokio::spawn(crate::fleet::loop_::run_forever(
         pool.clone(),
         cfg_loop,
         procs.clone(),
@@ -926,7 +933,7 @@ async fn main() -> anyhow::Result<()> {
         let cfg = (*config).clone();
         let shutdown = shutdown.clone();
         tokio::spawn(async move {
-            host::reconcile::run_forever(pool, cfg, reconcile_rx, shutdown).await;
+            crate::fleet::reconcile::run_forever(pool, cfg, reconcile_rx, shutdown).await;
         });
     }
     // Target-deployment driver (stack spec §3.2): queued `target_deployment`
@@ -938,7 +945,7 @@ async fn main() -> anyhow::Result<()> {
         let cfg = (*config).clone();
         let wal = state.wal.clone();
         let shutdown = shutdown.clone();
-        tokio::spawn(host::deploy::run_target_driver_forever(
+        tokio::spawn(crate::deploy::run_target_driver_forever(
             pool,
             cfg,
             wal,
@@ -957,7 +964,7 @@ async fn main() -> anyhow::Result<()> {
         let cfg = config.clone();
         let deploying = deploying.clone();
         let shutdown = shutdown.clone();
-        tokio::spawn(host::builds::run_worker_forever(
+        tokio::spawn(crate::deploy::builds::run_worker_forever(
             pool, cfg, deploying, shutdown,
         ));
     }
@@ -965,9 +972,12 @@ async fn main() -> anyhow::Result<()> {
         // Runner-managed opt-in workspaces (SPEC Farol v2.2): the sweep is a
         // no-op while the instance policy disables sandboxes. The handle is
         // owned here and aborted with the process; in-flight execs die with it.
-        let sandbox_mgr = host::sandbox_mgr::SandboxManager::new(pool.clone(), config.clone());
-        let _sandbox_sweep =
-            host::sandbox_mgr::spawn_maintenance(sandbox_mgr, std::time::Duration::from_secs(60));
+        let sandbox_mgr =
+            crate::sandbox::sandbox_mgr::SandboxManager::new(pool.clone(), config.clone());
+        let _sandbox_sweep = crate::sandbox::sandbox_mgr::spawn_maintenance(
+            sandbox_mgr,
+            std::time::Duration::from_secs(60),
+        );
     }
     // Noite Replay queue worker (stack spec §7.2): claims queued runs through
     // the store's atomic Queued -> Preparing transition (a second worker
@@ -979,16 +989,18 @@ async fn main() -> anyhow::Result<()> {
     // flag) and requeues orphaned Preparing rows on its next boot.
     {
         let pool = pool.clone();
-        let provisioner =
-            host::side_provisioner::CelloSideProvisioner::new(pool.clone(), config.clone());
+        let provisioner = crate::replay::side_provisioner::CelloSideProvisioner::new(
+            pool.clone(),
+            config.clone(),
+        );
         let admission = Arc::new(tokio::sync::Semaphore::new(
             config.build_concurrency.max(1) as usize
         ));
         let shutdown = shutdown.clone();
-        tokio::spawn(replay_scenario::service::replay_worker(
+        tokio::spawn(replay::service::replay_worker(
             pool,
             provisioner,
-            replay_scenario::run::ReqwestSender::default(),
+            replay::run::ReqwestSender::default(),
             admission,
             shutdown,
         ));
@@ -1016,7 +1028,7 @@ async fn main() -> anyhow::Result<()> {
     // Instance heartbeat, off the boot critical path: the task sleeps ten
     // minutes before its first attempt, then checks hourly, and is a no-op
     // once the instance opts out (SPEC, telemetry).
-    tokio::spawn(host::telemetry_report::run_scheduler(
+    tokio::spawn(crate::telemetry::telemetry_report::run_scheduler(
         pool.clone(),
         config.clone(),
         started_at,
@@ -1024,7 +1036,7 @@ async fn main() -> anyhow::Result<()> {
     // Opt-out update check, off the boot critical path: the task sleeps five
     // minutes before its first attempt, then checks hourly, and is a no-op
     // once the admin opts out (SPEC, update check).
-    tokio::spawn(host::update_check::run_scheduler(
+    tokio::spawn(crate::telemetry::update_check::run_scheduler(
         pool.clone(),
         config.clone(),
     ));
@@ -1033,10 +1045,13 @@ async fn main() -> anyhow::Result<()> {
     // databases and stores one complete sample; `GET /api/v1/usage` serves it as
     // `d1_bytes`. Off the boot path, skips sleeping apps, never measures on
     // a request.
-    tokio::spawn(host::d1_usage::run_scheduler(pool.clone(), config.clone()));
+    tokio::spawn(crate::telemetry::d1_usage::run_scheduler(
+        pool.clone(),
+        config.clone(),
+    ));
     // Error spike email alerts (Void error-alert-monitor port): every tick,
     // fire due per-project alerts through the operator SMTP relay.
-    tokio::spawn(host::error_alerts::run_scheduler(
+    tokio::spawn(crate::telemetry::error_alerts::run_scheduler(
         pool.clone(),
         config.clone(),
     ));
@@ -1051,7 +1066,7 @@ async fn main() -> anyhow::Result<()> {
     // delivery fail-closed (see `github_webhook::router`). A corrupt sealed
     // row fails the boot rather than serving with half an App config.
     let webhook_secret =
-        match host::reconcile::load_app(&state.pool, config.require_master_key()?).await? {
+        match crate::fleet::reconcile::load_app(&state.pool, config.require_master_key()?).await? {
             Some(app) => crate::api::github_webhook::WebhookSecret::new(app.webhook_secret),
             None => crate::api::github_webhook::WebhookSecret::new(Vec::new()),
         };
@@ -1110,8 +1125,11 @@ async fn main() -> anyhow::Result<()> {
     // The sandbox relay belongs to this container: remove it under the same
     // budget (a leftover is replaced on the next boot, but a clean shutdown
     // leaves no orphan for the next install to sweep).
-    let relay_stop = host::sandbox::relay::remove_ours();
-    tokio::join!(host::supervisor::stop_all(&procs, budget), relay_stop);
+    let relay_stop = crate::sandbox::relay::remove_ours();
+    tokio::join!(
+        crate::fleet::supervisor::stop_all(&procs, budget),
+        relay_stop
+    );
     if let Some(tunnel) = &tunnel_child {
         tunnel.stop(std::time::Duration::from_secs(5)).await;
     }

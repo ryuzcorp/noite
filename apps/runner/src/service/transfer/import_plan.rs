@@ -18,14 +18,14 @@ use crate::config::{
     transfer_source_is_configured, Config,
 };
 use crate::host::exec;
-use crate::host::transfer::{self as storage, Keys, Store};
-use crate::host::transfer_d1::{
-    self, ArtifactGrant, D1CellState, D1Inventory, D1VerificationSet, D1VerifyError, DeclaredD1,
-    ScratchGrant, ScratchRuntime, VerifiedObject,
-};
 use crate::models::App;
 use crate::service::env::name_valid;
 use crate::service::limits;
+use crate::transfer::transfer::{self as storage, Keys, Store};
+use crate::transfer::transfer_d1::{
+    self, ArtifactGrant, D1CellState, D1Inventory, D1VerificationSet, D1VerifyError, DeclaredD1,
+    ScratchGrant, ScratchRuntime, VerifiedObject,
+};
 use crate::AppState;
 
 use super::export::CellView;
@@ -342,7 +342,7 @@ pub(crate) async fn verify_d1_for_import(
         .await
         .map_err(Failure::Storage)?;
 
-    let minted = crate::host::credentials::transfer_scratch_credentials(
+    let minted = crate::credentials::transfer_scratch_credentials(
         &state.pool,
         &state.config,
         &app.id,
@@ -383,8 +383,7 @@ pub(crate) async fn verify_d1_for_import(
     // revoking the only cleanup grant would strand tenant D1 bytes.
     if !matches!(result, Err(D1VerifyError::CleanupPending(_))) {
         if let Err(error) =
-            crate::host::credentials::release_transfer_scratch(&state.pool, &state.config, &scope)
-                .await
+            crate::credentials::release_transfer_scratch(&state.pool, &state.config, &scope).await
         {
             tracing::warn!(
                 error = %format!("{error:#}"),
@@ -534,9 +533,7 @@ pub(crate) async fn reap_cancelled_d1(
     };
     match crate::db::scoped_credential(&state.pool, &scope).await {
         Ok(Some(row)) => {
-            if let Err(error) =
-                crate::host::credentials::transfer_scratch_identity(&state.config, &row)
-            {
+            if let Err(error) = crate::credentials::transfer_scratch_identity(&state.config, &row) {
                 // The row still names an old prefix/store; reaping today's
                 // derivation would touch the wrong place and revoke the only
                 // key for the old bytes.
@@ -554,7 +551,7 @@ pub(crate) async fn reap_cancelled_d1(
     }
     // Reuse the row this attempt recorded; never mint a second key just to
     // clean up. A mismatched row means cleanup cannot be confirmed.
-    let Ok(minted) = crate::host::credentials::transfer_scratch_credentials(
+    let Ok(minted) = crate::credentials::transfer_scratch_credentials(
         &state.pool,
         &state.config,
         app_id,
@@ -625,8 +622,7 @@ pub(crate) async fn reap_cancelled_d1(
     }
     if !pending {
         if let Err(error) =
-            crate::host::credentials::release_transfer_scratch(&state.pool, &state.config, &scope)
-                .await
+            crate::credentials::release_transfer_scratch(&state.pool, &state.config, &scope).await
         {
             tracing::warn!(
                 error = %format!("{error:#}"),
@@ -1125,7 +1121,7 @@ mod tests {
 
     use crate::api::tests::Harness;
     use crate::config::{TransferDestination, TransferScratch, TransferSourceHost};
-    use crate::host::credentials::Credentials;
+    use crate::credentials::Credentials;
     use crate::testutil::spawn_stateful_s3_stub;
 
     #[test]

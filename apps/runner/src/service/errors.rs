@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::api_error::ApiError;
 use crate::db;
-use crate::host::errors::{ingest_sdk, Frame, SdkEvent};
 use crate::models::{ErrorIssue, IssueStatus};
+use crate::telemetry::errors::{ingest_sdk, Frame, SdkEvent};
 use crate::AppState;
 
 use super::environments::role_ok;
@@ -290,10 +290,10 @@ pub async fn get(
     // cannot fan out S3 or burn the executor, and the rest renders raw.
     let bucket = state.config.s3_bucket.clone();
     let prefix =
-        crate::host::sourcemaps::error_maps_prefix(&scope.slug, scope.env_label.as_deref());
-    let mut budget = crate::host::sourcemaps::SymbolicateBudget::for_read();
+        crate::telemetry::sourcemaps::error_maps_prefix(&scope.slug, scope.env_label.as_deref());
+    let mut budget = crate::telemetry::sourcemaps::SymbolicateBudget::for_read();
     for event in events.iter_mut() {
-        crate::host::sourcemaps::symbolicate_frames(
+        crate::telemetry::sourcemaps::symbolicate_frames(
             &state.source_maps,
             &state.config,
             &bucket,
@@ -336,7 +336,7 @@ pub(crate) async fn triage(
 ) -> Result<u64, ApiError> {
     let status = parse_status(status)?;
     let scope = super::observe::telemetry_scope(&state.pool, id, environment).await?;
-    let now = crate::host::metrics::now_us();
+    let now = crate::telemetry::metrics::now_us();
     db::set_error_status(
         &state.pool,
         &scope.app_id,
@@ -482,7 +482,7 @@ pub async fn ingest(state: &AppState, batch: SdkIngestBatch) -> Result<Vec<Strin
         .await
         .map_err(ApiError::from_anyhow)?;
     if inserted > 0 {
-        let now = crate::host::error_alerts::now_ms();
+        let now = crate::telemetry::error_alerts::now_ms();
         let first = batch
             .events
             .first()
@@ -490,7 +490,7 @@ pub async fn ingest(state: &AppState, batch: SdkIngestBatch) -> Result<Vec<Strin
             .filter(|timestamp| *timestamp > 0)
             .map(|timestamp| timestamp.div_euclid(1000))
             .unwrap_or(now);
-        if let Err(err) = crate::host::error_alerts::record_occurrences(
+        if let Err(err) = crate::telemetry::error_alerts::record_occurrences(
             &state.pool,
             &app_id,
             inserted,
@@ -524,16 +524,16 @@ mod tests {
         let pool = crate::db::connect(&config.database_url)
             .await
             .expect("connect db");
-        let (tip_tx, _tip_rx) = crate::host::tips::channel();
+        let (tip_tx, _tip_rx) = crate::git::tips::channel();
         let (log_notify, _log_rx) = tokio::sync::watch::channel(0u64);
         let state = AppState {
             pool,
             config: config.clone(),
-            procs: crate::host::supervisor::new_procs(),
-            logs: crate::host::logs::new_state(),
-            deploying: crate::host::deploy::new_deploying(),
+            procs: crate::fleet::supervisor::new_procs(),
+            logs: crate::telemetry::logs::new_state(),
+            deploying: crate::deploy::new_deploying(),
             log_notify,
-            wal: crate::host::git_store::build_wal(&config),
+            wal: crate::git::git_store::build_wal(&config),
             tip_tx,
             ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             isolation: Arc::new(tokio::sync::RwLock::new(

@@ -2,7 +2,7 @@
 
 use crate::api_error::ApiError;
 use crate::db;
-use crate::host::deploy;
+use crate::deploy;
 use crate::models::Deploy;
 use crate::AppState;
 
@@ -55,14 +55,14 @@ pub async fn cancel(state: &AppState, id: &str, deploy_id: &str) -> Result<(), A
     if !in_flight {
         return Err(ApiError::conflict("deploy is not in flight"));
     }
-    match crate::host::cancel::CANCELS.cancel(deploy_id) {
-        crate::host::cancel::CancelOutcome::Signalled => return Ok(()),
+    match crate::deploy::cancel::CANCELS.cancel(deploy_id) {
+        crate::deploy::cancel::CancelOutcome::Signalled => return Ok(()),
         // The new generation is already on the fleet; only a new deploy (or a
         // rollback) replaces it now.
-        crate::host::cancel::CancelOutcome::Committed => {
+        crate::deploy::cancel::CancelOutcome::Committed => {
             return Err(ApiError::conflict("deploy is past the point of no return"));
         }
-        crate::host::cancel::CancelOutcome::Missing => {}
+        crate::deploy::cancel::CancelOutcome::Missing => {}
     }
     // No live token: the process running this row is gone.
     let closed = db::mark_deploy_cancelled(&state.pool, &app.id, deploy_id)
@@ -71,7 +71,7 @@ pub async fn cancel(state: &AppState, id: &str, deploy_id: &str) -> Result<(), A
     if !closed {
         return Err(ApiError::conflict("deploy is not in flight"));
     }
-    let summary = crate::host::cancel::CANCELLED;
+    let summary = crate::deploy::cancel::CANCELLED;
     let outcome = match row.environment_id.as_deref() {
         Some(env_id) => {
             db::write_environment_status(
@@ -111,8 +111,8 @@ pub struct PreparedRollback {
     pub key: String,
     pool: sqlx::SqlitePool,
     cfg: std::sync::Arc<crate::config::Config>,
-    procs: crate::host::supervisor::ProcMap,
-    logs: crate::host::logs::LogState,
+    procs: crate::fleet::supervisor::ProcMap,
+    logs: crate::telemetry::logs::LogState,
     deploying: deploy::Deploying,
 }
 
@@ -307,8 +307,8 @@ pub struct PreparedBranchDeploy {
     app: crate::models::App,
     pool: sqlx::SqlitePool,
     cfg: std::sync::Arc<crate::config::Config>,
-    procs: crate::host::supervisor::ProcMap,
-    logs: crate::host::logs::LogState,
+    procs: crate::fleet::supervisor::ProcMap,
+    logs: crate::telemetry::logs::LogState,
     deploying: deploy::Deploying,
 }
 
@@ -367,10 +367,10 @@ pub async fn prepare_branch_deploy(
         ));
     }
     let branch = branch_ref(reference)?;
-    let bare = crate::host::forge::read_mirror(state, &app.slug)
+    let bare = crate::git::forge::read_mirror(state, &app.slug)
         .await
         .map_err(ApiError::from_anyhow)?;
-    let sha = crate::host::forge::resolve_user_ref(&bare, &branch)
+    let sha = crate::git::forge::resolve_user_ref(&bare, &branch)
         .await
         .map_err(|e| {
             let msg = format!("{e:#}");
@@ -409,7 +409,7 @@ pub async fn prepare_branch_deploy(
 /// Deploy one branch's current tip to production, once. The production
 /// branch itself (and the automatic tip pipeline) is not touched: a later
 /// push to it deploys exactly as before, which is the rollback rule in
-/// `host::loop_::sweep_needs_tip` (a git tip the history already built is
+/// `crate::fleet::loop_::sweep_needs_tip` (a git tip the history already built is
 /// never pulled back over a release).
 ///
 /// `reference` is a branch name (`main`) or its full ref
@@ -435,8 +435,7 @@ pub async fn deploy_branch(
 fn recorded_branch_ref(reference: Option<&str>) -> Option<&str> {
     let reference = reference?;
     let name = reference.strip_prefix("refs/heads/")?;
-    if !crate::host::forge::valid_branch_name(name)
-        || crate::host::forge::is_reserved_ref(reference)
+    if !crate::git::forge::valid_branch_name(name) || crate::git::forge::is_reserved_ref(reference)
     {
         return None;
     }
@@ -457,7 +456,7 @@ fn branch_ref(reference: &str) -> Result<String, ApiError> {
     // A branch name, never a full ref in disguise: `refs/heads/refs/…` would
     // resolve under `refs/heads/refs/…`, shadowing the reserved namespaces.
     let branch = name.strip_prefix("refs/heads/").unwrap_or(name);
-    if !crate::host::forge::valid_user_branch_name(branch) {
+    if !crate::git::forge::valid_user_branch_name(branch) {
         return Err(ApiError::bad("deploy ref must be a branch"));
     }
     Ok(format!("refs/heads/{branch}"))

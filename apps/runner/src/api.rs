@@ -2,9 +2,9 @@
 //! lives in `api::router`, which addresses every handler through the
 //! re-exports below.
 //!
-//! Where handlers live: edge handlers (`host/edge.rs`: `edge_fallback`,
-//! `tls_ask`, `wake`) and git smart-HTTP handlers (`host/git_http.rs`)
-//! deliberately live with their host subsystem; everything else lives in
+//! Where handlers live: edge handlers (`edge/edge.rs`: `edge_fallback`,
+//! `tls_ask`, `wake`) and git smart-HTTP handlers (`git/git_http.rs`)
+//! deliberately live with their domain subsystem; everything else lives in
 //! `api/`.
 pub mod admin;
 pub mod apps;

@@ -38,7 +38,7 @@ use super::{
     write_audit, AuditEntry, GrantMeta, NewEntitlement, NewGrant, Resource, RevokeResolution,
     Scope, ADMIN_MUTATE,
 };
-use crate::host::master_key::MasterKey;
+use crate::credentials::master_key::MasterKey;
 use crate::models::new_id;
 const USAGE: &str = "usage:
   admin init [--display <name>]
@@ -1025,7 +1025,7 @@ async fn exec_op(
         ));
     }
     // Reissue owns its own [`db::mutate_fence`] inside
-    // [`crate::host::credentials::reissue_undecryptable`], so it runs
+    // [`crate::credentials::reissue_undecryptable`], so it runs
     // outside the [`ADMIN_MUTATE`] transaction below — nesting the two
     // fences could deadlock. Like every other mutation it reports `true`
     // so the socket server marks state sync dirty.
@@ -1054,7 +1054,7 @@ async fn exec_reissue(
         master.context("instance master key is not loaded; refusing sealed-credential reissue")?;
     let mut cfg = crate::config::Config::from_env().context("process config")?;
     cfg.master_key = Some(master.clone());
-    let report = crate::host::credentials::reissue_undecryptable(pool, &cfg).await?;
+    let report = crate::credentials::reissue_undecryptable(pool, &cfg).await?;
     Ok(serde_json::json!({
         "scoped_marked_revoking": report.scoped_marked_revoking,
         "operator_tokens_dropped": report.operator_tokens_dropped,
@@ -1063,12 +1063,12 @@ async fn exec_reissue(
 
 /// Load the instance master key the same way the daemon boot does
 /// (`NOITE_MASTER_KEY` or the generated `<db-dir>/master.key`, via
-/// [`crate::host::master_key::load_or_init`]): the admin socket server
+/// [`crate::credentials::master_key::load_or_init`]): the admin socket server
 /// holds no `Config`, so the reissue op re-derives it from process config
 /// per connection. Any failure (missing or rotated key while sealed data
 /// exists) fails the reissue closed.
 fn load_process_master_key() -> anyhow::Result<MasterKey> {
-    use crate::host::master_key::{load_or_init, PriorState};
+    use crate::credentials::master_key::{load_or_init, PriorState};
     let cfg = crate::config::Config::from_env().context("process config")?;
     let db_file = cfg
         .database_url
@@ -2519,7 +2519,7 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         let (pool, _guard) = pool().await;
         let op = parse_op(&args(&["reissue"])).expect("parse");
-        let key = crate::host::master_key::test_key();
+        let key = crate::credentials::master_key::test_key();
         let (report, mutated) = exec_op(&pool, &op, "t", Some(&key), None)
             .await
             .expect("reissue");
