@@ -103,34 +103,39 @@ pub struct TargetAttempt {
     pub workload_identity: Option<WorkloadIdentity>,
 }
 
-/// Build the served identity from a v1 row's stamped columns: all three
-/// present means the successful deploy recorded one; anything else (older
-/// rows, non-OIDC deploys) serves none.
+/// Build the served identity from a v1 row's stamped columns: the subject
+/// plus at least one issuer means the successful deploy recorded one;
+/// anything else (older rows, non-OIDC deploys) serves none. Cello reports
+/// each issuer as `null` when its binding is absent, so single-binding
+/// deploys serve a partial identity — never a constructed one.
 fn workload_identity_of(
     issuer: Option<String>,
     federated_issuer: Option<String>,
     subject: Option<String>,
 ) -> Option<WorkloadIdentity> {
-    match (issuer, federated_issuer, subject) {
-        (Some(issuer), Some(federated_issuer), Some(subject)) => Some(WorkloadIdentity {
-            issuer,
-            federated_issuer,
-            subject,
-        }),
-        _ => None,
+    let subject = subject?;
+    if issuer.is_none() && federated_issuer.is_none() {
+        return None;
     }
+    Some(WorkloadIdentity {
+        issuer,
+        federated_issuer,
+        subject,
+    })
 }
 
 /// Workload identity of one OIDC deployment: the Cello account issuer the
 /// fleet publishes, the federated issuer, and the worker subject it mints
-/// tokens for.
+/// tokens for. Either issuer is absent when the deployment declares only
+/// the other binding (Cello reports `null`); the subject is always
+/// present.
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkloadIdentity {
     /// The account issuer (`<origin>/_cello/oidc/accounts/<id>`).
-    pub issuer: String,
+    pub issuer: Option<String>,
     /// The federated issuer (`<issuer>/federated`).
-    pub federated_issuer: String,
+    pub federated_issuer: Option<String>,
     /// The worker subject Cello mints (`worker:<id>`).
     pub subject: String,
 }

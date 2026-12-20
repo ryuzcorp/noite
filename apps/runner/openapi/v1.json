@@ -7382,15 +7382,21 @@
         "type": "object"
       },
       "WorkloadIdentity": {
-        "description": "Workload identity of one OIDC deployment: the Cello account issuer the\nfleet publishes, the federated issuer, and the worker subject it mints\ntokens for.",
+        "description": "Workload identity of one OIDC deployment: the Cello account issuer the\nfleet publishes, the federated issuer, and the worker subject it mints\ntokens for. Either issuer is absent when the deployment declares only\nthe other binding (Cello reports `null`); the subject is always\npresent.",
         "properties": {
           "federatedIssuer": {
             "description": "The federated issuer (`<issuer>/federated`).",
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "issuer": {
             "description": "The account issuer (`<origin>/_cello/oidc/accounts/<id>`).",
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "subject": {
             "description": "The worker subject Cello mints (`worker:<id>`).",
@@ -7398,8 +7404,6 @@
           }
         },
         "required": [
-          "issuer",
-          "federatedIssuer",
           "subject"
         ],
         "type": "object"

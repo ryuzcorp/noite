@@ -796,9 +796,10 @@ mod tests {
         let pool = crate::db::connect("sqlite::memory:").await.expect("db");
         let app = seed_app(&pool, "workload").await;
         let mk_identity = || crate::deploy::oidc_identity::WorkloadIdentity {
-            issuer: "https://shop.example/_cello/oidc/accounts/noite-p-x".to_string(),
-            federated_issuer: "https://shop.example/_cello/oidc/accounts/noite-p-x/federated"
-                .to_string(),
+            issuer: Some("https://shop.example/_cello/oidc/accounts/noite-p-x".to_string()),
+            federated_issuer: Some(
+                "https://shop.example/_cello/oidc/accounts/noite-p-x/federated".to_string(),
+            ),
             subject: "worker:0123456789abcdef0123456789abcdef".to_string(),
         };
         let row = upsert_deploy(

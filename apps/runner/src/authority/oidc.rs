@@ -1392,7 +1392,7 @@ pub async fn live_project_identity(
         "SELECT d.app_id, d.workload_issuer, d.workload_federated_issuer, d.workload_subject \
          FROM deploy d JOIN app a ON a.id = d.app_id \
          WHERE d.status = 'success' AND d.environment_id IS NULL \
-           AND d.workload_issuer IS NOT NULL AND d.workload_subject IS NOT NULL \
+           AND d.workload_subject IS NOT NULL \
            AND (d.workload_issuer = ? OR d.workload_federated_issuer = ?) \
          ORDER BY d.created_at DESC LIMIT 8",
     )
@@ -2952,6 +2952,30 @@ mod workload_tests {
             .await
             .is_err());
         assert!(run_workload_exchange(&pool, "", AUD, now()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn federated_only_deploys_match_by_federated_issuer() {
+        let (pool, _guard) = pool().await;
+        let key = ec_key("wl-1");
+        let fleet = spawn_fleet("noite-p-app1", key.jwks.clone()).await;
+        seed_project(&pool, "app1", "shop", fleet.port, &fleet.issuer, SUB).await;
+        // A federated-only deploy reports a null account issuer: the row
+        // still matches on the federated issuer.
+        sqlx::query("UPDATE deploy SET workload_issuer = NULL WHERE app_id = 'app1'")
+            .execute(&pool)
+            .await
+            .expect("null issuer");
+        let identity = live_project_identity(&pool, &fleet.federated_issuer)
+            .await
+            .expect("lookup")
+            .expect("match");
+        assert_eq!(identity.app_id, "app1");
+        assert_eq!(identity.subjects, vec![SUB.to_string()]);
+        assert!(live_project_identity(&pool, &fleet.issuer)
+            .await
+            .expect("lookup")
+            .is_none());
     }
 
     #[tokio::test]

@@ -991,10 +991,10 @@ function awsSnippet(issuer: string, subject: string): string {
 }`;
 }
 
-function gcpSnippet(issuer: string, subject: string): string {
+function gcpSnippet(federatedIssuer: string, subject: string): string {
   return `gcloud iam workload-identity-pools providers create-oidc wl-provider \\
   --workload-identity-pool=projects/<number>/locations/global/workloadIdentityPools/<pool> \\
-  --issuer-uri="${issuer}/federated" \\
+  --issuer-uri="${federatedIssuer}" \\
   --attribute-mapping="google.subject=assertion.sub" \\
   --attribute-condition="assertion.sub == '${subject}'"`;
 }
@@ -1032,18 +1032,22 @@ function WorkloadIdentitySection({ identity }: { identity?: WorkloadIdentity | n
     <Section title="Workload identity">
       <Panel>
         <div class={stylex.attrs(styles.prodGrid).class}>
-          <div class={stylex.attrs(styles.metaCell).class}>
-            <span class={stylex.attrs(styles.metaLabel).class}>Issuer</span>
-            <span class={stylex.attrs(styles.metaValue).class}>
-              <Mono title={identity.issuer}>{identity.issuer}</Mono>
-            </span>
-          </div>
-          <div class={stylex.attrs(styles.metaCell).class}>
-            <span class={stylex.attrs(styles.metaLabel).class}>Federated issuer</span>
-            <span class={stylex.attrs(styles.metaValue).class}>
-              <Mono title={identity.federatedIssuer}>{identity.federatedIssuer}</Mono>
-            </span>
-          </div>
+          {identity.issuer === undefined ? null : (
+            <div class={stylex.attrs(styles.metaCell).class}>
+              <span class={stylex.attrs(styles.metaLabel).class}>Issuer</span>
+              <span class={stylex.attrs(styles.metaValue).class}>
+                <Mono title={identity.issuer}>{identity.issuer}</Mono>
+              </span>
+            </div>
+          )}
+          {identity.federatedIssuer === undefined ? null : (
+            <div class={stylex.attrs(styles.metaCell).class}>
+              <span class={stylex.attrs(styles.metaLabel).class}>Federated issuer</span>
+              <span class={stylex.attrs(styles.metaValue).class}>
+                <Mono title={identity.federatedIssuer}>{identity.federatedIssuer}</Mono>
+              </span>
+            </div>
+          )}
           <div class={stylex.attrs(styles.metaCell).class}>
             <span class={stylex.attrs(styles.metaLabel).class}>Subject</span>
             <span class={stylex.attrs(styles.metaValue).class}>
@@ -1052,20 +1056,24 @@ function WorkloadIdentitySection({ identity }: { identity?: WorkloadIdentity | n
           </div>
         </div>
         <div class={stylex.attrs(styles.prodGrid).class}>
-          <div class={stylex.attrs(styles.metaCell).class}>
-            <span class={stylex.attrs(styles.metaLabel).class}>AWS trust policy</span>
-            <CodeBlock
-              label="AWS IAM trust policy"
-              text={awsSnippet(identity.issuer, identity.subject)}
-            />
-          </div>
-          <div class={stylex.attrs(styles.metaCell).class}>
-            <span class={stylex.attrs(styles.metaLabel).class}>GCP provider</span>
-            <CodeBlock
-              label="GCP workload identity provider"
-              text={gcpSnippet(identity.issuer, identity.subject)}
-            />
-          </div>
+          {identity.issuer === undefined ? null : (
+            <div class={stylex.attrs(styles.metaCell).class}>
+              <span class={stylex.attrs(styles.metaLabel).class}>AWS trust policy</span>
+              <CodeBlock
+                label="AWS IAM trust policy"
+                text={awsSnippet(identity.issuer, identity.subject)}
+              />
+            </div>
+          )}
+          {identity.federatedIssuer === undefined ? null : (
+            <div class={stylex.attrs(styles.metaCell).class}>
+              <span class={stylex.attrs(styles.metaLabel).class}>GCP provider</span>
+              <CodeBlock
+                label="GCP workload identity provider"
+                text={gcpSnippet(identity.federatedIssuer, identity.subject)}
+              />
+            </div>
+          )}
           <div class={stylex.attrs(styles.metaCell).class}>
             <span class={stylex.attrs(styles.metaLabel).class}>Anthropic federation rule</span>
             <CodeBlock

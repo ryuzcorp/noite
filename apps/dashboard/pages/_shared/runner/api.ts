@@ -37,10 +37,10 @@ export interface Project {
   updatedAt: string;
 }
 
-/** Workload identity the served generation publishes (OIDC deployments). */
+/** Workload identity the served generation publishes (OIDC deployments). Either issuer is absent when the deployment declares only the other binding. */
 export interface WorkloadIdentity {
-  issuer: string;
-  federatedIssuer: string;
+  issuer?: string;
+  federatedIssuer?: string;
   subject: string;
 }
 
