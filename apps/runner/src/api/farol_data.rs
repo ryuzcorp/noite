@@ -758,7 +758,7 @@ pub(crate) async fn resolve_scope(
     // is what a project grant names); an unknown address is checked against
     // the raw input so an unauthorized caller still reads 403, never a 404
     // project oracle.
-    let app = match super::farol_projects::resolve_project(&state.pool, project).await {
+    let app = match crate::service::projects::resolve_project(&state.pool, project).await {
         Ok(app) => Some(app),
         Err(ApiError::NotFound(_)) => None,
         Err(error) => return Err(scrub_error(error)),

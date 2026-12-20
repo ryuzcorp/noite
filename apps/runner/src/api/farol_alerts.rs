@@ -36,7 +36,7 @@ async fn scoped_app(
     project: &str,
     scope: Scope,
 ) -> Result<App, ApiError> {
-    super::farol_projects::resolve_scoped_project(
+    crate::service::projects::resolve_scoped_project(
         &state.pool,
         access,
         project,

@@ -429,7 +429,7 @@ pub async fn edge_fallback(State(state): State<AppState>, headers: HeaderMap) ->
     // going away.
     let deleting = app
         .as_ref()
-        .is_some_and(|app| crate::service::apps::deleting(&app.id));
+        .is_some_and(|app| crate::service::projects::deleting(&app.id));
     let app = if deleting { None } else { app };
     let Some(app) = app else {
         return match slug {

@@ -628,7 +628,7 @@ pub(super) async fn delete_user(
             .collect();
         let mut deleted_projects: Vec<String> = Vec::new();
         for app in &batch {
-            match service::apps::delete(&state, &app.id).await {
+            match service::projects::delete(&state, &app.id).await {
                 Ok(_) => {
                     deleted_projects.push(app.id.clone());
                 }

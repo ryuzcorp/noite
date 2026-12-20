@@ -24,7 +24,6 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::farol_ingest::KeyRateLimiter;
 use crate::authority::operator::{
     NewInvitation, HANDOFF_COOKIE_PREFIX, INVITATION_TTL_SECS, STATE_TTL_SECS,
 };
@@ -32,6 +31,7 @@ use crate::authority::{
     self, held_access, write_audit, Access, AuditEntry, Resource, Scope, SESSION_ABSOLUTE_SECS,
     SESSION_COOKIE,
 };
+use crate::service::limits::KeyRateLimiter;
 use crate::AppState;
 
 /// Largest auth router body accepted: invite requests and logout JSON.

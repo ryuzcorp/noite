@@ -123,7 +123,7 @@ async fn resolve(
     project: &str,
     scope: Scope,
 ) -> Result<crate::models::App, ApiError> {
-    super::farol_projects::resolve_scoped_project(
+    crate::service::projects::resolve_scoped_project(
         &state.pool,
         access,
         project,

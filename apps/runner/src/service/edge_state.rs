@@ -14,8 +14,8 @@ use crate::api_error::ApiError;
 use crate::db;
 use crate::AppState;
 
-use super::apps::app_or_404;
 use super::environments::role_ok;
+use super::projects::app_or_404;
 
 fn require(role: Option<&str>, need: &str) -> Result<(), ApiError> {
     match role {

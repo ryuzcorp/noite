@@ -34,9 +34,9 @@ use sha2::{Digest, Sha256};
 use std::{net::SocketAddr, sync::LazyLock, time::Duration, time::Instant};
 
 use crate::{
-    api::farol_ingest::KeyRateLimiter,
     authority::{self, Access, Resource, Scope},
     models::now_iso,
+    service::limits::KeyRateLimiter,
     AppState,
 };
 

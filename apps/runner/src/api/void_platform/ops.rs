@@ -480,11 +480,11 @@ pub async fn rollback_handler(
         }
     };
     let _ = target;
-    match crate::api::farol_projects::rollback_target(
+    match crate::service::deployments::rollback_target(
         &state,
         &access,
         &app.id,
-        crate::api::farol_projects::TriggerRollbackBody {
+        crate::service::deployments::TriggerRollbackBody {
             sha: row.sha.clone(),
         },
     )

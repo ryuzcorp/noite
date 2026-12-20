@@ -33,7 +33,7 @@ use crate::api_error::ApiError;
 use crate::authority::{self, Access, NewGrant, Resource, Scope};
 use crate::AppState;
 
-use super::farol_ingest::KeyRateLimiter;
+use crate::service::limits::KeyRateLimiter;
 
 /// Hard ceiling: 15 minutes (stack spec §4.3).
 pub const MAX_GRANT_TTL_SECS: i64 = 900;

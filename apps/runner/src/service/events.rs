@@ -12,7 +12,7 @@ use crate::db;
 use crate::models::{new_id, now_iso, AppEvent, AppInsight, AppUserProps};
 use crate::AppState;
 
-use super::apps::app_or_404;
+use super::projects::app_or_404;
 
 /// Validate an optional environment for the event reads: absent or empty is
 /// production (the event tables are app-scoped, not per-environment), a given

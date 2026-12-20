@@ -1,6 +1,10 @@
 //! Per-app limits (the settings panel's source): edge rate
 //! limits and the fleet memory cap override.
 
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
 use serde::{Deserialize, Serialize};
 
 use crate::api_error::ApiError;
@@ -9,8 +13,8 @@ use crate::db;
 use crate::models::AppLimit;
 use crate::AppState;
 
-use super::apps::app_or_404;
 use super::environments::role_ok;
+use super::projects::app_or_404;
 
 /// Enforce the one admin gate. A missing role is a refusal, never a default:
 /// the caller (the control UI) always knows its role, and an unknown caller
@@ -30,6 +34,71 @@ fn require(role: Option<&str>, need: &str) -> Result<(), ApiError> {
 /// Ceiling on a per-app edge limit (requests per minute): past this the
 /// module's per-client ring buffer stops being small.
 const MAX_EDGE_RPM: i64 = 600_000;
+
+/// Cap on live rate-limit buckets: attacker-chosen keys must not grow memory
+/// without bound (expired entries drop first, then one arbitrary entry —
+/// buckets only throttle, so exact eviction order is not load-bearing).
+const MAX_BUCKETS: usize = 4096;
+
+struct Bucket {
+    count: u32,
+    reset_at: Instant,
+}
+
+/// Per-key intake bound: decisions never touch another key's counter, and the
+/// map is capped so attacker-chosen keys cannot grow it without bound.
+/// Bucket keys are key digests, never attacker bytes.
+pub(crate) struct KeyRateLimiter {
+    buckets: Mutex<HashMap<[u8; 32], Bucket>>,
+    budget: u32,
+    window: Duration,
+}
+
+impl KeyRateLimiter {
+    pub(crate) fn with_budget(budget: u32, window: Duration) -> Self {
+        Self {
+            buckets: Mutex::new(HashMap::new()),
+            budget,
+            window,
+        }
+    }
+
+    /// `Ok(remaining)` when the request may proceed, `Err(retry_after)` when
+    /// the key is over budget. A poisoned lock fails open (the bound is an
+    /// abuse backstop, not an auth decision); auth stays fail-closed.
+    pub(crate) fn decision(&self, key: &str, now: Instant) -> Result<u32, Duration> {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(key.as_bytes());
+        let mut id = [0u8; 32];
+        id.copy_from_slice(&digest);
+        let mut buckets = self.buckets.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(b) = buckets.get_mut(&id) {
+            if b.reset_at > now {
+                b.count += 1;
+                if b.count > self.budget {
+                    return Err(b.reset_at.saturating_duration_since(now));
+                }
+                return Ok(self.budget - b.count);
+            }
+        }
+        if buckets.len() >= MAX_BUCKETS {
+            buckets.retain(|_, b| b.reset_at > now);
+            if buckets.len() >= MAX_BUCKETS {
+                if let Some(oldest) = buckets.keys().next().cloned() {
+                    buckets.remove(&oldest);
+                }
+            }
+        }
+        buckets.insert(
+            id,
+            Bucket {
+                count: 1,
+                reset_at: now + self.window,
+            },
+        );
+        Ok(self.budget - 1)
+    }
+}
 
 /// Bounds on a per-app fleet memory cap in MiB: below the floor cello cannot
 /// boot, so a typo'd `1` refuses loudly instead of OOM-looping the fleet.

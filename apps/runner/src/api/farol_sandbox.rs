@@ -277,8 +277,13 @@ async fn project_scope(
     access: &Access,
     project_id: &str,
 ) -> Result<crate::models::App, ApiError> {
-    super::farol_projects::resolve_scoped_project(&state.pool, access, project_id, require_sandbox)
-        .await
+    crate::service::projects::resolve_scoped_project(
+        &state.pool,
+        access,
+        project_id,
+        require_sandbox,
+    )
+    .await
 }
 
 #[utoipa::path(
@@ -296,7 +301,7 @@ async fn set_policy_handler(
     Json(body): Json<PolicyBody>,
 ) -> Result<Json<PolicyView>, ApiError> {
     require_admin(&access)?;
-    let project_id = super::farol_projects::resolve_project(&state.pool, project_id.trim())
+    let project_id = crate::service::projects::resolve_project(&state.pool, project_id.trim())
         .await?
         .id;
     sandbox_mgr::set_project_opt_in(&state.pool, &project_id, body.enabled)

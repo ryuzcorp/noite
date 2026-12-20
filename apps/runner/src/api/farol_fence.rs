@@ -954,7 +954,7 @@ mod tests {
         gate.entered.notified().await;
         // A delete claimed the app before the fence took the deploy claim and
         // is waiting behind it.
-        assert!(crate::service::apps::deleting_claim_for_test(&app.id));
+        assert!(crate::service::projects::deleting_claim_for_test(&app.id));
         gate.release.notify_one();
         let (status, body) = task.await.expect("quiesce task");
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
@@ -967,7 +967,7 @@ mod tests {
             after.state, "quiescing",
             "a queued delete must block certification"
         );
-        crate::service::apps::deleting_release_for_test(&app.id);
+        crate::service::projects::deleting_release_for_test(&app.id);
         crate::service::fence::test_gate::clear(&app.id).await;
     }
 

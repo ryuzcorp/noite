@@ -19,9 +19,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::api::farol_auth::{client_ip, PeerIp};
-use crate::api::farol_ingest::KeyRateLimiter;
 use crate::authority::webauthn::{self, Rp};
 use crate::models::now_iso;
+use crate::service::limits::KeyRateLimiter;
 use crate::AppState;
 
 use super::store::{self, normalize_binding_host, SessionUser, User};

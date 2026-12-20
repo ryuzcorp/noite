@@ -762,7 +762,7 @@ pub(crate) async fn forget_target_marker(cfg: &Config, target: &str) {
     clear_rename_marker(cfg, target).await;
 }
 
-/// The post-claim fence refusal marker: `service::apps` maps it to the same
+/// The post-claim fence refusal marker: `service::projects` maps it to the same
 /// 409 `project_quiesced` the pre-claim gate returns, instead of a 500.
 pub(crate) const FENCE_BLOCKED: &str = "a migration fence is active";
 

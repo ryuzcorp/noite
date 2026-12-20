@@ -39,7 +39,7 @@ use crate::host::{exec, forge, git_identity, import};
 use crate::models::{new_id, now_iso, App, AppSource, GitSource};
 use crate::AppState;
 
-use super::apps::app_or_404;
+use super::projects::app_or_404;
 
 /// Temp ref the fetched origin is staged under in the push mirror. Separate
 /// from the import's staging ref, so a sync can never collide with one; it is
@@ -371,7 +371,7 @@ pub(crate) async fn sync_with(
     body: &GithubSyncBody,
     protocols: import::Protocols,
 ) -> Result<GithubSyncOutcome, ApiError> {
-    if super::apps::deleting(id) {
+    if super::projects::deleting(id) {
         return Err(ApiError::conflict("the app is being deleted"));
     }
     let app = app_or_404(state, id).await?;

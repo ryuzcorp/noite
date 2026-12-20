@@ -13,7 +13,7 @@ use crate::api_error::ApiError;
 use crate::host::env_gate;
 use crate::AppState;
 
-use super::apps::app_or_404;
+use super::projects::app_or_404;
 
 /// The token the control UI hands back on `<env host>/__noite/auth?token=`.
 #[derive(Serialize)]

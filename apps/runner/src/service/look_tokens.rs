@@ -17,7 +17,7 @@ use crate::api_error::ApiError;
 use crate::db;
 use crate::AppState;
 
-use super::apps::app_or_404;
+use super::projects::app_or_404;
 
 /// Hard cap on a look-token TTL: mints are for one visitor, one page load,
 /// not standing access.

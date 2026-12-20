@@ -2,7 +2,7 @@
 //!
 //! Thin typed adapters over the same services the `/v1` routes use
 //! (`service::observe`, `service::errors`, `service::env`,
-//! `service::apps`, `service::domains`, `service::limits`), gated by the
+//! `service::projects`, `service::domains`, `service::limits`), gated by the
 //! scoped-grant middleware instead of `RUNNER_TOKEN`:
 //!
 //! - deploy history (`GET .../deployments`, keyset, newest first) and the
@@ -51,102 +51,19 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use crate::api_error::ApiError;
-use crate::authority::{self, Access, Scope};
+use crate::authority::{Access, Scope};
 use crate::db::log_journal::{LogEntry, LogQuery};
-use crate::deployment_target::{PinReason, TargetKind};
 use crate::service;
 use crate::AppState;
 
-use super::farol_projects::{Project, TargetAttempt};
-
-/// Default page size for `GET .../deployments`.
-const DEFAULT_LIMIT: u16 = 50;
-/// Hard cap: one page never carries more than this many attempts.
-const MAX_LIMIT: u16 = 100;
-/// Hard cap on one log-history read: the merged view already bounds itself
-/// to the freshest rings, this only trims the tail the dashboard renders.
-const MAX_LOG_LINES: usize = 500;
-
-/// Keyset page over one project's deployment attempts, newest first.
-/// `next_cursor` carries the next page's `cursor`, `None` on the last page.
-#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct DeploymentPage {
-    pub deployments: Vec<TargetAttempt>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_cursor: Option<String>,
-}
-
-/// Query shape of `GET .../deployments`: keyset cursor plus the filters
-/// the dashboard needs (`status` is one persisted lifecycle name,
-/// `targetId` one target row id).
-#[derive(Debug, Clone, Default, Deserialize, utoipa::IntoParams)]
-#[into_params(parameter_in = Query)]
-#[serde(rename_all = "camelCase")]
-pub struct DeploymentListQuery {
-    pub cursor: Option<String>,
-    pub limit: Option<u16>,
-    pub status: Option<String>,
-    pub target_id: Option<String>,
-}
-
-impl DeploymentListQuery {
-    fn effective_limit(&self) -> i64 {
-        self.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT) as i64
-    }
-}
-
-/// One routable target as the API serves it: the committed pointers
-/// plus the newest attempt's outcome, so the dashboard can render
-/// production + preview branches with status in one fetch.
-#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct TargetSummary {
-    /// Target row id.
-    pub id: String,
-    /// Owning project id.
-    pub project_id: String,
-    /// `production` or `preview`.
-    pub kind: String,
-    /// `production`, or `refs/heads/<branch>` for a preview.
-    pub source_ref: String,
-    /// What the target wants; `None` before the first deploy.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub desired_sha: Option<String>,
-    /// What serves traffic; `None` when never routed.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub serving_sha: Option<String>,
-    /// The attempt that produced `serving_sha`, when any.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub serving_deployment_id: Option<String>,
-    /// Monotonic generation fencing stale completions.
-    pub current_generation: i64,
-    /// Operator stop/rollback pin, when recorded.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pinned_sha: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pinned_reason: Option<String>,
-    /// Newest attempt's lifecycle, when the target has attempts.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_status: Option<String>,
-    /// Newest attempt's row id, when the target has attempts.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_deployment_id: Option<String>,
-    pub created_at: String,
-    pub updated_at: String,
-}
-
-/// One env row as the API serves it: the name always travels, the value only
-/// when it is not a secret. Masked rows carry `value: ""` with
-/// `secret: true`, so a missing value and a redacted one read the same.
-#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct EnvVarView {
-    pub name: String,
-    pub value: String,
-    pub secret: bool,
-    pub updated_at: String,
-}
+use crate::service::deployments::{
+    require_project_read, DeploymentListQuery, DeploymentPage, TargetAttempt, TargetSummary,
+};
+use crate::service::environments::EnvVarView;
+use crate::service::projects::{
+    audit_result, require_mutation, scrub, PatchSettingsBody, ProjectSettings, PutLimitsBody,
+    SettingsDomain, SettingsLimits,
+};
 
 /// `POST .../env` body: which variable to write. `secret: true` seals the
 /// value under the instance master key (stack spec §4.8): it is write-only
@@ -159,119 +76,6 @@ pub struct SetEnvBody {
     pub value: String,
     #[serde(default)]
     pub secret: bool,
-}
-
-/// One custom domain as settings serve it: the claim state, the DNS
-/// targets the operator must publish, plus the verification token on
-/// `pending` claims for grants that can manage domains (the token proves
-/// this app's own claim; rival claims get a different one). Verified rows
-/// and readers never carry the token. `challengeName` is the exact TXT
-/// name `verify` looks up (`dns::challenge_name`); it is not secret, so
-/// every reader who can list the claim sees it. `cnameTarget` is the
-/// configured `NOITE_CF_FALLBACK_HOST` and is absent when unset — never
-/// derived from another setting.
-#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct SettingsDomain {
-    pub hostname: String,
-    pub status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub verified_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub verification_token: Option<String>,
-    pub challenge_name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cname_target: Option<String>,
-}
-
-/// The app's own limit overrides (`None` = platform default).
-#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct SettingsLimits {
-    pub client_rpm: Option<i64>,
-    pub app_rpm: Option<i64>,
-    pub memory_mb: Option<i64>,
-    /// Fleet CPU quota as percent of one core (`None` = the install
-    /// `RUNNER_FLEET_CPU_MAX`).
-    pub cpu_max_percent: Option<i64>,
-    /// Fleet `pids.max` (`None` = `FLEET_PIDS_MAX`).
-    pub pids_max: Option<i64>,
-    pub sleep_after_s: Option<i64>,
-    pub monthly_cap: Option<i64>,
-    pub index_policy: String,
-    /// Log retention in days (`None` = platform default).
-    pub log_retention_days: Option<i64>,
-    /// D1 snapshots kept per database (`None` = 7).
-    pub backups_keep: Option<i64>,
-}
-
-/// Project settings as the API serves them: safe identity fields plus the
-/// domains and limits the settings panel edits. Buckets, prefixes, ports,
-/// keys, configs, and import sources are never projected.
-#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct ProjectSettings {
-    pub project: Project,
-    pub domains: Vec<SettingsDomain>,
-    pub limits: SettingsLimits,
-    /// Browser-telemetry beacon intake switch: ON unless the project
-    /// explicitly opted out (its own durable table, absent = ON).
-    pub browser_telemetry: bool,
-}
-
-/// `PATCH .../settings` body: every field optional, only present fields
-/// are applied. `desiredState` is `running`|`stopped`; limit fields use an
-/// explicit JSON `null` to reset to the platform default and a missing
-/// field to leave the override alone, mirroring the v1 limits contract.
-#[derive(Debug, Clone, Default, Deserialize, utoipa::ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct PatchSettingsBody {
-    #[serde(default)]
-    pub desired_state: Option<String>,
-    #[serde(default, deserialize_with = "opt_opt")]
-    pub client_rpm: Option<Option<i64>>,
-    #[serde(default, deserialize_with = "opt_opt")]
-    pub app_rpm: Option<Option<i64>>,
-    #[serde(default, deserialize_with = "opt_opt")]
-    pub memory_mb: Option<Option<i64>>,
-    #[serde(default, deserialize_with = "opt_opt")]
-    pub cpu_max_percent: Option<Option<i64>>,
-    #[serde(default, deserialize_with = "opt_opt")]
-    pub pids_max: Option<Option<i64>>,
-    #[serde(default, deserialize_with = "opt_opt")]
-    pub sleep_after_s: Option<Option<i64>>,
-    #[serde(default, deserialize_with = "opt_opt")]
-    pub monthly_cap: Option<Option<i64>>,
-    #[serde(default, deserialize_with = "opt_opt")]
-    pub log_retention_days: Option<Option<i64>>,
-    #[serde(default, deserialize_with = "opt_opt")]
-    pub backups_keep: Option<Option<i64>>,
-    #[serde(default, deserialize_with = "opt_opt_string")]
-    pub index_policy: Option<Option<String>>,
-    /// Browser-telemetry switch: present sets it, absent leaves it. No
-    /// null-reset — the default (absent row) is ON, so `false` is the
-    /// opt-out and `true` re-enables.
-    #[serde(default)]
-    pub browser_telemetry: Option<bool>,
-}
-
-/// `Option<Option<String>>` for PATCH string fields: JSON `null` resets,
-/// absent leaves.
-fn opt_opt_string<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Option::<Option<String>>::deserialize(deserializer).map(|opt| Some(opt.flatten()))
-}
-
-/// `Option<Option<i64>>` that tells JSON `null` (reset) apart from absent
-/// (leave): serde's derived `Option` maps both to `None`, so without this
-/// PATCH could never reset a limit to its default.
-fn opt_opt<'de, D>(deserializer: D) -> Result<Option<Option<i64>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Option::<Option<i64>>::deserialize(deserializer).map(|opt| Some(opt.flatten()))
 }
 
 /// `PATCH .../errors/{fingerprint}` body: triage one issue.
@@ -309,37 +113,6 @@ pub struct VerifyDomainBody {
     pub hostname: String,
 }
 
-/// `PUT .../limits` body: per-app overrides, `None` = platform default.
-#[derive(Debug, Clone, Default, Deserialize, utoipa::ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct PutLimitsBody {
-    #[serde(default)]
-    pub client_rpm: Option<i64>,
-    #[serde(default)]
-    pub app_rpm: Option<i64>,
-    #[serde(default)]
-    pub memory_mb: Option<i64>,
-    /// Fleet CPU quota as percent of one core (`None` = the install
-    /// `RUNNER_FLEET_CPU_MAX`; 100 = one core).
-    #[serde(default)]
-    pub cpu_max_percent: Option<i64>,
-    /// Fleet `pids.max` (`None` = `FLEET_PIDS_MAX`).
-    #[serde(default)]
-    pub pids_max: Option<i64>,
-    #[serde(default)]
-    pub sleep_after_s: Option<i64>,
-    #[serde(default)]
-    pub monthly_cap: Option<i64>,
-    #[serde(default)]
-    pub index_policy: Option<String>,
-    /// Log retention in days (`None` = platform default).
-    #[serde(default)]
-    pub log_retention_days: Option<i64>,
-    /// D1 snapshots kept per database (`None` = 7).
-    #[serde(default)]
-    pub backups_keep: Option<i64>,
-}
-
 /// Query shape of the metrics/log/error reads: the optional preview
 /// environment scope plus the window or status each service takes.
 #[derive(Debug, Clone, Default, Deserialize, utoipa::IntoParams)]
@@ -366,6 +139,18 @@ pub struct ErrorListQuery {
     /// browser, server (all non-browser sources), or an exact ingest source.
     #[serde(default)]
     pub source: Option<String>,
+}
+
+const MAX_LOG_LINES: usize = 500;
+
+/// `?target=` (alias `?target_id=`) on the env routes: absent addresses the
+/// project-level rows; a value names the `deployment_target` row whose
+/// overrides are addressed (the production target behaves like absent).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EnvTargetQuery {
+    #[serde(default, alias = "targetId", alias = "target_id")]
+    target: Option<String>,
 }
 
 /// Route table for this module. The parent merges it into the combined
@@ -501,105 +286,6 @@ pub fn router() -> Router<AppState> {
 )]
 pub(super) struct OpsApi;
 
-fn require_project_read(access: &Access, project_id: &str) -> Result<(), ApiError> {
-    if access.allows(Scope::ProjectRead, Some(project_id), None) {
-        Ok(())
-    } else {
-        Err(ApiError::forbidden("grant does not allow this operation"))
-    }
-}
-
-fn resource_owns_project(access: &Access, project: &str) -> bool {
-    match &access.resource {
-        crate::authority::Resource::Instance => true,
-        crate::authority::Resource::Project { project_id } => project_id == project,
-        crate::authority::Resource::Target { project_id, .. } => project_id == project,
-    }
-}
-
-/// Scope gate for mutations that audits the denial: a refused attempt
-/// leaves a `denied` row under the same action word as the grant of it,
-/// so refused quota/ingress attempts are visible like granted ones.
-/// Resolves the project by id or slug and returns its canonical id.
-async fn require_mutation(
-    pool: &sqlx::SqlitePool,
-    access: &Access,
-    action: &str,
-    scope: Scope,
-    project: &str,
-) -> Result<String, ApiError> {
-    let mut denied_project: Option<String> = None;
-    let result = super::farol_projects::resolve_scoped_project(
-        pool,
-        access,
-        project,
-        |access, canonical| {
-            if access.allows(scope, Some(canonical), None) {
-                Ok(())
-            } else {
-                denied_project = Some(canonical.to_string());
-                Err(ApiError::forbidden("grant does not allow this operation"))
-            }
-        },
-    )
-    .await;
-    match result {
-        Ok(app) => Ok(app.id),
-        Err(ApiError::Forbidden(message)) => {
-            if let Some(project_id) = denied_project {
-                // Denials audit only for the grant's own project with a
-                // well-formed id — the data-route rule (`farol_data::auditable_id`
-                // plus the resource check) — so a refused attempt cannot mint rows
-                // against arbitrary project strings.
-                if resource_owns_project(access, &project_id)
-                    && super::farol_data::auditable_id(&project_id)
-                {
-                    audit_mutation(pool, access, action, &project_id, None, None, "denied").await;
-                }
-            }
-            Err(ApiError::forbidden(message))
-        }
-        Err(error) => Err(error),
-    }
-}
-
-/// Audit one mutation step's outcome, then hand back its result scrubbed:
-/// failures leave a `failed` row (so partial application is visible) and
-/// never carry runner internals.
-async fn audit_result<T>(
-    pool: &sqlx::SqlitePool,
-    access: &Access,
-    action: &str,
-    project: &str,
-    result: Result<T, ApiError>,
-) -> Result<T, ApiError> {
-    match result {
-        Ok(value) => {
-            audit_mutation(pool, access, action, project, None, None, "ok").await;
-            Ok(value)
-        }
-        Err(error) => {
-            audit_mutation(pool, access, action, project, None, None, "failed").await;
-            Err(scrub(error))
-        }
-    }
-}
-
-/// Scrub runner internals at the ops boundary: a service `Internal` chain
-/// (store paths, subprocess argv, bucket names, stderr) goes to the runner
-/// log, and the client gets one generic word. Client-safe errors
-/// (`BadRequest`, `NotFound`, `Conflict`) pass through with their message
-/// so DNS and validation hints stay informative.
-fn scrub(error: ApiError) -> ApiError {
-    match error {
-        ApiError::Internal(chain) => {
-            tracing::warn!("ops service failure: {chain}");
-            ApiError::internal("runner could not complete the request")
-        }
-        other => other,
-    }
-}
-
 /// Typed JSON error for the DNS mutation handlers: `response_policy` lets
 /// JSON bodies through untouched, so the TXT-record hint the verify path
 /// returns survives the edge instead of collapsing to a generic code.
@@ -666,255 +352,6 @@ fn json_error(error: ApiError) -> Response {
         .into_response()
 }
 
-/// Best-effort mutation audit: a failure to append never fails the mutation
-/// itself, it only logs. Carries no values — the entry type has no value
-/// field, so a secret can never reach the audit trail through these paths.
-async fn audit_mutation(
-    pool: &sqlx::SqlitePool,
-    access: &Access,
-    action: &str,
-    project_id: &str,
-    target_id: Option<&str>,
-    sha: Option<&str>,
-    outcome: &str,
-) {
-    if let Err(e) = authority::write_audit(
-        pool,
-        &authority::AuditEntry {
-            actor_id: access.principal_id.clone(),
-            grant_id: access.grant_id.clone(),
-            action: action.to_string(),
-            project_id: Some(project_id.to_string()),
-            target_id: target_id.map(str::to_string),
-            sha: sha.map(str::to_string),
-            scopes: access.scopes.clone(),
-            outcome: outcome.to_string(),
-        },
-    )
-    .await
-    {
-        tracing::warn!(action, error = %format!("{e:#}"), "audit append failed");
-    }
-}
-
-fn internal(e: sqlx::Error) -> ApiError {
-    tracing::warn!(error = %format!("{e:#}"), "ops datastore read failed");
-    ApiError::internal("runner could not read the resource")
-}
-
-/// One deployment attempt row plus its target's ref, newest first. Status
-/// and intent ride as plain strings: the list serves history, it never
-/// branches on lifecycle.
-#[derive(Debug, Clone, sqlx::FromRow)]
-struct DeploymentHistoryRow {
-    id: String,
-    target_id: String,
-    generation: i64,
-    sha: String,
-    intent: String,
-    status: String,
-    error: Option<String>,
-    created_at: String,
-    updated_at: String,
-    source_ref: String,
-}
-
-impl DeploymentHistoryRow {
-    fn attempt(&self, project_id: &str) -> TargetAttempt {
-        TargetAttempt {
-            id: self.id.clone(),
-            project_id: project_id.to_string(),
-            target_id: Some(self.target_id.clone()),
-            source_ref: self.source_ref.clone(),
-            generation: self.generation,
-            sha: self.sha.clone(),
-            intent: self.intent.clone(),
-            status: self.status.clone(),
-            error: self.error.clone(),
-            created_at: self.created_at.clone(),
-            updated_at: self.updated_at.clone(),
-            commit_message: None,
-            commit_author: None,
-            actor: None,
-            finished_at: None,
-        }
-    }
-}
-
-/// Cursor wire format `"<created_at>|<id>"`: timestamps sort newest-first,
-/// the id breaks ties within one timestamp tick.
-fn encode_cursor(row: &DeploymentHistoryRow) -> String {
-    format!("{}|{}", row.created_at, row.id)
-}
-
-fn decode_cursor(cursor: &str) -> Result<(String, String), ApiError> {
-    match cursor.split_once('|') {
-        Some((ts, id)) if !ts.is_empty() && !id.is_empty() => Ok((ts.to_string(), id.to_string())),
-        _ => Err(ApiError::bad("invalid cursor")),
-    }
-}
-
-fn valid_status(status: &str) -> bool {
-    matches!(
-        status,
-        "queued"
-            | "building"
-            | "checking"
-            | "staging"
-            | "migrating"
-            | "activating"
-            | "serving"
-            | "superseded"
-            | "failed"
-            | "cancelled"
-            | "stopped"
-    )
-}
-
-/// MCP/HTTP shared read: one project's deployment attempts, newest first,
-/// keyset-paginated with optional status/target filters. Previews read here
-/// too — ownership is the project, never the target kind. A missing row
-/// and an attempt owned by another project both read as empty pages, so
-/// one project can never observe another's attempts.
-pub async fn list_deployments(
-    state: &AppState,
-    access: &Access,
-    project: &str,
-    query: DeploymentListQuery,
-) -> Result<DeploymentPage, ApiError> {
-    let app = super::farol_projects::resolve_scoped_project(
-        &state.pool,
-        access,
-        project,
-        require_project_read,
-    )
-    .await?;
-    let project = app.id.as_str();
-    if let Some(status) = &query.status {
-        if !valid_status(status) {
-            return Err(ApiError::bad("status must be a deployment lifecycle name"));
-        }
-    }
-    let limit = query.effective_limit();
-    let (cursor_ts, cursor_id) = match &query.cursor {
-        Some(cursor) if !cursor.is_empty() => {
-            let (ts, id) = decode_cursor(cursor)?;
-            (Some(ts), Some(id))
-        }
-        _ => (None, None),
-    };
-    // Keyset over (created_at, id): a cursor naming a vanished attempt
-    // still positions lexicographically.
-    let rows: Vec<DeploymentHistoryRow> = sqlx::query_as(
-        "SELECT d.id, d.target_id, d.generation, d.sha, d.intent, d.status, \
-         d.error, d.created_at, d.updated_at, t.source_ref \
-         FROM target_deployment d JOIN deployment_target t ON t.id = d.target_id \
-         WHERE t.app_id = ? \
-         AND (? IS NULL OR t.id = ?) \
-         AND (? IS NULL OR d.status = ?) \
-         AND (? IS NULL OR d.created_at < ? OR (d.created_at = ? AND d.id < ?)) \
-         ORDER BY d.created_at DESC, d.id DESC LIMIT ?",
-    )
-    .bind(project)
-    .bind(query.target_id.as_deref())
-    .bind(query.target_id.as_deref())
-    .bind(query.status.as_deref())
-    .bind(query.status.as_deref())
-    .bind(cursor_ts.as_deref())
-    .bind(cursor_ts.as_deref())
-    .bind(cursor_ts.as_deref())
-    .bind(cursor_id.as_deref())
-    .bind(limit + 1)
-    .fetch_all(&state.pool)
-    .await
-    .map_err(internal)?;
-    let next_cursor = if rows.len() as i64 > limit {
-        rows.get(limit as usize - 1).map(encode_cursor)
-    } else {
-        None
-    };
-    let mut deployments: Vec<TargetAttempt> = rows
-        .into_iter()
-        .take(limit as usize)
-        .map(|row| row.attempt(project))
-        .collect();
-    super::farol_projects::enrich_attempts(state, &app, access, &mut deployments).await?;
-    Ok(DeploymentPage {
-        deployments,
-        next_cursor,
-    })
-}
-
-/// One target row plus its newest attempt's outcome, for the targets list.
-#[derive(Debug, Clone, sqlx::FromRow)]
-struct TargetListRow {
-    id: String,
-    app_id: String,
-    kind: TargetKind,
-    source_ref: String,
-    desired_sha: Option<String>,
-    current_generation: i64,
-    serving_sha: Option<String>,
-    serving_deployment_id: Option<String>,
-    pinned_sha: Option<String>,
-    pinned_reason: Option<PinReason>,
-    created_at: String,
-    updated_at: String,
-    last_status: Option<String>,
-    last_deployment_id: Option<String>,
-}
-
-/// MCP/HTTP shared read: the project's production target plus one row per
-/// preview source ref, each with its newest attempt's outcome. Needs
-/// `project:read` on the project.
-pub async fn list_targets(
-    state: &AppState,
-    access: &Access,
-    project: &str,
-) -> Result<Vec<TargetSummary>, ApiError> {
-    let app = super::farol_projects::resolve_scoped_project(
-        &state.pool,
-        access,
-        project,
-        require_project_read,
-    )
-    .await?;
-    let project = app.id.as_str();
-    let rows: Vec<TargetListRow> = sqlx::query_as(
-        "SELECT t.id, t.app_id, t.kind, t.source_ref, t.desired_sha, \
-         t.current_generation, t.serving_sha, t.serving_deployment_id, \
-         t.pinned_sha, t.pinned_reason, t.created_at, t.updated_at, \
-         (SELECT d.status FROM target_deployment d WHERE d.target_id = t.id \
-          ORDER BY d.created_at DESC, d.id DESC LIMIT 1) AS last_status, \
-         (SELECT d.id FROM target_deployment d WHERE d.target_id = t.id \
-          ORDER BY d.created_at DESC, d.id DESC LIMIT 1) AS last_deployment_id \
-         FROM deployment_target t WHERE t.app_id = ? ORDER BY t.source_ref",
-    )
-    .bind(project)
-    .fetch_all(&state.pool)
-    .await
-    .map_err(internal)?;
-    Ok(rows
-        .into_iter()
-        .map(|row| TargetSummary {
-            id: row.id,
-            project_id: row.app_id,
-            kind: row.kind.as_str().to_string(),
-            source_ref: row.source_ref,
-            desired_sha: row.desired_sha,
-            serving_sha: row.serving_sha,
-            serving_deployment_id: row.serving_deployment_id,
-            current_generation: row.current_generation,
-            pinned_sha: row.pinned_sha,
-            pinned_reason: row.pinned_reason.map(|reason| reason.as_str().to_string()),
-            last_status: row.last_status,
-            last_deployment_id: row.last_deployment_id,
-            created_at: row.created_at,
-            updated_at: row.updated_at,
-        })
-        .collect())
-}
-
 /// MCP/HTTP shared read: hourly request/latency/CPU/status-mix counters
 /// over `?hours=` for production or one preview environment. The service
 /// pins the environment to the project; another app's environment reads
@@ -926,7 +363,7 @@ pub async fn project_metrics(
     hours: Option<i64>,
     environment: Option<&str>,
 ) -> Result<serde_json::Value, ApiError> {
-    let app = super::farol_projects::resolve_scoped_project(
+    let app = crate::service::projects::resolve_scoped_project(
         &state.pool,
         access,
         project,
@@ -947,7 +384,7 @@ pub async fn project_breakdown(
     hours: Option<i64>,
     environment: Option<&str>,
 ) -> Result<serde_json::Value, ApiError> {
-    let app = super::farol_projects::resolve_scoped_project(
+    let app = crate::service::projects::resolve_scoped_project(
         &state.pool,
         access,
         project,
@@ -967,7 +404,7 @@ pub async fn project_metrics_version(
     project: &str,
     environment: Option<&str>,
 ) -> Result<serde_json::Value, ApiError> {
-    let app = super::farol_projects::resolve_scoped_project(
+    let app = crate::service::projects::resolve_scoped_project(
         &state.pool,
         access,
         project,
@@ -989,7 +426,7 @@ pub async fn app_log_history(
     environment: Option<&str>,
     limit: Option<usize>,
 ) -> Result<Vec<String>, ApiError> {
-    let app = super::farol_projects::resolve_scoped_project(
+    let app = crate::service::projects::resolve_scoped_project(
         &state.pool,
         access,
         project,
@@ -1017,7 +454,7 @@ pub async fn error_list(
     environment: Option<&str>,
     source: Option<&str>,
 ) -> Result<service::errors::ErrorOverview, ApiError> {
-    let app = super::farol_projects::resolve_scoped_project(
+    let app = crate::service::projects::resolve_scoped_project(
         &state.pool,
         access,
         project,
@@ -1043,7 +480,7 @@ pub async fn error_detail(
     fingerprint: &str,
     environment: Option<&str>,
 ) -> Result<service::errors::ErrorIssueDetail, ApiError> {
-    let app = super::farol_projects::resolve_scoped_project(
+    let app = crate::service::projects::resolve_scoped_project(
         &state.pool,
         access,
         project,
@@ -1080,682 +517,6 @@ pub async fn triage_error(
     audit_result(&state.pool, access, "error.triage", &project, outcome).await
 }
 
-/// A `FLAG_*` toggle holding `1`/`0` renders as a switch, so its value
-/// travels; every other variable is a secret and reads masked. Mirrors the
-/// control worker's `redactEnv` rule runner-side, so no caller can widen it.
-fn mask_value(name: &str, value: &str) -> (String, bool) {
-    if name.starts_with("FLAG_") && (value == "0" || value == "1") {
-        (value.to_string(), false)
-    } else {
-        (String::new(), true)
-    }
-}
-
-fn mask_row(row: &crate::models::AppEnv) -> EnvVarView {
-    let (value, secret) = mask_value(&row.name, &row.value);
-    EnvVarView {
-        name: row.name.clone(),
-        value,
-        secret,
-        updated_at: row.updated_at.clone(),
-    }
-}
-
-/// `?target=` (alias `?target_id=`) on the env routes: absent addresses the
-/// project-level rows; a value names the `deployment_target` row whose
-/// overrides are addressed (the production target behaves like absent).
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct EnvTargetQuery {
-    #[serde(default, alias = "targetId", alias = "target_id")]
-    target: Option<String>,
-}
-
-/// Which rows one env-route call addresses: the project-level `app_env`
-/// rows, or one preview environment's own `environment_env` overrides
-/// (stack spec §4.2 — previews never inherit production values).
-enum EnvAddress {
-    Project { target_id: Option<String> },
-    Preview { target_id: String, env_id: String },
-}
-
-/// Resolve the env rows addressed by one call: scope gate (403) before any
-/// existence lookup (404), so a grant that cannot touch the address learns
-/// nothing about which rows exist. A preview target without a deployed
-/// environment row has no overrides yet and reads as 404.
-async fn resolve_env_address(
-    state: &AppState,
-    access: &Access,
-    action: &'static str,
-    scope: Scope,
-    project: &str,
-    target: Option<&str>,
-) -> Result<(String, EnvAddress), ApiError> {
-    let project = project.trim();
-    let target = match target {
-        None => None,
-        Some(t) if t.trim().is_empty() => None,
-        Some(t) => Some(t),
-    };
-    let resolved = match super::farol_projects::resolve_project(&state.pool, project).await {
-        Ok(app) => Some(app),
-        Err(ApiError::NotFound(_)) => None,
-        Err(error) => return Err(scrub(error)),
-    };
-    let canonical = resolved
-        .as_ref()
-        .map(|app| app.id.as_str())
-        .unwrap_or(project);
-    if !access.allows(scope, Some(canonical), target) {
-        // Denials audit only for well-formed ids on the grant's own
-        // project (the data-route rule): a refused attempt cannot mint
-        // rows against arbitrary project or target strings.
-        if resource_owns_project(access, canonical)
-            && super::farol_data::auditable_id(canonical)
-            && !target.is_some_and(|t| !super::farol_data::auditable_id(t))
-        {
-            audit_mutation(
-                &state.pool,
-                access,
-                action,
-                canonical,
-                target,
-                None,
-                "denied",
-            )
-            .await;
-        }
-        return Err(ApiError::forbidden("grant does not allow this operation"));
-    }
-    let Some(app) = resolved else {
-        return Err(ApiError::not_found("project not found"));
-    };
-    let Some(tid) = target else {
-        return Ok((app.id, EnvAddress::Project { target_id: None }));
-    };
-    let row = match crate::deployment_target::get_target(&state.pool, tid).await {
-        Ok(Some(row)) if row.app_id == app.id => row,
-        Ok(_) => return Err(ApiError::not_found("target not found")),
-        Err(e) => {
-            return Err(scrub(ApiError::internal(format!(
-                "target lookup failed: {e:#}"
-            ))));
-        }
-    };
-    if row.kind != TargetKind::Preview {
-        return Ok((
-            app.id,
-            EnvAddress::Project {
-                target_id: Some(row.id),
-            },
-        ));
-    }
-    let env = crate::db::get_environment_by_ref(&state.pool, &app.id, &row.source_ref)
-        .await
-        .map_err(|e| {
-            scrub(ApiError::internal(format!(
-                "environment lookup failed: {e:#}"
-            )))
-        })?;
-    match env {
-        Some(env) => Ok((
-            app.id,
-            EnvAddress::Preview {
-                target_id: row.id,
-                env_id: env.id,
-            },
-        )),
-        None => Err(ApiError::not_found("preview environment not deployed")),
-    }
-}
-
-/// Overlay sealed names onto masked plaintext rows: sealed wins (a name is
-/// either secret or plaintext, never both — the writers keep it that way,
-/// this does not trust it). Sealed rows always render `value: ""` with
-/// `secret: true`, even for `FLAG_*` names: the sealed value never travels.
-fn overlay_sealed_views(
-    views: Vec<EnvVarView>,
-    sealed: &[crate::db::SealedEnv],
-) -> Vec<EnvVarView> {
-    if sealed.is_empty() {
-        return views;
-    }
-    let mut by_name: std::collections::BTreeMap<String, EnvVarView> =
-        views.into_iter().map(|v| (v.name.clone(), v)).collect();
-    for row in sealed {
-        by_name.insert(
-            row.name.clone(),
-            EnvVarView {
-                name: row.name.clone(),
-                value: String::new(),
-                secret: true,
-                updated_at: row.updated_at.clone(),
-            },
-        );
-    }
-    by_name.into_values().collect()
-}
-
-/// MCP/HTTP shared read: the addressed env names with masked values.
-/// Needs `project:read` on the project, or on the named target for a
-/// target-scoped grant; a preview-only grant (no read scope) reads as 403,
-/// so preview grants never reach production secrets through this API.
-/// Sealed names (stack spec §4.8) render `value: ""` with `secret: true`;
-/// secret values never appear in any response, log, audit or error body.
-pub async fn list_env_masked(
-    state: &AppState,
-    access: &Access,
-    project: &str,
-    target: Option<&str>,
-) -> Result<Vec<EnvVarView>, ApiError> {
-    let (project_id, address) = resolve_env_address(
-        state,
-        access,
-        "env.list",
-        Scope::ProjectRead,
-        project,
-        target,
-    )
-    .await?;
-    let (views, sealed) = match address {
-        EnvAddress::Project { .. } => {
-            let rows = service::env::list(state, &project_id)
-                .await
-                .map_err(scrub)?;
-            let sealed =
-                crate::db::list_sealed_env(&state.pool, crate::db::SecretOwner::App, &project_id)
-                    .await
-                    .map_err(|e| {
-                        scrub(ApiError::internal(format!("sealed env list failed: {e}")))
-                    })?;
-            (rows.iter().map(mask_row).collect(), sealed)
-        }
-        EnvAddress::Preview { env_id, .. } => {
-            let rows = crate::db::list_env_override(&state.pool, &env_id)
-                .await
-                .map_err(|e| scrub(ApiError::internal(format!("override list failed: {e:#}"))))?;
-            let sealed = crate::db::list_sealed_env(
-                &state.pool,
-                crate::db::SecretOwner::Environment,
-                &env_id,
-            )
-            .await
-            .map_err(|e| scrub(ApiError::internal(format!("sealed env list failed: {e}"))))?;
-            (rows.iter().map(mask_row).collect(), sealed)
-        }
-    };
-    Ok(overlay_sealed_views(views, &sealed))
-}
-
-/// MCP/HTTP shared mutation: write one variable on the addressed rows
-/// (project-level, or one preview's overrides via `?target=`). Needs
-/// `project:deploy` on the project, or on the named target for a
-/// target-scoped grant. The audit row names the variable, never its value.
-/// `secret: true` seals under the instance master key (stack spec §4.8)
-/// and the response carries the masked row, never the value.
-pub async fn set_env_var(
-    state: &AppState,
-    access: &Access,
-    project: &str,
-    target: Option<&str>,
-    name: &str,
-    value: &str,
-    secret: bool,
-) -> Result<EnvVarView, ApiError> {
-    let (project_id, address) = resolve_env_address(
-        state,
-        access,
-        "env.set",
-        Scope::ProjectDeploy,
-        project,
-        target,
-    )
-    .await?;
-    let outcome_target = match &address {
-        EnvAddress::Project { target_id } => target_id.clone(),
-        EnvAddress::Preview { target_id, .. } => Some(target_id.clone()),
-    };
-    let outcome_target = outcome_target.as_deref();
-    // Validation runs after the scope gate so a failed write audits like
-    // any other failed mutation, under the addressed target.
-    let name = name.trim().to_string();
-    if !crate::service::env::name_valid(&name) {
-        let error = ApiError::bad("name must match [A-Za-z_][A-Za-z0-9_]* (≤64)");
-        audit_mutation(
-            &state.pool,
-            access,
-            "env.set",
-            &project_id,
-            outcome_target,
-            None,
-            "failed",
-        )
-        .await;
-        return Err(error);
-    }
-    if value.len() > 32 * 1024 {
-        let error = ApiError::bad("value exceeds 32 KiB");
-        audit_mutation(
-            &state.pool,
-            access,
-            "env.set",
-            &project_id,
-            outcome_target,
-            None,
-            "failed",
-        )
-        .await;
-        return Err(error);
-    }
-    // Every writer keeps the exclusivity invariant (a name is either secret
-    // or plaintext, never both): the service setters clear the other row.
-    let write = match address {
-        EnvAddress::Project { .. } if secret => service::env::set_secret(
-            state,
-            crate::db::SecretOwner::App,
-            &project_id,
-            &name,
-            value,
-        )
-        .await
-        .map_err(scrub),
-        EnvAddress::Project { .. } => service::env::set(state, &project_id, &name, value)
-            .await
-            .map_err(scrub),
-        EnvAddress::Preview { env_id, .. } if secret => service::env::set_secret(
-            state,
-            crate::db::SecretOwner::Environment,
-            &env_id,
-            &name,
-            value,
-        )
-        .await
-        .map_err(scrub),
-        EnvAddress::Preview { env_id, .. } => {
-            // The db writer takes the owning project's fence barrier and
-            // clears the sealed twin in one transaction.
-            crate::db::set_env_override(&state.pool, &env_id, &name, value)
-                .await
-                .map_err(crate::service::fence::write_refusal)
-                .map_err(scrub)?;
-            Ok(name.clone())
-        }
-    };
-    match write {
-        Ok(name) => {
-            audit_mutation(
-                &state.pool,
-                access,
-                "env.set",
-                &project_id,
-                outcome_target,
-                None,
-                "ok",
-            )
-            .await;
-            let updated_at = crate::models::now_iso();
-            if secret {
-                Ok(EnvVarView {
-                    name,
-                    value: String::new(),
-                    secret: true,
-                    updated_at,
-                })
-            } else {
-                let (value, is_secret) = mask_value(&name, value);
-                Ok(EnvVarView {
-                    name,
-                    value,
-                    secret: is_secret,
-                    updated_at,
-                })
-            }
-        }
-        Err(error) => {
-            audit_mutation(
-                &state.pool,
-                access,
-                "env.set",
-                &project_id,
-                outcome_target,
-                None,
-                "failed",
-            )
-            .await;
-            Err(error)
-        }
-    }
-}
-
-/// HTTP shared mutation: delete one variable on the addressed rows. Needs
-/// `project:deploy` on the project, or on the named target for a
-/// target-scoped grant.
-pub async fn delete_env_var(
-    state: &AppState,
-    access: &Access,
-    project: &str,
-    target: Option<&str>,
-    name: &str,
-) -> Result<(), ApiError> {
-    let (project_id, address) = resolve_env_address(
-        state,
-        access,
-        "env.delete",
-        Scope::ProjectDeploy,
-        project,
-        target,
-    )
-    .await?;
-    let outcome_target = match &address {
-        EnvAddress::Project { target_id } => target_id.clone(),
-        EnvAddress::Preview { target_id, .. } => Some(target_id.clone()),
-    };
-    let outcome_target = outcome_target.as_deref();
-    let name = name.trim();
-    if !crate::service::env::name_valid(name) {
-        let error = ApiError::bad("invalid name");
-        audit_mutation(
-            &state.pool,
-            access,
-            "env.delete",
-            &project_id,
-            outcome_target,
-            None,
-            "failed",
-        )
-        .await;
-        return Err(error);
-    }
-    // Delete clears both rows (a name is either secret or plaintext: a
-    // stale sealed value must never resurface under a re-set name).
-    let write = match address {
-        EnvAddress::Project { .. } => service::env::delete(state, &project_id, name)
-            .await
-            .map_err(scrub),
-        EnvAddress::Preview { env_id, .. } => {
-            crate::db::delete_env_override(&state.pool, &env_id, name)
-                .await
-                .map_err(crate::service::fence::write_refusal)
-                .map_err(scrub)
-        }
-    };
-    match write {
-        Ok(()) => {
-            audit_mutation(
-                &state.pool,
-                access,
-                "env.delete",
-                &project_id,
-                outcome_target,
-                None,
-                "ok",
-            )
-            .await;
-            Ok(())
-        }
-        Err(error) => {
-            audit_mutation(
-                &state.pool,
-                access,
-                "env.delete",
-                &project_id,
-                outcome_target,
-                None,
-                "failed",
-            )
-            .await;
-            Err(error)
-        }
-    }
-}
-
-/// Project one domain row, revealing the verification token only on
-/// `pending` claims to callers that can manage domains. The challenge
-/// name is the exact name `verify` looks up; the CNAME target rides only
-/// when the instance configured `NOITE_CF_FALLBACK_HOST`.
-fn settings_domain(
-    row: &crate::models::AppDomain,
-    can_manage: bool,
-    cname_target: Option<&str>,
-) -> SettingsDomain {
-    SettingsDomain {
-        hostname: row.hostname.clone(),
-        status: if row.is_verified() {
-            "verified".to_string()
-        } else {
-            "pending".to_string()
-        },
-        verified_at: row.verified_at.clone(),
-        verification_token: if !row.is_verified() && can_manage {
-            Some(row.token.clone())
-        } else {
-            None
-        },
-        challenge_name: crate::dns::challenge_name(&row.hostname),
-        cname_target: cname_target.map(str::to_string),
-    }
-}
-
-fn settings_limits(view: &service::limits::LimitsView) -> SettingsLimits {
-    SettingsLimits {
-        client_rpm: view.client_rpm,
-        app_rpm: view.app_rpm,
-        memory_mb: view.memory_mb,
-        cpu_max_percent: view.cpu_max_percent,
-        pids_max: view.pids_max,
-        sleep_after_s: view.sleep_after_s,
-        monthly_cap: view.monthly_cap,
-        index_policy: view.index_policy.clone(),
-        log_retention_days: view.log_retention_days,
-        backups_keep: view.backups_keep,
-    }
-}
-
-/// MCP/HTTP shared read: safe project fields plus domains and limits.
-/// Reads `project:read`; every other credential stays out of the
-/// projection (pending-claim tokens only reach grants that can manage
-/// domains).
-pub async fn get_settings(
-    state: &AppState,
-    access: &Access,
-    project: &str,
-) -> Result<ProjectSettings, ApiError> {
-    let app = super::farol_projects::resolve_scoped_project(
-        &state.pool,
-        access,
-        project,
-        require_project_read,
-    )
-    .await?;
-    get_settings_inner(state, access, &app.id)
-        .await
-        .map_err(scrub)
-}
-
-/// Whether the caller may see pending-claim verification tokens: only
-/// grants that can manage domains (add/verify/remove).
-fn can_manage_domains(access: &Access, project: &str) -> bool {
-    access.allows(Scope::InstanceDomains, Some(project), None)
-}
-
-/// MCP/HTTP shared mutation: apply the present settings fields, gated
-/// per field class — the desired-state flip needs `project:deploy`;
-/// limit overrides (quotas, §4.2), the index policy and the
-/// browser-telemetry switch need `instance:limits`. A patch spanning
-/// both classes needs both scopes, and every scope check runs before
-/// any write, so a denied second check applies nothing. An empty patch
-/// keeps the `project:deploy` gate. Each applied step audits under its
-/// own action word, so a limits failure after a desired-state flip
-/// still leaves both rows. An explicit JSON `null` resets a limit to
-/// the platform default; an absent field leaves it alone.
-pub async fn patch_settings(
-    state: &AppState,
-    access: &Access,
-    project: &str,
-    body: PatchSettingsBody,
-) -> Result<ProjectSettings, ApiError> {
-    let limits_touched = body.client_rpm.is_some()
-        || body.app_rpm.is_some()
-        || body.memory_mb.is_some()
-        || body.cpu_max_percent.is_some()
-        || body.pids_max.is_some()
-        || body.sleep_after_s.is_some()
-        || body.monthly_cap.is_some()
-        || body.index_policy.is_some()
-        || body.log_retention_days.is_some()
-        || body.backups_keep.is_some();
-    // The browser-telemetry switch rides the same instance-limits scope
-    // bucket as the quotas (an instance policy knob, like `indexPolicy`).
-    let telemetry_touched = body.browser_telemetry.is_some();
-    let instance_touched = limits_touched || telemetry_touched;
-    // Field-scoped baseline: `desired_state` alone (and, unchanged, an
-    // empty patch) needs only `project:deploy`; limits/telemetry alone
-    // need only `instance:limits`, so a service bearer holding
-    // `instance:limits` but not `project:deploy` can reach them. A patch
-    // spanning both classes requires both scopes. All checks run before
-    // any write, under the one `settings.update` denial word.
-    let mut project = if body.desired_state.is_some() || !instance_touched {
-        require_mutation(
-            &state.pool,
-            access,
-            "settings.update",
-            Scope::ProjectDeploy,
-            project,
-        )
-        .await?
-    } else {
-        project.trim().to_string()
-    };
-    if instance_touched {
-        project = require_mutation(
-            &state.pool,
-            access,
-            "settings.update",
-            Scope::InstanceLimits,
-            &project,
-        )
-        .await?;
-    }
-    if let Some(desired) = body.desired_state.as_deref() {
-        audit_result(
-            &state.pool,
-            access,
-            "settings.desired_state",
-            &project,
-            service::apps::patch(state, &project, Some(desired))
-                .await
-                .map_err(scrub),
-        )
-        .await?;
-    }
-    if limits_touched {
-        let outcome = apply_limits_patch(state, &project, &body).await;
-        audit_result(&state.pool, access, "settings.limits", &project, outcome).await?;
-    }
-    if let Some(enabled) = body.browser_telemetry {
-        let outcome = service::browser_telemetry::set(state, &project, enabled, "admin")
-            .await
-            .map_err(scrub);
-        audit_result(
-            &state.pool,
-            access,
-            "settings.browser_telemetry",
-            &project,
-            outcome,
-        )
-        .await?;
-    }
-    get_settings_inner(state, access, &project)
-        .await
-        .map_err(scrub)
-}
-
-/// Apply the present limit overrides, keeping untouched fields. `None`
-/// clears back to the platform default. Returns the raw service outcome;
-/// the caller audits it, so a partial patch stays visible.
-async fn apply_limits_patch(
-    state: &AppState,
-    project: &str,
-    body: &PatchSettingsBody,
-) -> Result<(), ApiError> {
-    let current = settings_limits(&service::limits::get(state, project).await?);
-    service::limits::set(
-        state,
-        project,
-        body.client_rpm.unwrap_or(current.client_rpm),
-        body.app_rpm.unwrap_or(current.app_rpm),
-        body.memory_mb.unwrap_or(current.memory_mb),
-        body.cpu_max_percent.unwrap_or(current.cpu_max_percent),
-        body.pids_max.unwrap_or(current.pids_max),
-        body.sleep_after_s.unwrap_or(current.sleep_after_s),
-        body.monthly_cap.unwrap_or(current.monthly_cap),
-        body.index_policy
-            .clone()
-            .unwrap_or(Some(current.index_policy.clone())),
-        body.log_retention_days
-            .unwrap_or(current.log_retention_days),
-        body.backups_keep.unwrap_or(current.backups_keep),
-        Some("admin"),
-    )
-    .await?;
-    Ok(())
-}
-
-/// Settings read after the scope check already passed (shared by the GET
-/// handler and the PATCH read-back). Tokens ride only to domain managers.
-async fn get_settings_inner(
-    state: &AppState,
-    access: &Access,
-    project: &str,
-) -> Result<ProjectSettings, ApiError> {
-    let resolved = super::farol_projects::resolve_project(&state.pool, project)
-        .await
-        .map_err(scrub)?;
-    let project = resolved.id.as_str();
-    let can_manage = can_manage_domains(access, project);
-    let app = service::apps::get(state, project).await.map_err(scrub)?;
-    let labels = crate::db::labels::list_labels(&state.pool, &app.id)
-        .await
-        .map_err(|e| scrub(ApiError::internal(format!("labels read failed: {e}"))))?;
-    let domains = service::domains::list(state, project, Some("view"))
-        .await
-        .map_err(scrub)?;
-    let limits = service::limits::get(state, project).await.map_err(scrub)?;
-    let last_request_at = crate::db::last_edge_minute(&state.pool, &app.id)
-        .await
-        .map_err(|e| scrub(ApiError::internal(format!("activity read failed: {e}"))))?;
-    let browser_telemetry = service::browser_telemetry::get(state, &app.id)
-        .await
-        .map_err(scrub)?;
-    let mut projects = [Project {
-        id: app.id,
-        slug: app.slug,
-        name: app.name,
-        status: app.status.as_str().to_string(),
-        desired_state: app.desired_state.as_str().to_string(),
-        serving_sha: app.last_deploy_sha,
-        url: String::new(),
-        domains: Vec::new(),
-        git_url: None,
-        source_mode: "unlinked".into(),
-        last_deployment: None,
-        created_at: app.created_at,
-        updated_at: app.updated_at,
-        last_request_at,
-        labels,
-    }];
-    super::farol_projects::attach_project_extras(state, &mut projects).await?;
-    Ok(ProjectSettings {
-        project: projects.into_iter().next().expect("single project"),
-        domains: domains
-            .iter()
-            .map(|row| settings_domain(row, can_manage, state.config.cf_fallback_host.as_deref()))
-            .collect(),
-        limits: settings_limits(&limits),
-        browser_telemetry,
-    })
-}
-
 /// MCP/HTTP shared read: the project's domain claims. Either
 /// `project:read` or `instance:domains` may list — the service plane
 /// reads its claims back with the same scope it manages them under —
@@ -1767,7 +528,7 @@ pub async fn list_domains_v2(
     access: &Access,
     project: &str,
 ) -> Result<Vec<SettingsDomain>, ApiError> {
-    let app = super::farol_projects::resolve_scoped_project(
+    let app = crate::service::projects::resolve_scoped_project(
         &state.pool,
         access,
         project,
@@ -1783,12 +544,18 @@ pub async fn list_domains_v2(
     )
     .await?;
     let project = app.id.as_str();
-    let can_manage = can_manage_domains(access, project);
+    let can_manage = crate::service::projects::can_manage_domains(access, project);
     Ok(service::domains::list(state, project, Some("view"))
         .await
         .map_err(scrub)?
         .iter()
-        .map(|row| settings_domain(row, can_manage, state.config.cf_fallback_host.as_deref()))
+        .map(|row| {
+            crate::service::projects::settings_domain(
+                row,
+                can_manage,
+                state.config.cf_fallback_host.as_deref(),
+            )
+        })
         .collect())
 }
 
@@ -1815,7 +582,13 @@ pub async fn add_domain_v2(
         .map(|domains| {
             domains
                 .iter()
-                .map(|row| settings_domain(row, true, state.config.cf_fallback_host.as_deref()))
+                .map(|row| {
+                    crate::service::projects::settings_domain(
+                        row,
+                        true,
+                        state.config.cf_fallback_host.as_deref(),
+                    )
+                })
                 .collect()
         })
 }
@@ -1844,7 +617,13 @@ pub async fn verify_domain_v2(
         .map(|domains| {
             domains
                 .iter()
-                .map(|row| settings_domain(row, true, state.config.cf_fallback_host.as_deref()))
+                .map(|row| {
+                    crate::service::projects::settings_domain(
+                        row,
+                        true,
+                        state.config.cf_fallback_host.as_deref(),
+                    )
+                })
                 .collect()
         })
 }
@@ -1871,7 +650,13 @@ pub async fn remove_domain_v2(
         .map(|domains| {
             domains
                 .iter()
-                .map(|row| settings_domain(row, true, state.config.cf_fallback_host.as_deref()))
+                .map(|row| {
+                    crate::service::projects::settings_domain(
+                        row,
+                        true,
+                        state.config.cf_fallback_host.as_deref(),
+                    )
+                })
                 .collect()
         })
 }
@@ -1882,14 +667,14 @@ pub async fn get_limits_v2(
     access: &Access,
     project: &str,
 ) -> Result<SettingsLimits, ApiError> {
-    let app = super::farol_projects::resolve_scoped_project(
+    let app = crate::service::projects::resolve_scoped_project(
         &state.pool,
         access,
         project,
         require_project_read,
     )
     .await?;
-    Ok(settings_limits(
+    Ok(crate::service::projects::settings_limits(
         &service::limits::get(state, &app.id).await.map_err(scrub)?,
     ))
 }
@@ -1929,7 +714,7 @@ pub async fn put_limits_v2(
     .await;
     audit_result(&state.pool, access, "limits.update", &project, outcome)
         .await
-        .map(|limits| settings_limits(&limits))
+        .map(|limits| crate::service::projects::settings_limits(&limits))
 }
 
 #[utoipa::path(
@@ -1945,7 +730,7 @@ async fn list_deployments_handler(
     Path(project_id): Path<String>,
     Query(query): Query<DeploymentListQuery>,
 ) -> Result<Json<DeploymentPage>, ApiError> {
-    list_deployments(&state, &access, &project_id, query)
+    crate::service::deployments::list_deployments(&state, &access, &project_id, query)
         .await
         .map(Json)
 }
@@ -1962,7 +747,9 @@ async fn list_targets_handler(
     Extension(access): Extension<Access>,
     Path(project_id): Path<String>,
 ) -> Result<Json<Vec<TargetSummary>>, ApiError> {
-    list_targets(&state, &access, &project_id).await.map(Json)
+    crate::service::deployments::list_targets(&state, &access, &project_id)
+        .await
+        .map(Json)
 }
 
 #[utoipa::path(
@@ -2020,7 +807,7 @@ async fn metrics_summary_handler(
     Path(project_id): Path<String>,
     Query(query): Query<ScopeQuery>,
 ) -> Result<Json<crate::db::traffic::Summary>, ApiError> {
-    let app = super::farol_projects::resolve_scoped_project(
+    let app = crate::service::projects::resolve_scoped_project(
         &state.pool,
         &access,
         &project_id,
@@ -2089,7 +876,7 @@ async fn log_entries_handler(
     Path(project_id): Path<String>,
     Query(query): Query<LogQuery>,
 ) -> Result<Json<Vec<LogEntry>>, ApiError> {
-    let app = super::farol_projects::resolve_scoped_project(
+    let app = crate::service::projects::resolve_scoped_project(
         &state.pool,
         &access,
         &project_id,
@@ -2225,9 +1012,14 @@ async fn list_env_handler(
     Path(project_id): Path<String>,
     Query(query): Query<EnvTargetQuery>,
 ) -> Result<Json<Vec<EnvVarView>>, ApiError> {
-    list_env_masked(&state, &access, &project_id, query.target.as_deref())
-        .await
-        .map(Json)
+    crate::service::environments::list_env_masked(
+        &state,
+        &access,
+        &project_id,
+        query.target.as_deref(),
+    )
+    .await
+    .map(Json)
 }
 
 #[utoipa::path(
@@ -2245,7 +1037,7 @@ async fn set_env_handler(
     Query(query): Query<EnvTargetQuery>,
     Json(body): Json<SetEnvBody>,
 ) -> Result<Json<EnvVarView>, ApiError> {
-    set_env_var(
+    crate::service::environments::set_env_var(
         &state,
         &access,
         &project_id,
@@ -2271,9 +1063,15 @@ async fn delete_env_handler(
     Path((project_id, name)): Path<(String, String)>,
     Query(query): Query<EnvTargetQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    delete_env_var(&state, &access, &project_id, query.target.as_deref(), &name)
-        .await
-        .map(|()| Json(serde_json::json!({ "ok": true })))
+    crate::service::environments::delete_env_var(
+        &state,
+        &access,
+        &project_id,
+        query.target.as_deref(),
+        &name,
+    )
+    .await
+    .map(|()| Json(serde_json::json!({ "ok": true })))
 }
 
 #[utoipa::path(
@@ -2288,7 +1086,9 @@ async fn get_settings_handler(
     Extension(access): Extension<Access>,
     Path(project_id): Path<String>,
 ) -> Result<Json<ProjectSettings>, ApiError> {
-    get_settings(&state, &access, &project_id).await.map(Json)
+    crate::service::projects::get_settings(&state, &access, &project_id)
+        .await
+        .map(Json)
 }
 
 #[utoipa::path(
@@ -2305,7 +1105,7 @@ async fn patch_settings_handler(
     Path(project_id): Path<String>,
     Json(body): Json<PatchSettingsBody>,
 ) -> Result<Json<ProjectSettings>, ApiError> {
-    patch_settings(&state, &access, &project_id, body)
+    crate::service::projects::patch_settings(&state, &access, &project_id, body)
         .await
         .map(Json)
 }
@@ -2462,7 +1262,7 @@ pub async fn get_state_v2(
     access: &Access,
     project: &str,
 ) -> Result<ProjectStateView, ApiError> {
-    let app = super::farol_projects::resolve_scoped_project(
+    let app = crate::service::projects::resolve_scoped_project(
         &state.pool,
         access,
         project,
@@ -2624,9 +1424,11 @@ async fn mint_look_token_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::authority::{self};
+
     use crate::api::tests::Harness;
     use crate::authority::grants::{self, NewGrant};
-    use crate::deployment_target::TargetDeployStatus;
+    use crate::deployment_target::{TargetDeployStatus, TargetKind};
     use crate::models::new_id;
 
     /// A real grant minted in runner SQLite: the bearer for handler-level
@@ -2836,7 +1638,7 @@ mod tests {
         .await;
         // A deploy-only grant (no read) cannot use the read surface.
         assert!(matches!(
-            list_deployments(
+            crate::service::deployments::list_deployments(
                 &harness.state,
                 &deploy_only,
                 &app.id,
@@ -2846,11 +1648,17 @@ mod tests {
             Err(ApiError::Forbidden(_))
         ));
         assert!(matches!(
-            list_targets(&harness.state, &deploy_only, &app.id).await,
+            crate::service::deployments::list_targets(&harness.state, &deploy_only, &app.id).await,
             Err(ApiError::Forbidden(_))
         ));
         assert!(matches!(
-            list_env_masked(&harness.state, &deploy_only, &app.id, None).await,
+            crate::service::environments::list_env_masked(
+                &harness.state,
+                &deploy_only,
+                &app.id,
+                None
+            )
+            .await,
             Err(ApiError::Forbidden(_))
         ));
         // And a read grant cannot mutate.
@@ -2863,7 +1671,16 @@ mod tests {
         )
         .await;
         assert!(matches!(
-            set_env_var(&harness.state, &reader, &app.id, None, "A", "b", false).await,
+            crate::service::environments::set_env_var(
+                &harness.state,
+                &reader,
+                &app.id,
+                None,
+                "A",
+                "b",
+                false
+            )
+            .await,
             Err(ApiError::Forbidden(_))
         ));
         assert!(matches!(
@@ -2888,7 +1705,7 @@ mod tests {
         .await;
         // Same shape as the farol_projects oracle guard: 403, never 404.
         for result in [
-            list_deployments(
+            crate::service::deployments::list_deployments(
                 &harness.state,
                 &reader,
                 &other.id,
@@ -2896,13 +1713,13 @@ mod tests {
             )
             .await
             .map(|_| ()),
-            list_targets(&harness.state, &reader, &other.id)
+            crate::service::deployments::list_targets(&harness.state, &reader, &other.id)
                 .await
                 .map(|_| ()),
-            list_env_masked(&harness.state, &reader, &other.id, None)
+            crate::service::environments::list_env_masked(&harness.state, &reader, &other.id, None)
                 .await
                 .map(|_| ()),
-            get_settings(&harness.state, &reader, &other.id)
+            crate::service::projects::get_settings(&harness.state, &reader, &other.id)
                 .await
                 .map(|_| ()),
         ] {
@@ -2919,7 +1736,7 @@ mod tests {
         )
         .await;
         assert!(matches!(
-            list_deployments(
+            crate::service::deployments::list_deployments(
                 &harness.state,
                 &target_grant,
                 &allowed.id,
@@ -2955,7 +1772,7 @@ mod tests {
             },
         )
         .await;
-        let first = list_deployments(
+        let first = crate::service::deployments::list_deployments(
             &harness.state,
             &reader,
             &app.id,
@@ -2971,7 +1788,7 @@ mod tests {
         assert_eq!(first.deployments[1].sha, format!("{:040}", 2));
         assert_eq!(first.deployments[0].status, "serving");
         let cursor = first.next_cursor.clone().expect("more remain");
-        let second = list_deployments(
+        let second = crate::service::deployments::list_deployments(
             &harness.state,
             &reader,
             &app.id,
@@ -2986,7 +1803,7 @@ mod tests {
         assert_eq!(second.deployments[0].sha, format!("{:040}", 1));
         assert_eq!(second.next_cursor, None);
         // Status filter narrows to the terminal serving row.
-        let serving = list_deployments(
+        let serving = crate::service::deployments::list_deployments(
             &harness.state,
             &reader,
             &app.id,
@@ -2999,7 +1816,7 @@ mod tests {
         .expect("filtered");
         assert_eq!(serving.deployments.len(), 1);
         assert!(matches!(
-            list_deployments(
+            crate::service::deployments::list_deployments(
                 &harness.state,
                 &reader,
                 &app.id,
@@ -3042,7 +1859,7 @@ mod tests {
             },
         )
         .await;
-        let targets = list_targets(&harness.state, &reader, &app.id)
+        let targets = crate::service::deployments::list_targets(&harness.state, &reader, &app.id)
             .await
             .expect("targets");
         assert_eq!(targets.len(), 2);
@@ -3080,9 +1897,10 @@ mod tests {
             },
         )
         .await;
-        let vars = list_env_masked(&harness.state, &reader, &app.id, None)
-            .await
-            .expect("env list");
+        let vars =
+            crate::service::environments::list_env_masked(&harness.state, &reader, &app.id, None)
+                .await
+                .expect("env list");
         assert_eq!(vars.len(), 2);
         let key = vars
             .iter()
@@ -3106,7 +1924,7 @@ mod tests {
             },
         )
         .await;
-        let written = set_env_var(
+        let written = crate::service::environments::set_env_var(
             &harness.state,
             &deployer,
             &app.id,
@@ -3162,7 +1980,7 @@ mod tests {
         )
         .await;
         // A validation failure names the rule, never the value.
-        let err = set_env_var(
+        let err = crate::service::environments::set_env_var(
             &harness.state,
             &deployer,
             &app.id,
@@ -3175,7 +1993,7 @@ mod tests {
         .expect_err("bad name fails");
         assert!(!err.to_string().contains(&value), "error leaks a value");
         // Write the secret: the response carries the masked row only.
-        let written = set_env_var(
+        let written = crate::service::environments::set_env_var(
             &harness.state,
             &deployer,
             &app.id,
@@ -3204,7 +2022,7 @@ mod tests {
         assert_eq!(sealed.len(), 1);
         // Even a FLAG_* name reads masked once sealed: the sealed value
         // never travels, whatever the toggle rule would do.
-        set_env_var(
+        crate::service::environments::set_env_var(
             &harness.state,
             &deployer,
             &app.id,
@@ -3215,9 +2033,10 @@ mod tests {
         )
         .await
         .expect("set sealed flag");
-        let vars = list_env_masked(&harness.state, &reader, &app.id, None)
-            .await
-            .expect("list");
+        let vars =
+            crate::service::environments::list_env_masked(&harness.state, &reader, &app.id, None)
+                .await
+                .expect("list");
         assert_eq!(vars.len(), 2);
         for row in &vars {
             assert!(row.secret, "{} reads secret", row.name);
@@ -3258,7 +2077,7 @@ mod tests {
         );
         // Toggling back to plaintext clears the sealed row: a name is
         // either secret or plaintext, never both.
-        set_env_var(
+        crate::service::environments::set_env_var(
             &harness.state,
             &deployer,
             &app.id,
@@ -3347,7 +2166,7 @@ mod tests {
         )
         .await;
         // Production secret at project level.
-        set_env_var(
+        crate::service::environments::set_env_var(
             &harness.state,
             &deployer,
             &app.id,
@@ -3359,7 +2178,7 @@ mod tests {
         .await
         .expect("project var");
         // A preview override via the preview target.
-        let written = set_env_var(
+        let written = crate::service::environments::set_env_var(
             &harness.state,
             &deployer,
             &app.id,
@@ -3381,9 +2200,14 @@ mod tests {
             },
         )
         .await;
-        let preview_vars = list_env_masked(&harness.state, &reader, &app.id, Some(&preview_target))
-            .await
-            .expect("preview list");
+        let preview_vars = crate::service::environments::list_env_masked(
+            &harness.state,
+            &reader,
+            &app.id,
+            Some(&preview_target),
+        )
+        .await
+        .expect("preview list");
         assert_eq!(
             preview_vars
                 .iter()
@@ -3392,9 +2216,10 @@ mod tests {
             vec!["PREVIEW_ONLY"]
         );
         // And the project address is unchanged: no preview value flows up.
-        let project_vars = list_env_masked(&harness.state, &reader, &app.id, None)
-            .await
-            .expect("project list");
+        let project_vars =
+            crate::service::environments::list_env_masked(&harness.state, &reader, &app.id, None)
+                .await
+                .expect("project list");
         assert!(project_vars.iter().any(|v| v.name == "SECRET_TOKEN"));
         assert!(!project_vars.iter().any(|v| v.name == "PREVIEW_ONLY"));
         // F7: a grant scoped to the production target manages project-level
@@ -3408,7 +2233,7 @@ mod tests {
             },
         )
         .await;
-        set_env_var(
+        crate::service::environments::set_env_var(
             &harness.state,
             &scoped_prod,
             &app.id,
@@ -3419,19 +2244,31 @@ mod tests {
         )
         .await
         .expect("production-target grant writes project rows");
-        let project_vars = list_env_masked(&harness.state, &reader, &app.id, None)
-            .await
-            .expect("project list");
+        let project_vars =
+            crate::service::environments::list_env_masked(&harness.state, &reader, &app.id, None)
+                .await
+                .expect("project list");
         assert!(project_vars.iter().any(|v| v.name == "VIA_PROD_TARGET"));
         // Naming the production target behaves like absent.
-        let via_prod = list_env_masked(&harness.state, &reader, &app.id, Some(&prod_target))
-            .await
-            .expect("production target list");
+        let via_prod = crate::service::environments::list_env_masked(
+            &harness.state,
+            &reader,
+            &app.id,
+            Some(&prod_target),
+        )
+        .await
+        .expect("production target list");
         assert_eq!(via_prod.len(), project_vars.len());
         // A preview target with no environment row has no overrides (404,
         // not an empty echo of production).
         assert!(matches!(
-            list_env_masked(&harness.state, &reader, &app.id, Some(&other_target)).await,
+            crate::service::environments::list_env_masked(
+                &harness.state,
+                &reader,
+                &app.id,
+                Some(&other_target)
+            )
+            .await,
             Err(ApiError::NotFound(_))
         ));
         // A target-scoped grant reads and manages its own preview only.
@@ -3445,18 +2282,35 @@ mod tests {
         )
         .await;
         assert_eq!(
-            list_env_masked(&harness.state, &scoped_read, &app.id, Some(&preview_target))
-                .await
-                .expect("scoped preview list")
-                .len(),
+            crate::service::environments::list_env_masked(
+                &harness.state,
+                &scoped_read,
+                &app.id,
+                Some(&preview_target)
+            )
+            .await
+            .expect("scoped preview list")
+            .len(),
             1
         );
         assert!(matches!(
-            list_env_masked(&harness.state, &scoped_read, &app.id, None).await,
+            crate::service::environments::list_env_masked(
+                &harness.state,
+                &scoped_read,
+                &app.id,
+                None
+            )
+            .await,
             Err(ApiError::Forbidden(_))
         ));
         assert!(matches!(
-            list_env_masked(&harness.state, &scoped_read, &app.id, Some(&other_target)).await,
+            crate::service::environments::list_env_masked(
+                &harness.state,
+                &scoped_read,
+                &app.id,
+                Some(&other_target)
+            )
+            .await,
             Err(ApiError::Forbidden(_))
         ));
         let scoped_deploy = grant_access(
@@ -3468,7 +2322,7 @@ mod tests {
             },
         )
         .await;
-        set_env_var(
+        crate::service::environments::set_env_var(
             &harness.state,
             &scoped_deploy,
             &app.id,
@@ -3480,7 +2334,7 @@ mod tests {
         .await
         .expect("scoped preview write");
         assert!(matches!(
-            set_env_var(
+            crate::service::environments::set_env_var(
                 &harness.state,
                 &scoped_deploy,
                 &app.id,
@@ -3493,7 +2347,7 @@ mod tests {
             Err(ApiError::Forbidden(_))
         ));
         assert!(matches!(
-            delete_env_var(
+            crate::service::environments::delete_env_var(
                 &harness.state,
                 &scoped_deploy,
                 &app.id,
@@ -3507,7 +2361,13 @@ mod tests {
         // against it (a target-scoped grant never matches it, so it lands
         // in the denial path with the raw string).
         assert!(matches!(
-            list_env_masked(&harness.state, &scoped_read, &app.id, Some("!!!")).await,
+            crate::service::environments::list_env_masked(
+                &harness.state,
+                &scoped_read,
+                &app.id,
+                Some("!!!")
+            )
+            .await,
             Err(ApiError::Forbidden(_))
         ));
         let wild: Vec<(String,)> =
@@ -3527,7 +2387,13 @@ mod tests {
         )
         .await;
         assert!(matches!(
-            list_env_masked(&harness.state, &reader, &app.id, Some(&alien_target)).await,
+            crate::service::environments::list_env_masked(
+                &harness.state,
+                &reader,
+                &app.id,
+                Some(&alien_target)
+            )
+            .await,
             Err(ApiError::NotFound(_))
         ));
         harness.finish().await;
@@ -3583,7 +2449,7 @@ mod tests {
         .await;
         let value = format!("preview-secret-{}", new_id());
         // A production secret the preview must never inherit.
-        set_env_var(
+        crate::service::environments::set_env_var(
             &harness.state,
             &deployer,
             &app.id,
@@ -3595,7 +2461,7 @@ mod tests {
         .await
         .expect("production secret");
         // The preview's own sealed override.
-        let written = set_env_var(
+        let written = crate::service::environments::set_env_var(
             &harness.state,
             &deployer,
             &app.id,
@@ -3617,14 +2483,20 @@ mod tests {
         );
         // The project address serves only its own secret; the preview
         // address serves only its own override, masked.
-        let project_vars = list_env_masked(&harness.state, &reader, &app.id, None)
-            .await
-            .expect("project list");
+        let project_vars =
+            crate::service::environments::list_env_masked(&harness.state, &reader, &app.id, None)
+                .await
+                .expect("project list");
         assert!(project_vars.iter().any(|v| v.name == "API_TOKEN"));
         assert!(!project_vars.iter().any(|v| v.name == "PREVIEW_KEY"));
-        let preview_vars = list_env_masked(&harness.state, &reader, &app.id, Some(&preview_target))
-            .await
-            .expect("preview list");
+        let preview_vars = crate::service::environments::list_env_masked(
+            &harness.state,
+            &reader,
+            &app.id,
+            Some(&preview_target),
+        )
+        .await
+        .expect("preview list");
         assert_eq!(
             preview_vars
                 .iter()
@@ -3657,7 +2529,7 @@ mod tests {
         .expect("preview vars resolved");
         assert!(env_vars.contains(&("PREVIEW_KEY".to_string(), value.clone())));
         // Delete clears both rows: override and sealed twin.
-        delete_env_var(
+        crate::service::environments::delete_env_var(
             &harness.state,
             &deployer,
             &app.id,
@@ -3677,12 +2549,17 @@ mod tests {
             .is_empty(),
             "delete clears the sealed twin"
         );
-        let preview_vars = list_env_masked(&harness.state, &reader, &app.id, Some(&preview_target))
-            .await
-            .expect("preview list");
+        let preview_vars = crate::service::environments::list_env_masked(
+            &harness.state,
+            &reader,
+            &app.id,
+            Some(&preview_target),
+        )
+        .await
+        .expect("preview list");
         assert!(preview_vars.is_empty());
         // The environment delete reaps the sealed rows of its overrides.
-        set_env_var(
+        crate::service::environments::set_env_var(
             &harness.state,
             &deployer,
             &app.id,
@@ -3769,7 +2646,7 @@ mod tests {
             },
         )
         .await;
-        let err = patch_settings(
+        let err = crate::service::projects::patch_settings(
             &harness.state,
             &deployer,
             &app.id,
@@ -3843,7 +2720,7 @@ mod tests {
             "denied ingress write audits"
         );
         // The desired-state flip is not a quota: deploy scope still flips it.
-        let patched = patch_settings(
+        let patched = crate::service::projects::patch_settings(
             &harness.state,
             &deployer,
             &app.id,
@@ -3858,7 +2735,7 @@ mod tests {
         // But the same deploy grant may not smuggle limit overrides through
         // the settings patch.
         assert!(matches!(
-            patch_settings(
+            crate::service::projects::patch_settings(
                 &harness.state,
                 &deployer,
                 &app.id,
@@ -3948,11 +2825,11 @@ mod tests {
             Resource::Instance,
         )
         .await;
-        let settings = get_settings(&harness.state, &admin, &app.id)
+        let settings = crate::service::projects::get_settings(&harness.state, &admin, &app.id)
             .await
             .expect("settings read");
         assert!(settings.browser_telemetry, "absent row means ON");
-        let patched = patch_settings(
+        let patched = crate::service::projects::patch_settings(
             &harness.state,
             &admin,
             &app.id,
@@ -3967,7 +2844,7 @@ mod tests {
         assert!(!crate::db::get_browser_telemetry(&pool, &app.id)
             .await
             .unwrap());
-        let patched = patch_settings(
+        let patched = crate::service::projects::patch_settings(
             &harness.state,
             &admin,
             &app.id,
@@ -3979,7 +2856,7 @@ mod tests {
         .await
         .expect("unrelated patch");
         assert!(!patched.browser_telemetry, "absent leaves the switch");
-        let patched = patch_settings(
+        let patched = crate::service::projects::patch_settings(
             &harness.state,
             &admin,
             &app.id,
@@ -4012,7 +2889,7 @@ mod tests {
         )
         .await;
         assert!(matches!(
-            patch_settings(
+            crate::service::projects::patch_settings(
                 &harness.state,
                 &deployer,
                 &app.id,
@@ -4059,7 +2936,7 @@ mod tests {
         let before = crate::db::get_app(pool, &app.id).await.unwrap().unwrap();
         // Telemetry-only and limits-only patches ride `instance:limits`
         // alone: a service bearer without `project:deploy` reaches them.
-        let patched = patch_settings(
+        let patched = crate::service::projects::patch_settings(
             &harness.state,
             &service,
             &app.id,
@@ -4074,7 +2951,7 @@ mod tests {
         assert!(!crate::db::get_browser_telemetry(pool, &app.id)
             .await
             .unwrap());
-        let patched = patch_settings(
+        let patched = crate::service::projects::patch_settings(
             &harness.state,
             &service,
             &app.id,
@@ -4089,7 +2966,7 @@ mod tests {
         // The project grant is refused before any write on the same
         // fields, and the refusal audits denied as `settings.update`.
         assert!(matches!(
-            patch_settings(
+            crate::service::projects::patch_settings(
                 &harness.state,
                 &deployer,
                 &app.id,
@@ -4105,7 +2982,7 @@ mod tests {
             .await
             .unwrap());
         assert!(matches!(
-            patch_settings(
+            crate::service::projects::patch_settings(
                 &harness.state,
                 &deployer,
                 &app.id,
@@ -4136,7 +3013,7 @@ mod tests {
         // desired-state check, and the service grant fails the deploy
         // check first. Neither flips desired state or telemetry.
         assert!(matches!(
-            patch_settings(
+            crate::service::projects::patch_settings(
                 &harness.state,
                 &deployer,
                 &app.id,
@@ -4150,7 +3027,7 @@ mod tests {
             Err(ApiError::Forbidden(_))
         ));
         assert!(matches!(
-            patch_settings(
+            crate::service::projects::patch_settings(
                 &harness.state,
                 &service,
                 &app.id,
@@ -4176,7 +3053,7 @@ mod tests {
             Some(33)
         );
         // Desired-state-only is unchanged for the deploy grant.
-        let patched = patch_settings(
+        let patched = crate::service::projects::patch_settings(
             &harness.state,
             &deployer,
             &app.id,
@@ -4192,7 +3069,7 @@ mod tests {
         // An empty patch keeps the `project:deploy` gate: the service
         // bearer is refused, the deploy grant reads back unchanged.
         assert!(matches!(
-            patch_settings(
+            crate::service::projects::patch_settings(
                 &harness.state,
                 &service,
                 &app.id,
@@ -4201,7 +3078,7 @@ mod tests {
             .await,
             Err(ApiError::Forbidden(_))
         ));
-        let patched = patch_settings(
+        let patched = crate::service::projects::patch_settings(
             &harness.state,
             &deployer,
             &app.id,
@@ -4217,7 +3094,7 @@ mod tests {
             Resource::Instance,
         )
         .await;
-        let patched = patch_settings(
+        let patched = crate::service::projects::patch_settings(
             &harness.state,
             &both,
             &app.id,
@@ -4500,7 +3377,7 @@ mod tests {
         .await;
         // An invalid variable name fails validation and audits failed.
         assert!(matches!(
-            set_env_var(
+            crate::service::environments::set_env_var(
                 &harness.state,
                 &deployer,
                 &app.id,
@@ -4522,7 +3399,7 @@ mod tests {
         // A bad desired state fails after the scope check and audits the
         // step as failed, with no success row beside it.
         assert!(matches!(
-            patch_settings(
+            crate::service::projects::patch_settings(
                 &harness.state,
                 &deployer,
                 &app.id,
@@ -4567,9 +3444,10 @@ mod tests {
         )
         .await
         .expect("seed override");
-        let cleared = patch_settings(&harness.state, &admin, &app.id, nulled)
-            .await
-            .expect("null resets");
+        let cleared =
+            crate::service::projects::patch_settings(&harness.state, &admin, &app.id, nulled)
+                .await
+                .expect("null resets");
         assert_eq!(cleared.limits.client_rpm, None);
         // And an absent field keeps whatever the override holds.
         put_limits_v2(
@@ -4583,9 +3461,10 @@ mod tests {
         )
         .await
         .expect("seed override again");
-        let kept = patch_settings(&harness.state, &admin, &app.id, absent)
-            .await
-            .expect("absent leaves");
+        let kept =
+            crate::service::projects::patch_settings(&harness.state, &admin, &app.id, absent)
+                .await
+                .expect("absent leaves");
         assert_eq!(kept.limits.client_rpm, Some(100));
         harness.finish().await;
     }

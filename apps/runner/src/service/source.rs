@@ -7,7 +7,7 @@ use crate::host::{forge, git_identity, source, web_commit};
 use crate::models::App;
 use crate::AppState;
 
-use super::apps::app_or_404;
+use super::projects::app_or_404;
 
 /// Resolve a read on the push mirror: an explicit `ref` (branch, tag or sha)
 /// is resolved and validated; without one the deployed sha, else the mirror's
