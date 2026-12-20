@@ -547,22 +547,24 @@ async fn platform_round_trip_push_webhook_fetch() {
         .trim()
         .to_string();
     assert_ne!(diverged, child);
-    let refused = git_push(&local, &authed, &bearer, None, "main").await;
+    // Forced refspecs: the git client never refuses a non-fast-forward
+    // itself, so each verdict below is the node's.
+    let refused = git_push(&local, &authed, &bearer, None, "+main").await;
     assert!(
         !refused.status.success(),
         "a divergent push must not land under fast-forward"
     );
     let stderr = String::from_utf8_lossy(&refused.stderr).into_owned();
     assert!(
-        stderr.contains("ng refs/heads/main") || stderr.contains("non-fast-forward"),
-        "the node refusal names the ref: {stderr}"
+        stderr.contains("[remote rejected]"),
+        "the node, not the client, refuses the ref: {stderr}"
     );
     let admin = git_push(
         &local,
         &authed,
         &bearer,
         Some("X-Artifacts-Push-Policy: any"),
-        "main",
+        "+main",
     )
     .await;
     assert!(
@@ -570,11 +572,17 @@ async fn platform_round_trip_push_webhook_fetch() {
         "admin policy push failed: {}",
         String::from_utf8_lossy(&admin.stderr)
     );
-    let ls_remote_header = format!("-c=http.extraHeader={bearer}");
+    let ls_remote_header = format!("http.extraHeader={bearer}");
     let tip = String::from_utf8(
         git(
             &local,
-            &[&ls_remote_header, "ls-remote", &authed, "refs/heads/main"],
+            &[
+                "-c",
+                &ls_remote_header,
+                "ls-remote",
+                &authed,
+                "refs/heads/main",
+            ],
         )
         .await,
     )
