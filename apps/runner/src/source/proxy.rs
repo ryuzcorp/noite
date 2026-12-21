@@ -14,7 +14,6 @@
 /// quarantine fast-forward probe against the synced push mirror. An
 /// unparseable head refuses before anything is forwarded.
 use axum::{
-    body::Body,
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -120,6 +119,125 @@ pub struct UpstreamAnswer {
     pub body: Vec<u8>,
 }
 
+/// Strip hidden refs from a smart-HTTP advertisement (`info/refs`, either
+/// service): ref lines naming `refs/noite/*`, `refs/drafts/*` or the
+/// retired `refs/previews/*` namespace never reach the client, so a
+/// ProjectRead bearer can neither discover nor (via `upload-pack`)
+/// negotiate them. Non-ref lines (service header, version/capability
+/// lines, flushes) pass through untouched; when the dropped line carried
+/// the `\0capabilities` suffix it is re-attached to the next surviving
+/// ref line, exactly as git expects the first ref line to carry them.
+pub fn filter_advertisement(body: &[u8]) -> Vec<u8> {
+    // Split into pkt-lines, keeping the framing.
+    let mut lines: Vec<(bool, Vec<u8>)> = Vec::new();
+    let mut i = 0;
+    while i + 4 <= body.len() {
+        let Some(len_hex) = std::str::from_utf8(&body[i..i + 4]).ok() else {
+            break;
+        };
+        let Ok(len) = usize::from_str_radix(len_hex.trim(), 16) else {
+            break;
+        };
+        if len == 0 {
+            lines.push((true, b"0000".to_vec()));
+            i += 4;
+            continue;
+        }
+        if len < 4 || i + len > body.len() {
+            break;
+        }
+        lines.push((false, body[i..i + len].to_vec()));
+        i += len;
+    }
+    let trailing = &body[i..];
+    // Classify: a ref line is `<sha> <ref>[NUL caps]LF`.
+    struct RefLine {
+        index: usize,
+        name: Vec<u8>,
+        caps: Option<Vec<u8>>,
+    }
+    let mut refs: Vec<RefLine> = Vec::new();
+    for (index, (flush, raw)) in lines.iter().enumerate() {
+        if *flush || raw.len() < 4 {
+            continue;
+        }
+        let payload = &raw[4..];
+        let Some(space) = payload.iter().position(|b| *b == b' ') else {
+            continue;
+        };
+        let (sha, rest) = (&payload[..space], &payload[space + 1..]);
+        if sha.len() != 40 || !sha.iter().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let rest = rest.strip_suffix(b"\n").unwrap_or(rest);
+        let (name, caps) = match rest.iter().position(|b| *b == 0) {
+            Some(nul) => (&rest[..nul], Some(rest[nul + 1..].to_vec())),
+            None => (rest, None),
+        };
+        if name.is_empty() || name.contains(&b' ') {
+            continue;
+        }
+        refs.push(RefLine {
+            index,
+            name: name.to_vec(),
+            caps,
+        });
+    }
+    if refs.is_empty() {
+        return body.to_vec();
+    }
+    let mut drop = vec![false; lines.len()];
+    let mut carried_caps: Option<Vec<u8>> = None;
+    for r in &refs {
+        let hidden = std::str::from_utf8(&r.name).is_ok_and(crate::git::git_http::is_hidden_ref);
+        if !hidden {
+            continue;
+        }
+        drop[r.index] = true;
+        if carried_caps.is_none() {
+            carried_caps = r.caps.clone();
+        }
+    }
+    if drop.iter().all(|d| !d) {
+        return body.to_vec();
+    }
+    // Re-emit, moving dropped capabilities onto the first surviving ref.
+    let mut out = Vec::with_capacity(body.len());
+    let mut caps_moved = carried_caps.is_none();
+    for (index, (flush, raw)) in lines.iter().enumerate() {
+        if drop[index] {
+            continue;
+        }
+        if !caps_moved && !flush {
+            let payload = &raw[4..];
+            let is_ref = payload
+                .iter()
+                .position(|b| *b == b' ')
+                .is_some_and(|space| {
+                    let sha = &payload[..space];
+                    sha.len() == 40 && sha.iter().all(|b| b.is_ascii_hexdigit())
+                });
+            if is_ref {
+                if let Some(caps) = carried_caps.take() {
+                    let stripped = raw.strip_suffix(b"\n").unwrap_or(raw);
+                    let mut rebuilt = stripped.to_vec();
+                    rebuilt.push(0);
+                    rebuilt.extend_from_slice(&caps);
+                    rebuilt.push(b'\n');
+                    let len = rebuilt.len() + 4;
+                    out.extend_from_slice(format!("{len:04x}").as_bytes());
+                    out.extend_from_slice(&rebuilt);
+                    caps_moved = true;
+                    continue;
+                }
+            }
+        }
+        out.extend_from_slice(raw);
+    }
+    out.extend_from_slice(trailing);
+    out
+}
+
 /// The process-wide proxy client (connection pool shared by every proxied
 /// call; loopback only, so no per-request construction).
 static SHARED_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
@@ -194,28 +312,6 @@ pub async fn forward_raw(
     })
 }
 
-/// Forward one smart-HTTP request to the platform node and stream its answer
-/// back. Thin wrapper over [`forward_raw`] for the pure pass-through paths
-/// (advertisement, fetch).
-pub async fn forward(
-    method: reqwest::Method,
-    url: &str,
-    token: &str,
-    content_type: Option<&str>,
-    policy: Option<PushPolicy>,
-    body: Vec<u8>,
-) -> Response {
-    match forward_raw(method, url, token, content_type, policy, body).await {
-        Ok(answer) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, answer.content_type)],
-            Body::from(answer.body),
-        )
-            .into_response(),
-        Err(response) => response,
-    }
-}
-
 fn is_smart_http_content_type(ct: &str) -> bool {
     ct.starts_with("application/x-git-upload-pack-advertisement")
         || ct.starts_with("application/x-git-receive-pack-advertisement")
@@ -268,6 +364,103 @@ pub fn upstream_headers(token: &str, content_type: Option<&str>) -> HeaderMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pkt(payload: &[u8]) -> Vec<u8> {
+        let mut out = format!("{:04x}", payload.len() + 4).into_bytes();
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn advertisement(refnames: &[&str]) -> Vec<u8> {
+        let mut body = pkt(b"# service=git-upload-pack\n");
+        body.extend_from_slice(b"0000");
+        for (i, name) in refnames.iter().enumerate() {
+            let mut line = format!("{} {}", "a".repeat(40), name).into_bytes();
+            if i == 0 {
+                line.extend_from_slice(
+                    b"\0report-status side-band-64k symref=HEAD:refs/heads/main",
+                );
+            }
+            line.push(b'\n');
+            body.extend_from_slice(&pkt(&line));
+        }
+        body.extend_from_slice(b"0000");
+        body
+    }
+
+    fn advertised_refs(body: &[u8]) -> Vec<String> {
+        let mut refs = Vec::new();
+        let mut i = 0;
+        while i + 4 <= body.len() {
+            let len = usize::from_str_radix(
+                std::str::from_utf8(&body[i..i + 4]).unwrap_or("0").trim(),
+                16,
+            )
+            .unwrap_or(0);
+            if len == 0 {
+                i += 4;
+                continue;
+            }
+            if len < 4 || i + len > body.len() {
+                break;
+            }
+            let payload = &body[i + 4..i + len];
+            i += len;
+            let line = std::str::from_utf8(payload).unwrap_or("");
+            if let Some((_, rest)) = line.split_once(' ') {
+                let name = rest.split('\0').next().unwrap_or("").trim_end_matches('\n');
+                if name.starts_with("refs/") {
+                    refs.push(name.to_string());
+                }
+            }
+        }
+        refs
+    }
+
+    #[test]
+    fn advertisement_drops_hidden_refs_and_keeps_caps() {
+        let body = advertisement(&[
+            "refs/heads/main",
+            "refs/noite/builds/pin-1",
+            "refs/drafts/d1",
+            "refs/previews/user/wip",
+            "refs/heads/feature",
+            "refs/tags/v1",
+        ]);
+        let filtered = filter_advertisement(&body);
+        assert_eq!(
+            advertised_refs(&filtered),
+            vec!["refs/heads/main", "refs/heads/feature", "refs/tags/v1"]
+        );
+        // Capabilities survived on the first surviving ref line.
+        let text = String::from_utf8_lossy(&filtered);
+        assert!(text.contains("symref=HEAD:refs/heads/main"), "{text}");
+        assert!(text.contains("# service=git-upload-pack"), "{text}");
+    }
+
+    #[test]
+    fn advertisement_moves_caps_off_a_dropped_first_line() {
+        // The hidden ref carries the capabilities (as if the node listed it
+        // first): they must move to the next surviving ref, not vanish.
+        let mut body = pkt(b"# service=git-upload-pack\n");
+        body.extend_from_slice(b"0000");
+        let mut hidden = format!("{} refs/noite/builds/pin-9", "b".repeat(40)).into_bytes();
+        hidden.extend_from_slice(b"\0report-status side-band-64k\n");
+        body.extend_from_slice(&pkt(&hidden));
+        let visible = format!("{} refs/heads/main\n", "a".repeat(40)).into_bytes();
+        body.extend_from_slice(&pkt(&visible));
+        body.extend_from_slice(b"0000");
+        let filtered = filter_advertisement(&body);
+        assert_eq!(advertised_refs(&filtered), vec!["refs/heads/main"]);
+        let text = String::from_utf8_lossy(&filtered);
+        assert!(text.contains("report-status"), "{text}");
+    }
+
+    #[test]
+    fn advertisement_without_hidden_refs_passes_through() {
+        let body = advertisement(&["refs/heads/main"]);
+        assert_eq!(filter_advertisement(&body), body);
+    }
 
     #[test]
     fn git_paths_shape_like_the_node_serves() {

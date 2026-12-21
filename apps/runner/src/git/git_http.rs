@@ -320,6 +320,26 @@ pub const PREVIEW_REF_PREFIX: &str = "refs/previews/";
 /// below refuses them to non-admin roles.
 pub const DRAFT_REF_PREFIX: &str = "refs/drafts/";
 
+/// Runner-owned hidden namespaces: build-input pins (`refs/noite/builds/`)
+/// and Void upload staging (`refs/noite/uploads/`), plus the drafts API
+/// namespace above. Nothing but server-side code may write here (the pins
+/// move through `push_objects` with the operator token, never a user
+/// grant), and no read surface advertises or serves them: the fetch paths
+/// hide them by name, and the push policy below refuses them to every
+/// role, admins included.
+pub const RESERVED_REF_PREFIXES: &[&str] = &["refs/noite/", "refs/drafts/"];
+
+/// True for a ref no read surface may advertise or serve: the reserved
+/// runner-owned namespaces above, plus the retired preview namespace the
+/// boot sweep is still deleting.
+pub fn is_hidden_ref(name: &str) -> bool {
+    RESERVED_REF_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+        || name.starts_with(PREVIEW_REF_PREFIX)
+        || name.strip_suffix("^{}").is_some_and(is_hidden_ref)
+}
+
 /// Every ref the runner tracks in a mirror: branches and tags.
 pub(crate) async fn list_refs(bare: &Path) -> anyhow::Result<HashMap<String, String>> {
     let out = exec::run_cmd(
@@ -400,7 +420,27 @@ pub async fn info_refs(
         "info/refs",
     );
     let url = format!("{base}?service={service}");
-    crate::source::proxy::forward(reqwest::Method::GET, &url, &token, None, None, Vec::new()).await
+    // Hidden refs never reach the client: pins, drafts and retired preview
+    // refs are filtered out of the advertisement by name, so a bearer can
+    // neither discover nor negotiate them.
+    match crate::source::proxy::forward_raw(
+        reqwest::Method::GET,
+        &url,
+        &token,
+        None,
+        None,
+        Vec::new(),
+    )
+    .await
+    {
+        Ok(answer) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, answer.content_type)],
+            axum::body::Body::from(crate::source::proxy::filter_advertisement(&answer.body)),
+        )
+            .into_response(),
+        Err(response) => response,
+    }
 }
 
 pub async fn upload_pack(
@@ -437,31 +477,98 @@ pub async fn upload_pack(
             return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
         }
     };
-    let token = match platform_token(&state).await {
-        Ok(token) => token,
-        Err(r) => return r,
+    // The fetch is served from the runner's mirror, not proxied: hidden
+    // refs (`refs/noite/*` pins/uploads, `refs/drafts/*`, retired
+    // `refs/previews/*`) must be neither advertised nor fetchable, and a
+    // proxy cannot enforce `want <sha>` (the sha names no ref). The mirror
+    // syncs from the node first, then a local `upload-pack` with
+    // `uploadpack.hideRefs` enforces the hiding exactly the way git does —
+    // the advertisement filter above and this fetch cannot disagree.
+    let bare = match crate::git::forge::read_mirror_for_app(&state, &app).await {
+        Ok(bare) => bare,
+        Err(e) => {
+            tracing::warn!(slug = %app.slug, error = %format!("{e:#}"), "git fetch: mirror unavailable");
+            return (
+                StatusCode::BAD_GATEWAY,
+                "noite: source backend unreachable; retry",
+            )
+                .into_response();
+        }
     };
-    let name = crate::source::proxy::repo_for(&app.id);
-    let url = crate::source::proxy::upstream_url(
-        &crate::source::platform::public_base(&state.config),
-        crate::source::identity::NAMESPACE,
-        &name,
-        "git-upload-pack",
-    );
-    let content_type = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/x-git-upload-pack-request")
-        .to_string();
-    crate::source::proxy::forward(
-        reqwest::Method::POST,
-        &url,
-        &token,
-        Some(&content_type),
-        None,
-        body.to_vec(),
+    let out = match tokio::process::Command::new("git")
+        .arg("-c")
+        .arg("uploadpack.hideRefs=refs/noite")
+        .arg("-c")
+        .arg("uploadpack.hideRefs=refs/drafts")
+        .arg("-c")
+        .arg("uploadpack.hideRefs=refs/previews")
+        .arg("upload-pack")
+        .arg("--stateless-rpc")
+        .arg(&bare)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
+            tracing::warn!(slug = %app.slug, error = %e, "git fetch: upload-pack spawn failed");
+            return (
+                StatusCode::BAD_GATEWAY,
+                "noite: source backend unreachable; retry",
+            )
+                .into_response();
+        }
+    };
+    let output = async {
+        let mut child = out;
+        if let Some(mut stdin) = child.stdin.take() {
+            use tokio::io::AsyncWriteExt as _;
+            stdin.write_all(&body).await?;
+            stdin.shutdown().await?;
+        }
+        child.wait_with_output().await
+    };
+    let output = match tokio::time::timeout(std::time::Duration::from_secs(300), output).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(e)) => {
+            tracing::warn!(slug = %app.slug, error = %e, "git fetch: upload-pack io failed");
+            return (
+                StatusCode::BAD_GATEWAY,
+                "noite: source backend unreachable; retry",
+            )
+                .into_response();
+        }
+        Err(_) => {
+            tracing::warn!(slug = %app.slug, "git fetch: upload-pack timed out");
+            return (
+                StatusCode::BAD_GATEWAY,
+                "noite: source backend unreachable; retry",
+            )
+                .into_response();
+        }
+    };
+    if !output.status.success() {
+        tracing::warn!(
+            slug = %app.slug,
+            error = %String::from_utf8_lossy(&output.stderr).trim(),
+            "git fetch: upload-pack refused the request"
+        );
+        // Fail closed with a stable message: the request named a ref or sha
+        // the caller may not read (hidden refs error here), or the mirror
+        // disagreed with the node — either way nothing leaks which.
+        return (
+            StatusCode::FORBIDDEN,
+            "noite: refused: the ref is not available to this token".to_string(),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/x-git-upload-pack-result")],
+        axum::body::Body::from(output.stdout),
     )
-    .await
+        .into_response()
 }
 
 /// git's RPC probe (`remote-curl.c: probe_rpc`): when a push body exceeds
@@ -1242,6 +1349,202 @@ mod tests {
         ] {
             assert_eq!(extract_grant(user, pass), None, "{user:?}");
         }
+    }
+
+    /// Hidden refs are neither advertised nor fetchable by a user token
+    /// (real node, `CELLO_BIN`): a pin and a draft live on the node, but
+    /// the `ProjectRead` advertisement carries only branches/tags and a
+    /// `want` for either hidden sha is refused — while the branch tip
+    /// still fetches fine.
+    #[tokio::test]
+    async fn hidden_refs_are_neither_advertised_nor_fetchable() {
+        use crate::api::tests::Harness;
+        use crate::source::tests as node_tests;
+        let Some(bin) = node_tests::real_node_bin() else {
+            eprintln!("SKIP hidden refs: set CELLO_BIN to a 0.8 artifacts-host cello binary");
+            return;
+        };
+        let listen = node_tests::free_port();
+        let internal = node_tests::free_port();
+        let h = Harness::with_config(move |cfg| {
+            cfg.source_listen_port = listen;
+            cfg.source_internal_port = internal;
+        })
+        .await;
+        let app = h.seed_app("hidden-refs").await;
+        let token =
+            crate::source::platform::platform_operator_token(&h.state.pool, &h.state.config)
+                .await
+                .expect("harness token");
+        let (s3_endpoint, _s3) = node_tests::spawn_stub_s3().await;
+        let (webhook_url, _sink) = node_tests::spawn_sink().await;
+        let work =
+            std::env::temp_dir().join(format!("noite-hidden-refs-it-{}", std::process::id()));
+        let _node = node_tests::boot_node(
+            &bin,
+            node_tests::NodeOpts {
+                s3_endpoint: &s3_endpoint,
+                webhook_url: &webhook_url,
+                work: &work,
+                token: &token,
+                secret: "it-webhook-secret",
+                ports: Some((listen, internal)),
+            },
+        )
+        .await;
+        // One commit, published to main and to a draft through the CAS path.
+        let local = work.join("local");
+        std::fs::create_dir_all(&local).expect("local");
+        node_tests::git(&work, &["init", local.to_str().expect("utf8")]).await;
+        std::fs::write(local.join("f.txt"), "v1\n").expect("write");
+        node_tests::git(&local, &["add", "."]).await;
+        node_tests::git(&local, &["commit", "-qm", "one"]).await;
+        node_tests::git(&local, &["branch", "-M", "main"]).await;
+        let sha = String::from_utf8(node_tests::git(&local, &["rev-parse", "HEAD"]).await)
+            .expect("utf8")
+            .trim()
+            .to_string();
+        let bare = http_bare(&h.state.config, &app.slug);
+        std::fs::create_dir_all(bare.parent().expect("mirror parent")).expect("mirror parent");
+        node_tests::git(
+            &h.dir,
+            &["init", "--quiet", "--bare", bare.to_str().expect("bare")],
+        )
+        .await;
+        node_tests::git(
+            &bare,
+            &[
+                "fetch",
+                "-q",
+                work.join("local").to_str().expect("local path"),
+                "HEAD:refs/heads/main",
+            ],
+        )
+        .await;
+        crate::git::forge::publish_refname(&h.state, &app, "refs/heads/main", None, Some(&sha))
+            .await
+            .expect("publish main");
+        crate::git::forge::publish_refname(&h.state, &app, "refs/drafts/d1", None, Some(&sha))
+            .await
+            .expect("publish draft");
+        // A build-input pin on the node, the way the pin path writes it.
+        let build_id = crate::models::new_id();
+        crate::deploy::builds::pin_input(
+            &h.state.pool,
+            &h.state.config,
+            &app.id,
+            &bare,
+            &build_id,
+            &sha,
+        )
+        .await
+        .expect("pin input");
+        let pin = crate::deploy::builds::pin_ref(&build_id);
+        // User grants: ProjectRead fetches, ProjectDeploy pushes. Neither
+        // advertisement may carry hidden refs.
+        let project = crate::authority::Resource::Project {
+            project_id: app.id.clone(),
+        };
+        let read_bearer =
+            seed_grant(&h.state.pool, vec![Scope::ProjectRead], project.clone()).await;
+        let push_bearer = seed_grant(&h.state.pool, vec![Scope::ProjectDeploy], project).await;
+        let headers = git_headers(&read_bearer);
+        for (service, bearer) in [
+            ("git-upload-pack", read_bearer.as_str()),
+            ("git-receive-pack", push_bearer.as_str()),
+        ] {
+            let res = info_refs(
+                State(h.state.clone()),
+                AxumPath(app.slug.clone()),
+                Query(InfoRefsQuery {
+                    service: Some(service.to_string()),
+                }),
+                git_headers(bearer),
+            )
+            .await;
+            assert_eq!(res.status(), StatusCode::OK, "{service} advertisement");
+            let bytes = axum::body::to_bytes(res.into_body(), 4 * 1024 * 1024)
+                .await
+                .expect("advertisement body");
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(
+                text.contains("refs/heads/main"),
+                "{service} advertises main"
+            );
+            for hidden in [pin.as_str(), "refs/drafts/d1"] {
+                assert!(
+                    !text.contains(hidden),
+                    "{service} advertisement leaks {hidden}"
+                );
+            }
+        }
+        // Fetching the hidden shas is refused; the branch tip fetches.
+        async fn fetch(h: &Harness, slug: &str, bearer: &HeaderMap, sha: &str) -> StatusCode {
+            let line = format!("want {sha}\n");
+            let mut body = format!("{:04x}", line.len() + 4).into_bytes();
+            body.extend_from_slice(line.as_bytes());
+            body.extend_from_slice(b"0000");
+            body.extend_from_slice(b"0009done\n");
+            let res = upload_pack(
+                State(h.state.clone()),
+                AxumPath(slug.to_string()),
+                bearer.clone(),
+                Bytes::from(body),
+            )
+            .await;
+            res.status()
+        }
+        assert_eq!(
+            fetch(&h, &app.slug, &headers, &sha).await,
+            StatusCode::OK,
+            "the branch tip fetches"
+        );
+        let draft_tip = sha.clone();
+        assert_eq!(
+            fetch(&h, &app.slug, &headers, &draft_tip).await,
+            StatusCode::OK,
+            "a sha reachable from main fetches even when a hidden ref names it"
+        );
+        // A commit only a hidden ref carries is refused.
+        node_tests::git(
+            &local,
+            &["commit", "-q", "--allow-empty", "-m", "hidden-only"],
+        )
+        .await;
+        let hidden_only = String::from_utf8(node_tests::git(&local, &["rev-parse", "HEAD"]).await)
+            .expect("utf8")
+            .trim()
+            .to_string();
+        node_tests::git(
+            &bare,
+            &[
+                "fetch",
+                "-q",
+                work.join("local").to_str().expect("local path"),
+                "HEAD:refs/heads/hidden-src",
+            ],
+        )
+        .await;
+        // Move the pin onto the hidden-only commit through the node tip CAS.
+        crate::deploy::builds::unpin_input(&h.state.pool, &h.state.config, &app.id, &build_id)
+            .await
+            .expect("unpin");
+        crate::deploy::builds::pin_input(
+            &h.state.pool,
+            &h.state.config,
+            &app.id,
+            &bare,
+            &build_id,
+            &hidden_only,
+        )
+        .await
+        .expect("repin on hidden commit");
+        assert_eq!(
+            fetch(&h, &app.slug, &headers, &hidden_only).await,
+            StatusCode::FORBIDDEN,
+            "a sha reachable only from hidden refs is refused"
+        );
+        let _ = std::fs::remove_dir_all(&work);
     }
 
     /// Fetch advertises under `ProjectRead`, push under `ProjectDeploy`: a

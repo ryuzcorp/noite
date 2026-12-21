@@ -93,6 +93,16 @@ pub fn protocol_namespace_refusal(cmds: &[PushCommand], is_admin: bool) -> Optio
             "rule push-policy: refs/drafts/* moves only through the /api/v1 commits API".into(),
         );
     }
+    // The runner-owned hidden namespace (build pins, upload staging): only
+    // server-side code writes here through the operator token, never a user
+    // grant — every role is refused, admins included. Drafts are refused
+    // by the rule above.
+    if cmds
+        .iter()
+        .any(|cmd| cmd.refname.starts_with("refs/noite/"))
+    {
+        return Some("rule push-policy: refs/noite/* is runner-owned and may not be pushed".into());
+    }
     // A branch literally named `refs/…` would land as `refs/heads/refs/…`,
     // shadowing the reserved namespaces the rule above protects: no role may
     // push one (branch create and the web commit refuse them the same way).
@@ -180,6 +190,23 @@ mod tests {
         ];
         assert_eq!(protocol_namespace_refusal(&cmds, false), None);
         assert_eq!(protocol_namespace_refusal(&cmds, true), None);
+    }
+
+    #[test]
+    fn namespaces_deny_the_runner_owned_noite_namespace_to_every_role() {
+        for refname in ["refs/noite/builds/pin-1", "refs/noite/uploads/deadbeef"] {
+            let cmds = vec![PushCommand {
+                old: "0".repeat(40),
+                new: "b".repeat(40),
+                refname: refname.into(),
+            }];
+            for is_admin in [false, true] {
+                match protocol_namespace_refusal(&cmds, is_admin) {
+                    Some(msg) => assert!(msg.contains("runner-owned"), "{msg}"),
+                    None => panic!("{refname} allowed for admin={is_admin}"),
+                }
+            }
+        }
     }
 
     #[test]
