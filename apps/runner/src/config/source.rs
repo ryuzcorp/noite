@@ -76,10 +76,14 @@ pub(crate) fn parse_source(problems: &mut Vec<String>) -> SourcePorts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::common::with_env;
 
     #[test]
     fn defaults_are_two_distinct_loopback_ports() {
-        with_env_locked(&[], || {
+        // `with_env` (locking), never the unlocked body: a sibling test
+        // sets both ports equal while this one reads, and without the
+        // lock that interleaving flakes (`must differ` on defaults).
+        with_env(&[], || {
             let mut problems = Vec::new();
             let parsed = parse_source(&mut problems);
             assert!(problems.is_empty());
@@ -92,7 +96,7 @@ mod tests {
 
     #[test]
     fn equal_ports_refuse() {
-        with_env_locked(
+        with_env(
             &[
                 ("NOITE_SOURCE_LISTEN_PORT", "19001"),
                 ("NOITE_SOURCE_INTERNAL_PORT", "19001"),
@@ -107,7 +111,7 @@ mod tests {
 
     #[test]
     fn tiny_push_cap_refuses() {
-        with_env_locked(&[("NOITE_SOURCE_MAX_PUSH_BYTES", "1024")], || {
+        with_env(&[("NOITE_SOURCE_MAX_PUSH_BYTES", "1024")], || {
             let mut problems = Vec::new();
             parse_source(&mut problems);
             assert!(problems.iter().any(|p| p.contains("minimum")));
