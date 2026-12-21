@@ -10,6 +10,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 <!-- Pending release notes live in ## [Unreleased] directly; new notes go in changelog.d/<topic>.md and the release PR assembles both with `bun docker/changelog-release.ts`. -->
 
+## [0.3.0-beta.27] - 2026-12-21
+
+### Operator action required
+
+- None.
+
+### Fixed
+
+- `POST /api/v1/email/send` creates its send ledger itself: on an instance whose first void-platform request was an instance send, the table was missing and every send failed with `upstream_error` ("email store unavailable").
+
 ## [0.3.0-beta.26] - 2026-12-21
 
 ### Operator action required
