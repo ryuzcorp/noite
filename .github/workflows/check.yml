@@ -121,6 +121,11 @@ jobs:
       # Test hygiene: no retries anywhere, no wall-clock sleeps in tests.
       - name: test hygiene (no retries, no sleeps)
         run: bun scripts/check-tests.ts
+      # Every runner env var reaches the container: compose passes env
+      # explicitly, so a new `env::var` without a compose key silently
+      # drops an operator's `.env` value (as NOITE_INSTANCE_EMAIL_* did).
+      - name: compose env passthrough
+        run: bun scripts/check-compose-env.ts
       # `config` needs no daemon, so a broken compose file fails here instead
       # of on someone's server. Every variant, including the test overlays.
       - name: render compose (prod, build, dev, e2e, multi)

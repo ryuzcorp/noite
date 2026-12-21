@@ -1375,6 +1375,7 @@ export const runGate = (options: GateOptions): GateReport => {
     );
     gate("changelog", [tools.bun, "scripts/check-changelog.ts"], tmp);
     gate("test hygiene", [tools.bun, "scripts/check-tests.ts"], tmp);
+    gate("compose env", [tools.bun, "scripts/check-compose-env.ts"], tmp);
 
     runScriptTestsGate(ctx);
 

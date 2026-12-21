@@ -510,8 +510,8 @@ describe("runGate", () => {
 
     expect(report.code).toBe(1);
 
-    const compose = report.outcomes.find(({ name }) =>
-      name.includes("compose")
+    const compose = report.outcomes.find(
+      ({ name }) => name === "compose render"
     );
 
     expect(compose?.status).toBe("fail");
