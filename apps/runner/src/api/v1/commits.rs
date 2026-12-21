@@ -2025,6 +2025,18 @@ fn is_generated(path: &str) -> bool {
         .is_some_and(|base| LOCKFILES.contains(&base))
 }
 
+/// Whether git accepts `pattern` as an extended regex. Git compiles patterns
+/// before it opens any object, so a grep over the empty tree (built into
+/// every repository) fails only for the pattern itself.
+async fn regex_compiles(git_dir: &str, pattern: &str) -> Result<bool, ApiError> {
+    const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    let args = [git_dir, "grep", "-q", "-E", "-e", pattern, EMPTY_TREE, "--"];
+    let out = exec::run_cmd_output("git", &args, None, &[], Duration::from_secs(30))
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(out.status.code() == Some(1))
+}
+
 /// MCP/HTTP shared read: fixed-string (or extended-regex) search over one
 /// revision's tracked files. Needs `project:read`. Binary files are skipped;
 /// generated trees are skipped unless asked for.
@@ -2094,6 +2106,12 @@ pub async fn search_code(
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
     if !list_out.status.success() && list_out.status.code() != Some(1) {
+        if query.regex.unwrap_or(false) && !regex_compiles(&git_dir, &query.query).await? {
+            return Err(ApiError::bad_code(
+                "invalid_argument",
+                "query is not a valid POSIX extended regular expression",
+            ));
+        }
         let err = String::from_utf8_lossy(&list_out.stderr);
         return Err(ApiError::internal(format!(
             "git grep exit {:?}: {err}",
@@ -4448,6 +4466,41 @@ mod tests {
             req(&h, "GET", &uri, Some(&rw), None).await.0,
             StatusCode::BAD_REQUEST
         );
+        h.finish().await;
+    }
+
+    /// A regex git cannot compile is the caller's mistake, not a 500; the
+    /// same text as a fixed string still searches.
+    #[tokio::test]
+    async fn search_invalid_regex_is_400() {
+        let h = Harness::new().await;
+        let app = h.seed_app("regex-app").await;
+        seed_main(&h, &app.slug).await;
+        let rw = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
+        for (query, regex, expected, code) in [
+            (
+                "(unclosed",
+                true,
+                StatusCode::BAD_REQUEST,
+                json!("invalid_argument"),
+            ),
+            (
+                "x%7B99999%7D",
+                true,
+                StatusCode::BAD_REQUEST,
+                json!("invalid_argument"),
+            ),
+            ("(unclosed", false, StatusCode::OK, json!(null)),
+            ("ind.x", true, StatusCode::OK, json!(null)),
+        ] {
+            let uri = format!(
+                "/api/v1/projects/{}/search?query={query}&regex={regex}",
+                app.id
+            );
+            let (status, body) = req(&h, "GET", &uri, Some(&rw), None).await;
+            assert_eq!(status, expected, "{query} regex={regex}");
+            assert_eq!(body["code"], code, "{query} regex={regex}");
+        }
         h.finish().await;
     }
 
