@@ -40,7 +40,7 @@ When the operator sets `NOITE_PUBLISH_GATE_URL`, the runner POSTs each built dep
 
 ## Accepted config keys
 
-The runner deploys the Wrangler config or generated config for the build, with only the config keys the platform accepts. The default allowlist is the Outer vocabulary; an operator can replace it with `NOITE_ACCEPTED_CONFIG_KEYS` (an explicitly empty value refuses to boot). Deploys fail naming an unsupported key rather than silently dropping it. See [Environment variables](/reference/environment-variables) for the operator variable and [Build](/apps/build) for config selection.
+The runner deploys the Wrangler config or generated config for the build, with only the config keys the platform accepts. The default allowlist is the Outer vocabulary plus `oidc_tokens` and `federated_credentials` (Cello workload identity — passed through verbatim, so a deploy that declares them records the fleet's OIDC issuer pair); an operator can replace it with `NOITE_ACCEPTED_CONFIG_KEYS` (an explicitly empty value refuses to boot). Deploys fail naming an unsupported key rather than silently dropping it. See [Environment variables](/reference/environment-variables) for the operator variable and [Build](/apps/build) for config selection.
 
 ## Deploy from CI
 

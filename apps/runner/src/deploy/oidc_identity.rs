@@ -50,9 +50,11 @@ pub fn account_id_for_env(env_id: &str) -> String {
 /// non-empty `oidc_tokens` or `federated_credentials` array. Both paths
 /// that reach the fleet carry them at the top level — the manifest path
 /// writes the generated config (see `cello_config`), the wrangler path
-/// passes allowlisted keys through to Cello — so one shape check covers
-/// both. Anything else (missing, unparsable, no OIDC arrays) means no
-/// identity to record, and the dry run below never runs.
+/// passes them through because both keys are on the instance
+/// accepted-config-keys allowlist (and would otherwise fail the deploy
+/// with `unknown wrangler key` before staging) — so one shape check
+/// covers both. Anything else (missing, unparsable, no OIDC arrays)
+/// means no identity to record, and the dry run below never runs.
 pub fn config_has_oidc_bindings(config_json: &str) -> bool {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(config_json) else {
         return false;

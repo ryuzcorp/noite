@@ -60,6 +60,8 @@ pub const DEFAULT_ACCEPTED_CONFIG_KEYS: &[&str] = &[
     "d1_databases",
     "kv_namespaces",
     "queues",
+    "oidc_tokens",
+    "federated_credentials",
     "workflows",
     "r2_buckets",
     "worker_loaders",

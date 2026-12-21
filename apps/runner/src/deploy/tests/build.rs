@@ -190,6 +190,45 @@ fn measured_stage_ms_rejects_only_unrepresentable_durations() {
     );
 }
 
+/// Cello workload identity deploys: `oidc_tokens` / `federated_credentials`
+/// are allowlisted, survive the runner-key strip, and reach the staged
+/// config verbatim for Cello to enforce. Without the allowlist entries the
+/// same wrangler would fail with `unknown wrangler key` before staging.
+#[tokio::test]
+async fn oidc_wrangler_keys_stage_verbatim_for_cello() {
+    let tree = crate::testutil::TempDir::new("noite-allowlist-oidc");
+    let original = "{\"name\": \"a\", \"main\": \"w.js\", \
+         \"oidc_tokens\": [{\"binding\": \"OIDC\", \"audience\": \"https://api.example\"}], \
+         \"federated_credentials\": [{\"provider\": \"aws\", \"role\": \"arn:aws:iam::1:role/x\"}]}";
+    std::fs::write(tree.path().join("wrangler.json"), original).unwrap();
+    let allowed: Vec<String> = crate::config::DEFAULT_ACCEPTED_CONFIG_KEYS
+        .iter()
+        .map(|k| k.to_string())
+        .collect();
+    assert!(allowed.contains(&"oidc_tokens".to_string()));
+    assert!(allowed.contains(&"federated_credentials".to_string()));
+    let (_warnings, _stripped) = super::strip_runner_keys_checked(tree.path(), &allowed)
+        .await
+        .expect("OIDC keys are allowlisted");
+    // The staged file keeps both arrays verbatim for Cello to enforce (plus
+    // the injected default rules).
+    let staged = std::fs::read_to_string(tree.path().join("wrangler.json")).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&staged).unwrap();
+    assert_eq!(v["oidc_tokens"][0]["binding"], "OIDC");
+    assert_eq!(v["federated_credentials"][0]["provider"], "aws");
+    assert!(v["rules"].is_array());
+    assert!(crate::deploy::oidc_identity::config_has_oidc_bindings(
+        &staged
+    ));
+    // And translation of the original is a pass-through for these keys.
+    let (out, _, _) = super::translate_wrangler_config(original)
+        .unwrap()
+        .expect("rewritten");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["oidc_tokens"][0]["binding"], "OIDC");
+    assert_eq!(v["federated_credentials"][0]["provider"], "aws");
+}
+
 /// Instance accepted-config-keys allowlist (stack spec §4.6): a config
 /// using a key outside the allowlist fails the deploy with the key
 /// named, before staging. Runner-consumed keys (`release`, `build`)
