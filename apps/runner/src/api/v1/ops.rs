@@ -1834,6 +1834,115 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deployment_list_and_get_carry_run_timestamps() {
+        let harness = Harness::new().await;
+        let app = harness.seed_app("timestamps").await;
+        let pool = &harness.state.pool;
+        seed_target_with_attempts(
+            pool,
+            &app.id,
+            "production",
+            TargetKind::Production,
+            &["2026-12-01T00:00:00.000Z"],
+        )
+        .await;
+        // The serving attempt's run started 30s after queueing and closed at
+        // +120s: its linked v1 row carries the run start.
+        sqlx::query(
+            "INSERT INTO deploy (id, app_id, environment_id, sha, status, intent, log, \
+             created_at, updated_at) VALUES (?, ?, NULL, ?, 'success', 'deploy', '', ?, ?)",
+        )
+        .bind("v1-run-1")
+        .bind(&app.id)
+        .bind(format!("{:040}", 1))
+        .bind("2026-12-01T00:00:30.000Z")
+        .bind("2026-12-01T00:02:00.000Z")
+        .execute(pool)
+        .await
+        .expect("seed v1 run");
+        sqlx::query("UPDATE target_deployment SET deploy_id = ?, updated_at = ? WHERE id = ?")
+            .bind("v1-run-1")
+            .bind("2026-12-01T00:02:00.000Z")
+            .bind("dep-production-0")
+            .execute(pool)
+            .await
+            .expect("link run");
+        // A queued attempt that never started carries no run timestamps.
+        sqlx::query(
+            "INSERT INTO target_deployment (id, target_id, generation, sha, intent, status, \
+             created_at, updated_at) VALUES (?, (SELECT id FROM deployment_target \
+             WHERE app_id = ? AND source_ref = 'production'), 1, ?, 'deploy', 'queued', ?, ?)",
+        )
+        .bind("dep-production-queued")
+        .bind(&app.id)
+        .bind(format!("{:040}", 2))
+        .bind("2026-12-02T00:00:00.000Z")
+        .bind("2026-12-02T00:00:00.000Z")
+        .execute(pool)
+        .await
+        .expect("seed queued attempt");
+        let reader = grant_access(
+            pool,
+            &[Scope::ProjectRead],
+            crate::authority::Resource::Project {
+                project_id: app.id.clone(),
+            },
+        )
+        .await;
+        let page = crate::service::deployments::list_deployments(
+            &harness.state,
+            &reader,
+            &app.id,
+            DeploymentListQuery::default(),
+        )
+        .await
+        .expect("list");
+        assert_eq!(page.deployments.len(), 2);
+        let queued = &page.deployments[0];
+        assert_eq!(queued.id, "dep-production-queued");
+        assert_eq!(queued.started_at, None, "a queued run never started");
+        assert_eq!(queued.finished_at, None);
+        assert_eq!(queued.duration_ms, None);
+        let served = &page.deployments[1];
+        assert_eq!(served.id, "dep-production-0");
+        assert_eq!(served.created_at, "2026-12-01T00:00:00.000Z");
+        assert_eq!(
+            served.started_at.as_deref(),
+            Some("2026-12-01T00:00:30.000Z")
+        );
+        assert_eq!(
+            served.finished_at.as_deref(),
+            Some("2026-12-01T00:02:00.000Z")
+        );
+        assert_eq!(served.duration_ms, Some(90_000));
+        // The get path serves the same timestamps, both for the attempt id
+        // and for the v1 deploy id Outer's rollback polls.
+        let got = crate::service::deployments::deployment_status(
+            &harness.state,
+            &reader,
+            &app.id,
+            "dep-production-0",
+        )
+        .await
+        .expect("get attempt");
+        assert_eq!(got.started_at.as_deref(), Some("2026-12-01T00:00:30.000Z"));
+        assert_eq!(got.finished_at.as_deref(), Some("2026-12-01T00:02:00.000Z"));
+        assert_eq!(got.duration_ms, Some(90_000));
+        let v1 = crate::service::deployments::deployment_status(
+            &harness.state,
+            &reader,
+            &app.id,
+            "v1-run-1",
+        )
+        .await
+        .expect("get v1 row");
+        assert_eq!(v1.started_at.as_deref(), Some("2026-12-01T00:00:30.000Z"));
+        assert_eq!(v1.finished_at.as_deref(), Some("2026-12-01T00:02:00.000Z"));
+        assert_eq!(v1.duration_ms, Some(90_000));
+        harness.finish().await;
+    }
+
+    #[tokio::test]
     async fn targets_list_covers_production_and_previews() {
         let harness = Harness::new().await;
         let app = harness.seed_app("targets").await;

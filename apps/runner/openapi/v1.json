@@ -6151,6 +6151,14 @@
             "description": "Row creation time (ISO-8601 UTC).",
             "type": "string"
           },
+          "durationMs": {
+            "description": "Queue-to-close duration in milliseconds (absent while in flight):\n`finished_at` minus `started_at` when the run started, else minus\n`created_at`.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "error": {
             "description": "One-line close reason of a terminal attempt; `None` while in flight\nand on success.",
             "type": [
@@ -6189,6 +6197,13 @@
           "sourceRef": {
             "description": "Target ref: `production`, or `refs/heads/<branch>` for a preview.",
             "type": "string"
+          },
+          "startedAt": {
+            "description": "Run-start time (absent while the attempt is still queued, or when it\nwas superseded before the run started): the linked v1 deploy row's\ncreation time — the pipeline records the row it creates or continues\nwhen the run starts. A v1-served deployment reports its own row's\ncreation time once past queued.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "status": {
             "description": "Persisted lifecycle: the target vocabulary (`queued`, `building`,\n`checking`, `staging`, `migrating`, `activating`, `serving`,\n`superseded`, `failed`, `cancelled`, `stopped`) for an attempt, the\ndeploy vocabulary (`queued`, `building`, `deploying`, `success`,\n`failed`, `cancelled`, `stalled`) when serving a v1 row.",

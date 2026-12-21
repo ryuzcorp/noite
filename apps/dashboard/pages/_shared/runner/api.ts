@@ -61,6 +61,12 @@ export interface TargetAttempt {
   error?: string;
   createdAt: string;
   updatedAt: string;
+  /** Run-start time (RFC 3339 UTC); absent while the attempt is still queued. */
+  startedAt?: string;
+  /** Close time of a terminal attempt; absent while in flight. */
+  finishedAt?: string;
+  /** Queue-to-close duration in milliseconds; absent while in flight. */
+  durationMs?: number;
 }
 
 /** `GET .../deployments/{id}/log`: the attempt's one-line close reason. */

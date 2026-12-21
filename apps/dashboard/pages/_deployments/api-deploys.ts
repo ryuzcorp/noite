@@ -34,7 +34,6 @@ export interface DeploymentAttempt extends TargetAttempt {
   commitMessage?: string | null;
   commitAuthor?: string | null;
   actor?: string | null;
-  finishedAt?: string | null;
 }
 
 /** `GET .../previews/{target_id}`: one preview target and its flat hostname. */

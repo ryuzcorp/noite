@@ -90,9 +90,21 @@ pub struct TargetAttempt {
     /// recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub actor: Option<String>,
+    /// Run-start time (absent while the attempt is still queued, or when it
+    /// was superseded before the run started): the linked v1 deploy row's
+    /// creation time — the pipeline records the row it creates or continues
+    /// when the run starts. A v1-served deployment reports its own row's
+    /// creation time once past queued.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
     /// Close time of a terminal attempt (absent while in flight).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<String>,
+    /// Queue-to-close duration in milliseconds (absent while in flight):
+    /// `finished_at` minus `started_at` when the run started, else minus
+    /// `created_at`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<i64>,
     /// Workload identity the served generation publishes: the Cello
     /// account issuer, federated issuer and worker subject recorded when
     /// the deploy carrying OIDC bindings succeeded (the dashboard trust
@@ -429,6 +441,13 @@ async fn attempt_from_v1(
         row.workload_federated_issuer.clone(),
         row.workload_subject.clone(),
     );
+    // A v1 row is created when its run is queued, so its own creation time
+    // is the run start only once the run actually started.
+    let started_at = if row.status == crate::models::DeployStatus::Queued {
+        None
+    } else {
+        Some(row.created_at.clone())
+    };
     Ok(TargetAttempt {
         id: row.id.clone(),
         project_id: project_id.to_string(),
@@ -444,7 +463,9 @@ async fn attempt_from_v1(
         commit_message: None,
         commit_author: None,
         actor: None,
+        started_at,
         finished_at: None,
+        duration_ms: None,
         workload_identity,
     })
 }
@@ -543,7 +564,9 @@ pub(crate) fn attempt_from_row(
         commit_message: None,
         commit_author: None,
         actor: None,
+        started_at: None,
         finished_at: None,
+        duration_ms: None,
         workload_identity: None,
     }
 }
@@ -1002,9 +1025,68 @@ pub(crate) fn attempt_status_is_terminal(status: &str) -> bool {
     )
 }
 
-/// Fill deployment metadata (commit subject/author, actor, finishedAt) on a
-/// set of attempts, reading the project mirror at most once and each SHA at
-/// most once.
+/// Milliseconds between two RFC 3339 timestamps: `None` when either end is
+/// missing or unparseable, or the finish predates the start.
+pub(crate) fn duration_ms_between(start: &str, end: &str) -> Option<i64> {
+    let start = chrono::DateTime::parse_from_rfc3339(start)
+        .ok()?
+        .timestamp_millis();
+    let end = chrono::DateTime::parse_from_rfc3339(end)
+        .ok()?
+        .timestamp_millis();
+    end.checked_sub(start).filter(|delta| *delta >= 0)
+}
+
+/// One batched lookup of run-start times for attempts that do not carry one
+/// yet (the get/trigger/rollback paths, which build the attempt without the
+/// list query's join): the linked v1 row's creation time per attempt id.
+/// Attempts with no linked row yet (still queued, or superseded before the
+/// run started) keep no `startedAt`.
+async fn backfill_started_at(
+    pool: &sqlx::SqlitePool,
+    attempts: &mut [TargetAttempt],
+) -> Result<(), ApiError> {
+    let missing: Vec<&str> = attempts
+        .iter()
+        .filter(|attempt| attempt.started_at.is_none())
+        .map(|attempt| attempt.id.as_str())
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let mut builder = sqlx::QueryBuilder::new(
+        "SELECT td.id, d.created_at FROM target_deployment td \
+         JOIN deploy d ON d.id = td.deploy_id WHERE td.id IN (",
+    );
+    let mut ids = builder.separated(", ");
+    for id in &missing {
+        ids.push_bind(*id);
+    }
+    ids.push_unseparated(") ");
+    let rows: Vec<(String, String)> = builder
+        .build_query_as()
+        .fetch_all(pool)
+        .await
+        .map_err(internal)?;
+    let starts: std::collections::HashMap<&str, &str> = rows
+        .iter()
+        .map(|(id, created_at)| (id.as_str(), created_at.as_str()))
+        .collect();
+    for attempt in attempts.iter_mut() {
+        if attempt.started_at.is_none() {
+            if let Some(start) = starts.get(attempt.id.as_str()) {
+                attempt.started_at = Some(start.to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fill deployment metadata (commit subject/author, actor, startedAt,
+/// finishedAt, durationMs) on a set of attempts, reading the project mirror
+/// at most once and each SHA at most once. `startedAt` is the linked v1
+/// row's creation time (the run start); rows the list query already joined
+/// carry it, the rest are backfilled here in one batched lookup.
 pub(crate) async fn enrich_attempts(
     state: &crate::AppState,
     app: &crate::models::App,
@@ -1014,6 +1096,7 @@ pub(crate) async fn enrich_attempts(
     if attempts.is_empty() {
         return Ok(());
     }
+    backfill_started_at(&state.pool, attempts).await?;
     let mut mirror: Option<Option<std::path::PathBuf>> = None;
     let mut cache: std::collections::HashMap<String, Option<(String, String)>> =
         std::collections::HashMap::new();
@@ -1037,6 +1120,15 @@ pub(crate) async fn enrich_attempts(
         }
         if attempt.finished_at.is_none() && attempt_status_is_terminal(&attempt.status) {
             attempt.finished_at = Some(attempt.updated_at.clone());
+        }
+        if attempt.duration_ms.is_none() {
+            if let Some(finished) = attempt.finished_at.clone() {
+                let start = attempt
+                    .started_at
+                    .clone()
+                    .unwrap_or_else(|| attempt.created_at.clone());
+                attempt.duration_ms = duration_ms_between(&start, &finished);
+            }
         }
         if attempt.actor.is_none() && matches!(access.resource, Resource::Instance) {
             attempt.actor = actor_for_attempt(&state.pool, &attempt.id).await;
@@ -1147,6 +1239,8 @@ struct DeploymentHistoryRow {
     error: Option<String>,
     created_at: String,
     updated_at: String,
+    /// The linked v1 row's creation time (the run start), if the run started.
+    started: Option<String>,
     source_ref: String,
     workload_issuer: Option<String>,
     workload_federated_issuer: Option<String>,
@@ -1170,7 +1264,9 @@ impl DeploymentHistoryRow {
             commit_message: None,
             commit_author: None,
             actor: None,
+            started_at: self.started.clone(),
             finished_at: None,
+            duration_ms: None,
             workload_identity: workload_identity_of(
                 self.workload_issuer.clone(),
                 self.workload_federated_issuer.clone(),
@@ -1242,7 +1338,7 @@ pub async fn list_deployments(
     // still positions lexicographically.
     let rows: Vec<DeploymentHistoryRow> = sqlx::query_as(
         "SELECT d.id, d.target_id, d.generation, d.sha, d.intent, d.status, \
-         d.error, d.created_at, d.updated_at, t.source_ref, \
+         d.error, d.created_at, d.updated_at, v.created_at AS started, t.source_ref, \
          v.workload_issuer, v.workload_federated_issuer, v.workload_subject \
          FROM target_deployment d JOIN deployment_target t ON t.id = d.target_id \
          LEFT JOIN deploy v ON v.id = d.deploy_id \
