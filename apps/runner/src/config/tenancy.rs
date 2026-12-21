@@ -249,6 +249,28 @@ mod tests {
     }
 
     #[test]
+    fn cookie_prefix_blank_is_unset_but_garbage_refuses() {
+        // Compose forwards `NOITE_COOKIE_PREFIX:` as absent when unset, and
+        // every other reader treats blank as unset: an explicit empty keeps
+        // the default instead of refusing the boot.
+        with_env(&[("NOITE_COOKIE_PREFIX", "")], || {
+            let cfg = Config::from_env().expect("blank prefix boots");
+            assert_eq!(cfg.cookie_prefix, "__Host-n.");
+        });
+        with_env(&[("NOITE_COOKIE_PREFIX", "  ")], || {
+            let cfg = Config::from_env().expect("whitespace prefix boots");
+            assert_eq!(cfg.cookie_prefix, "__Host-n.");
+        });
+        with_env(&[("NOITE_COOKIE_PREFIX", "nope")], || {
+            let error = Config::from_env().expect_err("bare prefix must not boot");
+            assert!(
+                format!("{error:#}").contains("NOITE_COOKIE_PREFIX"),
+                "the refusal names the var: {error:#}"
+            );
+        });
+    }
+
+    #[test]
     fn cookie_isolation_defaults_on_for_multi_and_cloud() {
         // Hostile strangers share base domains in every multi-tenant mode:
         // multi and cloud boot isolated unless the operator opts out.

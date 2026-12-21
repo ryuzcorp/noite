@@ -25,6 +25,30 @@ describe("composeEnvKeys", () => {
 
     expect([...keys].toSorted()).toEqual(["BASE_DOMAIN", "NOITE_TENANCY"]);
   });
+
+  test("collects bare KEY: entries forwarded only when set", () => {
+    const keys = composeEnvKeys(
+      [
+        "services:",
+        "  noite:",
+        "    image: example",
+        "    environment:",
+        "      NOITE_CHANNEL:",
+        "      NOITE_COOKIE_PREFIX: # trailing comment stays a bare entry",
+        `      BASE_DOMAIN: ${interp("BASE_DOMAIN:-noite.localhost")}`,
+        "  rustfs:",
+        "    environment:",
+        "      RUSTFS_ACCESS_KEY: x",
+        "",
+      ].join("\n")
+    );
+
+    expect([...keys].toSorted()).toEqual([
+      "BASE_DOMAIN",
+      "NOITE_CHANNEL",
+      "NOITE_COOKIE_PREFIX",
+    ]);
+  });
 });
 
 describe("envReadsIn", () => {
@@ -81,51 +105,17 @@ describe("findDrift", () => {
     const drift = findDrift(
       new Set(["NOITE_PASSED", "NOITE_MISSING"]),
       new Set(["NOITE_PASSED"]),
-      {},
-      []
+      {}
     );
 
     expect(drift.missing).toEqual(["NOITE_MISSING"]);
-    expect(drift.stale).toEqual([]);
   });
 
   test("honors the allowlist", () => {
-    const drift = findDrift(
-      new Set(["NOITE_ALLOWED"]),
-      new Set(),
-      { NOITE_ALLOWED: "test-only" },
-      []
-    );
+    const drift = findDrift(new Set(["NOITE_ALLOWED"]), new Set(), {
+      NOITE_ALLOWED: "test-only",
+    });
 
     expect(drift.missing).toEqual([]);
-    expect(drift.stale).toEqual([]);
-  });
-
-  test("honors the baseline ratchet", () => {
-    const drift = findDrift(new Set(["NOITE_BASELINED"]), new Set(), {}, [
-      "NOITE_BASELINED",
-    ]);
-
-    expect(drift.missing).toEqual([]);
-    expect(drift.stale).toEqual([]);
-  });
-
-  test("fails on a stale baseline entry (now passed)", () => {
-    const drift = findDrift(
-      new Set(["NOITE_BASELINED"]),
-      new Set(["NOITE_BASELINED"]),
-      {},
-      ["NOITE_BASELINED"]
-    );
-
-    expect(drift.missing).toEqual([]);
-    expect(drift.stale).toEqual(["NOITE_BASELINED"]);
-  });
-
-  test("fails on a stale baseline entry (no longer read)", () => {
-    const drift = findDrift(new Set(), new Set(), {}, ["NOITE_GONE"]);
-
-    expect(drift.missing).toEqual([]);
-    expect(drift.stale).toEqual(["NOITE_GONE"]);
   });
 });

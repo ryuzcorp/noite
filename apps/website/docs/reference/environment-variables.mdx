@@ -14,6 +14,7 @@ These are install-level variables (Compose, the image environment). Per-app valu
 | Var | Default | Effect | Owner |
 | --- | --- | --- | --- |
 | `NOITE_IMAGE` | `ghcr.io/ryuzcorp/noite:alpha` | Image Compose pulls: a [release channel](/self-hosting/operations#releases-and-channels) (`alpha`, `stable`) or a version tag | Compose |
+| `NOITE_CHANNEL` | _(empty)_ | Optional release-channel label reported on the instance view; unset omits it | runner-owned |
 
 ## Domain and edge
 
@@ -83,6 +84,7 @@ Enabled-but-uncredentialed refuses the boot. Either credential file must be mode
 | `NOITE_MASTER_KEY` | unset = generated `<data_dir>/master.key` | Instance KEK root sealing service credentials, grants and OIDC signing keys; strict 32-byte base64url (no padding). Supply it externally to back up and restore sealed rows, and set the same value on the destination | runner-owned |
 | `NOITE_AUTH_RATE_PER_MIN` | `60` | Per-key per-minute budget on `/auth/*` ceremony endpoints (per-IP on options/start, per-IP plus per-principal on complete) | runner-owned |
 | `NOITE_DASHBOARD_ORIGINS` | _(empty)_ | Extra comma-separated canonical HTTPS (or HTTP loopback) origins allowed for browser OAuth/CORS in addition to `https://app.noite.now` | runner-owned |
+| `GITHUB_API_BASE` | `https://api.github.com` | GitHub API base for the GitHub App (check runs, sync); point at GHES for GitHub Enterprise Server | runner-owned |
 
 Void apps receive `BETTER_AUTH_SECRET` and `BETTER_AUTH_URL` as per-app Worker env (auto-provisioned or set in Settings → Environment), not as install-level vars.
 
@@ -117,6 +119,7 @@ Void apps receive `BETTER_AUTH_SECRET` and `BETTER_AUTH_URL` as per-app Worker e
 | platform uid (`PLATFORM_UID`, no env knob) | `10025` | The platform source node's dedicated uid/gid (image user `platform`), outside the fleet uid and every build/app range — a sandbox escape to a tenant uid cannot read its state dir. Operator ranges covering it, or source ports inside `NOITE_FLEET_PORTS`, refuse the boot | runner-owned |
 | `RUNNER_CGROUP_ROOT` | `/sys/fs/cgroup` | cgroup v2 mount root used for fleet/build limits (test seam) | runner-owned |
 | `NOITE_FLEET_PORTS` | `20000-29999` | Fleet port range, two ports per app | runner-owned |
+| `NOITE_SOURCE_MAX_PUSH_BYTES` | `33554432` | Push cap in bytes the platform source node enforces on project repos (1 MiB–1 GiB; smaller refuses the boot) | runner-owned |
 | `NOITE_STOP_BUDGET_MS` | `25000` | Graceful-stop budget (min `5000`); fleets stop inside budget − 3 s | runner-owned |
 | `RUNNER_BUILD_MAX_MB` | `2048` | Refuse builds past this worktree size (MiB) | runner-owned |
 | `RUNNER_BUILD_TIMEOUT_S` | `1800` | Bound on each install and build step (seconds) | runner-owned |

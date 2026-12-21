@@ -461,6 +461,7 @@ pub(crate) fn with_env_locked(set: &[(&str, &str)], f: impl FnOnce()) {
             "NOITE_TRANSFER_IMPORT_MAX_BYTES",
             "NOITE_TRANSFER_IMPORT_DEADLINE_SECS",
             "NOITE_COOKIE_ISOLATION",
+            "NOITE_COOKIE_PREFIX",
             "NOITE_STATE_PATH_PREFIX",
             "NOITE_EDGE_AUTH_SOCKET",
             "NOITE_EDGE_AUTH_SECRET",
