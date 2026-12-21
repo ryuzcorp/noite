@@ -455,17 +455,6 @@ async fn instance_send_handler(
         );
     }
 
-    // The ledger lives in the void-platform schema, which other routes
-    // create lazily: an instance whose first void-platform request is this
-    // send must not find the table missing.
-    if let Err(e) = crate::api::void_platform::schema::apply_schema(&state.pool).await {
-        tracing::error!(error = %e, "void schema failed");
-        return refusal(
-            StatusCode::BAD_GATEWAY,
-            "upstream_error",
-            "email store unavailable".to_string(),
-        );
-    }
     let operation_id = crate::models::new_id();
     let now = Utc::now();
     let now_iso = now.to_rfc3339_opts(SecondsFormat::Millis, true);
@@ -1139,6 +1128,89 @@ mod tests {
         let (status, body, _) = post(&harness, Some(&bearer), send_body("a@example.com")).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
         assert_eq!(body["code"], "mail_not_configured");
+        harness.finish().await;
+    }
+
+    /// Boot applies the whole post-`schema.sql` shape exactly once, so no
+    /// route creates tables lazily: a database the boot function prepared
+    /// (re-applied twice over rows, the way an upgraded install reheals)
+    /// serves the instance email send and the zero-trust read as its very
+    /// first requests. Fails the way beta.25 failed in prod (missing
+    /// `instance_email_log` on the first send).
+    #[tokio::test]
+    async fn boot_schema_serves_first_requests_without_lazy_ensures() {
+        let (harness, _sink, mail_bearer) = mail_harness("250 2.1.5 ok", 60).await;
+        let app = harness.seed_app("boot-probe").await;
+        // Rows predate the re-applies: an upgraded install already carries
+        // them when the new boot runs.
+        sqlx::query(
+            "INSERT INTO instance_email_log (operation_id, timestamp, recipient, status, error_code) \
+             VALUES ('op-boot-1', '2026-12-21T00:00:00.000Z', 'old@example.com', 'sent', NULL)",
+        )
+        .execute(&harness.state.pool)
+        .await
+        .expect("seed ledger row");
+        sqlx::query(
+            "INSERT INTO void_project (app_id, created_at) VALUES (?, '2026-12-21T00:00:00.000Z')",
+        )
+        .bind(&app.id)
+        .execute(&harness.state.pool)
+        .await
+        .expect("seed void marker");
+        // Twice, over the rows: both runs are no-ops and keep them.
+        crate::db::ensure_boot_schema(&harness.state.pool)
+            .await
+            .expect("boot schema rerun");
+        crate::db::ensure_boot_schema(&harness.state.pool)
+            .await
+            .expect("boot schema rerun");
+        let kept: Vec<String> = sqlx::query_scalar("SELECT operation_id FROM instance_email_log")
+            .fetch_all(&harness.state.pool)
+            .await
+            .expect("ledger rows");
+        assert!(kept.contains(&"op-boot-1".to_string()), "{kept:?}");
+        // First request one: the instance email send that failed in beta.25.
+        let (status, body, _) =
+            post(&harness, Some(&mail_bearer), send_body("ana@example.com")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["ok"], true);
+        // First request two: another formerly lazy route, the zero-trust
+        // read, on a project-read grant.
+        let principal = new_id();
+        authority::create_principal(&harness.state.pool, &principal, "service", "outer")
+            .await
+            .expect("seed reader principal");
+        let (_, reader) = authority::grants::create_grant(
+            &harness.state.pool,
+            &authority::grants::NewGrant {
+                principal_id: principal,
+                label: "test-read".into(),
+                scopes: vec![Scope::ProjectRead],
+                resource: Resource::Instance,
+                expires_at: None,
+            },
+        )
+        .await
+        .expect("mint project read grant");
+        use tower::ServiceExt as _;
+        let res = harness
+            .router
+            .clone()
+            .oneshot(
+                axum::http::Request::get(format!("/projects/{}/zero-trust", app.id))
+                    .header("authorization", format!("Bearer {reader}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["available"], true);
         harness.finish().await;
     }
 }

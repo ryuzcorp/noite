@@ -30,7 +30,6 @@ use super::{
     events::last_seq,
     manifest::{validate_manifest_with_capabilities, Refusal},
     projects::app_scoped,
-    schema::apply_schema,
 };
 
 const MAX_UPLOAD_URLS_BATCH: usize = 5000;
@@ -404,14 +403,6 @@ pub async fn upload_urls_handler(
             format!("at most {MAX_UPLOAD_URLS_BATCH} assets per batch"),
         );
     }
-    if let Err(e) = apply_schema(&state.pool).await {
-        tracing::error!(error = %e, "void schema failed");
-        return err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "temporarily_unavailable",
-            "authority unavailable".into(),
-        );
-    }
     // Expired upload rows never accumulate: every batch mints prune them.
     let now = now_iso();
     let _ = sqlx::query("DELETE FROM void_upload WHERE expires_at <= ?")
@@ -696,14 +687,6 @@ pub async fn worker_upload_urls_handler(
             })),
         )
             .into_response();
-    }
-    if let Err(e) = apply_schema(&state.pool).await {
-        tracing::error!(error = %e, "void schema failed");
-        return err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "temporarily_unavailable",
-            "authority unavailable".into(),
-        );
     }
     // The staging id must be a UUID: the CLI validates `workerInput.id`
     // against the UUID shape when it finalizes.
@@ -1656,14 +1639,6 @@ pub async fn deploy_handler(
     if let Err(e) = crate::service::fence::require_writable(&state.pool, &app.id).await {
         return e.into_response();
     }
-    if let Err(e) = apply_schema(&state.pool).await {
-        tracing::error!(error = %e, "void schema failed");
-        return err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "temporarily_unavailable",
-            "authority unavailable".into(),
-        );
-    }
     // Idempotency first: a retried POST (same key) replays the receipt.
     if let Some(receipt) = idempotent_receipt(&state, &app.id, &headers).await {
         return stream_existing(state, app, receipt).await;
@@ -2114,9 +2089,9 @@ mod tests {
             .execute(&pool)
             .await
             .expect("base schema");
-        super::super::schema::apply_schema(&pool)
+        crate::db::ensure_boot_schema(&pool)
             .await
-            .expect("void schema");
+            .expect("boot schema");
         void_test_state_from_pool(pool)
     }
 

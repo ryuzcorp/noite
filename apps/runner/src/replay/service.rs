@@ -273,7 +273,7 @@ pub async fn start_run(
     let materialized = materialize(&scenario, &fixture_bytes)
         .map_err(|e| ApiError::bad(format!("inputs refused ({e})")))?;
     let store = ReplayStore::new(state.pool.clone());
-    store.ensure_schema().await.map_err(internal)?;
+
     let replay_id = models::new_id();
     // Store the validated original document, not the canonical digest
     // bytes: the worker re-parses this text with the scenario loader, which
@@ -330,7 +330,7 @@ pub async fn run_status(
     replay_id: &str,
 ) -> Result<RunSummary, ApiError> {
     let store = ReplayStore::new(state.pool.clone());
-    store.ensure_schema().await.map_err(internal)?;
+
     let row = store
         .get_run(replay_id.trim())
         .await
@@ -348,7 +348,7 @@ pub async fn run_diff(
     replay_id: &str,
 ) -> Result<DiffView, ApiError> {
     let store = ReplayStore::new(state.pool.clone());
-    store.ensure_schema().await.map_err(internal)?;
+
     let row = store
         .get_run(replay_id.trim())
         .await
@@ -364,7 +364,7 @@ pub async fn run_diff(
 /// one refusal so link probing reveals nothing.
 pub async fn diff_by_token(state: &AppState, token: &str) -> Result<DiffView, ApiError> {
     let store = ReplayStore::new(state.pool.clone());
-    store.ensure_schema().await.map_err(internal)?;
+
     let digest = authority::bearer_digest(token.trim());
     let found = store
         .diff_by_link(&digest, &models::now_iso())
@@ -385,7 +385,7 @@ pub async fn issue_link(
     ttl_hours: Option<u64>,
 ) -> Result<ReportLink, ApiError> {
     let store = ReplayStore::new(state.pool.clone());
-    store.ensure_schema().await.map_err(internal)?;
+
     let row = store
         .get_run(replay_id.trim())
         .await
@@ -429,7 +429,7 @@ pub async fn revoke_link(
     link_id: &str,
 ) -> Result<bool, ApiError> {
     let store = ReplayStore::new(state.pool.clone());
-    store.ensure_schema().await.map_err(internal)?;
+
     let row = store
         .get_run(replay_id.trim())
         .await
@@ -468,7 +468,7 @@ pub async fn cancel_run(
     replay_id: &str,
 ) -> Result<bool, ApiError> {
     let store = ReplayStore::new(state.pool.clone());
-    store.ensure_schema().await.map_err(internal)?;
+
     let row = store
         .get_run(replay_id.trim())
         .await
@@ -678,10 +678,6 @@ pub async fn replay_worker<P, S>(
     S: StepSender,
 {
     let store = ReplayStore::new(pool);
-    if let Err(e) = store.ensure_schema().await {
-        tracing::warn!(error = %e, "replay schema ensure failed; worker idle");
-        return;
-    }
     // Untouched queued rows from a previous process stay queued: the claim
     // is atomic, so a crash between claim and finish leaves Preparing rows
     // behind. Requeue them once at boot — Preparing with no worker is dead.
@@ -769,7 +765,7 @@ async fn report_schema(
     replay_id: &str,
 ) -> Result<ErrorSchema, ApiError> {
     let store = ReplayStore::new(state.pool.clone());
-    store.ensure_schema().await.map_err(internal)?;
+
     let row = store
         .get_run(replay_id)
         .await

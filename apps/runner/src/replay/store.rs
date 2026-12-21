@@ -2,8 +2,9 @@
 //!
 //! Runs live in runner SQLite next to grants and audit rows, created by the
 //! same idempotent idiom as `schema.sql` (`CREATE TABLE IF NOT EXISTS` in
-//! [`ReplayStore::ensure_schema`], called once at executor init): no
-//! migration version, no backfill, no cross-peer schema file to collide on.
+//! [`ReplayStore::ensure_schema`], called once at boot via
+//! `db::ensure_boot_schema`): no migration version, no backfill, no
+//! cross-peer schema file to collide on.
 //!
 //! State machine discipline is enforced here, not in callers:
 //! [`ReplayStore::set_status`] refuses terminal-state overwrites and

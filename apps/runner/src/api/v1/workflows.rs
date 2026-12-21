@@ -15,7 +15,7 @@ use axum::{
 
 use crate::api_error::ApiError;
 use crate::authority::{Access, Scope};
-use crate::workflows::{self, checks, migrate, run, spec, status};
+use crate::workflows::{checks, migrate, run, spec, status};
 use crate::AppState;
 
 fn internal(error: impl std::fmt::Display) -> ApiError {
@@ -287,9 +287,7 @@ async fn queue_run_handler(
         require_project_deploy,
     )
     .await?;
-    workflows::apply_schema(&state.pool)
-        .await
-        .map_err(internal)?;
+
     let trigger_raw = body
         .trigger
         .as_deref()
@@ -375,9 +373,7 @@ async fn list_runs_handler(
         require_project_read,
     )
     .await?;
-    workflows::apply_schema(&state.pool)
-        .await
-        .map_err(internal)?;
+
     let limit = query.limit.unwrap_or(20).clamp(1, 100) as i64 + 1;
     let rows: Vec<(String,)> =
         if let Some(cursor) = query.cursor.as_deref().filter(|c| !c.is_empty()) {
@@ -432,9 +428,7 @@ async fn run_status_handler(
         require_project_read,
     )
     .await?;
-    workflows::apply_schema(&state.pool)
-        .await
-        .map_err(internal)?;
+
     let row = run::get_run(&state.pool, run_id.trim())
         .await
         .map_err(internal)?;
@@ -461,9 +455,7 @@ async fn run_log_handler(
         require_project_read,
     )
     .await?;
-    workflows::apply_schema(&state.pool)
-        .await
-        .map_err(internal)?;
+
     let row = run::get_run(&state.pool, run_id.trim())
         .await
         .map_err(internal)?;
@@ -494,9 +486,7 @@ async fn rerun_handler(
         require_project_deploy,
     )
     .await?;
-    workflows::apply_schema(&state.pool)
-        .await
-        .map_err(internal)?;
+
     let existing = run::get_run(&state.pool, run_id.trim())
         .await
         .map_err(internal)?;
@@ -554,9 +544,7 @@ async fn cancel_run_handler(
         require_project_deploy,
     )
     .await?;
-    workflows::apply_schema(&state.pool)
-        .await
-        .map_err(internal)?;
+
     let existing = run::get_run(&state.pool, run_id.trim())
         .await
         .map_err(internal)?;
@@ -613,9 +601,7 @@ async fn run_statuses_handler(
         require_project_read,
     )
     .await?;
-    workflows::apply_schema(&state.pool)
-        .await
-        .map_err(internal)?;
+
     let row = run::get_run(&state.pool, run_id.trim())
         .await
         .map_err(internal)?;
@@ -654,9 +640,7 @@ async fn get_checks_handler(
         require_project_read,
     )
     .await?;
-    workflows::apply_schema(&state.pool)
-        .await
-        .map_err(internal)?;
+
     let list = checks::required_checks(&state.pool, &app.id)
         .await
         .map_err(internal)?;
@@ -684,9 +668,7 @@ async fn set_checks_handler(
         require_project_deploy,
     )
     .await?;
-    workflows::apply_schema(&state.pool)
-        .await
-        .map_err(internal)?;
+
     let mut list = body.checks.unwrap_or_default();
     if let Some(csv) = body
         .checks_csv

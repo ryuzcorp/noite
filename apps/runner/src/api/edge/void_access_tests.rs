@@ -245,9 +245,6 @@ fn cookie_pair(cookie: &str) -> (String, String) {
 }
 
 async fn protect(h: &Harness, app_id: &str, allowed: Vec<String>) -> ProjectProtection {
-    protection::apply_schema(&h.state.pool)
-        .await
-        .expect("schema");
     let settings = ProjectProtection {
         protected: true,
         allowed_groups: allowed,
@@ -307,7 +304,6 @@ async fn start_login(h: &Harness, slug: &str) -> (String, String) {
 async fn public_project_allows_without_identity_headers() {
     let h = Harness::new().await;
     let app = h.seed_app("pubapp").await;
-    protection::apply_schema(&h.state.pool).await.unwrap();
     let response = call(
         &h,
         headers(

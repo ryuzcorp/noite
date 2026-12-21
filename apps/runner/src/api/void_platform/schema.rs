@@ -1,12 +1,12 @@
 //! The complete shape of these tables lives in `schema.sql` (applied at
-//! boot); these `CREATE TABLE IF NOT EXISTS` statements only keep request
-//! paths and in-memory test pools independent of boot ordering. Nothing
-//! here ALTERs: 0.3 is unreleased, so tables take their final shape on a
-//! fresh install.
+//! boot); these `CREATE TABLE IF NOT EXISTS` statements are the boot's own
+//! application of that shape, run once at boot via `db::ensure_boot_schema`
+//! next to the other per-request schemas. Nothing here ALTERs: 0.3 is
+//! unreleased, so tables take their final shape on a fresh install.
 use sqlx::SqlitePool;
 
-/// Idempotent schema for the Void spike. Safe to run per request next to
-/// the guarded writers.
+/// Idempotent schema for the Void spike. Runs once at boot via
+/// `db::ensure_boot_schema`; test harnesses call that instead of this.
 pub async fn apply_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     // One browser-login attempt: the approval request the login page shows,
     // approved once by the operator, then exchanged once for a grant.
@@ -278,8 +278,7 @@ pub async fn apply_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     .await?;
     // Void platform email state (destination/domain/alias/operations,
     // 30-day idempotency and metadata logs, quota overrides). The complete
-    // shape lives in `schema.sql`; request-path tests and handlers call this
-    // idempotently.
+    // shape lives in `schema.sql`; the boot applies this idempotently.
     for sql in [
         "CREATE TABLE IF NOT EXISTS email_destination (
             id TEXT PRIMARY KEY NOT NULL,

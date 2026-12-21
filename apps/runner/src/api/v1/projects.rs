@@ -222,9 +222,6 @@ pub(crate) async fn get_protection_handler(
         crate::service::projects::require_project_read,
     )
     .await?;
-    protection::apply_schema(&state.pool)
-        .await
-        .map_err(internal)?;
     protection::get(&state.pool, &app.id)
         .await
         .map(Json)
@@ -256,9 +253,6 @@ pub(crate) async fn put_protection_handler(
         crate::service::deployments::require_project_deploy,
     )
     .await?;
-    protection::apply_schema(&state.pool)
-        .await
-        .map_err(internal)?;
     let previous = protection::get(&state.pool, &app.id)
         .await
         .map_err(internal)?;

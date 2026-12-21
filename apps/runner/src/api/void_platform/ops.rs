@@ -24,7 +24,7 @@ use crate::{
     AppState,
 };
 
-use super::{err, projects::app_scoped, schema::apply_schema};
+use super::{err, projects::app_scoped};
 
 /// The stock CLI's status words: its cancel picker only offers `pending`,
 /// `uploading`, `migrating` and `prerendering`, and its rollback picker only
@@ -515,14 +515,6 @@ pub async fn prerender_token_handler(
         Ok(app) => app,
         Err(res) => return res,
     };
-    if let Err(e) = apply_schema(&state.pool).await {
-        tracing::error!(error = %e, "void schema failed");
-        return err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "temporarily_unavailable",
-            "authority unavailable".into(),
-        );
-    }
     let token: String = {
         let bytes: [u8; 24] = rand::random();
         bytes.iter().map(|b| format!("{b:02x}")).collect()

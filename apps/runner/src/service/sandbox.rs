@@ -195,9 +195,6 @@ pub async fn list_sandboxes(
 ) -> Result<Vec<SandboxView>, ApiError> {
     let project_id = project_scope(state, access, project_id).await?.id;
     let mgr = manager(state);
-    sandbox_mgr::ensure_schema(mgr.pool())
-        .await
-        .map_err(|e| ApiError::internal(format!("sandbox store: {}", e)))?;
     let rows: Vec<sandbox_mgr::SandboxRow> = sqlx::query_as(
         "SELECT id, project_id, sha, image, status, generation, requested_ttl_s, \
          expires_at, last_activity_at, created_at, updated_at, closed_at, close_reason \
@@ -220,9 +217,6 @@ pub async fn sandbox_status(
 ) -> Result<SandboxView, ApiError> {
     let project_id = project_scope(state, access, project_id).await?.id;
     let mgr = manager(state);
-    sandbox_mgr::ensure_schema(mgr.pool())
-        .await
-        .map_err(|e| ApiError::internal(format!("sandbox store: {}", e)))?;
     match sandbox_mgr::get_in_project(mgr.pool(), &project_id, sandbox_id.trim())
         .await
         .map_err(|e| ApiError::internal(format!("sandbox lookup: {}", e)))?
@@ -296,9 +290,6 @@ pub async fn poll_exec(
 ) -> Result<ExecStatus, ApiError> {
     let project_id = project_scope(state, access, project_id).await?.id;
     let mgr = manager(state);
-    sandbox_mgr::ensure_schema(mgr.pool())
-        .await
-        .map_err(|e| ApiError::internal(format!("sandbox store: {}", e)))?;
     sandbox_mgr::poll_exec(&mgr, &project_id, exec_id.trim())
         .await
         .map_err(|e| api_error(e, "exec not found"))

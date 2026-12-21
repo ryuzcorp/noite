@@ -383,10 +383,9 @@ pub fn scratch_root(config: &Config) -> PathBuf {
     PathBuf::from(&config.work_dir).join("farol-sandboxes")
 }
 
-/// Create the two tables this module owns, idempotently. Runs at every
-/// entry point (open/sweep/resolve/…): boot also applies it, but a request
-/// must never depend on boot order. Never touches `instance_setting` —
-/// that table belongs to `schema.sql`.
+/// Create the two tables this module owns, idempotently. Runs once at boot
+/// via `db::ensure_boot_schema`; entry points never re-apply it. Never
+/// touches `instance_setting` — that table belongs to `schema.sql`.
 pub async fn ensure_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     sqlx::raw_sql(SCHEMA).execute(pool).await?;
     Ok(())
@@ -603,9 +602,7 @@ where
     if !policy.enabled {
         return Err(SandboxError::Disabled);
     }
-    ensure_schema(&mgr.pool)
-        .await
-        .map_err(|e| internal("schema", e))?;
+
     if !project_opt_in(&mgr.pool, project_id)
         .await
         .map_err(|e| internal("opt-in read", e))?
@@ -769,9 +766,6 @@ pub async fn close(
     reason: &str,
     now: &str,
 ) -> Result<SandboxView, SandboxError> {
-    ensure_schema(&mgr.pool)
-        .await
-        .map_err(|e| internal("schema", e))?;
     let row = get_in_project(&mgr.pool, project_id, sandbox_id)
         .await
         .map_err(|e| internal("lookup", e))?
@@ -861,9 +855,7 @@ pub async fn start_exec(
     if !mgr.config.sandbox_policy.enabled {
         return Err(SandboxError::Disabled);
     }
-    ensure_schema(&mgr.pool)
-        .await
-        .map_err(|e| internal("schema", e))?;
+
     let row = get_in_project(&mgr.pool, project_id, sandbox_id)
         .await
         .map_err(|e| internal("lookup", e))?
@@ -1175,9 +1167,7 @@ pub async fn write_file(
     if !mgr.config.sandbox_policy.enabled {
         return Err(SandboxError::Disabled);
     }
-    ensure_schema(&mgr.pool)
-        .await
-        .map_err(|e| internal("schema", e))?;
+
     let row = get_in_project(&mgr.pool, project_id, sandbox_id)
         .await
         .map_err(|e| internal("lookup", e))?
@@ -1226,9 +1216,7 @@ pub async fn read_file(
     if !mgr.config.sandbox_policy.enabled {
         return Err(SandboxError::Disabled);
     }
-    ensure_schema(&mgr.pool)
-        .await
-        .map_err(|e| internal("schema", e))?;
+
     let row = get_in_project(&mgr.pool, project_id, sandbox_id)
         .await
         .map_err(|e| internal("lookup", e))?
@@ -1274,9 +1262,7 @@ pub async fn grant_port(
     if !mgr.config.sandbox_policy.enabled {
         return Err(SandboxError::Disabled);
     }
-    ensure_schema(&mgr.pool)
-        .await
-        .map_err(|e| internal("schema", e))?;
+
     if port == 0 {
         return Err(SandboxError::Bad("port must be 1-65535".to_string()));
     }
@@ -1333,9 +1319,6 @@ pub async fn revoke_port(
     port: u16,
     now: &str,
 ) -> Result<(), SandboxError> {
-    ensure_schema(&mgr.pool)
-        .await
-        .map_err(|e| internal("schema", e))?;
     let row = get_in_project(&mgr.pool, project_id, sandbox_id)
         .await
         .map_err(|e| internal("lookup", e))?
@@ -1364,9 +1347,6 @@ pub async fn list_ports(
     project_id: &str,
     sandbox_id: &str,
 ) -> Result<Vec<PortView>, SandboxError> {
-    ensure_schema(&mgr.pool)
-        .await
-        .map_err(|e| internal("schema", e))?;
     let row = get_in_project(&mgr.pool, project_id, sandbox_id)
         .await
         .map_err(|e| internal("lookup", e))?
@@ -1447,7 +1427,6 @@ pub fn select_stale_images<'a>(
 /// When the instance policy is off, every live row is reclaimed
 /// (`policy_disabled`): disabling the policy never strands workspaces.
 pub async fn sweep_once(mgr: &SandboxManager, now: &str) -> Result<SweepReport, sqlx::Error> {
-    ensure_schema(&mgr.pool).await?;
     let policy = &mgr.config.sandbox_policy;
     let mut report = SweepReport::default();
     let rows: Vec<SandboxRow> = sqlx::query_as(

@@ -1,0 +1,3 @@
+### Fixed
+
+- The runner applies every post-`schema.sql` table (void-platform, workflows, mirror, replay, sandbox, reconcile, delivery, source-import) once at boot via `db::ensure_boot_schema`, before any listener, supervisor or background task; request paths no longer create tables lazily. A boot failure fails the boot instead of serving with a missing table (the beta.25 first-request instance-mail failure). `noite-runner reconcile --once` applies the same function at its own entry point (it opens the database without the server boot). Test harnesses build the schema through the same boot function, and a new guard test asserts every table the schema sources declare exists after a fresh boot.

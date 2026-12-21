@@ -62,11 +62,12 @@ impl Harness {
         let pool = crate::db::connect(&config.database_url)
             .await
             .expect("connect db");
-        // Boot parity (`main.rs` after `db::connect`): handlers that resolve
-        // unified preview targets assume the targets schema exists.
-        crate::deployment_target::store::apply_schema(&pool)
+        // Boot parity: the same schema set `main.rs` applies after
+        // `db::connect` (`db::ensure_boot_schema`), so a route that passes
+        // here passes in prod.
+        crate::db::ensure_boot_schema(&pool)
             .await
-            .expect("targets schema");
+            .expect("boot schema");
         let (tip_tx, _tip_rx) = crate::git::tips::channel();
         let (log_notify, _log_rx) = tokio::sync::watch::channel(0u64);
         let state = AppState {
