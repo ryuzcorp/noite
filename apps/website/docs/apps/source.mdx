@@ -60,7 +60,7 @@ Every commit refusal the engine reports with retry facts carries them twice: the
 
 A draft move publishes exactly like a branch push except that it has no deployment target and never deploys production. Creating commits against `main` directly supplies the parent CAS; a concurrent tip change returns a conflict rather than silently overwriting another commit. An `idempotencyKey` retry returns the original commit result.
 
-A draft becomes production only through `POST /api/v1/projects/{id}/promote`: the runner checks the draft tip, fast-forwards `main`, and moves the production ref through the normal deploy path. A moved `main` is refused with 409. A live preview can track `refs/drafts/<id>`; deleting the draft does not deploy it.
+A draft becomes production only through `POST /api/v1/projects/{id}/promote`: the runner checks the draft tip, fast-forwards `main`, and moves the production ref through the normal deploy path. A moved `main` is refused with 409 `tip_moved` carrying the same machine-readable `details` (`ref`/`current`/`expected`) as a lost commit CAS. A live preview can track `refs/drafts/<id>`; deleting the draft does not deploy it.
 
 There is no web editor or browser UI for these operations; the same capabilities are exposed as MCP tools and HTTP routes for agents. Console's **Settings → Limits & Tokens** mints deploy tokens/grant bearers; see [Grants](/apps/configure#grants).
 

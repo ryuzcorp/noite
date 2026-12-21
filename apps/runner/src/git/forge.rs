@@ -330,12 +330,16 @@ async fn hydrate_app(state: &AppState, app: &App) -> MirrorPhase {
 }
 
 /// A CAS conflict on a server-side ref move. The `Display` text is the
-/// callers' 409 vocabulary (`forge_error`/`repo_error` map "tip moved"), so
-/// typed callers can downcast while the wire stays identical.
+/// callers' 409 vocabulary, kept byte-identical for the rollout window, so
+/// typed callers downcast while prose readers keep working. `expected` is
+/// the tip the caller compared against (`None` on a create-only move whose
+/// ref already exists); `actual` is the node's tip after the loss (`None`
+/// only when the ref does not exist).
 #[derive(Debug)]
 pub struct RefConflict {
     pub name: String,
     pub actual: Option<String>,
+    pub expected: Option<String>,
 }
 
 impl std::fmt::Display for RefConflict {
@@ -350,6 +354,62 @@ impl std::fmt::Display for RefConflict {
 }
 
 impl std::error::Error for RefConflict {}
+
+/// A caller-supplied ref the runner refuses outright: malformed, or in a
+/// namespace the runner owns. The message is the historical refusal text,
+/// kept byte-identical; the type — never the text — routes it to a plain
+/// 400. (A ref that fails to resolve stays "not found", so the commits API
+/// can answer `unknown base` with the current tip.)
+#[derive(Debug, Clone)]
+pub struct InvalidRef {
+    message: String,
+}
+
+impl InvalidRef {
+    pub fn new(message: String) -> Self {
+        Self { message }
+    }
+}
+
+impl std::fmt::Display for InvalidRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for InvalidRef {}
+
+/// An infrastructure failure behind a request (IO, git spawn, object store,
+/// database): never the caller's fault. The API answers a generic 500 and
+/// logs the full chain; the type — never the text — routes it there.
+#[derive(Debug)]
+pub struct InfraError(pub anyhow::Error);
+
+impl InfraError {
+    /// The full error chain for the operator log.
+    pub fn report(&self) -> String {
+        format!("{:#}", self.0)
+    }
+}
+
+impl std::fmt::Display for InfraError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for InfraError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.0)
+    }
+}
+
+/// Mark an infrastructure failure at its source: the commits error path
+/// downcasts this instead of parsing text, so IO can never surface as a
+/// caller-facing 400.
+pub(crate) fn infra(e: impl Into<anyhow::Error>) -> anyhow::Error {
+    anyhow::Error::new(InfraError(e.into()))
+}
 
 /// Fetch the forge mirror from the platform node, then return it. Reads and
 /// server-side ref moves both start here, so neither ever sees a branch the
@@ -454,7 +514,10 @@ pub async fn publish_ref(
 /// row is the authority for "this slug is mine", and the check runs under the
 /// slug's push guard (see [`publish_refname`]).
 async fn ensure_app_row(state: &AppState, app: &App) -> anyhow::Result<()> {
-    match crate::db::get_app(&state.pool, &app.id).await? {
+    match crate::db::get_app(&state.pool, &app.id)
+        .await
+        .map_err(infra)?
+    {
         Some(row) if row.slug == app.slug => Ok(()),
         _ => bail!(
             "app {} no longer owns the slug {}; refusing to publish",
@@ -474,7 +537,7 @@ pub async fn publish_refname(
     new: Option<&str>,
 ) -> anyhow::Result<()> {
     if !publishable_ref(refname) {
-        bail!("invalid ref name {refname:?}");
+        return Err(InvalidRef::new(format!("invalid ref name {refname:?}")).into());
     }
     if new.is_none() && expected_old.is_none() {
         bail!("nothing to publish for {refname}");
@@ -492,7 +555,8 @@ pub async fn publish_refname(
     // `receive_pack`, and this is the chokepoint for every server-side ref
     // move (web commits, branch create/delete, import, GitHub sync).
     if crate::db::fence::active(&state.pool, &app.id)
-        .await?
+        .await
+        .map_err(infra)?
         .is_some()
     {
         anyhow::bail!("project is quiesced for migration; refs are read-only");
@@ -501,11 +565,11 @@ pub async fn publish_refname(
     // objects to push, and its refs seed nothing (the node is the authority).
     let bare = match hydrate_app(state, app).await {
         MirrorPhase::Synced { bare } | MirrorPhase::Degraded { bare, .. } => bare,
-        MirrorPhase::Refused(e) => return Err(anyhow!("{e:#}")),
+        MirrorPhase::Refused(e) => return Err(infra(anyhow!("{e:#}"))),
     };
     let token = crate::source::platform::platform_operator_token(&state.pool, &state.config)
         .await
-        .map_err(|e| anyhow!("{e:#}"))?;
+        .map_err(infra)?;
     // Exact compare-and-swap against the node's tip (the single authority):
     // a move the caller did not see is refused before any object lands, with
     // the same `RefConflict` vocabulary the old WAL path answered. A missing repo
@@ -515,8 +579,12 @@ pub async fn publish_refname(
         match crate::source::mirror::node_tip(&state.config, &token, &app.id, refname).await {
             Ok(tip) => tip,
             Err(_) => {
-                crate::source::platform::ensure_repo(&state.pool, &state.config, &app.id).await?;
-                crate::source::mirror::node_tip(&state.config, &token, &app.id, refname).await?
+                crate::source::platform::ensure_repo(&state.pool, &state.config, &app.id)
+                    .await
+                    .map_err(infra)?;
+                crate::source::mirror::node_tip(&state.config, &token, &app.id, refname)
+                    .await
+                    .map_err(infra)?
             }
         };
     let dominated = match (expected_old, &current) {
@@ -528,6 +596,7 @@ pub async fn publish_refname(
         return Err(anyhow::Error::new(RefConflict {
             name: refname.to_string(),
             actual: current,
+            expected: expected_old.map(str::to_string),
         }));
     }
     // Moves stay fast-forward-only; deletes need the admin-equivalent policy
@@ -562,12 +631,13 @@ pub async fn publish_refname(
                     return Err(anyhow::Error::new(RefConflict {
                         name: refname.to_string(),
                         actual: now,
+                        expected: expected_old.map(str::to_string),
                     }));
                 }
             }
-            Err(_) => return Err(anyhow!("{e:#}")),
+            Err(_) => return Err(infra(anyhow!("{e:#}"))),
         }
-        return Err(anyhow!("{e:#}"));
+        return Err(infra(anyhow!("{e:#}")));
     }
     // The local ref tracks the node, so reads serve the move until the next
     // fetch (which converges to the same tip).
@@ -820,7 +890,7 @@ async fn ahead_behind(bare: &Path, base: &str, head: &str) -> anyhow::Result<(i6
 /// can resolve the `refs/previews/…` row it owns.
 pub async fn resolve_ref(bare: &Path, reference: &str) -> anyhow::Result<String> {
     if !valid_ref(reference) {
-        bail!("invalid ref {reference:?}");
+        return Err(InvalidRef::new(format!("invalid ref {reference:?}")).into());
     }
     let spec = format!("{reference}^{{commit}}");
     let out = git_out(bare, &["rev-parse", "--verify", "--end-of-options", &spec])
@@ -844,7 +914,7 @@ pub async fn resolve_ref(bare: &Path, reference: &str) -> anyhow::Result<String>
 /// sha leaked through a deploy or environment row is not a readable object.
 pub async fn resolve_user_ref(bare: &Path, reference: &str) -> anyhow::Result<String> {
     if is_reserved_ref(reference) {
-        bail!("invalid ref {reference:?}");
+        return Err(InvalidRef::new(format!("invalid ref {reference:?}")).into());
     }
     if is_hex_sha(reference) {
         let sha = resolve_ref(bare, reference).await?;
@@ -854,7 +924,7 @@ pub async fn resolve_user_ref(bare: &Path, reference: &str) -> anyhow::Result<St
         return Ok(sha);
     }
     if !valid_branch_name(reference) {
-        bail!("invalid ref {reference:?}");
+        return Err(InvalidRef::new(format!("invalid ref {reference:?}")).into());
     }
     let candidates = if reference.starts_with("refs/heads/") || reference.starts_with("refs/tags/")
     {
@@ -2064,6 +2134,12 @@ mod tests {
             .await
             .expect_err("exists");
         assert!(format!("{err:#}").contains("tip moved"), "{err:#}");
+        let conflict = err
+            .downcast_ref::<RefConflict>()
+            .expect("a CAS conflict carries its state");
+        assert_eq!(conflict.name, "refs/heads/main");
+        assert_eq!(conflict.actual.as_deref(), Some(first.as_str()));
+        assert_eq!(conflict.expected, None);
 
         // A stale expectation is a conflict.
         let wrong = "1".repeat(40);
@@ -2077,6 +2153,7 @@ mod tests {
             .expect("a CAS conflict carries its state");
         assert_eq!(conflict.name, "refs/heads/main");
         assert_eq!(conflict.actual.as_deref(), Some(first.as_str()));
+        assert_eq!(conflict.expected.as_deref(), Some(wrong.as_str()));
 
         // The right expectation deletes, and the node drops the ref (a fresh
         // fetch would prune it locally too).

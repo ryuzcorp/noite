@@ -838,8 +838,11 @@
                 ]
               },
               "expected": {
-                "description": "The tip the caller expected.",
-                "type": "string"
+                "description": "The tip the caller expected (`None` on a create-only move whose\nref already exists).",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "kind": {
                 "enum": [
@@ -854,7 +857,6 @@
             },
             "required": [
               "ref",
-              "expected",
               "kind"
             ],
             "type": "object"
@@ -14332,6 +14334,16 @@
               }
             },
             "description": "The promotion outcome"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommitErrorBody"
+                }
+              }
+            },
+            "description": "Coded `tip_moved` with a machine-readable `details` object when `main` moved"
           }
         },
         "security": [

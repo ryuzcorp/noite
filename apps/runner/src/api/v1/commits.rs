@@ -57,7 +57,11 @@ use crate::service::git::{Archive, ArchiveBody};
 use crate::AppState;
 use crate::{
     deploy::{commit_ops::CommitRefusal, source, web_commit},
-    git::{forge, git_http, git_identity},
+    git::{
+        forge,
+        forge::{InfraError, RefConflict},
+        git_http, git_identity,
+    },
     host::exec,
 };
 
@@ -150,12 +154,65 @@ fn forge_error(e: anyhow::Error) -> ApiError {
 /// file a coded 404 (`not_found`, naming the path), and every other refusal
 /// — caps, shapes, edit mismatches, out-of-range lines, patch rejects — a
 /// coded 400 (`invalid_argument`) carrying the full refusal text the agent
-/// retries from. Refusals the engine reports as a typed
-/// [`CommitRefusal`] also render a machine-readable `details` object built
-/// from the same typed value (never parsed from the message), so the
-/// client never matches on prose. Codes without `details` keep rendering
-/// exactly as before.
+/// retries from. Refusals the engine reports as a typed value (a
+/// [`CommitRefusal`] from the op engine, or the forge's `RefConflict`
+/// from a lost publish) also render a machine-readable `details` object
+/// built from that same value — never parsed from the message — so the
+/// client never matches on prose. Infrastructure the engine marks at its
+/// source answers a generic 500 with the chain in the operator log.
+/// Codes without `details` keep rendering exactly as before.
+/// One lost compare-and-swap, from either the pre-publish check or the
+/// publish itself: the typed 409 the client retries against `current`
+/// with, rendered from the same typed value as the message.
+fn tip_moved_failure(
+    refname: String,
+    current: Option<String>,
+    expected: Option<String>,
+    message: String,
+) -> CommitFailure {
+    CommitFailure {
+        api: ApiError::conflict_code("tip_moved", message),
+        details: Some(Box::new(CommitErrorDetails::TipMoved {
+            r#ref: refname,
+            current,
+            expected,
+        })),
+    }
+}
+
+/// The typed half of a server-side ref-move failure (promote, draft
+/// delete): a lost CAS becomes `tip_moved` with `details`, infrastructure
+/// a generic 500. Anything else is the route's to shape, each keeping its
+/// historical plain error.
+fn ref_move_failure(e: &anyhow::Error) -> Option<CommitFailure> {
+    if let Some(conflict) = e.downcast_ref::<RefConflict>() {
+        return Some(tip_moved_failure(
+            conflict.name.clone(),
+            conflict.actual.clone(),
+            conflict.expected.clone(),
+            conflict.to_string(),
+        ));
+    }
+    if let Some(infra) = e.downcast_ref::<InfraError>() {
+        return Some(ApiError::internal(infra.report()).into());
+    }
+    None
+}
+
 fn commit_error(e: anyhow::Error, can_read: bool) -> CommitFailure {
+    if let Some(conflict) = e.downcast_ref::<RefConflict>() {
+        return tip_moved_failure(
+            conflict.name.clone(),
+            conflict.actual.clone(),
+            conflict.expected.clone(),
+            conflict.to_string(),
+        );
+    }
+    if let Some(infra) = e.downcast_ref::<InfraError>() {
+        // IO, git spawn, object store, database: never the caller's fault.
+        // The body stays generic; the full chain goes to the operator log.
+        return ApiError::internal(infra.report()).into();
+    }
     if let Some(refusal) = e.downcast_ref::<CommitRefusal>() {
         let message = refusal.to_string();
         let (api, details) = match refusal {
@@ -163,14 +220,14 @@ fn commit_error(e: anyhow::Error, can_read: bool) -> CommitFailure {
                 refname,
                 current,
                 expected,
-            } => (
-                ApiError::conflict_code("tip_moved", message),
-                CommitErrorDetails::TipMoved {
-                    r#ref: refname.clone(),
-                    current: current.clone(),
-                    expected: expected.clone(),
-                },
-            ),
+            } => {
+                return tip_moved_failure(
+                    refname.clone(),
+                    current.clone(),
+                    Some(expected.clone()),
+                    message,
+                );
+            }
             CommitRefusal::BlobConflict {
                 path,
                 expected,
@@ -259,20 +316,11 @@ fn commit_error(e: anyhow::Error, can_read: bool) -> CommitFailure {
             details: Some(Box::new(details)),
         };
     }
-    // Refusals the engine still reports as plain text (a publish CAS lost
-    // after the checks, caps and shapes): the historical substring
-    // vocabulary, unchanged and without `details`.
-    let msg = format!("{e:#}");
-    if msg.contains("tip moved") {
-        return ApiError::conflict_code("tip_moved", msg).into();
-    }
-    if msg.contains("blob conflict") {
-        return ApiError::conflict_code("blob_conflict", msg).into();
-    }
-    if msg.contains("not found") {
-        return ApiError::not_found_code("not_found", msg).into();
-    }
-    ApiError::bad_code("invalid_argument", msg).into()
+    // Everything else the engine reports is caller input (caps, shapes, bad
+    // patches, malformed refs): a plain coded 400 with the historical
+    // message and no `details`. Infrastructure is marked at its source and
+    // routed above, so it can never land here.
+    ApiError::bad_code("invalid_argument", format!("{e:#}")).into()
 }
 
 /// One exact-match edit that failed, in request order: the index into the
@@ -324,8 +372,9 @@ pub enum CommitErrorDetails {
         r#ref: String,
         /// The ref's current tip (`None` when the ref still does not exist).
         current: Option<String>,
-        /// The tip the caller expected.
-        expected: String,
+        /// The tip the caller expected (`None` on a create-only move whose
+        /// ref already exists).
+        expected: Option<String>,
     },
     /// A per-file blob pin went stale: re-read and retry with `current`
     /// (`None` means the file is now absent).
@@ -425,24 +474,36 @@ impl IntoResponse for CommitFailure {
         let Some(details) = self.details else {
             return self.api.into_response();
         };
-        match self.api {
+        // One body type for every detailed refusal, so the openapi schema
+        // and the wire cannot diverge: `{code, message, details}`.
+        let (status, body) = match self.api {
             ApiError::ConflictCode { code, message } => (
                 StatusCode::CONFLICT,
-                Json(serde_json::json!({ "code": code, "message": message, "details": details })),
-            )
-                .into_response(),
+                CommitErrorBody {
+                    code,
+                    message,
+                    details: Some(*details),
+                },
+            ),
             ApiError::BadCode { code, message } => (
                 StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "code": code, "message": message, "details": details })),
-            )
-                .into_response(),
+                CommitErrorBody {
+                    code,
+                    message,
+                    details: Some(*details),
+                },
+            ),
             ApiError::NotFoundCode { code, message } => (
                 StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "code": code, "message": message, "details": details })),
-            )
-                .into_response(),
-            api => api.into_response(),
-        }
+                CommitErrorBody {
+                    code,
+                    message,
+                    details: Some(*details),
+                },
+            ),
+            api => return api.into_response(),
+        };
+        (status, Json(body)).into_response()
     }
 }
 
@@ -1492,7 +1553,7 @@ pub async fn promote_draft(
     access: &Access,
     project: &str,
     body: PromoteBody,
-) -> Result<(Promoted, bool), ApiError> {
+) -> Result<(Promoted, bool), CommitFailure> {
     let project = project.trim();
     let app = crate::service::projects::resolve_scoped_project(
         &state.pool,
@@ -1504,7 +1565,7 @@ pub async fn promote_draft(
     crate::service::fence::require_writable(&state.pool, &app.id).await?;
     let draft = body.draft.trim();
     if !forge::valid_draft_id(draft) {
-        return Err(ApiError::bad(format!("invalid draft id {draft:?}")));
+        return Err(ApiError::bad(format!("invalid draft id {draft:?}")).into());
     }
     let draft_ref = forge::draft_refname(draft);
     let main_ref = format!("refs/heads/{}", forge::DEFAULT_BRANCH);
@@ -1556,7 +1617,7 @@ pub async fn promote_draft(
                     "denied",
                 )
                 .await;
-                return Err(idempotency_mismatch());
+                return Err(idempotency_mismatch().into());
             }
             ReceiptOutcome::Absent => {}
         }
@@ -1612,8 +1673,10 @@ pub async fn promote_draft(
                 "denied",
             )
             .await;
-            return Err(ApiError::conflict_code(
-                "tip_moved",
+            return Err(tip_moved_failure(
+                main_ref.clone(),
+                main_tip.clone(),
+                Some(parent.to_string()),
                 format!("main moved under this promotion: is {main_tip:?}, expected {parent}"),
             ));
         }
@@ -1637,7 +1700,8 @@ pub async fn promote_draft(
             .await;
             return Err(ApiError::conflict(format!(
                 "draft {draft:?} is not a fast-forward of main ({tip}..{draft_sha}): rebase the draft and retry"
-            )));
+            ))
+            .into());
         }
     }
     forge::publish_refname(
@@ -1648,7 +1712,7 @@ pub async fn promote_draft(
         Some(&draft_sha),
     )
     .await
-    .map_err(forge_error)?;
+    .map_err(|e| ref_move_failure(&e).unwrap_or_else(|| ApiError::bad(format!("{e:#}")).into()))?;
     let draft_deleted = delete_ref(state, &app, &draft_ref, &draft_sha).await?;
     if let Some(key) = key.as_deref() {
         let _ = record_receipt(&state.pool, access, &app.id, key, &body_hash, &draft_sha).await;
@@ -1689,15 +1753,11 @@ async fn delete_ref(
     app: &App,
     refname: &str,
     expected: &str,
-) -> Result<bool, ApiError> {
+) -> Result<bool, CommitFailure> {
     match forge::publish_refname(state, app, refname, Some(expected), None).await {
         Ok(()) => Ok(true),
         Err(e) => {
-            let msg = format!("{e:#}");
-            if msg.contains("tip moved") {
-                return Err(ApiError::conflict_code("tip_moved", msg));
-            }
-            Err(ApiError::internal(msg))
+            Err(ref_move_failure(&e).unwrap_or_else(|| ApiError::internal(format!("{e:#}")).into()))
         }
     }
 }
@@ -1710,7 +1770,7 @@ pub async fn delete_draft(
     access: &Access,
     project: &str,
     draft: &str,
-) -> Result<(), ApiError> {
+) -> Result<(), CommitFailure> {
     let project = project.trim();
     let app = crate::service::projects::resolve_scoped_project(
         &state.pool,
@@ -1722,7 +1782,7 @@ pub async fn delete_draft(
     crate::service::fence::require_writable(&state.pool, &app.id).await?;
     let draft = draft.trim();
     if !forge::valid_draft_id(draft) {
-        return Err(ApiError::bad(format!("invalid draft id {draft:?}")));
+        return Err(ApiError::bad(format!("invalid draft id {draft:?}")).into());
     }
     let draft_ref = forge::draft_refname(draft);
     let bare = forge::read_mirror(state, &app.slug)
@@ -2313,7 +2373,10 @@ async fn create_commit_handler(
     path = "/api/v1/projects/{project_id}/promote",
     params(("project_id" = String, Path, description = "Project id")),
     request_body = PromoteBody,
-    responses((status = 200, description = "The promotion outcome", body = Promoted)),
+    responses(
+        (status = 200, description = "The promotion outcome", body = Promoted),
+        (status = 409, description = "Coded `tip_moved` with a machine-readable `details` object when `main` moved", body = CommitErrorBody)
+    ),
     security(("grant" = []))
 )]
 async fn promote_handler(
@@ -2321,7 +2384,7 @@ async fn promote_handler(
     Extension(access): Extension<Access>,
     Path(project_id): Path<String>,
     Json(body): Json<PromoteBody>,
-) -> Result<Json<Promoted>, ApiError> {
+) -> Result<Json<Promoted>, CommitFailure> {
     promote_draft(&state, &access, &project_id, body)
         .await
         .map(|(promoted, _)| Json(promoted))
@@ -2341,7 +2404,7 @@ async fn delete_draft_handler(
     State(state): State<AppState>,
     Extension(access): Extension<Access>,
     Path((project_id, draft_id)): Path<(String, String)>,
-) -> Result<Response, ApiError> {
+) -> Result<Response, CommitFailure> {
     delete_draft(&state, &access, &project_id, &draft_id).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -3407,6 +3470,125 @@ mod tests {
         assert_eq!(body["details"]["base"], json!(bogus));
         assert_eq!(body["details"]["current"], json!(t0));
         h.finish().await;
+    }
+
+    /// Two commits racing on the same parent: exactly one wins, and the
+    /// loser is a typed `tip_moved` naming the winner — whether the race
+    /// was lost at the pre-publish check or at the publish itself, the
+    /// `details` are the same.
+    #[tokio::test]
+    async fn concurrent_commits_loser_is_typed_tip_moved() {
+        let h = Harness::new().await;
+        let app = h.seed_app("race-app").await;
+        let t0 = seed_main(&h, &app.slug).await;
+        let rw = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
+        let mut a = commit_put("src/a.ts", "1\n");
+        a["parent"] = json!(t0.clone());
+        let mut b = commit_put("src/b.ts", "2\n");
+        b["parent"] = json!(t0.clone());
+        let url = commits_url(&app.id);
+        let (ra, rb) = tokio::join!(
+            req(&h, "POST", &url, Some(&rw), Some(a)),
+            req(&h, "POST", &url, Some(&rw), Some(b)),
+        );
+        let (winner, loser) = if ra.0 == StatusCode::CREATED {
+            (ra, rb)
+        } else {
+            (rb, ra)
+        };
+        assert_eq!(winner.0, StatusCode::CREATED);
+        assert_eq!(loser.0, StatusCode::CONFLICT);
+        assert_eq!(loser.1["code"], "tip_moved");
+        let sha = winner.1["sha"].as_str().expect("sha").to_string();
+        assert_eq!(loser.1["details"]["kind"], "tip_moved");
+        assert_eq!(loser.1["details"]["ref"], "refs/heads/main");
+        assert_eq!(loser.1["details"]["current"], json!(sha));
+        assert_eq!(loser.1["details"]["expected"], json!(t0));
+        h.finish().await;
+    }
+
+    /// A promotion against a moved `main` is a typed `tip_moved` naming
+    /// the current tip, so the caller retries the promotion itself.
+    #[tokio::test]
+    async fn promote_stale_parent_is_typed_tip_moved() {
+        let h = Harness::new().await;
+        let app = h.seed_app("promote-cas-app").await;
+        let t0 = seed_main(&h, &app.slug).await;
+        let rw = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
+        let mut draft = commit_put("src/draft.ts", "export const d = 1;\n");
+        draft["mode"] = json!("draft");
+        draft["draft"] = json!("d1");
+        let (status, _) = req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(draft)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (status, _) = req(
+            &h,
+            "POST",
+            &commits_url(&app.id),
+            Some(&rw),
+            Some(commit_put("src/main.ts", "export const m = 1;\n")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let body = json!({
+            "draft": "d1",
+            "parent": t0,
+        });
+        let (status, body) = req(
+            &h,
+            "POST",
+            &format!("/api/v1/projects/{}/promote", app.id),
+            Some(&rw),
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], "tip_moved");
+        assert!(body["message"]
+            .to_string()
+            .contains("main moved under this promotion"));
+        assert_eq!(body["details"]["kind"], "tip_moved");
+        assert_eq!(body["details"]["ref"], "refs/heads/main");
+        assert_ne!(body["details"]["current"], json!(t0));
+        assert_eq!(body["details"]["expected"], json!(t0));
+        h.finish().await;
+    }
+
+    /// A malformed base stays a plain coded 400 with the historical text
+    /// and no `details`: only resolvable-then-missing bases name a tip.
+    #[tokio::test]
+    async fn commit_malformed_base_has_no_details() {
+        let h = Harness::new().await;
+        let app = h.seed_app("badbase-app").await;
+        seed_main(&h, &app.slug).await;
+        let rw = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
+        let mut body = commit_put("src/after.ts", "1\n");
+        body["parent"] = json!("???");
+        let (status, body) = req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "invalid_argument");
+        assert!(body["message"].to_string().contains("invalid ref"));
+        assert!(body.get("details").is_none());
+        h.finish().await;
+    }
+
+    /// The engine's typed failures map without parsing: a publish CAS
+    /// loss carries `tip_moved` details, infrastructure a generic 500.
+    #[test]
+    fn commit_error_maps_typed_failures() {
+        use crate::git::forge::{InfraError, RefConflict};
+        let conflict = anyhow::anyhow!(RefConflict {
+            name: "refs/heads/main".to_string(),
+            actual: Some("s1".to_string()),
+            expected: Some("t0".to_string()),
+        });
+        let failure = super::commit_error(conflict, true);
+        assert!(failure.details.is_some());
+        let infra = anyhow::anyhow!(InfraError(anyhow::anyhow!(
+            "git in /tmp/x exit status: 128"
+        )));
+        let failure = super::commit_error(infra, true);
+        assert!(failure.details.is_none());
+        assert!(matches!(failure.api, ApiError::Internal(_)));
     }
 
     /// Exact edits and line ops on one file need separate commits: line
