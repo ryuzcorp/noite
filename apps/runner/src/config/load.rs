@@ -212,7 +212,13 @@ impl super::Config {
         // The isolation prefix must itself be `__Host-`: only a host-locked
         // name is safe to mint, since a tossed `Domain=` cookie can never
         // carry a `__Host-` name back.
-        let cookie_prefix = env::var("NOITE_COOKIE_PREFIX").unwrap_or_else(|_| "__Host-n.".into());
+        // A bare compose `NOITE_COOKIE_PREFIX:` forwards nothing when unset,
+        // and every other reader treats blank as unset: an explicit empty
+        // keeps the default instead of refusing the boot.
+        let cookie_prefix = env::var("NOITE_COOKIE_PREFIX")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "__Host-n.".into());
         if !cookie_prefix.starts_with("__Host-") || cookie_prefix.len() < "__Host-x".len() {
             env_problems.push(format!(
                 "NOITE_COOKIE_PREFIX={cookie_prefix:?} must start with `__Host-` (e.g. `__Host-n.`)"

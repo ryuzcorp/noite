@@ -255,6 +255,77 @@ services:
       NOITE_AI_API_KEY: ${NOITE_AI_API_KEY:-}
       NOITE_AI_MODELS: ${NOITE_AI_MODELS:-}
       NOITE_VOID_SANDBOX_MAX_CONCURRENT: ${NOITE_VOID_SANDBOX_MAX_CONCURRENT:-}
+      # Operator overrides below carry no default: each is forwarded only
+      # when set (a bare `KEY:` stays absent from the container when unset,
+      # never an empty string), so every reader sees exactly what it sees
+      # off-compose. Secrets carry no default by design.
+      # Extra control DNS bases, GitHub API base (GHES), and the optional
+      # release-channel label reported on the instance view.
+      CONTROL_EXTRA_HOSTS:
+      GITHUB_API_BASE:
+      NOITE_CHANNEL:
+      # Host-locked app cookies and the Cloudflare purge/fallback pair (the
+      # token and zone id refuse the boot one-sided). The prefix must keep
+      # its `__Host-` head: unset keeps the default, an explicit empty
+      # refuses the boot.
+      NOITE_COOKIE_ISOLATION:
+      NOITE_COOKIE_PREFIX:
+      NOITE_CF_API_BASE:
+      NOITE_CF_API_TOKEN:
+      NOITE_CF_ZONE_ID:
+      NOITE_CF_FALLBACK_HOST:
+      # Scoped-credential provider and the Cloudflare R2 temporary-credential
+      # inputs (account id and token refuse the boot one-sided).
+      NOITE_CREDENTIAL_PROVIDER:
+      NOITE_R2_ACCOUNT_ID:
+      NOITE_R2_API_TOKEN:
+      NOITE_R2_API_BASE:
+      NOITE_R2_PARENT_ACCESS_KEY_ID:
+      NOITE_R2_CREDENTIAL_TTL_S:
+      # Commit-bound project sandboxes (kill-switch plus policy): enabling
+      # needs the digest-pinned image allowlist.
+      NOITE_FAROL_SANDBOX_ENABLE:
+      NOITE_FAROL_SANDBOX_IMAGES:
+      NOITE_FAROL_SANDBOX_MAX_PER_PROJECT:
+      NOITE_FAROL_SANDBOX_MAX_TOTAL:
+      NOITE_FAROL_SANDBOX_IDLE_S:
+      NOITE_FAROL_SANDBOX_TTL_S:
+      NOITE_FAROL_SANDBOX_MAX_LIFETIME_S:
+      # Publish gate (URL without secret refuses the boot) and the accepted
+      # config-keys allowlist replacing the default vocabulary.
+      NOITE_PUBLISH_GATE_URL:
+      NOITE_PUBLISH_GATE_SECRET:
+      NOITE_PUBLISH_GATE_TIMEOUT_SECS:
+      NOITE_PUBLISH_GATE_ON_ERROR:
+      NOITE_ACCEPTED_CONFIG_KEYS:
+      NOITE_AUTH_RATE_PER_MIN:
+      # Tenant uid layout, fleet ports, graceful-stop budget, quotas, and the
+      # Void GC/fallback knobs. Uid ranges only relocate isolation (fleet,
+      # build, app and platform ranges overlapping refuse the boot); they
+      # exist for installs whose host idmaps collide with the defaults.
+      RUNNER_BUILD_UID_BASE:
+      RUNNER_BUILD_UID_RANGE:
+      RUNNER_APP_UID_BASE:
+      RUNNER_APP_UID_RANGE:
+      RUNNER_FLEET_UID:
+      RUNNER_FLEET_GID:
+      NOITE_FLEET_PORTS:
+      NOITE_STOP_BUDGET_MS:
+      RUNNER_MAX_ENVIRONMENTS_PER_APP:
+      RUNNER_MAX_ENVIRONMENTS:
+      RUNNER_MISSING_BUNDLE_GRACE_S:
+      RUNNER_POLL_MS:
+      RUNNER_FLEET_MEMORY_MAX_MB:
+      RUNNER_FAROL_R2_UPLOAD_CAP:
+      NOITE_SNAPSHOT_MAX_BYTES:
+      # Push cap the platform source node enforces (its two loopback ports
+      # stay supervisor-owned and are not operator config).
+      NOITE_SOURCE_MAX_PUSH_BYTES:
+      RUNNER_VOID_CAS_GC_S:
+      RUNNER_VOID_CAS_RETENTION_S:
+      RUNNER_VOID_CAS_GC_BATCH:
+      RUNNER_VOID_ASSET_FALLBACK_DEPLOYS:
+      RUNNER_VOID_ASSET_FALLBACK_WINDOW_S:
       # Coolify boot-check domain (ignored elsewhere).
       SERVICE_URL_NOITE_80: /
     ports:

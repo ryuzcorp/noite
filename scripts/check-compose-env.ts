@@ -1,23 +1,26 @@
 #!/usr/bin/env bun
 /**
- * Compose env passthrough guard: every operator variable the runner reads
- * must reach the container through `docker/compose.yaml`, appear on the
- * short commented allowlist below, or sit on the BASELINE ratchet of
- * vars unpassed as of 2026-12-21 (which only shrinks: new reads must be
- * passed or allowlisted, never added to it).
+ * Compose env passthrough guard: every variable the runner reads must
+ * reach the container through `docker/compose.yaml` or appear on the
+ * short commented allowlist below (never merely "unused today": the
+ * comment on each entry states why passing it through would be wrong).
  *
  * Incident history: beta.25 added `NOITE_INSTANCE_EMAIL_*` to the runner
  * config while compose passes env explicitly, so operators setting them in
  * `.env` got nothing. The same silent drop already bit `NOITE_AI_*` /
- * `NOITE_SMTP_*` on noite.now (2026-12-17). This check fails the gate
- * instead of shipping the next one.
+ * `NOITE_SMTP_*` on noite.now (2026-12-17), and the 2026-12-21 backfill
+ * passed every remaining operator var through as a bare `KEY:` (forwarded
+ * only when set: unset stays absent from the container, never an empty
+ * string). This check fails the gate instead of shipping the next silent
+ * drop.
  *
  * Runner reads: `env::var("NAME")` / `var_os` / `option_env!` and the
  * `env_or` / `env_num` / `env_flag` / `env_opt_uid` / `env_u64_bounded` /
  * `present` / `parse_port` helpers in apps/runner/src (test code excluded:
  * `tests/` dirs, `*_tests.rs`, `tests.rs`, `#[cfg(test)]` modules and the
  * files they gate). Pass-through: the `environment:` keys of the `noite`
- * service in docker/compose.yaml.
+ * service in docker/compose.yaml (a bare `KEY:` counts: compose forwards
+ * it only when set).
  */
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
@@ -96,72 +99,23 @@ export const ALLOWLIST = {
   CADDY_ACCESS_LOG: "generated-file location owned by the image layout",
   CADDY_ROUTES_PATH: "generated-file location owned by the image layout",
   CADDY_ADMIN_URL: "derived from the supervised child; not operator config",
-} satisfies Record<string, string>;
 
-/**
- * Ratchet: vars the runner reads but compose does not pass, as of
- * 2026-12-21. Passing one needs a per-var review of empty-vs-unset
- * semantics (`${VAR:-}` hands the runner an empty string where today it
- * sees the var unset, and many readers treat "" differently from absent),
- * so new reads must be passed or allowlisted with a reason instead of
- * landing here. The check fails when a baseline entry becomes passed or
- * stops being read, so the list only shrinks.
- */
-export const BASELINE: string[] = [
-  "CONTROL_EXTRA_HOSTS",
-  "GITHUB_API_BASE",
-  "NOITE_ACCEPTED_CONFIG_KEYS",
-  "NOITE_AUTH_RATE_PER_MIN",
-  "NOITE_CF_API_BASE",
-  "NOITE_CF_API_TOKEN",
-  "NOITE_CF_FALLBACK_HOST",
-  "NOITE_CF_ZONE_ID",
-  "NOITE_CHANNEL",
-  "NOITE_COOKIE_ISOLATION",
-  "NOITE_COOKIE_PREFIX",
-  "NOITE_CREDENTIAL_PROVIDER",
-  "NOITE_FAROL_SANDBOX_ENABLE",
-  "NOITE_FAROL_SANDBOX_IDLE_S",
-  "NOITE_FAROL_SANDBOX_IMAGES",
-  "NOITE_FAROL_SANDBOX_MAX_LIFETIME_S",
-  "NOITE_FAROL_SANDBOX_MAX_PER_PROJECT",
-  "NOITE_FAROL_SANDBOX_MAX_TOTAL",
-  "NOITE_FAROL_SANDBOX_TTL_S",
-  "NOITE_FLEET_PORTS",
-  "NOITE_PUBLISH_GATE_ON_ERROR",
-  "NOITE_PUBLISH_GATE_SECRET",
-  "NOITE_PUBLISH_GATE_TIMEOUT_SECS",
-  "NOITE_PUBLISH_GATE_URL",
-  "NOITE_R2_ACCOUNT_ID",
-  "NOITE_R2_API_BASE",
-  "NOITE_R2_API_TOKEN",
-  "NOITE_R2_CREDENTIAL_TTL_S",
-  "NOITE_R2_PARENT_ACCESS_KEY_ID",
-  "NOITE_SNAPSHOT_MAX_BYTES",
-  "NOITE_SOURCE_INTERNAL_PORT",
-  "NOITE_SOURCE_LISTEN_PORT",
-  "NOITE_SOURCE_MAX_PUSH_BYTES",
-  "NOITE_STOP_BUDGET_MS",
-  "RUNNER_APP_UID_BASE",
-  "RUNNER_APP_UID_RANGE",
-  "RUNNER_BUILD_UID_BASE",
-  "RUNNER_BUILD_UID_RANGE",
-  "RUNNER_FAROL_R2_UPLOAD_CAP",
-  "RUNNER_FLEET_GID",
-  "RUNNER_FLEET_MEMORY_MAX_MB",
-  "RUNNER_FLEET_UID",
-  "RUNNER_MAX_ENVIRONMENTS",
-  "RUNNER_MAX_ENVIRONMENTS_PER_APP",
-  "RUNNER_MISSING_BUNDLE_GRACE_S",
-  "RUNNER_POLL_MS",
-  "RUNNER_VOID_ASSET_FALLBACK_DEPLOYS",
-  "RUNNER_VOID_ASSET_FALLBACK_WINDOW_S",
-  "RUNNER_VOID_CAS_GC_BATCH",
-  "RUNNER_VOID_CAS_GC_S",
-  "RUNNER_VOID_CAS_RETENTION_S",
-  "RUSTFS_ACCESS_KEY",
-  "RUSTFS_SECRET_KEY",
-];
+  // The platform source node's two loopback listeners (smart-HTTP and the
+  // `_cello/artifacts` control API): only the runner dials them, on
+  // loopback, so no host service can collide and no operator knob helps.
+  NOITE_SOURCE_LISTEN_PORT:
+    "container-internal loopback port owned by the platform supervisor; not operator config",
+  NOITE_SOURCE_INTERNAL_PORT:
+    "container-internal loopback port owned by the platform supervisor; not operator config",
+
+  // Bundled-store root credentials: the runner container must not hold
+  // them. The same `.env` values reach the runner through the scoped
+  // `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` interpolation instead.
+  RUSTFS_ACCESS_KEY:
+    "store root key; passed to the runner only via AWS_ACCESS_KEY_ID, never held directly",
+  RUSTFS_SECRET_KEY:
+    "store root secret; passed to the runner only via AWS_SECRET_ACCESS_KEY, never held directly",
+};
 
 const READ_CALL =
   /(?<direct>(?:std::)?env::var(?:_os)?|option_env!)\s*\(\s*"(?<directName>[A-Z][A-Z0-9_]*)"|(?<helper>env_or|env_num|env_flag|env_opt_uid|env_u64_bounded|present|parse_port)\s*\(\s*(?:&\[(?<bracket>[^\]]*)\]|"(?<helperName>[A-Z][A-Z0-9_]*)")/gu;
@@ -511,40 +465,26 @@ export const composeEnvKeys = (
 
 export interface EnvDrift {
   missing: string[];
-  stale: string[];
   runnerVars: number;
   composeKeys: number;
 }
 
 /**
- * New runner reads that are neither passed through, allowlisted nor on
- * the baseline, plus stale baseline entries (now passed, or no longer
- * read: remove them so the list only shrinks). All sorted.
+ * Runner reads that are neither passed through nor allowlisted. Sorted.
  */
 export const findDrift = (
   runnerVars: Set<string>,
   composeKeys: Set<string>,
-  allowlist: Record<string, string> = ALLOWLIST,
-  baseline: string[] = BASELINE
+  allowlist: Record<string, string> = ALLOWLIST
 ): EnvDrift => {
   const missing = [...runnerVars]
-    .filter(
-      (name) =>
-        !composeKeys.has(name) &&
-        !(name in allowlist) &&
-        !baseline.includes(name)
-    )
-    .toSorted();
-
-  const stale = baseline
-    .filter((name) => composeKeys.has(name) || !runnerVars.has(name))
+    .filter((name) => !composeKeys.has(name) && !(name in allowlist))
     .toSorted();
 
   return {
     composeKeys: composeKeys.size,
     missing,
     runnerVars: runnerVars.size,
-    stale,
   };
 };
 
@@ -571,26 +511,16 @@ const main = (): void => {
     }
   }
 
-  if (drift.stale.length > 0) {
-    for (const name of drift.stale) {
-      console.log(
-        `${COMPOSE_FILE}: stale baseline — ${name} is now passed or no longer read (remove it from BASELINE)`
-      );
-    }
-  }
-
-  const violations = drift.missing.length + drift.stale.length;
-
-  if (violations > 0) {
+  if (drift.missing.length > 0) {
     console.log(
-      `check-compose-env: ${violations} violation(s) (${drift.runnerVars} runner vars, ${drift.composeKeys} compose keys)`
+      `check-compose-env: ${drift.missing.length} violation(s) (${drift.runnerVars} runner vars, ${drift.composeKeys} compose keys)`
     );
 
     process.exit(1);
   }
 
   console.log(
-    `check-compose-env: clean (${drift.runnerVars} runner vars, ${drift.composeKeys} compose keys, ${BASELINE.length} baseline)`
+    `check-compose-env: clean (${drift.runnerVars} runner vars, ${drift.composeKeys} compose keys)`
   );
 };
 
