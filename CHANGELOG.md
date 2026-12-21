@@ -10,6 +10,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 <!-- Pending release notes live in ## [Unreleased] directly; new notes go in changelog.d/<topic>.md and the release PR assembles both with `bun docker/changelog-release.ts`. -->
 
+## [0.3.0-beta.26] - 2026-12-21
+
+### Operator action required
+
+- Outer-style cloud installs that must not let tenant apps send from the relay should unset `NOITE_EMAIL_DOMAIN` and set `NOITE_INSTANCE_EMAIL_FROM_DOMAINS` to the operator sender domains instead. `docker/compose.yaml` now passes `NOITE_INSTANCE_EMAIL_FROM_DOMAINS`, `NOITE_INSTANCE_EMAIL_MONTHLY_LIMIT` and `NOITE_INSTANCE_EMAIL_MINUTE_LIMIT` through (nothing pins compose env vars — only image digests are checked — so verify them when editing the file).
+
+### Changed
+
+- Instance mail no longer needs the shared project-mail domain: `NOITE_SMTP_HOST` plus `NOITE_INSTANCE_EMAIL_FROM_DOMAINS` boots with `NOITE_EMAIL_DOMAIN` empty. Tenant project mail (`sendEmail()`, destination verification, `<slug>@<domain>` senders, `__VOID_EMAIL_DOMAIN`) then stays fully off — project send routes answer not-configured exactly as with no SMTP — while `POST /api/v1/email/send` serves operator principals through the relay. The boot still refuses SMTP with neither sender domain set.
+
 ## [0.3.0-beta.25] - 2026-12-21
 
 ### Operator action required
