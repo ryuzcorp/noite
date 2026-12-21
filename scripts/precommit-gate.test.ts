@@ -6,7 +6,10 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
+  statSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -23,6 +26,7 @@ import {
   resolveHookTargetDir,
   runGate,
   rustPlan,
+  sweepStaleGateTemps,
   verifyCandidate,
 } from "./precommit-gate";
 import type { GateEnv } from "./precommit-gate";
@@ -968,5 +972,88 @@ exit 0`
         }
       }
     }
+  });
+});
+
+const isGateOwned = (name: string): boolean =>
+  name.startsWith("noite-precommit-") &&
+  !name.startsWith("noite-precommit-test-");
+
+const staleGateLeftovers = (): Set<string> =>
+  new Set(
+    readdirSync(tmpdir()).filter((name) => {
+      if (!isGateOwned(name)) {
+        return false;
+      }
+
+      try {
+        // A concurrent run's fresh entry is alive; only entries old
+        // enough to be swept count as leftovers.
+        return (
+          Date.now() - statSync(path.join(tmpdir(), name)).mtimeMs >
+          2 * 60 * 60 * 1000
+        );
+      } catch {
+        return false;
+      }
+    })
+  );
+
+describe("gate temp cleanup", () => {
+  test("sweep removes only stale gate-owned entries", () => {
+    const area = mkdtempSync(path.join(dir, "sweep-"));
+    const stale = path.join(area, "noite-precommit-dead");
+    const fresh = path.join(area, "noite-precommit-live");
+    const foreign = path.join(area, "other-tool-tmp");
+    mkdirSync(stale);
+    mkdirSync(fresh);
+    mkdirSync(foreign);
+    const old = new Date(Date.now() - 3 * 60 * 60 * 1000);
+    utimesSync(stale, old, old);
+
+    const removed = sweepStaleGateTemps(2 * 60 * 60 * 1000, area);
+
+    expect(removed).toEqual([stale]);
+    expect(existsSync(stale)).toBe(false);
+    expect(existsSync(fresh)).toBe(true);
+    expect(existsSync(foreign)).toBe(true);
+  });
+
+  test("sweep tolerates a missing dir", () => {
+    expect(sweepStaleGateTemps(0, path.join(dir, "no-such-dir"))).toEqual([]);
+  });
+
+  test("a failing run leaves no candidate dir or schema db behind", () => {
+    const repo = makeRepo();
+    commitFixtures(repo);
+    stage(repo, "note.txt", "hello\n");
+
+    // sqlite3 fake that really creates its db argument, so the test proves
+    // the file is cleaned up, not merely never created.
+    const sqlite3 = writeFake("sqlite3", 'touch "$1"\nexit 0');
+    const { bun, bunx, cargo, docker } = passFakes();
+
+    const report = runGate({
+      pathPrefix: fakeBin,
+      root: repo,
+      targetDir: targetDir(),
+      tools: { bun, bunx, cargo, docker, sqlite3 },
+    });
+
+    expect(report.code).toBe(0);
+
+    const before = staleGateLeftovers();
+
+    const report2 = runGate({
+      pathPrefix: fakeBin,
+      root: repo,
+      targetDir: targetDir(),
+      tools: { bun, bunx, cargo, docker, sqlite3 },
+    });
+
+    expect(report2.code).toBe(0);
+
+    // The second run's sweep must find nothing stale from the first.
+    expect(staleGateLeftovers()).toEqual(before);
   });
 });

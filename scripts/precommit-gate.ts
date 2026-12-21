@@ -56,6 +56,7 @@ import {
   readFileSync,
   readlinkSync,
   rmSync,
+  statSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -124,6 +125,63 @@ export const rustPlan = (runnerStaged: boolean): "full" | "skip" => {
   }
 
   return "skip";
+};
+
+/** Prefix for every temp entry the gate owns under os.tmpdir(). Nothing
+ * else may create it, so a sweep can treat stale entries as dead runs. */
+const GATE_TMP_PREFIX = "noite-precommit-";
+
+/** Entries older than this at gate start are dead: a run takes minutes, so
+ * anything older was orphaned by a SIGKILL/timeout between mkdtemp and the
+ * cleanup finally (which never runs on a kill). */
+const STALE_GATE_TMP_MS = 2 * 60 * 60 * 1000;
+
+/** Remove gate-owned temp entries older than `olderThanMs` (default: dead
+ * runs only). Fresh entries belong to a concurrent run and are kept; other
+ * prefixes are never touched; a missing dir is fine. Returns what was
+ * removed. Exported for tests. */
+export const sweepStaleGateTemps = (
+  olderThanMs: number = STALE_GATE_TMP_MS,
+  dir: string = tmpdir()
+): string[] => {
+  let names: string[];
+
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return [];
+  }
+
+  const now = Date.now();
+  const removed: string[] = [];
+
+  for (const name of names) {
+    if (!name.startsWith(GATE_TMP_PREFIX)) {
+      continue;
+    }
+
+    const full = path.join(dir, name);
+    let mtime: number;
+
+    try {
+      mtime = statSync(full).mtimeMs;
+    } catch {
+      continue;
+    }
+
+    if (now - mtime < olderThanMs) {
+      continue;
+    }
+
+    try {
+      rmSync(full, { force: true, recursive: true });
+      removed.push(full);
+    } catch {
+      // A concurrent sweep won the race; nothing to do.
+    }
+  }
+
+  return removed;
 };
 
 export interface StagedEntry {
@@ -687,8 +745,10 @@ const runSchemaGate = (ctx: SectionContext): void => {
   const { exec, fail, pass, tmp, tools } = ctx;
   const schema = path.join(tmp, "apps/runner/schema.sql");
   const checkYml = path.join(tmp, ".github/workflows/check.yml");
-  const db = `${tmp}.schema.db`;
-  rmSync(db, { force: true });
+  // Inside the candidate dir, so the run's cleanup finally removes it on
+  // every exit path (it used to sit beside the dir as `${tmp}.schema.db`
+  // and leak one file per run).
+  const db = path.join(tmp, "schema.check.db");
 
   const { sqlite3 } = tools;
 
@@ -1163,6 +1223,10 @@ const reportSummary = (outcomes: GateOutcome[]): void => {
 };
 
 export const runGate = (options: GateOptions): GateReport => {
+  // Reap runs orphaned by a SIGKILL/timeout before owning a new entry: the
+  // cleanup finally never runs on a kill, and a run takes minutes, so
+  // anything older than the threshold is dead, never concurrent.
+  sweepStaleGateTemps();
   const { pathPrefix, root, tools: toolOverride } = options;
   const outcomes: GateOutcome[] = [];
 
