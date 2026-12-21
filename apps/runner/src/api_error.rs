@@ -134,8 +134,8 @@ impl ApiError {
             message: message.into(),
         }
     }
-    /// Refuse with 429: the caller spent its per-principal budget for this
-    /// endpoint. The code word is stable for clients to match on.
+    /// Refuse with 429: the caller spent its budget for this endpoint. The
+    /// code word is stable for clients to match on.
     pub fn rate_limited(retry_after_secs: u64) -> Self {
         Self::RateLimited {
             code: "rate_limited".to_string(),

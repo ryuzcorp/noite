@@ -29,6 +29,15 @@ pub const MAX_TEXT_BYTES: usize = 256 * 1024;
 pub const MAX_COMMIT_BYTES: usize = 25 * 1024 * 1024;
 /// Most lines [`ClosestRegion::text`] carries: the hint stays scannable.
 pub const MAX_CLOSEST_LINES: usize = 15;
+/// Most `old` lines the zero-match hint compares: the search costs file
+/// windows × distinct `old` lines, so an uncapped `old` (bounded only by
+/// the body cap) turns one zero-match edit into seconds of CPU. A larger
+/// `old` skips the hint; the match count still reports.
+pub const MAX_CLOSEST_OLD_LINES: usize = 256;
+/// Total hint work units (file windows × distinct `old` lines) one
+/// [`apply_edits`] call spends across all its failing edits. A spent budget
+/// skips the remaining hints; the match counts still report.
+pub const MAX_CLOSEST_WORK_PER_REQUEST: u64 = 4_000_000;
 
 /// One exact-match replacement in the file at the base commit.
 #[derive(Debug, Clone)]
@@ -99,8 +108,13 @@ pub struct ClosestRegion {
 }
 
 fn edit_mismatches_message(failures: &[EditFailure]) -> String {
+    // Byte-identical to Outer's `EditMismatches` display: failures join
+    // with `"; "` after a leading space each (`";  "` between failures).
     let mut out = String::from("exact edits do not match:");
-    for failure in failures {
+    for (i, failure) in failures.iter().enumerate() {
+        if i > 0 {
+            out.push_str("; ");
+        }
         out.push(' ');
         if failure.matches == 0 {
             out.push_str(&format!(
@@ -130,9 +144,7 @@ fn edit_mismatches_message(failures: &[EditFailure]) -> String {
                 failure.index, failure.path, failure.matches,
             ));
         }
-        out.push(';');
     }
-    out.pop();
     out
 }
 
@@ -616,6 +628,7 @@ pub fn apply_edits(
         return Ok(Vec::new());
     }
     let mut failures = Vec::new();
+    let mut hint_work = MAX_CLOSEST_WORK_PER_REQUEST;
     // Path → evolving text, in first-edit order so results are deterministic.
     let mut texts: Vec<(String, String)> = Vec::new();
     for (index, e) in edits.iter().enumerate() {
@@ -637,7 +650,7 @@ pub fn apply_edits(
                 path: e.path.clone(),
                 matches: count,
                 closest: (count == 0 && include_closest)
-                    .then(|| closest_region(content, &e.old))
+                    .then(|| closest_region(content, &e.old, &mut hint_work))
                     .flatten(),
             });
             continue;
@@ -667,9 +680,15 @@ fn squish(line: &str) -> String {
 /// window wins ties). `None` when either side has no lines. The window is
 /// `old`'s line count wide (or the whole file when shorter) and shows at
 /// most [`MAX_CLOSEST_LINES`] lines.
-fn closest_region(content: &str, old: &str) -> Option<ClosestRegion> {
+///
+/// Bounded work: an `old` past [`MAX_CLOSEST_OLD_LINES`] lines skips the
+/// hint, and each call charges file windows × distinct `old` lines against
+/// `budget` (shared across one request's failing edits), skipping the hint
+/// when the budget is spent. Skipped hints return `None`; counts still
+/// report, so the refusal never depends on the hint.
+fn closest_region(content: &str, old: &str, budget: &mut u64) -> Option<ClosestRegion> {
     let old_lines: Vec<&str> = old.lines().collect();
-    if old_lines.is_empty() {
+    if old_lines.is_empty() || old_lines.len() > MAX_CLOSEST_OLD_LINES {
         return None;
     }
     let file_lines: Vec<&str> = content.lines().collect();
@@ -677,12 +696,17 @@ fn closest_region(content: &str, old: &str) -> Option<ClosestRegion> {
         return None;
     }
     let old_norm: Vec<String> = old_lines.iter().map(|l| squish(l)).collect();
-    let file_norm: Vec<String> = file_lines.iter().map(|l| squish(l)).collect();
-    let width = old_norm.len().min(file_norm.len());
     let mut need: HashMap<&str, usize> = HashMap::new();
     for line in &old_norm {
         *need.entry(line.as_str()).or_default() += 1;
     }
+    let work = file_lines.len() as u64 * need.len().max(1) as u64;
+    if work > *budget {
+        return None;
+    }
+    *budget -= work;
+    let file_norm: Vec<String> = file_lines.iter().map(|l| squish(l)).collect();
+    let width = old_norm.len().min(file_norm.len());
     let overlap = |have: &HashMap<&str, usize>| -> usize {
         need.iter()
             .map(|(line, n)| (*n).min(have.get(line).copied().unwrap_or(0)))
@@ -1490,7 +1514,14 @@ fn apply_hunks(
                     }
                     0
                 } else {
-                    (s - 1) as usize
+                    // `s` is 1-based and unbounded (u64): a past-EOF start is
+                    // a typed refusal, never a wrap or a panicking slice.
+                    let start: usize = usize::try_from(s - 1)
+                        .map_err(|_| reject("hunk starts past the end of the file".to_string()))?;
+                    if start > old_lines.len() {
+                        return Err(reject("hunk starts past the end of the file".to_string()));
+                    }
+                    start
                 }
             }
             None => locate_hunk(old_lines, h).map_err(reject)?,
@@ -1516,12 +1547,13 @@ fn apply_hunks(
                 h.old_count, h.new_count
             );
         }
-        if start + want_old as usize > old_lines.len() {
-            return Err(reject("hunk runs past the end of the file".to_string()));
-        }
-        if start == old_lines.len()
-            || (want_old > 0 && start + want_old as usize == old_lines.len())
-        {
+        let want_old_lines: usize = usize::try_from(want_old)
+            .map_err(|_| reject("hunk runs past the end of the file".to_string()))?;
+        let end = start
+            .checked_add(want_old_lines)
+            .filter(|end| *end <= old_lines.len())
+            .ok_or_else(|| reject("hunk runs past the end of the file".to_string()))?;
+        if start == old_lines.len() || (want_old_lines > 0 && end == old_lines.len()) {
             touches_eof = true;
         }
         new_lines.extend(old_lines[cursor..start].iter().cloned());
@@ -1843,6 +1875,62 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("2 places"), "{err:#}");
+    }
+
+    #[test]
+    fn zero_match_hint_is_bounded() {
+        // A large file with a large non-matching `old`: the hint must skip
+        // instead of burning seconds of CPU (windows × distinct lines).
+        let mut file = String::new();
+        for i in 0..20_000 {
+            file.push_str(&format!("file line {i} with some padding text\n"));
+        }
+        let b = base(&file);
+        let mut old = String::new();
+        for i in 0..5_000 {
+            old.push_str(&format!("needle line {i} that matches nothing\n"));
+        }
+        let start = std::time::Instant::now();
+        let err = apply_edits(&b, &[edit("f.txt", &old, "x", false)], true).unwrap_err();
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "hint took {:?}",
+            start.elapsed()
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("matched 0 times"), "{msg}");
+        assert!(!msg.contains("closest lines"), "{msg}");
+        // A spent per-request budget skips the hint the same way.
+        assert!(closest_region("a\nb\nc\nd\n", "zzz\n", &mut 0).is_none());
+        let mut budget = u64::MAX;
+        assert!(closest_region("a\nb\nc\nd\n", "zzz\n", &mut budget).is_some());
+    }
+
+    #[test]
+    fn numbered_hunk_start_overflow_is_a_typed_error() {
+        let b = base("a\nb\nc\n");
+        let is_blob: HashMap<String, bool> = [("f.txt".to_string(), true)].into_iter().collect();
+        // u64::MAX and past-EOF starts refuse; neither panics nor wraps.
+        for header in ["@@ -18446744073709551615,1 +1,1 @@", "@@ -100,1 +1,1 @@"] {
+            let patch = format!("--- a/f.txt\n+++ b/f.txt\n{header}\n a\n");
+            let (planned, _) = patch_plan(&patch).unwrap();
+            let mut files = Vec::new();
+            let err = apply_patch_files(
+                &planned,
+                &b,
+                &is_blob,
+                &mut files,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut 0,
+            )
+            .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("does not apply") || msg.contains("bad patch"),
+                "unexpected error for {header}: {msg}"
+            );
+        }
     }
 
     #[test]

@@ -21,10 +21,17 @@ use super::limits::KeyRateLimiter;
 /// Max `idempotencyKey` length (project-create/commits parity).
 const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
 
-/// Per-principal admission budget: a check runs a real build (uid, cgroup,
-/// package install), so one principal may not queue them without bound.
+/// Per-principal-per-project admission budget: a check runs a real build
+/// (uid, cgroup, package install), so one principal may not queue them
+/// without bound on any one project.
 static BUILD_ADMISSION_LIMITER: LazyLock<KeyRateLimiter> =
     LazyLock::new(|| KeyRateLimiter::with_budget(60, Duration::from_secs(60)));
+
+/// Limiter key for the build-admission budget: principal *and* project, the
+/// same split as the commit-mutation budget.
+pub(crate) fn admission_limit_key(principal_id: &str, project_id: &str) -> String {
+    format!("build-admission:{principal_id}:{project_id}")
+}
 
 /// `POST /api/v1/projects/{project_id}/builds` body.
 #[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
@@ -260,8 +267,12 @@ pub async fn start_build(
         ));
     }
     let key = idem_key(&body.idempotency_key)?;
+    // Same principal+project keying as the commit-mutation budget: one
+    // service principal fronting many projects gets a full budget per
+    // project. The app id (not the path value) is canonical here because
+    // the check runs after project resolution.
     let limit = BUILD_ADMISSION_LIMITER.decision(
-        &format!("build-admission:{}", access.principal_id),
+        &admission_limit_key(&access.principal_id, &app.id),
         Instant::now(),
     );
     if let Err(retry_after) = limit {

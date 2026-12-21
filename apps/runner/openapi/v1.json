@@ -9733,7 +9733,7 @@
             "description": "One-hour presigned zip download"
           },
           "429": {
-            "description": "Per-principal mutation budget spent; retry after `Retry-After`"
+            "description": "Per-principal-per-project mutation budget spent; retry after `Retry-After`"
           }
         },
         "security": [
@@ -10140,7 +10140,7 @@
             "description": "Coded `tip_moved`, `blob_conflict` or `idempotency_key_mismatch`"
           },
           "429": {
-            "description": "Per-principal mutation budget spent; retry after `Retry-After`"
+            "description": "Per-principal-per-project mutation budget spent; retry after `Retry-After`"
           }
         },
         "security": [

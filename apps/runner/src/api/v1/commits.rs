@@ -28,7 +28,7 @@
 //! per call and archives refuse trees over 64 MiB. Search takes at most 20
 //! `paths` patterns with at most 4 `**` segments each (consecutive `**`
 //! collapse to one) under a 5 s filter budget. Commits and archives share a
-//! per-principal budget (60/min, 429 past it). Paths are validated before
+//! per-principal-per-project budget (60/min each, 429 past it). Paths are validated before
 //! they touch git (no `..`, no absolute paths, no `.git` segments, no
 //! control characters); a PUT writes 100644 unless the entry it retargets
 //! is 100755 (never 120000/160000), and deleting the app purges its archive
@@ -849,6 +849,30 @@ fn validate_blob_pin(pin: Option<&str>, path: &str) -> Result<Option<String>, Ap
     Ok(Some(pin.to_lowercase()))
 }
 
+/// Record one op's `expect_blob` pin for the request's per-file
+/// compare-and-swap. Every op kind edits one base blob per file, so pins
+/// naming the same file must agree no matter which op kind carries them —
+/// puts, edits, line edits and inserts alike. A second pin for the same
+/// path is a 400, so a stale read on one op kind cannot hide behind a fresh
+/// pin on another.
+fn push_blob_pin(
+    expect_blobs: &mut Vec<(String, String)>,
+    path: &str,
+    op: &str,
+    pin: String,
+) -> Result<(), ApiError> {
+    match expect_blobs.iter().find(|(p, _)| p == path) {
+        Some((_, seen)) if *seen != pin => Err(ApiError::bad(format!(
+            "invalid {op} in {path}: ops on one file must name the same expect_blob"
+        ))),
+        Some(_) => Ok(()),
+        None => {
+            expect_blobs.push((path.to_string(), pin));
+            Ok(())
+        }
+    }
+}
+
 /// MCP/HTTP shared mutation: commit file changes to a branch or a draft
 /// ref. Needs `project:deploy` on the project. A lost compare-and-swap is a
 /// coded 409; a repeated idempotency key returns the first call's sha.
@@ -859,7 +883,7 @@ pub async fn create_commit(
     body: CreateCommitBody,
 ) -> Result<(CommitCreated, bool), ApiError> {
     let project = project.trim();
-    if let Err(limited) = crate::service::git::mutation_rate_limit(access) {
+    if let Err(limited) = crate::service::git::mutation_rate_limit(access, project) {
         audit_mutation(
             &state.pool,
             access,
@@ -929,34 +953,20 @@ pub async fn create_commit(
     for put in &body.puts {
         let content = decode_put(put)?;
         if let Some(pin) = validate_blob_pin(put.expect_blob.as_deref(), &put.path)? {
-            expect_blobs.push((put.path.clone(), pin));
+            push_blob_pin(&mut expect_blobs, &put.path, "put", pin)?;
         }
         files.push(web_commit::WebFile {
             path: put.path.clone(),
             content,
         });
     }
-    // Edit ops: same-file exact edits must name the same pin (they all edit
-    // one base blob), and every pin joins the per-file compare-and-swap the
-    // commit checks before anything lands.
-    let mut edit_pins: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
+    // Edit ops: same-file pins must agree across every op kind (they all
+    // edit one base blob), and every pin joins the per-file compare-and-swap
+    // the commit checks before anything lands.
     let mut edits = Vec::with_capacity(body.edits.len());
     for edit in &body.edits {
         if let Some(pin) = validate_blob_pin(edit.expect_blob.as_deref(), &edit.path)? {
-            match edit_pins.entry(edit.path.as_str()) {
-                std::collections::hash_map::Entry::Occupied(seen) => {
-                    if seen.get() != &pin {
-                        return Err(ApiError::bad(format!(
-                            "invalid edit in {}: edits to one file must name the same expect_blob",
-                            edit.path
-                        )));
-                    }
-                }
-                std::collections::hash_map::Entry::Vacant(slot) => {
-                    slot.insert(pin.clone());
-                    expect_blobs.push((edit.path.clone(), pin));
-                }
-            }
+            push_blob_pin(&mut expect_blobs, &edit.path, "edit", pin)?;
         }
         edits.push(crate::deploy::commit_ops::EditOp {
             path: edit.path.clone(),
@@ -968,9 +978,7 @@ pub async fn create_commit(
     let mut line_edits = Vec::with_capacity(body.line_edits.len());
     for edit in &body.line_edits {
         if let Some(pin) = validate_blob_pin(edit.expect_blob.as_deref(), &edit.path)? {
-            if !expect_blobs.iter().any(|(p, _)| p == &edit.path) {
-                expect_blobs.push((edit.path.clone(), pin));
-            }
+            push_blob_pin(&mut expect_blobs, &edit.path, "line edit", pin)?;
         }
         line_edits.push(crate::deploy::commit_ops::LineEditOp {
             path: edit.path.clone(),
@@ -982,9 +990,7 @@ pub async fn create_commit(
     let mut inserts = Vec::with_capacity(body.inserts.len());
     for insert in &body.inserts {
         if let Some(pin) = validate_blob_pin(insert.expect_blob.as_deref(), &insert.path)? {
-            if !expect_blobs.iter().any(|(p, _)| p == &insert.path) {
-                expect_blobs.push((insert.path.clone(), pin));
-            }
+            push_blob_pin(&mut expect_blobs, &insert.path, "insert", pin)?;
         }
         inserts.push(crate::deploy::commit_ops::InsertOp {
             path: insert.path.clone(),
@@ -1998,7 +2004,7 @@ pub async fn read_diff(
         (status = 400, description = "Coded `invalid_argument` with the refusal detail the caller retries from"),
         (status = 404, description = "Coded `not_found` naming the missing base file"),
         (status = 409, description = "Coded `tip_moved`, `blob_conflict` or `idempotency_key_mismatch`"),
-        (status = 429, description = "Per-principal mutation budget spent; retry after `Retry-After`")
+        (status = 429, description = "Per-principal-per-project mutation budget spent; retry after `Retry-After`")
     ),
     security(("grant" = []))
 )]
@@ -2236,7 +2242,7 @@ async fn diff_handler(
     request_body = ArchiveBody,
     responses(
         (status = 200, description = "One-hour presigned zip download", body = Archive),
-        (status = 429, description = "Per-principal mutation budget spent; retry after `Retry-After`")
+        (status = 429, description = "Per-principal-per-project mutation budget spent; retry after `Retry-After`")
     ),
     security(("grant" = []))
 )]
@@ -3816,8 +3822,40 @@ mod tests {
         h.finish().await;
     }
 
-    /// Minor (fail-before): commit + archive share one per-principal budget
-    /// (grants parity); past it both answer 429 with `Retry-After`.
+    /// Pins for one file must agree across every op kind: a `lineEdits` pin
+    /// conflicting with a `put`/`edits` pin is the same 400 `edits`
+    /// already answered, and a repeated pin dedupes instead of doubling.
+    #[test]
+    fn blob_pins_must_agree_across_op_kinds() {
+        use axum::response::IntoResponse;
+        let (pin_a, pin_b) = ("a".repeat(40), "b".repeat(40));
+        let mut pins = Vec::new();
+        push_blob_pin(&mut pins, "f.txt", "put", pin_a.clone()).unwrap();
+        push_blob_pin(&mut pins, "f.txt", "line edit", pin_a.clone()).unwrap();
+        assert_eq!(pins, vec![("f.txt".to_string(), pin_a.clone())]);
+        let err = push_blob_pin(&mut pins, "f.txt", "insert", pin_b).unwrap_err();
+        assert_eq!(err.into_response().status(), StatusCode::BAD_REQUEST);
+        // Other files are unaffected.
+        push_blob_pin(&mut pins, "g.txt", "insert", "c".repeat(40)).unwrap();
+        assert_eq!(pins.len(), 2);
+        // Limiter keys split by project, not by endpoint: commit and
+        // archive share one budget per principal+project.
+        assert_eq!(
+            crate::service::git::mutation_limit_key("p", "a"),
+            crate::service::git::mutation_limit_key("p", "a")
+        );
+        assert_ne!(
+            crate::service::git::mutation_limit_key("p", "a"),
+            crate::service::git::mutation_limit_key("p", "b")
+        );
+        assert_ne!(
+            crate::service::builds::admission_limit_key("p", "a"),
+            crate::service::builds::admission_limit_key("p", "b")
+        );
+    }
+
+    /// Commit + archive share one per-principal-per-project budget (grants
+    /// parity); past it both answer 429 with `Retry-After`.
     #[tokio::test]
     async fn commit_and_archive_rate_limited_per_principal() {
         let h = Harness::new().await;
@@ -3858,6 +3896,105 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        h.finish().await;
+    }
+
+    /// The mutation budget is per principal *and* project: one principal
+    /// spending the full 60/min on one project still gets a full budget on
+    /// another (Outer's single service principal fronts every project).
+    #[tokio::test]
+    async fn commit_budget_is_per_project() {
+        let h = Harness::new().await;
+        let a = h.seed_app("budget-a").await;
+        let b = h.seed_app("budget-b").await;
+        seed_main(&h, &a.slug).await;
+        seed_main(&h, &b.slug).await;
+        // One principal holding a deploy+read grant on each project.
+        let pid: String = {
+            let id = crate::models::new_id();
+            let now = crate::models::now_iso();
+            sqlx::query("INSERT INTO principal (id, kind, created_at) VALUES (?, 'agent', ?)")
+                .bind(&id)
+                .bind(&now)
+                .execute(&h.state.pool)
+                .await
+                .unwrap();
+            id
+        };
+        let mut tokens = Vec::new();
+        for app in [&a, &b] {
+            let token = crate::authority::mint_bearer();
+            sqlx::query(
+                "INSERT INTO grant (id, principal_id, token_digest, scopes, resource_type, project_id, created_at) \
+                 VALUES (?, ?, ?, ?, 'project', ?, ?)",
+            )
+            .bind(crate::models::new_id())
+            .bind(&pid)
+            .bind(crate::authority::bearer_digest(&token))
+            .bind(r#"["project:deploy","project:read"]"#)
+            .bind(&app.id)
+            .bind(crate::models::now_iso())
+            .execute(&h.state.pool)
+            .await
+            .unwrap();
+            tokens.push(token);
+        }
+        let bad_archive = json!({"ref": "refs/heads/no-such-branch"});
+        for _ in 0..60 {
+            assert_eq!(
+                req(
+                    &h,
+                    "POST",
+                    &format!("/api/v1/projects/{}/archives", a.id),
+                    Some(&tokens[0]),
+                    Some(bad_archive.clone()),
+                )
+                .await
+                .0,
+                StatusCode::NOT_FOUND
+            );
+        }
+        assert_eq!(
+            req(
+                &h,
+                "POST",
+                &format!("/api/v1/projects/{}/archives", a.id),
+                Some(&tokens[0]),
+                Some(bad_archive.clone()),
+            )
+            .await
+            .0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        // The sibling project under the same principal is untouched: a
+        // full 60 requests still answer (here 404 on the bad ref), and
+        // the 61st is the first 429.
+        for _ in 0..60 {
+            assert_eq!(
+                req(
+                    &h,
+                    "POST",
+                    &format!("/api/v1/projects/{}/archives", b.id),
+                    Some(&tokens[1]),
+                    Some(bad_archive.clone()),
+                )
+                .await
+                .0,
+                StatusCode::NOT_FOUND
+            );
+        }
+        assert_eq!(
+            req(
+                &h,
+                "POST",
+                &format!("/api/v1/projects/{}/archives", b.id),
+                Some(&tokens[1]),
+                Some(bad_archive),
+            )
+            .await
+            .0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
         h.finish().await;
     }
 

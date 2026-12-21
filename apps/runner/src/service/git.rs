@@ -507,9 +507,19 @@ const ARCHIVE_URL_SECS: u64 = 3600;
 pub(crate) static COMMIT_MUTATION_LIMITER: LazyLock<KeyRateLimiter> =
     LazyLock::new(|| KeyRateLimiter::with_budget(60, Duration::from_secs(60)));
 
-pub(crate) fn mutation_rate_limit(access: &Access) -> Result<(), ApiError> {
+/// Limiter key for the commit/archive budget: principal *and* project, so
+/// one service principal fronting many projects (Outer) gets a full budget
+/// per project while one principal still cannot flood a single project.
+pub(crate) fn mutation_limit_key(principal_id: &str, project: &str) -> String {
+    format!("commit-mutation:{principal_id}:{project}")
+}
+
+pub(crate) fn mutation_rate_limit(access: &Access, project: &str) -> Result<(), ApiError> {
+    // Keyed on the raw path value because the check runs before authz (a
+    // spent caller learns nothing new past this point); slug/id spellings
+    // are at most two buckets.
     if let Err(retry_after) = COMMIT_MUTATION_LIMITER.decision(
-        &format!("commit-mutation:{}", access.principal_id),
+        &mutation_limit_key(&access.principal_id, project),
         Instant::now(),
     ) {
         return Err(ApiError::rate_limited(retry_after.as_secs().max(1)));
@@ -658,7 +668,7 @@ pub async fn create_archive(
     body: &ArchiveBody,
 ) -> Result<Archive, ApiError> {
     let project = project.trim();
-    if let Err(limited) = mutation_rate_limit(access) {
+    if let Err(limited) = mutation_rate_limit(access, project) {
         audit_mutation(
             &state.pool,
             access,
