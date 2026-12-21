@@ -18,6 +18,12 @@ on:
 permissions:
   contents: read
 
+# Manual dispatch can overlap the nightly schedule: one run at a time, the
+# newer supersedes (both test the same default-branch tree).
+concurrency:
+  group: sandbox-podman
+  cancel-in-progress: true
+
 jobs:
   conformance:
     name: sandbox spec on rootful podman (${{ matrix.os }})

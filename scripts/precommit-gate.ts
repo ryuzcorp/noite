@@ -21,7 +21,7 @@ import { spawnSync } from "node:child_process";
  * - Every gate reuses the exact CI command (same script, same flags). The
  *   frozen root/UI installs go through `.github/scripts/bun-install.sh`
  *   itself, with CI's `--frozen-lockfile --prefer-offline` flags.
- * - Rust gates (`fmt`, `check`, `clippy`, `test`) run on
+ * - Rust gates (`fmt`, `clippy`, `test`) run on
  *   runner changes with a hook-owned `CARGO_TARGET_DIR` under the per-repo
  *   XDG cache — never the worktree's `target/`, never another agent's
  *   build. The first run warms dependency artifacts; later commits reuse
@@ -256,7 +256,7 @@ export interface GateOptions {
  * Hook-owned cargo target dir: per-repo XDG cache, never the worktree's
  * `target/` and never another agent's build. The first run warms the
  * registry + dependency artifacts; later commits reuse them, so the full
- * `cargo check/clippy/test` chain amortizes instead of cold-building in the
+ * `cargo clippy/test` chain amortizes instead of cold-building in the
  * disposable candidate. Cargo's own file locking serializes concurrent
  * hook runs sharing the dir. Exported for tests.
  */
@@ -935,12 +935,7 @@ const runRustGates = (ctx: SectionContext): void => {
   const plan = rustPlan(has("runner"));
 
   if (plan === "skip") {
-    for (const name of [
-      "cargo fmt",
-      "cargo check",
-      "cargo clippy",
-      "cargo test",
-    ]) {
+    for (const name of ["cargo fmt", "cargo clippy", "cargo test"]) {
       skip(name, "no apps/runner/** staged (main CI covers the Rust job)");
     }
 
@@ -967,33 +962,24 @@ const runRustGates = (ctx: SectionContext): void => {
     mkdirSync(targetDir, { recursive: true });
   } catch (error) {
     fail(
-      "cargo check",
+      "cargo fmt",
       `cannot create hook target dir ${targetDir}: ${error instanceof Error ? error.message : String(error)}`
     );
     targetReady = false;
   }
 
   if (!targetReady) {
-    for (const name of [
-      "cargo fmt",
-      "cargo check",
-      "cargo clippy",
-      "cargo test",
-    ]) {
-      skip(name, "hook target dir unavailable (see cargo check failure above)");
+    for (const name of ["cargo fmt", "cargo clippy", "cargo test"]) {
+      skip(name, "hook target dir unavailable (see cargo fmt failure above)");
     }
 
     return;
   }
 
+  // No bare `cargo check`: clippy type-checks everything check does (same
+  // flags as main CI), and check's artifacts are not reusable by clippy.
   const formatted =
     gate("cargo fmt", [cargo, "fmt", "--check"], runner) &&
-    gate(
-      "cargo check",
-      [cargo, "check", "--locked", "--all-targets"],
-      runner,
-      cargoEnv
-    ) &&
     gate(
       "cargo clippy",
       [cargo, "clippy", "--locked", "--all-targets", "--", "-D", "warnings"],
@@ -1079,14 +1065,9 @@ const runCliGates = (ctx: SectionContext): void => {
 
   const cargoEnv = { CARGO_TARGET_DIR: targetDir };
 
+  // No bare `cargo check` here either (see above): clippy subsumes it.
   const formatted =
     gate("cli cargo fmt --check", [cargo, "fmt", "--check"], cli) &&
-    gate(
-      "cli cargo check",
-      [cargo, "check", "--locked", "--all-targets"],
-      cli,
-      cargoEnv
-    ) &&
     gate(
       "cli cargo clippy",
       [cargo, "clippy", "--locked", "--all-targets", "--", "-D", "warnings"],
@@ -1181,12 +1162,7 @@ const skipAbortedInstall = (
   }
 
   if (rustPlan(has("runner")) !== "skip") {
-    for (const name of [
-      "cargo fmt",
-      "cargo check",
-      "cargo clippy",
-      "cargo test",
-    ]) {
+    for (const name of ["cargo fmt", "cargo clippy", "cargo test"]) {
       skip(name, "aborted: root install failed");
     }
   }
