@@ -14,7 +14,7 @@ use anyhow::bail;
 use base64::Engine;
 
 use super::commit_ops;
-use crate::git::forge::{self, DEFAULT_BRANCH};
+use crate::git::forge::{self, infra, InvalidRef, RefConflict, DEFAULT_BRANCH};
 use crate::git::git_http::list_refs;
 use crate::git::git_identity::Identity;
 use crate::host::exec;
@@ -222,7 +222,7 @@ pub async fn commit_api_ref(
     expect_blobs: &[(String, String)],
 ) -> anyhow::Result<String> {
     if !forge::publishable_ref(refname) {
-        bail!("invalid ref {refname:?}");
+        return Err(InvalidRef::new(format!("invalid ref {refname:?}")).into());
     }
     commit_inner(
         state,
@@ -239,6 +239,38 @@ pub async fn commit_api_ref(
         ResolveScope::Api,
     )
     .await
+}
+
+/// A caller-supplied commit base (`parent`/`fromSha`/`copyTreeFrom`, or the
+/// CAS `parent` on an existing ref) that does not resolve: the typed
+/// refusal carries the base the caller named and the ref's current tip, so
+/// the API can answer `unknown base` with both instead of a bare resolve
+/// error. A reserved or malformed ref stays an `invalid ref` refusal with
+/// no `current` attached: collapsing it into `unknown base` would turn the
+/// refusal into a probe oracle for hidden namespaces.
+fn unknown_base(base: &str, current: Option<&String>, err: anyhow::Error) -> anyhow::Error {
+    if err.downcast_ref::<InvalidRef>().is_some() {
+        return err;
+    }
+    commit_ops::CommitRefusal::UnknownBase {
+        base: base.to_string(),
+        current: current.cloned(),
+    }
+    .into()
+}
+
+/// Mark a failure from the commit build as infrastructure unless it is a
+/// typed caller refusal (which the git/IO calls below never produce): the
+/// commits error path downcasts the marker instead of parsing text, so IO
+/// can never surface as a caller-facing 400.
+fn mark_infra(e: anyhow::Error) -> anyhow::Error {
+    if e.downcast_ref::<commit_ops::CommitRefusal>().is_some()
+        || e.downcast_ref::<RefConflict>().is_some()
+        || e.downcast_ref::<InvalidRef>().is_some()
+    {
+        return e;
+    }
+    infra(e)
 }
 
 /// `resolve_for` for one ref under `scope`.
@@ -322,8 +354,10 @@ async fn commit_inner(
     let message = validate_inputs(
         actor, message, files, moves, deletes, edits, line_edits, inserts, patch,
     )?;
-    let bare = forge::read_mirror(state, &app.slug).await?;
-    let refs = list_refs(&bare).await?;
+    let bare = forge::read_mirror(state, &app.slug)
+        .await
+        .map_err(mark_infra)?;
+    let refs = list_refs(&bare).await.map_err(mark_infra)?;
     // The ref this commit moves, and the parent it grows from: an existing
     // ref grows from its own tip (fromSha/main/root on creation).
     //
@@ -335,14 +369,18 @@ async fn commit_inner(
     // `tip_moved` even with the right parent.
     let draft_target = scope == ResolveScope::Api && forge::is_draft_ref(refname);
     let existing = if draft_target {
-        draft_tip(&bare, refname).await?
+        draft_tip(&bare, refname).await.map_err(mark_infra)?
     } else {
         refs.get(refname).cloned()
     };
     let parent = match &existing {
         Some(sha) => Some(sha.clone()),
         None => match from_sha {
-            Some(from) => Some(resolve_for(&bare, scope, from).await?),
+            Some(from) => Some(
+                resolve_for(&bare, scope, from)
+                    .await
+                    .map_err(|e| unknown_base(from, existing.as_ref(), e))?,
+            ),
             None => refs.get(&format!("refs/heads/{DEFAULT_BRANCH}")).cloned(),
         },
     };
@@ -363,20 +401,33 @@ async fn commit_inner(
         // accepted.
         Some(tip) if existing.is_none() => {
             if draft_target {
-                forge::resolve_ref(&bare, tip).await?;
+                forge::resolve_ref(&bare, tip)
+                    .await
+                    .map_err(|e| unknown_base(tip, existing.as_ref(), e))?;
             } else {
-                resolve_for(&bare, scope, tip).await?;
+                resolve_for(&bare, scope, tip)
+                    .await
+                    .map_err(|e| unknown_base(tip, existing.as_ref(), e))?;
             }
             None
         }
         Some(tip) => {
             let tip_sha = if draft_target {
-                forge::resolve_ref(&bare, tip).await?
+                forge::resolve_ref(&bare, tip)
+                    .await
+                    .map_err(|e| unknown_base(tip, existing.as_ref(), e))?
             } else {
-                resolve_for(&bare, scope, tip).await?
+                resolve_for(&bare, scope, tip)
+                    .await
+                    .map_err(|e| unknown_base(tip, existing.as_ref(), e))?
             };
             if existing.as_deref() != Some(tip_sha.as_str()) {
-                bail!("tip moved under this update: {refname} is {existing:?}, expected {tip_sha}");
+                return Err(commit_ops::CommitRefusal::TipMoved {
+                    refname: refname.to_string(),
+                    current: existing.clone(),
+                    expected: tip_sha,
+                }
+                .into());
             }
             Some(tip_sha)
         }
@@ -395,12 +446,21 @@ async fn commit_inner(
             match tree_entry(&git_dir, parent, path).await? {
                 Some(entry) if entry.kind == "blob" && entry.sha == *expected => {}
                 Some(entry) => {
-                    bail!(
-                        "blob conflict in {path}: expected {expected}, current {}",
-                        entry.sha
-                    )
+                    return Err(commit_ops::CommitRefusal::BlobConflict {
+                        path: path.clone(),
+                        expected: expected.clone(),
+                        current: Some(entry.sha),
+                    }
+                    .into());
                 }
-                None => bail!("blob conflict in {path}: expected {expected}, current <deleted>"),
+                None => {
+                    return Err(commit_ops::CommitRefusal::BlobConflict {
+                        path: path.clone(),
+                        expected: expected.clone(),
+                        current: None,
+                    }
+                    .into());
+                }
             }
         }
     }
@@ -473,10 +533,15 @@ async fn commit_inner(
     }
     let sha = match copy_tree_from {
         Some(src) => {
-            let src_sha = resolve_for(&bare, scope, src).await?;
-            let tree =
-                forge::git_out(&bare, &["rev-parse", &format!("{src_sha}^{{tree}}")]).await?;
-            commit_tree(&bare, parent.as_deref(), actor, message, tree.trim()).await?
+            let src_sha = resolve_for(&bare, scope, src)
+                .await
+                .map_err(|e| unknown_base(src, existing.as_ref(), e))?;
+            let tree = forge::git_out(&bare, &["rev-parse", &format!("{src_sha}^{{tree}}")])
+                .await
+                .map_err(mark_infra)?;
+            commit_tree(&bare, parent.as_deref(), actor, message, tree.trim())
+                .await
+                .map_err(mark_infra)?
         }
         None => {
             let mut all_files: Vec<WebFile> = files.to_vec();
@@ -494,10 +559,13 @@ async fn commit_inner(
                 &all_moves,
                 &all_deletes,
             )
-            .await?
+            .await
+            .map_err(mark_infra)?
         }
     };
-    forge::publish_refname(state, app, refname, expected_old.as_deref(), Some(&sha)).await?;
+    forge::publish_refname(state, app, refname, expected_old.as_deref(), Some(&sha))
+        .await
+        .map_err(mark_infra)?;
     Ok(sha)
 }
 
@@ -507,14 +575,19 @@ async fn commit_inner(
 /// commit all read as not-found, and a non-UTF-8 blob is refused — the same
 /// errors the mirror engine reported client-side.
 async fn read_op_blob(git_dir: &str, parent: Option<&str>, path: &str) -> anyhow::Result<String> {
+    let not_found = || {
+        anyhow::Error::new(commit_ops::CommitRefusal::FileNotFound {
+            path: path.to_string(),
+        })
+    };
     let Some(parent) = parent else {
-        bail!("{path} not found");
+        return Err(not_found());
     };
     let entry = tree_entry(git_dir, parent, path)
         .await?
         .filter(|entry| entry.kind == "blob");
     let Some(entry) = entry else {
-        bail!("{path} not found");
+        return Err(not_found());
     };
     let size_out = exec::run_cmd(
         "git",
@@ -523,11 +596,12 @@ async fn read_op_blob(git_dir: &str, parent: Option<&str>, path: &str) -> anyhow
         &[],
         Duration::from_secs(15),
     )
-    .await?;
+    .await
+    .map_err(mark_infra)?;
     let size: usize = size_out
         .trim()
         .parse()
-        .map_err(|_| anyhow::anyhow!("bad blob size for {path}"))?;
+        .map_err(|_| mark_infra(anyhow::anyhow!("bad blob size for {path}")))?;
     if size > commit_ops::MAX_TEXT_BYTES {
         bail!("{path} exceeds {} bytes", commit_ops::MAX_TEXT_BYTES);
     }
@@ -538,9 +612,10 @@ async fn read_op_blob(git_dir: &str, parent: Option<&str>, path: &str) -> anyhow
         &[],
         Duration::from_secs(30),
     )
-    .await?;
+    .await
+    .map_err(mark_infra)?;
     if !raw.status.success() {
-        bail!("{path} not found");
+        return Err(not_found());
     }
     String::from_utf8(raw.stdout)
         .map_err(|_| anyhow::anyhow!("invalid edit in {path}: file is not UTF-8 text"))
@@ -569,7 +644,7 @@ async fn apply_patch_ops(
             PatchKind::Add(p) | PatchKind::Delete(p) | PatchKind::Modify(p) => p.clone(),
             PatchKind::Rename { from, .. } => from.clone(),
         };
-        bail!("{path} not found");
+        return Err(commit_ops::CommitRefusal::FileNotFound { path }.into());
     }
     let parent = parent.unwrap_or_default();
     let mut is_blob = std::collections::HashMap::new();
@@ -584,7 +659,7 @@ async fn apply_patch_ops(
     }
     for path in &plan.need_blob {
         if !is_blob.get(path).copied().unwrap_or(false) {
-            bail!("{path} not found");
+            return Err(commit_ops::CommitRefusal::FileNotFound { path: path.clone() }.into());
         }
     }
     for path in &plan.need_absent {
@@ -832,7 +907,8 @@ async fn tree_entry(git_dir: &str, tree: &str, path: &str) -> anyhow::Result<Opt
         &[],
         Duration::from_secs(15),
     )
-    .await?;
+    .await
+    .map_err(mark_infra)?;
     let mut fields = listing.split_whitespace();
     let Some(mode) = fields.next() else {
         return Ok(None);
@@ -846,9 +922,12 @@ async fn tree_entry(git_dir: &str, tree: &str, path: &str) -> anyhow::Result<Opt
 
 /// [`tree_entry`] when `path` is a blob there, else an error naming the path.
 async fn require_blob(git_dir: &str, tree: &str, path: &str) -> anyhow::Result<TreeEntry> {
-    match tree_entry(git_dir, tree, path).await? {
+    match tree_entry(git_dir, tree, path).await.map_err(infra)? {
         Some(entry) if entry.kind == "blob" => Ok(entry),
-        _ => bail!("{path} not found"),
+        _ => Err(commit_ops::CommitRefusal::FileNotFound {
+            path: path.to_string(),
+        }
+        .into()),
     }
 }
 
@@ -893,7 +972,10 @@ async fn build_commit(
         let mut additions = String::new();
         for m in moves {
             let Some(parent) = parent else {
-                bail!("{} not found", m.from);
+                return Err(commit_ops::CommitRefusal::FileNotFound {
+                    path: m.from.clone(),
+                }
+                .into());
             };
             let entry = require_blob(git_dir.as_str(), parent, &m.from).await?;
             // A `to` may only overwrite a path this commit already vacates:
@@ -991,7 +1073,7 @@ async fn build_commit(
             // deleted by naming every file under it, and a root commit has no
             // files to delete.
             let Some(parent) = parent else {
-                bail!("{path} not found");
+                return Err(commit_ops::CommitRefusal::FileNotFound { path: path.clone() }.into());
             };
             require_blob(git_dir.as_str(), parent, path).await?;
             // `--index-info` (mode 0) removes by name without stat'ing a work
