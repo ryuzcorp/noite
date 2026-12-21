@@ -213,6 +213,336 @@ pub fn manifest_type(manifest: &Value) -> &str {
         .unwrap_or("void")
 }
 
+/// Whether `audience` is shaped like Cello's OIDC audience: 1–2048 bytes
+/// of printable ASCII without whitespace (`oidc::config::validate_audience`
+/// in Cello enforces the same rule at deploy; refusing here fails the
+/// deploy before anything stages).
+fn valid_oidc_audience(audience: &str) -> bool {
+    !audience.is_empty()
+        && audience.len() <= 2048
+        && audience.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+}
+
+/// Every binding-ish name the manifest already declares: vars keys, every
+/// string or string-array value under `bindings`, the `send_email` / AI /
+/// `versionMetadata` binding names, queue producers, websocket/live/
+/// durable class bindings, and workflow bindings. OIDC binding names must
+/// be fresh against this universe (like the workflow validator's `names`
+/// set), so a passthrough entry can never alias another declaration.
+fn declared_binding_names(
+    obj: &serde_json::Map<String, Value>,
+    bindings: Option<&serde_json::Map<String, Value>>,
+) -> std::collections::HashSet<String> {
+    let mut names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Some(vars) = obj.get("vars").and_then(Value::as_object) {
+        names.extend(vars.keys().cloned());
+    }
+    if let Some(map) = bindings {
+        for value in map.values() {
+            if let Some(name) = value.as_str() {
+                names.insert(name.to_string());
+            } else if let Some(items) = value.as_array() {
+                for item in items.iter().filter_map(Value::as_str) {
+                    names.insert(item.to_string());
+                }
+            }
+        }
+    }
+    if let Some(entries) = obj.get("send_email").and_then(Value::as_array) {
+        for entry in entries {
+            if let Some(name) = entry.get("name").and_then(Value::as_str) {
+                names.insert(name.to_string());
+            }
+        }
+    }
+    if let Some(queues) = obj.get("queues").and_then(Value::as_array) {
+        for queue in queues {
+            if let Some(name) = queue.get("bindingName").and_then(Value::as_str) {
+                names.insert(name.to_string());
+            }
+        }
+    }
+    for routes in [
+        obj.get("websocket").and_then(|w| w.get("routes")),
+        obj.get("live").map(|live| live as &Value),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let routes = if routes.is_array() {
+            routes.as_array().cloned().unwrap_or_default()
+        } else {
+            vec![routes.clone()]
+        };
+        for route in routes {
+            if let Some(name) = route
+                .get("bindingName")
+                .and_then(Value::as_str)
+                .or_else(|| route.get("className").and_then(Value::as_str))
+            {
+                names.insert(name.to_string());
+            }
+        }
+    }
+    if let Some(declared) = obj
+        .get("durableObjects")
+        .and_then(|d| d.get("bindings"))
+        .and_then(Value::as_array)
+    {
+        for entry in declared {
+            if let Some(name) = entry.get("bindingName").and_then(Value::as_str) {
+                names.insert(name.to_string());
+            }
+        }
+    }
+    if let Some(entries) = obj.get("workflows").and_then(Value::as_array) {
+        for entry in entries {
+            if let Some(name) = entry.get("bindingName").and_then(Value::as_str) {
+                names.insert(name.to_string());
+            }
+        }
+    }
+    names
+}
+
+/// Shape-check one OIDC binding entry's `binding` name: a valid
+/// application binding name, fresh against every other declaration.
+fn validate_oidc_binding_name(
+    entry: &serde_json::Map<String, Value>,
+    context: &str,
+    used: &mut std::collections::HashSet<String>,
+    malformed: &impl Fn(&str) -> Refusal,
+) -> Result<String, Refusal> {
+    let Some(name) = entry
+        .get("binding")
+        .and_then(Value::as_str)
+        .filter(|name| is_application_binding_name(name))
+    else {
+        return Err(malformed(&format!(
+            "invalid manifest shape: {context}.binding must be a valid binding name"
+        )));
+    };
+    if !used.insert(name.to_string()) {
+        return Err(malformed(&format!(
+            "invalid manifest shape: {context}.binding name {name:?} conflicts with another declaration"
+        )));
+    }
+    Ok(name.to_string())
+}
+
+/// Shape-check a present-optional string field: absent passes, a
+/// non-empty string passes, anything else (empty, non-string) refuses.
+fn validate_optional_oidc_string(
+    entry: &serde_json::Map<String, Value>,
+    field: &str,
+    context: &str,
+    malformed: &impl Fn(&str) -> Refusal,
+) -> Result<(), Refusal> {
+    if let Some(value) = entry.get(field) {
+        if !value.as_str().is_some_and(|s| !s.trim().is_empty()) {
+            return Err(malformed(&format!(
+                "invalid manifest shape: {context}.{field} must be a non-empty string"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Shape-check a present-optional audience field: absent passes, a
+/// well-formed audience passes, anything else refuses.
+fn validate_optional_oidc_audience(
+    entry: &serde_json::Map<String, Value>,
+    context: &str,
+    malformed: &impl Fn(&str) -> Refusal,
+) -> Result<(), Refusal> {
+    if let Some(value) = entry.get("audience") {
+        if !value.as_str().is_some_and(valid_oidc_audience) {
+            return Err(malformed(&format!(
+                "invalid manifest shape: {context}.audience must be 1-2048 printable ASCII characters without whitespace"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validate the top-level `oidc_tokens` / `federated_credentials` arrays.
+/// Entries are shape-checked (required fields, known providers, no unknown
+/// keys — mirroring Cello's `reject_unknown_keys`, so nothing vanishes
+/// silently) and binding names must be fresh; Cello 0.7+ enforces the
+/// provider semantics at deploy.
+fn validate_oidc_bindings(
+    obj: &serde_json::Map<String, Value>,
+    bindings: Option<&serde_json::Map<String, Value>>,
+    version: u64,
+) -> Result<(), Refusal> {
+    let malformed = |detail: &str| Refusal::Malformed(detail.to_string());
+    if let Some(map) = bindings {
+        for key in ["oidc_tokens", "federated_credentials"] {
+            if map.contains_key(key) {
+                return Err(malformed(&format!(
+                    "invalid manifest shape: bindings.{key} does nothing; declare top-level `{key}` instead"
+                )));
+            }
+        }
+    }
+    let mut used = declared_binding_names(obj, bindings);
+    if let Some(tokens) = obj.get("oidc_tokens") {
+        let Some(entries) = tokens.as_array() else {
+            return Err(malformed(
+                "invalid manifest shape: oidc_tokens must be an array",
+            ));
+        };
+        if version < 10 {
+            return Err(malformed(
+                "invalid manifest shape: oidc_tokens requires manifest version 10 or later",
+            ));
+        }
+        for (index, entry) in entries.iter().enumerate() {
+            let context = format!("oidc_tokens[{index}]");
+            let Some(entry) = entry.as_object() else {
+                return Err(malformed(&format!(
+                    "invalid manifest shape: {context} must be an object"
+                )));
+            };
+            if let Some(key) = entry
+                .keys()
+                .find(|key| !matches!(key.as_str(), "binding" | "audience" | "alg"))
+            {
+                return Err(malformed(&format!(
+                    "invalid manifest shape: {context} declares `{key}`, which this platform does not support"
+                )));
+            }
+            validate_oidc_binding_name(entry, &context, &mut used, &malformed)?;
+            if !entry
+                .get("audience")
+                .and_then(Value::as_str)
+                .is_some_and(valid_oidc_audience)
+            {
+                return Err(malformed(&format!(
+                    "invalid manifest shape: {context}.audience must be 1-2048 printable ASCII characters without whitespace"
+                )));
+            }
+            if let Some(alg) = entry.get("alg") {
+                if !matches!(alg.as_str(), Some("ES256") | Some("RS256")) {
+                    return Err(malformed(&format!(
+                        "invalid manifest shape: {context}.alg must be \"ES256\" or \"RS256\""
+                    )));
+                }
+            }
+        }
+    }
+    if let Some(credentials) = obj.get("federated_credentials") {
+        let Some(entries) = credentials.as_array() else {
+            return Err(malformed(
+                "invalid manifest shape: federated_credentials must be an array",
+            ));
+        };
+        if version < 10 {
+            return Err(malformed(
+                "invalid manifest shape: federated_credentials requires manifest version 10 or later",
+            ));
+        }
+        for (index, entry) in entries.iter().enumerate() {
+            let context = format!("federated_credentials[{index}]");
+            let Some(entry) = entry.as_object() else {
+                return Err(malformed(&format!(
+                    "invalid manifest shape: {context} must be an object"
+                )));
+            };
+            let provider = entry.get("provider").and_then(Value::as_str);
+            let allowed: &[&str] = match provider {
+                Some("aws") => &["binding", "provider", "role_arn", "region", "audience"],
+                Some("gcp") => &[
+                    "binding",
+                    "provider",
+                    "workload_identity_provider",
+                    "service_account",
+                    "scopes",
+                    "subject",
+                    "target_url",
+                    "audience",
+                ],
+                Some("anthropic") => &[
+                    "binding",
+                    "provider",
+                    "organization_id",
+                    "federation_rule_id",
+                    "workspace_id",
+                    "service_account_id",
+                    "audience",
+                ],
+                Some("openai") => &[
+                    "binding",
+                    "provider",
+                    "identity_provider_id",
+                    "service_account_id",
+                    "audience",
+                ],
+                _ => {
+                    return Err(malformed(&format!(
+                        "invalid manifest shape: {context}.provider must be one of aws, gcp, anthropic, openai"
+                    )));
+                }
+            };
+            if let Some(key) = entry.keys().find(|key| !allowed.contains(&key.as_str())) {
+                return Err(malformed(&format!(
+                    "invalid manifest shape: {context} declares `{key}`, which this platform does not support"
+                )));
+            }
+            validate_oidc_binding_name(entry, &context, &mut used, &malformed)?;
+            let required: &[&str] = match provider {
+                Some("aws") => &["role_arn", "region"],
+                Some("gcp") => &["workload_identity_provider"],
+                Some("anthropic") => &["organization_id", "federation_rule_id"],
+                _ => &["identity_provider_id", "service_account_id"],
+            };
+            for field in required {
+                if !entry
+                    .get(*field)
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    return Err(malformed(&format!(
+                        "invalid manifest shape: {context}.{field} must be a non-empty string"
+                    )));
+                }
+            }
+            for field in entry.keys().filter(|k| {
+                !matches!(
+                    k.as_str(),
+                    "binding"
+                        | "provider"
+                        | "role_arn"
+                        | "region"
+                        | "workload_identity_provider"
+                        | "organization_id"
+                        | "federation_rule_id"
+                        | "identity_provider_id"
+                        | "service_account_id"
+                        | "audience"
+                        | "scopes"
+                )
+            }) {
+                validate_optional_oidc_string(entry, field, &context, &malformed)?;
+            }
+            if let Some(scopes) = entry.get("scopes") {
+                let valid = scopes.as_array().is_some_and(|items| {
+                    items
+                        .iter()
+                        .all(|item| item.as_str().is_some_and(|s| !s.trim().is_empty()))
+                });
+                if !valid {
+                    return Err(malformed(&format!(
+                        "invalid manifest shape: {context}.scopes must be an array of non-empty strings"
+                    )));
+                }
+            }
+            validate_optional_oidc_audience(entry, &context, &malformed)?;
+        }
+    }
+    Ok(())
+}
+
 /// Upstream `isApplicationBindingName`: a valid Worker binding name that
 /// does not collide with runner-owned bindings.
 pub(crate) fn is_application_binding_name(name: &str) -> bool {
@@ -674,6 +1004,14 @@ pub fn validate_manifest_with_capabilities(
             }
         }
     }
+    // Cello OIDC token and federated credential bindings (top-level
+    // `oidc_tokens` / `federated_credentials` arrays, Wrangler shape):
+    // shape-checked here, passed through verbatim in `cello_config`
+    // below — Cello 0.7+ is the enforcer and anything it cannot model
+    // is refused here, never silently dropped. A `bindings.oidc_tokens`
+    // or `bindings.federated_credentials` entry would vanish (the
+    // translator only reads the top level), so those refuse too.
+    validate_oidc_bindings(obj, bindings, version)?;
     if !binding_names("hyperdrive").is_empty() {
         return Err(Refusal::Malformed(
             "this Void app's migrations target Postgres/MySQL (the manifest has a `hyperdrive` binding and no D1), which Noite does not run; move the app to D1".into(),
@@ -837,6 +1175,8 @@ pub fn validate_manifest_with_capabilities(
             "migrations",
             "sandbox",
             "send_email",
+            "oidc_tokens",
+            "federated_credentials",
         ] {
             if obj.contains_key(key) {
                 return Err(Refusal::Malformed(format!(
@@ -2045,6 +2385,16 @@ pub fn cello_config_with_version(
             }]),
         );
     }
+    // Cello OIDC token and federated credential bindings (validated
+    // above): passed through verbatim — the translator never reshapes,
+    // renames or drops entries, so the config Cello enforces is exactly
+    // what the manifest declared. Unknown keys were refused in
+    // validation; nothing here vanishes silently.
+    for key in ["oidc_tokens", "federated_credentials"] {
+        if let Some(entries) = manifest.get(key) {
+            config.insert(key.into(), entries.clone());
+        }
+    }
     // Workflows are validated above (unique `WORKFLOW_*` bindings and
     // classes, no settings Cello cannot model): the name is derived from
     // the binding, scoped to this fleet like every other resource here.
@@ -2559,6 +2909,144 @@ mod tests {
                 "{manifest}"
             );
         }
+    }
+    fn oidc_manifest() -> Value {
+        json!({
+            "version": 10,
+            "bindings": {},
+            "oidc_tokens": [{ "binding": "OIDC", "audience": "https://api.noite.now" }],
+            "federated_credentials": [{
+                "binding": "AWS",
+                "provider": "aws",
+                "role_arn": "arn:aws:iam::123456789012:role/app",
+                "region": "us-east-1",
+            }],
+        })
+    }
+
+    #[test]
+    fn oidc_bindings_pass_through_verbatim() {
+        let validated = validate_manifest(&oidc_manifest(), false, true).unwrap();
+        let config = cello_config("my-app", &validated, "index.js");
+        assert_eq!(
+            config["oidc_tokens"],
+            json!([{ "binding": "OIDC", "audience": "https://api.noite.now" }]),
+        );
+        assert_eq!(
+            config["federated_credentials"],
+            json!([{
+                "binding": "AWS",
+                "provider": "aws",
+                "role_arn": "arn:aws:iam::123456789012:role/app",
+                "region": "us-east-1",
+            }]),
+        );
+    }
+
+    #[test]
+    fn oidc_malformed_entries_refuse() {
+        for manifest in [
+            // Not arrays.
+            json!({ "version": 10, "bindings": {}, "oidc_tokens": {} }),
+            json!({ "version": 10, "bindings": {}, "federated_credentials": "AWS" }),
+            // Non-object entries.
+            json!({ "version": 10, "bindings": {}, "oidc_tokens": ["OIDC"] }),
+            // Old manifest versions predate the bindings.
+            json!({ "version": 9, "bindings": {}, "oidc_tokens": [{ "binding": "OIDC", "audience": "a" }] }),
+            json!({ "version": 9, "bindings": {}, "federated_credentials": [{ "binding": "AWS", "provider": "aws", "role_arn": "r", "region": "us-east-1" }] }),
+            // Missing/invalid binding names.
+            json!({ "version": 10, "bindings": {}, "oidc_tokens": [{ "audience": "a" }] }),
+            json!({ "version": 10, "bindings": {}, "oidc_tokens": [{ "binding": "9BAD", "audience": "a" }] }),
+            json!({ "version": 10, "bindings": {}, "oidc_tokens": [{ "binding": "ASSETS", "audience": "a" }] }),
+            // Missing/malformed audience and alg.
+            json!({ "version": 10, "bindings": {}, "oidc_tokens": [{ "binding": "OIDC" }] }),
+            json!({ "version": 10, "bindings": {}, "oidc_tokens": [{ "binding": "OIDC", "audience": "has space" }] }),
+            json!({ "version": 10, "bindings": {}, "oidc_tokens": [{ "binding": "OIDC", "audience": "a", "alg": "HS256" }] }),
+            // Unknown keys never vanish silently.
+            json!({ "version": 10, "bindings": {}, "oidc_tokens": [{ "binding": "OIDC", "audience": "a", "ttl": 60 }] }),
+            json!({ "version": 10, "bindings": {}, "federated_credentials": [{ "binding": "AWS", "provider": "aws", "role_arn": "r", "region": "us-east-1", "session": "x" }] }),
+            // Unknown provider, missing provider fields.
+            json!({ "version": 10, "bindings": {}, "federated_credentials": [{ "binding": "X", "provider": "azure" }] }),
+            json!({ "version": 10, "bindings": {}, "federated_credentials": [{ "binding": "AWS", "provider": "aws", "region": "us-east-1" }] }),
+            json!({ "version": 10, "bindings": {}, "federated_credentials": [{ "binding": "O", "provider": "openai", "identity_provider_id": "id" }] }),
+            // Misplaced under bindings.* instead of the top level.
+            json!({ "version": 10, "bindings": { "oidc_tokens": ["OIDC"] } }),
+            json!({ "version": 10, "bindings": { "federated_credentials": ["AWS"] } }),
+        ] {
+            assert!(
+                validate_manifest(&manifest, false, true).is_err(),
+                "{manifest}"
+            );
+        }
+    }
+
+    #[test]
+    fn oidc_binding_names_must_be_fresh() {
+        for manifest in [
+            // Duplicate across the two arrays.
+            json!({
+                "version": 10, "bindings": {},
+                "oidc_tokens": [{ "binding": "ID", "audience": "a" }],
+                "federated_credentials": [{ "binding": "ID", "provider": "aws", "role_arn": "r", "region": "us-east-1" }],
+            }),
+            // Aliasing a var or another binding.
+            json!({
+                "version": 10, "bindings": {}, "vars": { "ID": "x" },
+                "oidc_tokens": [{ "binding": "ID", "audience": "a" }],
+            }),
+            json!({
+                "version": 10, "bindings": { "kv": ["ID"] },
+                "federated_credentials": [{ "binding": "ID", "provider": "aws", "role_arn": "r", "region": "us-east-1" }],
+            }),
+            json!({
+                "version": 10, "bindings": {},
+                "send_email": [{ "name": "ID" }],
+                "oidc_tokens": [{ "binding": "ID", "audience": "a" }],
+            }),
+        ] {
+            let err = validate_manifest(&manifest, false, true).unwrap_err();
+            assert!(
+                err.body().to_string().contains("conflicts"),
+                "{manifest}: {:?}",
+                err.body()
+            );
+        }
+    }
+
+    #[test]
+    fn oidc_needs_a_worker() {
+        for manifest in [
+            json!({ "version": 10, "type": "static", "bindings": {}, "oidc_tokens": [{ "binding": "OIDC", "audience": "a" }] }),
+            json!({ "version": 10, "type": "spa", "bindings": {}, "federated_credentials": [{ "binding": "AWS", "provider": "aws", "role_arn": "r", "region": "us-east-1" }] }),
+        ] {
+            assert!(
+                validate_manifest(&manifest, false, true).is_err(),
+                "{manifest}"
+            );
+        }
+    }
+
+    #[test]
+    fn oidc_providers_accept_their_shapes() {
+        let manifest = json!({
+            "version": 10,
+            "bindings": {},
+            "federated_credentials": [
+                { "binding": "GCP", "provider": "gcp",
+                  "workload_identity_provider": "projects/1/locations/global/workloadIdentityPools/p/providers/q" },
+                { "binding": "ANTH", "provider": "anthropic",
+                  "organization_id": "00000000-0000-0000-0000-000000000000",
+                  "federation_rule_id": "fdrl_abc" },
+                { "binding": "OAI", "provider": "openai",
+                  "identity_provider_id": "idp_1", "service_account_id": "sa_1" },
+            ],
+        });
+        let validated = validate_manifest(&manifest, false, true).unwrap();
+        let config = cello_config("my-app", &validated, "index.js");
+        assert_eq!(
+            config["federated_credentials"],
+            manifest["federated_credentials"],
+        );
     }
 
     fn sandbox_manifest() -> Value {

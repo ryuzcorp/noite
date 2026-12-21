@@ -1424,6 +1424,7 @@ pub mod container_image;
 pub mod fleet_env;
 pub mod generated_config;
 pub mod lifecycle;
+pub mod oidc_identity;
 pub mod package_manager;
 pub mod source;
 pub mod web_commit;

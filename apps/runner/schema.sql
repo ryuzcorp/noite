@@ -241,7 +241,16 @@ CREATE TABLE IF NOT EXISTS deploy (
   -- row was already terminal. A measured sub-millisecond stage is `0`; an
   -- unknown one is never `0`. Schema version 303 added it (ALTER, preserving
   -- existing rows).
-  build_stage_ms INTEGER
+  build_stage_ms INTEGER,
+  -- Workload identity the successful deploy serves (see
+  -- `deploy::oidc_identity`): the Cello account issuer and federated
+  -- issuer the fleet publishes, and the worker subject it mints tokens
+  -- for. Stamped on success when the activated config carries OIDC
+  -- bindings; NULL otherwise (older rows, non-OIDC deploys). Schema
+  -- version 311 added them (ALTER, preserving existing rows).
+  workload_issuer TEXT,
+  workload_federated_issuer TEXT,
+  workload_subject TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_deploy_app ON deploy(app_id);
@@ -589,7 +598,7 @@ CREATE TABLE IF NOT EXISTS instance_setting (
 -- vocabulary.
 CREATE TABLE IF NOT EXISTS principal (
   id TEXT PRIMARY KEY NOT NULL,
-  kind TEXT NOT NULL DEFAULT 'operator' CHECK (kind IN ('operator', 'ci', 'agent', 'service')),
+  kind TEXT NOT NULL DEFAULT 'operator' CHECK (kind IN ('operator', 'ci', 'agent', 'service', 'workload')),
   display TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
   disabled_at TEXT
@@ -760,11 +769,30 @@ CREATE INDEX IF NOT EXISTS idx_oidc_trust_repository ON oidc_trust(repository);
 
 -- JWKS cache for the GitHub OIDC issuer: one row per issuer URL. Served
 -- stale when discovery is unreachable; refreshed when the cached keys miss
--- a token's `kid` (rate-limited, see `authority::oidc`).
+-- a token's `kid` (rate-limited, see `authority::oidc`). Workload issuers
+-- share this table (keyed by their recorded issuer URL).
 CREATE TABLE IF NOT EXISTS oidc_jwks_cache (
   issuer TEXT PRIMARY KEY NOT NULL,
   document TEXT NOT NULL,
   fetched_at TEXT NOT NULL
+);
+
+-- Cello workload OIDC trust (see `authority::oidc`): one
+-- operator-configured policy per project (default: no row, which refuses),
+-- and the single-use token ids that keep a minted grant from replaying.
+-- The grant itself mints on the policy's `workload` principal with the
+-- policy's scopes on the project — never the instance, never a target.
+CREATE TABLE IF NOT EXISTS workload_policies (
+  id TEXT PRIMARY KEY NOT NULL,
+  principal_id TEXT NOT NULL REFERENCES principal(id) ON DELETE CASCADE,
+  project_id TEXT NOT NULL UNIQUE,
+  scopes TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workload_jti (
+  jti TEXT PRIMARY KEY NOT NULL,
+  expires_at INTEGER NOT NULL
 );
 
 

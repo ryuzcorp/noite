@@ -78,7 +78,8 @@ pub use deploys::{
     auto_deploy_rows, close_orphaned_deploy, fail_stuck_deploys, get_deploy, get_deploy_log,
     get_success_branch_deploy, get_success_deploy, latest_deploy_status,
     latest_deploy_status_for_env, list_deploys, list_deploys_lean, mark_deploy_cancelled,
-    mark_deploy_live, queue_deploy, set_deploy_build_stage_ms, upsert_deploy, StalledDeploy,
+    mark_deploy_live, queue_deploy, record_workload_identity, set_deploy_build_stage_ms,
+    upsert_deploy, StalledDeploy,
 };
 pub use domain_cf::{
     delete_cf_for_app, get_cf, list_cf_for_app, rivals_cf, set_cf_status, take_cf, upsert_cf,

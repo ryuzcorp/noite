@@ -71,6 +71,14 @@ pub async fn run(conn: &mut SqliteConnection, from: i64, latest: i64) -> anyhow:
                 step_309_to_310(conn).await?;
                 version = 310;
             }
+            310 => {
+                step_310_to_311(conn).await?;
+                version = 311;
+            }
+            311 => {
+                step_311_to_312(conn).await?;
+                version = 312;
+            }
             other => bail!("no migration step from schema version {other}"),
         }
     }
@@ -612,6 +620,208 @@ pub(crate) async fn step_309_to_310(conn: &mut SqliteConnection) -> anyhow::Resu
         add_column_if_missing_309_to_310(conn, table, column, definition).await?;
     }
     tracing::info!("migrated to schema 310 (auth_time freshness columns, operator state_digest)");
+    Ok(())
+}
+
+/// 311 → 312: workload trust — the `workload` principal kind plus one
+/// operator-configured policy per project (`workload_policies`, default
+/// absent which refuses) and the single-use token ids (`workload_jti`)
+/// that keep a minted grant from replaying.
+///
+/// The kind widening rebuilds `principal` with the 12-step procedure from
+/// 300 → 301 (SQLite has no `ALTER CHECK`): pragma off, explicit
+/// transaction, new table, copy, drop, rename, indexes/triggers replayed,
+/// integrity check, commit, pragma back on. Rerunnable: every statement is
+/// also valid on an already-rebuilt table, so a boot after a crash before
+/// the stamp simply rebuilds again and proceeds.
+pub(crate) async fn step_311_to_312(conn: &mut SqliteConnection) -> anyhow::Result<()> {
+    // Narrow fixtures (only identity tables, no `principal`) skip the
+    // rebuild: the schema apply that follows creates the full shape. The
+    // workload tables below are still created (IF NOT EXISTS).
+    let present: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM main.sqlite_master WHERE type = 'table' AND name = 'principal'",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .context("probe principal before the rebuild")?;
+    if present == 0 {
+        tracing::info!("skipping principal rebuild: no principal table");
+    } else {
+        // The pool sets `foreign_keys = ON` per connection; the rebuild needs it
+        // `OFF` outside a transaction (a no-op inside one). Restored below on
+        // both paths, so a failed step never leaks the pragma into the pool.
+        sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(&mut *conn)
+            .await
+            .context("disable foreign keys for the principal rebuild")?;
+        let out = rebuild_principal_311_to_312(&mut *conn).await;
+        sqlx::query("PRAGMA foreign_keys = ON")
+            .execute(&mut *conn)
+            .await
+            .context("restore foreign keys after the principal rebuild")?;
+        out?;
+    }
+    sqlx::raw_sql(
+        "CREATE TABLE IF NOT EXISTS workload_policies (
+           id TEXT PRIMARY KEY NOT NULL,
+           principal_id TEXT NOT NULL REFERENCES principal(id) ON DELETE CASCADE,
+           project_id TEXT NOT NULL UNIQUE,
+           scopes TEXT NOT NULL,
+           created_at TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS workload_jti (
+           jti TEXT PRIMARY KEY NOT NULL,
+           expires_at INTEGER NOT NULL
+         );",
+    )
+    .execute(&mut *conn)
+    .await
+    .context("create workload trust tables")?;
+    tracing::info!("migrated to schema 312 (workload trust tables)");
+    Ok(())
+}
+
+async fn rebuild_principal_311_to_312(conn: &mut SqliteConnection) -> anyhow::Result<()> {
+    let principals_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM principal")
+        .fetch_one(&mut *conn)
+        .await
+        .context("count principals before the rebuild")?;
+    let grants_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM main.grant")
+        .fetch_one(&mut *conn)
+        .await
+        .context("count grants before the rebuild")?;
+    // Indexes/triggers on `principal` must survive the rebuild: capture
+    // their DDL now, replay it after the rename.
+    let extras: Vec<String> = sqlx::query_scalar(
+        "SELECT sql FROM main.sqlite_master WHERE tbl_name = 'principal' \
+         AND type IN ('index', 'trigger') AND sql IS NOT NULL",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .context("capture principal indexes and triggers")?;
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *conn)
+        .await
+        .context("begin the principal rebuild")?;
+    let rebuilt = async {
+        sqlx::query("DROP TABLE IF EXISTS principal_new")
+            .execute(&mut *conn)
+            .await
+            .context("drop a crashed run's principal_new")?;
+        sqlx::query(
+            "CREATE TABLE principal_new ( \
+               id TEXT PRIMARY KEY NOT NULL, \
+               kind TEXT NOT NULL DEFAULT 'operator' \
+                 CHECK (kind IN ('operator', 'ci', 'agent', 'service', 'workload')), \
+               display TEXT NOT NULL DEFAULT '', \
+               created_at TEXT NOT NULL, \
+               disabled_at TEXT \
+             )",
+        )
+        .execute(&mut *conn)
+        .await
+        .context("create principal_new")?;
+        sqlx::query(
+            "INSERT INTO principal_new (id, kind, display, created_at, disabled_at) \
+             SELECT id, kind, display, created_at, disabled_at FROM principal",
+        )
+        .execute(&mut *conn)
+        .await
+        .context("copy principals")?;
+        sqlx::query("DROP TABLE principal")
+            .execute(&mut *conn)
+            .await
+            .context("drop the old principal table")?;
+        sqlx::query("ALTER TABLE principal_new RENAME TO principal")
+            .execute(&mut *conn)
+            .await
+            .context("rename principal_new into place")?;
+        for ddl in &extras {
+            sqlx::query(sqlx::AssertSqlSafe(ddl.clone()))
+                .execute(&mut *conn)
+                .await
+                .with_context(|| format!("replay principal DDL: {ddl}"))?;
+        }
+        // The foreign keys were off for the surgery: prove the references
+        // still resolve before the commit makes it durable.
+        let violations: Vec<(String, i64, String, i64)> =
+            sqlx::query_as("PRAGMA foreign_key_check")
+                .fetch_all(&mut *conn)
+                .await
+                .context("check foreign keys after the rebuild")?;
+        if !violations.is_empty() {
+            bail!("foreign key violations after the principal rebuild: {violations:?}");
+        }
+        let principals_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM principal")
+            .fetch_one(&mut *conn)
+            .await
+            .context("count principals after the rebuild")?;
+        let grants_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM main.grant")
+            .fetch_one(&mut *conn)
+            .await
+            .context("count grants after the rebuild")?;
+        if principals_after != principals_before || grants_after != grants_before {
+            bail!(
+                "principal rebuild lost rows: principals {principals_before} -> {principals_after}, \
+                 grants {grants_before} -> {grants_after}"
+            );
+        }
+        anyhow::Result::<()>::Ok(())
+    }
+    .await;
+    match rebuilt {
+        Ok(()) => {
+            sqlx::query("COMMIT")
+                .execute(&mut *conn)
+                .await
+                .context("commit the principal rebuild")?;
+            Ok(())
+        }
+        Err(e) => {
+            sqlx::query("ROLLBACK")
+                .execute(&mut *conn)
+                .await
+                .context("roll back the failed principal rebuild")?;
+            Err(e)
+        }
+    }
+}
+
+/// 310 → 311: stamp the workload identity on `deploy` — the Cello account
+/// issuer, federated issuer and worker subject a successful OIDC deploy
+/// serves (see `deploy::oidc_identity`). Nullable, preserving existing
+/// rows (older and non-OIDC deploys read NULL); rerunnable.
+pub(crate) async fn step_310_to_311(conn: &mut SqliteConnection) -> anyhow::Result<()> {
+    for column in [
+        "workload_issuer",
+        "workload_federated_issuer",
+        "workload_subject",
+    ] {
+        let present: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM main.sqlite_master WHERE type = 'table' AND name = 'deploy'",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .with_context(|| "probe deploy before the additive step")?;
+        if present == 0 {
+            continue;
+        }
+        let exists: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM pragma_table_info('deploy') WHERE name = '{column}'"
+        )))
+        .fetch_one(&mut *conn)
+        .await
+        .with_context(|| format!("probe deploy.{column}"))?;
+        if exists == 0 {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "ALTER TABLE deploy ADD COLUMN {column} TEXT"
+            )))
+            .execute(&mut *conn)
+            .await
+            .with_context(|| format!("add deploy.{column}"))?;
+        }
+    }
+    tracing::info!("migrated deploy to schema 311 (workload identity columns)");
     Ok(())
 }
 
@@ -1218,6 +1428,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn migrate_311_to_312_adds_workload_tables_and_widens_principal_kind() {
+        let mut conn = SqliteConnection::connect("sqlite::memory:")
+            .await
+            .expect("memory db");
+        // A 311-shaped principal table: the old kind CHECK, two rows, and
+        // a grant referencing one — the rebuild must keep every row.
+        sqlx::raw_sql(
+            "CREATE TABLE principal (
+               id TEXT PRIMARY KEY NOT NULL,
+               kind TEXT NOT NULL DEFAULT 'operator' CHECK (kind IN ('operator', 'ci', 'agent', 'service')),
+               display TEXT NOT NULL DEFAULT '',
+               created_at TEXT NOT NULL,
+               disabled_at TEXT
+             );
+             CREATE TABLE `grant` (
+               id TEXT PRIMARY KEY NOT NULL,
+               principal_id TEXT NOT NULL REFERENCES principal(id) ON DELETE CASCADE
+             );
+             INSERT INTO principal (id, kind, display, created_at) \
+             VALUES ('op-1', 'operator', 'ada', '2026-01-01T00:00:00.000Z'), \
+                    ('ci-1', 'ci', 'deploy key', '2026-01-02T00:00:00.000Z');
+             INSERT INTO `grant` (id, principal_id) VALUES ('g-1', 'ci-1');
+             PRAGMA main.user_version = 311;",
+        )
+        .execute(&mut conn)
+        .await
+        .expect("311 fixture");
+        step_311_to_312(&mut conn).await.expect("first step");
+        step_311_to_312(&mut conn)
+            .await
+            .expect("re-run after a crash before the stamp");
+        for table in ["workload_policies", "workload_jti"] {
+            let present: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM main.sqlite_master WHERE type = 'table' AND name = '{table}'"
+            )))
+            .fetch_one(&mut conn)
+            .await
+            .expect("table");
+            assert_eq!(present, 1, "{table} exists");
+        }
+        // The widened kind accepts a workload principal; old rows survive.
+        sqlx::query(
+            "INSERT INTO principal (id, kind, display, created_at) \
+             VALUES ('wl-1', 'workload', 'workload:app1', '2026-01-03T00:00:00.000Z')",
+        )
+        .execute(&mut conn)
+        .await
+        .expect("workload principal");
+        let kinds: Vec<String> = sqlx::query_scalar("SELECT kind FROM principal ORDER BY id")
+            .fetch_all(&mut conn)
+            .await
+            .expect("kinds");
+        assert_eq!(kinds, vec!["ci", "operator", "workload"]);
+    }
+
+    #[tokio::test]
+    async fn migrate_310_to_311_adds_workload_identity_columns_and_is_rerunnable() {
+        let mut conn = memory_300().await;
+        sqlx::raw_sql(
+            "CREATE TABLE deploy (
+               id TEXT PRIMARY KEY NOT NULL,
+               created_at TEXT NOT NULL
+             );
+             INSERT INTO deploy (id, created_at) VALUES ('dep-1', '2026-01-01T00:00:00.000Z');
+             PRAGMA main.user_version = 310;",
+        )
+        .execute(&mut conn)
+        .await
+        .expect("310 deploy fixture");
+        step_310_to_311(&mut conn).await.expect("first step");
+        step_310_to_311(&mut conn)
+            .await
+            .expect("re-run after a crash before the stamp");
+        for column in [
+            "workload_issuer",
+            "workload_federated_issuer",
+            "workload_subject",
+        ] {
+            let columns: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT name FROM pragma_table_info('deploy') WHERE name = '{column}'"
+            )))
+            .fetch_all(&mut conn)
+            .await
+            .expect("column");
+            assert_eq!(columns, vec![column.to_string()], "{column}");
+            let value: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT {column} FROM deploy WHERE id = 'dep-1'"
+            )))
+            .fetch_one(&mut conn)
+            .await
+            .expect("row kept");
+            assert_eq!(value, None, "an older deploy records no identity");
+        }
+    }
+
+    #[tokio::test]
     async fn migrate_309_to_310_adds_auth_time_columns_and_is_rerunnable() {
         let mut conn = SqliteConnection::connect("sqlite::memory:")
             .await
@@ -1290,9 +1596,9 @@ mod tests {
     #[tokio::test]
     async fn migrate_rejects_a_newer_version_with_no_step() {
         let mut conn = memory_300().await;
-        let err = run(&mut conn, 310, 311)
+        let err = run(&mut conn, 312, 313)
             .await
-            .expect_err("no 310->311 step");
+            .expect_err("no 312->313 step");
         assert!(err.to_string().contains("no migration step"), "{err:#}");
         assert_eq!(counts(&mut conn).await.4, 300);
     }

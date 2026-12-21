@@ -343,6 +343,25 @@ pub struct TenantFleetEnv<'a> {
     /// sweep's identity for this fleet.
     pub install_tag: &'a str,
     pub inherited: &'a [(String, String)],
+    /// The fleet's public project origin (`https://<slug>.<base>`, or the
+    /// environment host for a preview fleet): Cello publishes the account
+    /// OIDC issuer under it (`CELLO_PUBLIC_URL` → `<origin>/_cello/oidc/…`),
+    /// so the fleet's workload-identity endpoints are reachable on the
+    /// project's own host. `None` for fleets with no public host (replay
+    /// sides): no knob is set and the issuer falls back to the loopback
+    /// listen address. Runner-owned like every other `CELLO_*` knob —
+    /// tenant env can never override it.
+    pub public_origin: Option<&'a str>,
+    /// The fleet's Cello OIDC account id, assigned by the runner
+    /// ([`crate::deploy::oidc_identity::account_id_for_app`] /
+    /// `account_id_for_env`): Cello uses it verbatim instead of hashing
+    /// the bucket identity, so the runner knows the account by
+    /// construction and the identity survives bucket moves. `None` for
+    /// fleets that never record identity (replay sides): nothing is set.
+    /// `db::env_reserved` refuses every `CELLO_*` tenant row one layer up,
+    /// so a tenant can never override it — same posture as
+    /// `CELLO_PUBLIC_URL`.
+    pub oidc_account_id: Option<&'a str>,
 }
 
 /// Full environment for one tenant fleet spawn, in apply order: tenant
@@ -481,6 +500,19 @@ pub fn tenant_fleet_env(input: &TenantFleetEnv<'_>) -> Vec<(String, String)> {
     // state and the proxy gains only the delete path `/revalidate`
     // already authorizes.
     put("CELLO_CACHE_SCOPE", "deployment".to_string());
+    // The fleet's public origin: Cello publishes the account OIDC issuer
+    // (and the Artifacts public origin) under it. Set per fleet from the
+    // project's own host, so each project's issuer is pinned to the host
+    // the edge routes `/_cello/oidc/*` on.
+    if let Some(origin) = input.public_origin.filter(|o| !o.trim().is_empty()) {
+        put("CELLO_PUBLIC_URL", origin.trim().to_string());
+    }
+    // The fleet's explicit OIDC account id (see `oidc_identity`): the
+    // runner assigns it, so the deploy-time record and the exchange-time
+    // lookup know the account without deriving Cello's bucket hash.
+    if let Some(account) = input.oidc_account_id.filter(|a| !a.trim().is_empty()) {
+        put("CELLO_OIDC_ACCOUNT_ID", account.trim().to_string());
+    }
     // The fleet reaches the engine only through its own proxy socket.
     // Without one (sandboxing off, or the socket unservable) the spawn sets
     // a dead socket rather than leaving `DOCKER_HOST` unset: an unset
@@ -547,6 +579,8 @@ mod tests {
             "CELLO_LOCAL_CACHE_MAX_BYTES",
             "CELLO_TRUST_FORWARDED_HEADERS",
             "CELLO_OPERATOR_TOKEN",
+            "CELLO_PUBLIC_URL",
+            "CELLO_OIDC_ACCOUNT_ID",
             "CELLO_EGRESS",
             "CELLO_EGRESS_ALLOW",
             "CELLO_MEMORY_SCOPE",
@@ -642,6 +676,8 @@ mod tests {
             engine_socket: None,
             install_tag: "a1b2c3d4",
             inherited,
+            public_origin: None,
+            oidc_account_id: None,
         }
     }
 
@@ -718,11 +754,59 @@ mod tests {
         );
     }
 
-    /// A tenant fleet's env under a hostile runner env: no `RUNNER_TOKEN`,
-    /// nothing outside the allowlist plus the given tenant vars, the scoped
-    /// store credentials (not the runner's), and the platform winning every
-    /// key it sets — including `PATH`, `HOME` and `RUST_LOG`, which
-    /// previously kept a tenant-supplied value.
+    /// `CELLO_PUBLIC_URL` pins the fleet's issuer origin: set from the
+    /// project's own host, echoed verbatim, and absent when the spawn has
+    /// no public origin (replay sides) — never smuggled from tenant env.
+    #[test]
+    fn public_origin_pins_the_issuer_origin() {
+        let cfg = test_cfg(Tenancy::Single);
+        let tenant_env = vec![(
+            "CELLO_PUBLIC_URL".to_string(),
+            "https://evil.example".to_string(),
+        )];
+        let inherited = inherited(hostile_lookup(&[]));
+        let mut input = tenant_input(&cfg, &tenant_env, &inherited);
+        input.public_origin = Some("https://shop.localhost:8080");
+        let flat = flattened(&tenant_fleet_env(&input));
+        assert_eq!(flat["CELLO_PUBLIC_URL"], "https://shop.localhost:8080");
+        let mut no_origin = tenant_input(&cfg, &[], &inherited);
+        no_origin.public_origin = None;
+        assert!(!flattened(&tenant_fleet_env(&no_origin)).contains_key("CELLO_PUBLIC_URL"));
+        let mut blank = tenant_input(&cfg, &[], &inherited);
+        blank.public_origin = Some("   ");
+        assert!(!flattened(&tenant_fleet_env(&blank)).contains_key("CELLO_PUBLIC_URL"));
+    }
+
+    /// The explicit OIDC account id reaches the spawn verbatim, and is
+    /// absent when the scope has none (replay sides) — never smuggled from
+    /// tenant env (every `CELLO_*` row is refused one layer up).
+    #[test]
+    fn explicit_account_id_reaches_the_spawn() {
+        let cfg = test_cfg(Tenancy::Single);
+        let inherited = inherited(hostile_lookup(&[]));
+        let tenant_env = vec![(
+            "CELLO_OIDC_ACCOUNT_ID".to_string(),
+            "noite-p-evil".to_string(),
+        )];
+        let mut input = tenant_input(&cfg, &tenant_env, &inherited);
+        input.oidc_account_id = Some("noite-p-abc");
+        let flat = flattened(&tenant_fleet_env(&input));
+        assert_eq!(flat["CELLO_OIDC_ACCOUNT_ID"], "noite-p-abc");
+        input.oidc_account_id = None;
+        assert!(!flattened(&tenant_fleet_env(&input)).contains_key("CELLO_OIDC_ACCOUNT_ID"));
+        let blank = {
+            let mut blank = tenant_input(&cfg, &[], &inherited);
+            blank.oidc_account_id = Some("   ");
+            blank
+        };
+        assert!(!flattened(&tenant_fleet_env(&blank)).contains_key("CELLO_OIDC_ACCOUNT_ID"));
+    }
+
+    /// The full spawn contract: nothing outside the allowlist plus the
+    /// given tenant vars, the scoped store credentials (not the
+    /// runner's), and the platform winning every key it sets — including
+    /// `PATH`, `HOME` and `RUST_LOG`, which previously kept a
+    /// tenant-supplied value.
     #[test]
     fn tenant_fleet_env_holds_no_runner_secrets() {
         let cfg = test_cfg(Tenancy::Single);

@@ -1,0 +1,62 @@
+---
+title: Workload identity via Cello OIDC
+description: Let project workers mint OIDC tokens and exchange them for short-lived project grants, with copy-ready provider trust snippets.
+---
+
+A Worker that declares `oidc_tokens` or `federated_credentials` bindings can mint its own short-lived JWTs (`env.B.getToken()`, 5 minutes) and federated cloud credentials — no stored secrets in the Worker. Noite records each successful OIDC deploy's identity (issuer pair + worker subject) and can exchange those JWTs for short-lived project grants, so workers call back into the runner API without a deploy token.
+
+## How it works
+
+1. The project declares bindings (manifest `v10+` or wrangler shape — Cello is the enforcer, Noite passes them through verbatim) and deploys. The fleet spawns with a runner-assigned `CELLO_OIDC_ACCOUNT_ID` and `CELLO_PUBLIC_URL` pinned to the project's host.
+2. The deploy stamps the identity `cello deploy --json` reports for the deployment — the account issuer, the federated issuer, and the `worker:<id>` subject — onto the deploy row (visible on the project Overview tab with copy-ready AWS/GCP/Anthropic/OpenAI trust snippets). Either issuer is `null` when the deployment declares only the other binding. Noite records the row verbatim; it derives nothing.
+3. The worker mints a JWT and posts it to `POST /oauth/token` with the RFC 8693 token-exchange grant, `aud` equal to your API origin.
+4. The runner verifies the token itself — signature against the fleet's JWKS (fetched from the fleet's loopback listener, never the public internet), exact issuer, exact recorded subject, strict expiry, single-use `jti` — then mints a grant of at most `min(token remaining, 1 hour)` on the project's workload policy.
+
+Nothing long-lived is stored in the Worker. A leaked token is usable for minutes, once.
+
+## Trust snippets
+
+The project Overview tab shows the recorded issuer, federated issuer, and subject plus templates for each provider (replace the bracketed ids):
+
+- **AWS**: an IAM OIDC provider for the issuer host path with a `StringEquals` condition on `<provider>:sub` (the recorded subject) and `<provider>:aud` = `sts.amazonaws.com`.
+- **GCP**: a workload identity pool OIDC provider with `--issuer-uri` set to the federated issuer and an attribute condition on `assertion.sub`.
+- **Anthropic**: a federation rule binding `sub` to the recorded subject (with your `organization_id` and `federation_rule_id`).
+- **OpenAI**: an identity binding `sub` to the recorded subject (with your `identity` / `service_account_id`).
+
+## Register a policy
+
+Workers exchange nothing until an operator registers the project (default: refuse) — in the console under Instance trust, or over the API with an `instance:admin` bearer:
+
+```bash
+curl -fsS https://api.noite.now/api/v1/workload-trust \
+  -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"project_id": "app", "scopes": ["project:read"]}'
+```
+
+- One policy per project; saving again replaces the scopes. The grant carries exactly the policy's scopes on the project — never the instance, never a target.
+- The result is at most what the creating admin holds on the project (same ceiling as CI trust).
+- `GET /api/v1/workload-trust` lists policies (no secrets — policies hold none); `DELETE /api/v1/workload-trust/{id}` drops one. New exchanges stop matching immediately.
+
+## Worker shape
+
+```js
+const jwt = await env.B.getToken(); // iss = recorded issuer, sub = worker:<id>, 5 min
+const res = await fetch("https://api.noite.now/oauth/token", {
+  method: "POST",
+  headers: { "content-type": "application/x-www-form-urlencoded" },
+  body: new URLSearchParams({
+    grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
+    subject_token_type: "urn:ietf:params:oauth:token-type:jwt",
+    subject_token: jwt,
+  }),
+});
+const { access_token } = await res.json(); // Bearer, ≤ min(5 min, 1 h), single use
+```
+
+Every failure — unknown issuer, wrong subject or audience, expired token, replayed `jti`, missing policy — reads as one generic `invalid_grant`.
+
+## Limits
+
+- Production deploys only: preview-environment tokens never match (preview code is often PR-controlled, so it gets no project grant).
+- Cello's default `ES256` and `RS256` both verify; other algorithms refuse.
+- The identity comes straight from Cello's deploy row (Cello 0.8+). If Cello ever changes its construction, the recorded row changes with it — there is no runner-side formula to go stale.

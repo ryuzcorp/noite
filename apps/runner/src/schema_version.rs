@@ -39,11 +39,14 @@ use sqlx::{sqlite::SqliteConnectOptions, ConnectOptions, SqliteConnection};
 /// truncation, 308 adds the Void CAS GC tables (`void_deployment_blob`,
 /// `void_cas_pin`, `void_cas_usage`, `void_cas_gc_hour`, `void_cas_gc_state`),
 /// 309 adds `grant.origin` and changes `identity_session.auth_method`'s
-/// default to `email_code`, and 310 adds passkey `auth_time` columns to the
+/// default to `email_code`, 310 adds passkey `auth_time` columns to the
 /// operator hand-off, runner session, OAuth code/refresh-family and Noite ID
-/// refresh-token tables plus the hand-off state digest on operator codes
-/// (see `migrate.rs`).
-pub const SCHEMA_VERSION: i64 = 310;
+/// refresh-token tables plus the hand-off state digest on operator codes,
+/// and 311 adds the workload identity columns (`workload_issuer`,
+/// `workload_federated_issuer`, `workload_subject`) to `deploy`, and 312
+/// adds the `workload` principal kind plus the workload trust tables
+/// (`workload_policies`, `workload_jti`) (see `migrate.rs`).
+pub const SCHEMA_VERSION: i64 = 312;
 
 /// The first stamp with a forward step: anything populated at or above it
 /// (but below this build) migrates; anything populated below it is pre-0.3

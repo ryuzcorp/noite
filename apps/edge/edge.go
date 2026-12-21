@@ -559,6 +559,41 @@ func isPreviewHandback(path string, m Mode) bool {
 	return m.Gate() && (path == "/__noite/auth" || strings.HasPrefix(path, "/__noite/preview-auth"))
 }
 
+// oidcPrefix is the platform-owned workload-identity path Cello serves on
+// every project fleet's public listener: the account issuer, federated
+// issuer, discovery and JWKS documents. The match is a strict prefix on
+// the escaped path (Cello matches its exact four documents beneath it),
+// so a Worker can never be shadowed — and a Worker can never claim it
+// either, since Cello answers first on its own paths.
+const oidcPrefix = "/_cello/oidc/"
+
+// isCelloOIDCPath reports whether path is a Cello workload-identity
+// document path. Exact-prefix only: no normalization, no case folding.
+func isCelloOIDCPath(path string) bool {
+	return strings.HasPrefix(path, oidcPrefix)
+}
+
+// publishRouteVarsExceptVoidAccess publishes the route vars for a fleet
+// request that must not run the Void access gate (Cello OIDC documents):
+// identical to publishRouteVars except edge_void_access stays unset, so
+// the static config's void-access forward_auth hop never fires on it.
+// Wake, gate and hold vars still publish — this changes authorization,
+// never readiness.
+func publishRouteVarsExceptVoidAccess(r *http.Request, route Route, mode Mode) {
+	caddyhttp.SetVar(r.Context(), VarRoute, mode.Kind())
+	caddyhttp.SetVar(r.Context(), VarUpstream, route.Upstream)
+	caddyhttp.SetVar(r.Context(), VarProject, route.ProjectID)
+	if mode.Wake() {
+		caddyhttp.SetVar(r.Context(), VarWake, "1")
+	}
+	if mode.Gate() {
+		caddyhttp.SetVar(r.Context(), VarGate, "1")
+	}
+	if mode.Hold() {
+		caddyhttp.SetVar(r.Context(), VarHold, "1")
+	}
+}
+
 // publishRouteVars sets the http.vars the static config branches on for one
 // resolved route. The ordinary app path and the preview-auth hand-back path
 // must publish the same values.
@@ -819,6 +854,27 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 	// isolation writer would strip as a platform cookie.
 	if isPreviewHandback(r.URL.Path, mode) {
 		publishRouteVars(r, route, mode)
+		return next.ServeHTTP(w, r)
+	}
+	// Cello workload-identity documents (`/_cello/oidc/*`) on a live fleet
+	// route are answered by the fleet's public listener beside the Worker
+	// (Cello only serves its four issuer/discovery/JWKS paths there and
+	// 404s everything else back to the Worker dispatch, so no app path is
+	// shadowed). Relying parties fetch these documents anonymously, so
+	// they bypass the module hook and the Void access gate exactly like
+	// the preview hand-back above — but unlike it, they still need the
+	// wake/gate vars (a sleeping fleet wakes; a gated preview keeps its
+	// gate). Non-GET/HEAD refuses at the edge (Cello 405s it too);
+	// parked routes (no fleet yet, fallback upstream) and platform routes
+	// fall through to normal handling.
+	if (mode.shape == ShapeFleet || mode.shape == ShapeEnv) && isCelloOIDCPath(r.URL.EscapedPath()) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			w.Header().Set("Cache-Control", "no-store")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return nil
+		}
+		publishRouteVarsExceptVoidAccess(r, route, mode)
 		return next.ServeHTTP(w, r)
 	}
 	// The external hook authorizes every app request (tenant, custom,

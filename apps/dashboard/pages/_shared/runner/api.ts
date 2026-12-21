@@ -37,6 +37,13 @@ export interface Project {
   updatedAt: string;
 }
 
+/** Workload identity the served generation publishes (OIDC deployments). Either issuer is absent when the deployment declares only the other binding. */
+export interface WorkloadIdentity {
+  issuer?: string;
+  federatedIssuer?: string;
+  subject: string;
+}
+
 /** One unified-target deployment attempt. */
 export interface TargetAttempt {
   id: string;
@@ -45,6 +52,7 @@ export interface TargetAttempt {
   targetId?: string;
   /** `production`, or `refs/heads/<branch>` for a preview. */
   sourceRef: string;
+  workloadIdentity?: WorkloadIdentity;
   generation: number;
   sha: string;
   intent: string;

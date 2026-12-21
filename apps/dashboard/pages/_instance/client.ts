@@ -183,6 +183,45 @@ export async function deleteOidcTrust(runnerUrl: string, id: string): Promise<vo
   });
 }
 
+// --- Cello workload trust policies (`instance:admin`) ------------------------
+//
+// One policy per project: a worker JWT minted by the project's fleet
+// exchanges for a short-lived project grant. Same snake_case wire shape as
+// the OIDC trust policies above.
+
+export interface WorkloadTrustPolicy {
+  id: string;
+  principal_id: string;
+  project_id: string;
+  scopes: string[];
+  created_at: string;
+}
+
+export interface AddWorkloadTrustBody {
+  project_id: string;
+  scopes: string[];
+}
+
+export function listWorkloadTrust(runnerUrl: string): Promise<WorkloadTrustPolicy[]> {
+  return callRunner<WorkloadTrustPolicy[]>(runnerUrl, "/api/v1/workload-trust");
+}
+
+export function addWorkloadTrust(
+  runnerUrl: string,
+  body: AddWorkloadTrustBody,
+): Promise<WorkloadTrustPolicy> {
+  return callRunner<WorkloadTrustPolicy>(runnerUrl, "/api/v1/workload-trust", {
+    method: "POST",
+    body,
+  });
+}
+
+export async function deleteWorkloadTrust(runnerUrl: string, id: string): Promise<void> {
+  await callRunner<unknown>(runnerUrl, `/api/v1/workload-trust/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
 // --- Audit (`instance:audit` or `instance:admin`) ----------------------------
 
 export interface AuditEntry {

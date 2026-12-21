@@ -46,7 +46,7 @@ use super::environments::{mark_environment_deployed, write_environment_status};
 
 /// Columns every `deploy` query selects, in [`Deploy`] order.
 const DEPLOY_COLS: &str = "id, app_id, environment_id, sha, status, intent, actor, log, error, \
-     created_at, updated_at";
+     created_at, updated_at, workload_issuer, workload_federated_issuer, workload_subject";
 
 /// The target's `last_error` when the sweep, not the run, closed a deploy.
 const STALLED_SUMMARY: &str = "deploy stalled (host interrupted or timed out)";
@@ -149,7 +149,8 @@ pub async fn list_deploys_lean(
     let sql = format!(
         r#"SELECT id, app_id, environment_id, sha, status, intent, actor,
                   CASE WHEN rn = 1 AND status IN ('building', 'deploying') THEN log ELSE '' END AS log,
-                  error, created_at, updated_at
+                  error, created_at, updated_at, workload_issuer, workload_federated_issuer,
+                  workload_subject
            FROM (SELECT d.*, ROW_NUMBER() OVER (ORDER BY created_at DESC) AS rn
                  FROM deploy d WHERE d.app_id = ? AND d.{TARGET_CLAUSE}
                  ORDER BY created_at DESC LIMIT 20)
@@ -297,6 +298,34 @@ pub async fn set_deploy_build_stage_ms(pool: &SqlitePool, id: &str, ms: i64) -> 
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// Stamp the workload identity a successful deploy serves: the Cello
+/// account issuer, federated issuer and worker subject the fleet reports
+/// for the activated config (see `deploy::oidc_identity`). The stamp rides
+/// the success step — called right after the terminal success write — and
+/// is itself a guarded writer: the row must still read `success`, so a
+/// row another writer already closed (a stop that raced the tail, a sweep)
+/// keeps its own story and the stamp reports `false` instead of rewriting
+/// it. `true` means the identity landed; `false` means the exchange will
+/// fail closed until the next successful deploy, and the caller logs it
+/// loudly.
+pub async fn record_workload_identity(
+    pool: &SqlitePool,
+    id: &str,
+    identity: &crate::deploy::oidc_identity::WorkloadIdentity,
+) -> sqlx::Result<bool> {
+    let done = sqlx::query(
+        "UPDATE deploy SET workload_issuer = ?, workload_federated_issuer = ?, workload_subject = ? \
+         WHERE id = ? AND status = 'success'",
+    )
+    .bind(&identity.issuer)
+    .bind(&identity.federated_issuer)
+    .bind(&identity.subject)
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() == 1)
 }
 
 /// What one [`upsert_deploy`] did: the row's id, whether the write landed,
@@ -757,6 +786,89 @@ mod tests {
             .await
             .expect("read app")
             .expect("row")
+    }
+
+    /// The workload stamp lands only on a `success` row: a closed-as-failed
+    /// row keeps NULLs instead of gaining an identity that would let the
+    /// exchange mint for a deploy that never served.
+    #[tokio::test]
+    async fn workload_stamp_is_guarded_by_success() {
+        let pool = crate::db::connect("sqlite::memory:").await.expect("db");
+        let app = seed_app(&pool, "workload").await;
+        let mk_identity = || crate::deploy::oidc_identity::WorkloadIdentity {
+            issuer: Some("https://shop.example/_cello/oidc/accounts/noite-p-x".to_string()),
+            federated_issuer: Some(
+                "https://shop.example/_cello/oidc/accounts/noite-p-x/federated".to_string(),
+            ),
+            subject: "worker:0123456789abcdef0123456789abcdef".to_string(),
+        };
+        let row = upsert_deploy(
+            &pool,
+            None,
+            &app.id,
+            None,
+            DeployStatus::Deploying,
+            Some("abc1234"),
+            "▸ deploying\n",
+        )
+        .await
+        .expect("deploying row");
+        // Not success yet: the stamp refuses, the row keeps NULLs.
+        assert!(!record_workload_identity(&pool, &row.id, &mk_identity())
+            .await
+            .expect("stamp attempt"));
+        let pending = get_deploy(&pool, &app.id, &row.id)
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(pending.workload_issuer, None);
+        // The success write lands, then the stamp applies.
+        let done = upsert_deploy(
+            &pool,
+            Some(&row.id),
+            &app.id,
+            None,
+            DeployStatus::Success,
+            Some("abc1234"),
+            "deploy complete\n",
+        )
+        .await
+        .expect("success row");
+        assert!(done.outcome.is_applied());
+        assert!(record_workload_identity(&pool, &row.id, &mk_identity())
+            .await
+            .expect("stamp"));
+        let stamped = get_deploy(&pool, &app.id, &row.id)
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(
+            stamped.workload_issuer.as_deref(),
+            Some("https://shop.example/_cello/oidc/accounts/noite-p-x")
+        );
+        assert_eq!(
+            stamped.workload_federated_issuer.as_deref(),
+            Some("https://shop.example/_cello/oidc/accounts/noite-p-x/federated")
+        );
+        assert_eq!(
+            stamped.workload_subject.as_deref(),
+            Some("worker:0123456789abcdef0123456789abcdef")
+        );
+        // A failed row never gains an identity.
+        let failed = upsert_deploy(
+            &pool,
+            None,
+            &app.id,
+            None,
+            DeployStatus::Failed,
+            Some("def5678"),
+            "ERROR: boom\n",
+        )
+        .await
+        .expect("failed row");
+        assert!(!record_workload_identity(&pool, &failed.id, &mk_identity())
+            .await
+            .expect("stamp attempt"));
     }
 
     /// A terminal row is final: the late log line, the stall sweep and the

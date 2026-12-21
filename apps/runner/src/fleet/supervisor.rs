@@ -1479,6 +1479,16 @@ struct FleetSpec {
     uid: Option<u32>,
     gid: Option<u32>,
     bucket: String,
+    /// The fleet's public origin for `CELLO_PUBLIC_URL` (the project's own
+    /// host, or the preview environment's stable two-level host): Cello
+    /// publishes the account OIDC issuer under it. `None` only where no
+    /// host exists (tests); every real spawn sets it.
+    public_origin: Option<String>,
+    /// The fleet's explicit Cello OIDC account id (`CELLO_OIDC_ACCOUNT_ID`,
+    /// runner-assigned per scope): the deploy-time record and the
+    /// exchange-time lookup know the account without deriving Cello's
+    /// bucket hash. `None` only in tests; every real spawn sets it.
+    oidc_account_id: Option<String>,
     listen: i64,
     internal: i64,
     state_dir: std::path::PathBuf,
@@ -1678,6 +1688,8 @@ pub async fn ensure_fleet(
         uid,
         gid,
         bucket: app.fleet_bucket.clone(),
+        public_origin: Some(crate::deploy::oidc_identity::origin_for_app(cfg, app)),
+        oidc_account_id: Some(crate::deploy::oidc_identity::account_id_for_app(&app.id)),
         listen,
         internal,
         state_dir: std::path::Path::new(&cfg.work_dir)
@@ -1752,6 +1764,10 @@ pub async fn ensure_environment_fleet(
         uid,
         gid,
         bucket: env.fleet_bucket.clone(),
+        // Preview issuers pin to the environment's stable two-level host
+        // (see `origin_for_env`): one origin for spawn and record.
+        public_origin: Some(crate::deploy::oidc_identity::origin_for_env(cfg, env)),
+        oidc_account_id: Some(crate::deploy::oidc_identity::account_id_for_env(&env.id)),
         listen,
         internal,
         state_dir,
@@ -2451,6 +2467,8 @@ async fn spawn_fleet_inner(
             engine_socket: engine_socket.as_deref(),
             install_tag: &install_tag,
             inherited: &inherited,
+            public_origin: spec.public_origin.as_deref(),
+            oidc_account_id: spec.oidc_account_id.as_deref(),
         });
     crate::deploy::fleet_env::apply(&mut cmd, &fleet_env);
     let mut child = match cmd
@@ -2814,6 +2832,8 @@ mod tests {
             },
             listen,
             internal,
+            public_origin: None,
+            oidc_account_id: None,
             state_dir: std::path::PathBuf::from("/tmp/noite-fleet-test"),
             env: Vec::new(),
             memory_mb: 256,
