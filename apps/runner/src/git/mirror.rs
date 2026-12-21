@@ -745,10 +745,8 @@ pub async fn reconcile_once(config: &crate::config::Config) -> i32 {
             return 2;
         }
     };
-    let wal = crate::git::git_store::build_wal(config);
     let mut syncer = WalSyncer {
         pool: pool.clone(),
-        wal,
         config: config.clone(),
     };
     let drain = match drain_once(&pool, &mut syncer).await {
@@ -811,12 +809,11 @@ pub async fn reconcile_once(config: &crate::config::Config) -> i32 {
     }
 }
 
-/// Production [`Syncer`]: refresh one project's bare mirror through the
-/// process WAL. A gone project drops its job (no poison); any sync error
+/// Production [`Syncer`]: refresh one project's forge mirror from the
+/// platform node. A gone project drops its job (no poison); any sync error
 /// blocks (the next pass or the operator retries, exit 1 meanwhile).
 struct WalSyncer {
     pool: sqlx::SqlitePool,
-    wal: crate::git::git_store::GitWal,
     config: crate::config::Config,
 }
 
@@ -834,19 +831,44 @@ impl Syncer for WalSyncer {
             tracing::info!(project = %job.project_id, "mirror sync: project gone, dropping job");
             return SyncResult::Synced;
         };
-        let synced = match self.wal.ensure_synced_locked(&app.slug).await {
-            Ok(_) => true,
-            Err(e) => {
-                tracing::warn!(project = %job.project_id, error = %e, "mirror sync blocked");
-                false
-            }
-        };
-        if !synced {
-            return SyncResult::Blocked;
-        }
         let bare = crate::host::exec::work_root(&self.config)
             .join("git-http")
             .join(format!("{}.git", app.slug));
+        if !bare.join("HEAD").exists() {
+            if let Some(parent) = bare.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if crate::host::exec::run_cmd(
+                "git",
+                &[
+                    "init",
+                    "--quiet",
+                    "--bare",
+                    "--initial-branch=main",
+                    bare.to_str().unwrap_or_default(),
+                ],
+                None,
+                &[],
+                std::time::Duration::from_secs(30),
+            )
+            .await
+            .is_err()
+            {
+                tracing::warn!(project = %job.project_id, "mirror sync blocked");
+                return SyncResult::Blocked;
+            }
+        }
+        if let Err(e) = crate::source::mirror::ensure_synced(
+            &self.config,
+            &self.pool,
+            &app.id,
+            &bare,
+        )
+        .await
+        {
+            tracing::warn!(project = %job.project_id, error = %format!("{e:#}"), "mirror sync blocked");
+            return SyncResult::Blocked;
+        }
         if let Err(e) = refresh_manifest_for_slug(
             std::path::Path::new(&self.config.work_dir),
             &app.slug,

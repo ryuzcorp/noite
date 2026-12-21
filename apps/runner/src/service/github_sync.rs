@@ -399,19 +399,14 @@ pub(crate) async fn sync_with(
             "refs/heads/main is protected; a sync needs an admin (open a pull request on GitHub for review)",
         ));
     }
-    // Short locked phase: make sure the mirrors exist, read the tip the
-    // commit and the CAS below build on, and fail a stale confirmation fast
-    // — before the clone. The lock is dropped before the network step, so a
-    // slow origin never stalls pushes; the publish's compare-and-swap is the
-    // race guard.
+    // Short locked phase: make sure the forge mirror exists and is synced
+    // from the platform node, read the tip the commit and the CAS below
+    // build on, and fail a stale confirmation fast — before the clone. The
+    // lock is dropped before the network step, so a slow origin never stalls
+    // pushes; the publish's compare-and-swap is the race guard.
     let tip = {
         let _push = state.wal.lock(&app.slug).await;
-        crate::git::git_http::init_repos(state, &app.slug)
-            .await
-            .map_err(ApiError::from_anyhow)?;
-        let bare = state
-            .wal
-            .ensure_synced_locked(&app.slug)
+        let bare = crate::git::forge::read_mirror_for_app(state, &app)
             .await
             .map_err(|e| ApiError::internal(format!("{e:#}")))?;
         current_tip(&bare).await.map_err(ApiError::from_anyhow)?
@@ -462,9 +457,13 @@ async fn sync_into(
     let origin_sha =
         import::clone_scratch(target, source.reference.as_deref(), scratch, protocols).await?;
     import::ensure_app_target(state, app).await?;
-    let mirror = state.wal.ensure_synced(&app.slug).await?;
-    // Objects only: the temp ref is the fetch target and `publish_ref` does
-    // the one visible ref move below, exactly like the import.
+    // The mirror the clone lands in: node-synced (the node is the store),
+    // then the GitHub fetch stages under the temp ref, and
+    // `publish_ref` does the one visible ref move below, exactly like the
+    // import.
+    let mirror = crate::git::forge::read_mirror_for_app(state, app)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:#}"))?;
     import::fetch_into(&mirror, &scratch.join("upstream.git"), "HEAD", SYNC_REF).await?;
     let staged = import::rev_parse(&mirror, SYNC_REF).await?;
     let subdir = source
@@ -643,9 +642,9 @@ mod tests {
     use std::sync::Arc;
     use tower::ServiceExt;
 
-    /// The API harness with a stateful S3 stub: a sync publishes tip bundles
-    /// and the manifest through the same PUT/HEAD path production uses, which
-    /// the shared harness's LIST-only stub refuses.
+    /// The API harness with a stateful S3 stub: the GitHub clone path needs
+    /// the same PUT/HEAD behavior production uses, which the shared
+    /// harness's LIST-only stub refuses.
     ///
     /// Everything else mirrors [`crate::api::tests::Harness`].
     struct SyncHarness {
@@ -806,8 +805,41 @@ mod tests {
         }
     }
 
+    /// Point one app's node remote at a local bare repo (the fake platform
+    /// node this sync pushes to through the `source::mirror` test seam).
+    async fn with_node(h: &SyncHarness, app: &App) -> PathBuf {
+        let node = h.dir.join(format!("node-{}.git", app.slug));
+        crate::host::exec::run_cmd(
+            "git",
+            &[
+                "init",
+                "--quiet",
+                "--bare",
+                "--initial-branch=main",
+                node.to_str().expect("node path"),
+            ],
+            None,
+            &[],
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("init fake node");
+        crate::host::exec::run_cmd(
+            "git",
+            &["symbolic-ref", "HEAD", "refs/heads/_fake-unborn"],
+            Some(&node),
+            &[],
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("unborn fake head");
+        crate::source::mirror::set_test_remote(&app.id, node.to_str().expect("node path"));
+        node
+    }
+
     async fn seed_imported(h: &SyncHarness, slug: &str, upstream: &Path) -> App {
         let app = h.seed_app(slug).await;
+        with_node(h, &app).await;
         let source = AppSource::Git(GitSource {
             url: format!("file://{}", upstream.display()),
             reference: None,
@@ -857,7 +889,7 @@ mod tests {
 
     /// A sync to a changed origin writes exactly one commit with the origin's
     /// tree, on top of the previous tip, and moves `main` to it — the move
-    /// that publishes (bundles + manifest + TipNotify) and starts the deploy.
+    /// that publishes to the platform node and starts the deploy.
     #[tokio::test]
     async fn sync_to_a_changed_origin_writes_one_commit_with_the_origin_tree() {
         let h = SyncHarness::new().await;

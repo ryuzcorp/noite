@@ -325,24 +325,42 @@ async fn git(dir: &Path, args: &[&str]) -> Vec<u8> {
     out.stdout
 }
 
-#[tokio::test]
-async fn platform_round_trip_push_webhook_fetch() {
-    let Some(bin) = real_node_bin() else {
-        eprintln!("SKIP platform_round_trip: set CELLO_BIN to a 0.8 artifacts-host cello binary");
-        return;
-    };
-    let (s3_endpoint, _s3) = spawn_stub_s3().await;
-    let (webhook_url, sink) = spawn_sink().await;
-    let work = std::env::temp_dir().join(format!("noite-source-it-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work).expect("work");
+/// A booted platform node for the real-node tests: loopback listeners, the
+/// operator token and webhook secret it was spawned with, and the host
+/// client to drive it. Killed on drop.
+struct LiveNode {
+    _kill: Kill,
+    client: ArtifactsHost,
+    listen: u16,
+    internal: u16,
+    token: String,
+    secret: String,
+    work: PathBuf,
+}
+
+struct Kill(std::process::Child);
+impl Drop for Kill {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+async fn boot_node(
+    bin: &Path,
+    s3_endpoint: &str,
+    webhook_url: &str,
+    work: &Path,
+    listen: u16,
+    internal: u16,
+    token: &str,
+    secret: &str,
+) -> LiveNode {
+    let _ = std::fs::remove_dir_all(work);
+    std::fs::create_dir_all(work).expect("work");
     // The node spills bundles under TMPDIR and never creates it itself.
     std::fs::create_dir_all(work.join("tmp")).expect("tmp");
-    let listen = free_port();
-    let internal = free_port();
-    let token = "it-operator-token";
-    let secret = "it-webhook-secret";
-    let child = std::process::Command::new(&bin)
+    let child = std::process::Command::new(bin)
         .arg("--bucket")
         .arg("s3://it/platform")
         .arg("--endpoint")
@@ -383,14 +401,6 @@ async fn platform_round_trip_push_webhook_fetch() {
         .stderr(std::process::Stdio::null())
         .spawn()
         .expect("spawn cello");
-    struct Kill(std::process::Child);
-    impl Drop for Kill {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-    let _kill = Kill(child);
     let client = ArtifactsHost::new(&format!("http://127.0.0.1:{internal}"), token);
     // Readiness: the control API answers once the node is up and authed.
     // No sleep pacing (a paused clock would break this real subprocess):
@@ -406,6 +416,42 @@ async fn platform_round_trip_push_webhook_fetch() {
     })
     .await;
     assert!(ready.is_ok(), "platform node never became ready");
+    LiveNode {
+        _kill: Kill(child),
+        client,
+        listen,
+        internal,
+        token: token.to_string(),
+        secret: secret.to_string(),
+        work: work.to_path_buf(),
+    }
+}
+
+#[tokio::test]
+async fn platform_round_trip_push_webhook_fetch() {
+    let Some(bin) = real_node_bin() else {
+        eprintln!("SKIP platform_round_trip: set CELLO_BIN to a 0.8 artifacts-host cello binary");
+        return;
+    };
+    let (s3_endpoint, _s3) = spawn_stub_s3().await;
+    let (webhook_url, sink) = spawn_sink().await;
+    let work = std::env::temp_dir().join(format!("noite-source-it-{}", std::process::id()));
+    let node = boot_node(
+        &bin,
+        &s3_endpoint,
+        &webhook_url,
+        &work,
+        free_port(),
+        free_port(),
+        "it-operator-token",
+        "it-webhook-secret",
+    )
+    .await;
+    let client = &node.client;
+    let token = node.token.as_str();
+    let secret = node.secret.as_str();
+    let listen = node.listen;
+    let work = &node.work;
     // Create the project repo (host control API).
     let app_id = "11111111-2222-3333-4444-555555555555";
     let name = identity::repo_name(app_id);
@@ -591,6 +637,212 @@ async fn platform_round_trip_push_webhook_fetch() {
         tip.starts_with(&diverged),
         "admin push moved main to {diverged}: {tip}"
     );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// A browser web commit lands on the node through the server-side write
+/// path (build locally, CAS, push with the operator token) and fires the
+/// webhook path: the node's batch carries the new tip, and the receiver
+/// turns it into the deploy notification. A second commit proves the
+/// append CAS against the live tip.
+#[tokio::test]
+async fn web_commit_lands_on_node_and_fires_the_webhook() {
+    let Some(bin) = real_node_bin() else {
+        eprintln!("SKIP web_commit_node: set CELLO_BIN to a 0.8 artifacts-host cello binary");
+        return;
+    };
+    let (s3_endpoint, _s3) = spawn_stub_s3().await;
+    let (webhook_url, sink) = spawn_sink().await;
+    let work = std::env::temp_dir().join(format!(
+        "noite-source-webcommit-{}",
+        std::process::id()
+    ));
+    // Minimal runner state: the write path needs the pool (app row, fence,
+    // sealed operator token), the config (work root, node ports) and the
+    // per-slug guard — the same pieces production wires.
+    let dir = work.join("runner");
+    std::fs::create_dir_all(&dir).expect("runner dir");
+    let mut cfg = crate::config::config_for_tests();
+    cfg.database_url = format!("sqlite:{}?mode=rwc", dir.join("noite.sqlite").display());
+    cfg.work_dir = dir.join("work").to_string_lossy().into_owned();
+    // Loopback ports are claimed first (like any boot), then the node is
+    // spawned on them with the runner's own sealed operator token — the
+    // same token the write path authenticates with.
+    let listen = free_port();
+    let internal = free_port();
+    cfg.source_listen_port = listen;
+    cfg.source_internal_port = internal;
+    let config = std::sync::Arc::new(cfg);
+    let pool = crate::db::connect(&config.database_url)
+        .await
+        .expect("connect db");
+    let operator_token = crate::source::platform::platform_operator_token(&pool, &config)
+        .await
+        .expect("sealed operator token");
+    let node = boot_node(
+        &bin,
+        &s3_endpoint,
+        &webhook_url,
+        &work,
+        listen,
+        internal,
+        &operator_token,
+        "it-webhook-secret",
+    )
+    .await;
+    let secret = node.secret.as_str();
+    let (tip_tx, _tip_rx) = crate::git::tips::channel();
+    let (log_notify, _log_rx) = tokio::sync::watch::channel(0u64);
+    let state = crate::AppState {
+        pool: pool.clone(),
+        config: config.clone(),
+        procs: crate::fleet::supervisor::new_procs(),
+        logs: crate::telemetry::logs::new_state(),
+        deploying: crate::deploy::new_deploying(),
+        log_notify,
+        wal: crate::git::git_store::build_wal(&config),
+        tip_tx,
+        ready: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        isolation: std::sync::Arc::new(tokio::sync::RwLock::new(
+            crate::host::isolation::IsolationStatus::default(),
+        )),
+        state_sync: crate::host::state::StateSync::new(),
+        dns: std::sync::Arc::new(crate::dns::FakeResolver::default()),
+        bucket_ok: std::sync::Arc::new(tokio::sync::RwLock::new((
+            true,
+            String::new(),
+            std::time::Instant::now(),
+        ))),
+        started_at: chrono::Utc::now(),
+        source_maps: Default::default(),
+    };
+    let app = crate::db::create_app(
+        &pool,
+        &config,
+        crate::db::NewApp {
+            name: "webcommit",
+            slug: "webcommit",
+            user_id: "user_owner",
+            subdomain: "webcommit.localhost",
+            listen: 0,
+            internal: 0,
+        },
+    )
+    .await
+    .expect("app row");
+    crate::source::platform::ensure_repo(&pool, &config, &app.id)
+        .await
+        .expect("node repo");
+    crate::source::receiver::ensure_schema(&pool)
+        .await
+        .expect("delivery schema");
+    let actor = crate::git::git_identity::noreply(&config, "user_1", "Ada");
+    let file = |path: &str, content: &str| {
+        crate::deploy::web_commit::WebFile {
+            path: path.to_string(),
+            content: crate::deploy::web_commit::WebContent::Text(content.to_string()),
+        }
+    };
+    // Root commit on a fresh repo: no `main` on the node yet, so the create
+    // CAS (expected tip `None`) must hold and the push creates the branch.
+    let files = vec![file("README.md", "# hello\n")];
+    let first = crate::deploy::web_commit::web_commit(
+        &state,
+        &app,
+        &actor,
+        "hello from the browser",
+        crate::deploy::web_commit::WebChanges {
+            files: &files,
+            moves: &[],
+            deletes: &[],
+        },
+        Some("main"),
+        None,
+        None,
+    )
+    .await
+    .expect("root web commit");
+    // The node serves the new tip on `main` (ls-remote, the same read the
+    // CAS below builds on; the control-API `log` shape is the client
+    // slice's to verify — its decode does not match this node build).
+    let tip = mirror::node_tip(&config, &node.token, &app.id, "refs/heads/main")
+        .await
+        .expect("node tip")
+        .expect("main on the node");
+    assert_eq!(tip, first, "node serves the web commit");
+    // The node's webhook batch carries the same tip, and the receiver turns
+    // it into the deploy notification (at-least-once: retries dedupe on the
+    // delivery key, so the batch that tips is the one the test reads).
+    let tips = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            sink.notify.notified().await;
+            let batch: Vec<u8> = sink
+                .bodies
+                .lock()
+                .expect("sink")
+                .last()
+                .cloned()
+                .expect("webhook batch");
+            let sig = receiver::sign_body(secret.as_bytes(), &batch);
+            assert!(receiver::verify_signature(
+                secret.as_bytes(),
+                &batch,
+                Some(&sig)
+            ));
+            let receiver::Accept::Accepted { tips, .. } =
+                receiver::accept(&pool, secret.as_bytes(), Some(&sig), &batch).await
+            else {
+                panic!("receiver must accept the node's batch");
+            };
+            if !tips.is_empty() {
+                break tips;
+            }
+        }
+    })
+    .await
+    .expect("tipping webhook batch");
+    assert_eq!(tips.len(), 1, "one ref event tips one deploy");
+    assert_eq!(tips[0].app_id, app.id);
+    assert_eq!(tips[0].git_ref, "refs/heads/main");
+    assert_eq!(tips[0].tip.sha, first);
+    // The forge mirror fetches the commit from the node (no WAL reads).
+    let bare = crate::git::forge::read_mirror_for_app(&state, &app)
+        .await
+        .expect("forge mirror");
+    let resolved = crate::git::forge::resolve_user_ref(&bare, "main")
+        .await
+        .expect("resolve main");
+    assert_eq!(resolved, first);
+    // Append on the live tip: the caller's compare-and-set names the tip it
+    // read, and the push fast-forwards `main` on the node.
+    let files = vec![file("second.txt", "two\n")];
+    let second = crate::deploy::web_commit::web_commit(
+        &state,
+        &app,
+        &actor,
+        "second from the browser",
+        crate::deploy::web_commit::WebChanges {
+            files: &files,
+            moves: &[],
+            deletes: &[],
+        },
+        Some("main"),
+        None,
+        Some(&first),
+    )
+    .await
+    .expect("append web commit");
+    assert_ne!(second, first);
+    let tip = mirror::node_tip(
+        &config,
+        &node.token,
+        &app.id,
+        "refs/heads/main",
+    )
+    .await
+    .expect("node tip")
+    .expect("main on the node");
+    assert_eq!(tip, second, "append moved main on the node");
     let _ = std::fs::remove_dir_all(&work);
 }
 

@@ -1,8 +1,8 @@
 //! Git remote info + forge operations (branch/history/compare reads and the
-//! branch mutations) for the control UI. Reads run on the push mirror, which
-//! holds every pushed branch; branch create/delete go through
-//! [`forge::publish_ref`], so they publish (bundles + manifest) exactly like
-//! a push and a deleted branch leaves the manifest.
+//! branch mutations) for the control UI. Reads run on the forge mirror, which
+//! the platform node fills (every pushed branch, pruned on delete); branch
+//! create/delete go through [`forge::publish_ref`], so they publish to the
+//! node exactly like a push and a deleted branch leaves the node.
 
 use std::path::PathBuf;
 use std::sync::LazyLock;
@@ -66,10 +66,10 @@ fn forge_error(e: anyhow::Error) -> ApiError {
     }
 }
 
-/// The app plus its manifest-synced push mirror.
+/// The app plus its node-synced forge mirror.
 async fn app_repo(state: &AppState, id: &str) -> Result<(App, PathBuf), ApiError> {
     let app = app_or_404(state, id).await?;
-    let bare = forge::read_mirror(state, &app.slug)
+    let bare = forge::read_mirror_for_app(state, &app)
         .await
         .map_err(ApiError::from_anyhow)?;
     Ok((app, bare))
@@ -117,8 +117,8 @@ pub async fn compare(
     base: &str,
     head: &str,
 ) -> Result<GitCompare, ApiError> {
-    let (app, bare) = app_repo(state, id).await?;
-    forge::compare(&state.config, &app.slug, &bare, base, head)
+    let (_app, bare) = app_repo(state, id).await?;
+    forge::compare(&bare, base, head)
         .await
         .map_err(forge_error)
 }
@@ -261,6 +261,31 @@ mod tests {
             )
             .await
             .expect("app row");
+            // The fake platform node the branch mutations push to (and the
+            // reads fetch from) through the `source::mirror` test seam. HEAD
+            // stays unborn (the node has no checkout), so deleting the
+            // default branch is allowed, like on the real node.
+            let node = dir.join("node.git");
+            git(
+                &dir,
+                &[
+                    "init",
+                    "--quiet",
+                    "--bare",
+                    "--initial-branch=main",
+                    node.to_str().expect("node path"),
+                ],
+            )
+            .await;
+            git(
+                &node,
+                &["symbolic-ref", "HEAD", "refs/heads/_fake-unborn"],
+            )
+            .await;
+            crate::source::mirror::set_test_remote(
+                &app.id,
+                node.to_str().expect("node path"),
+            );
             Self {
                 state,
                 app,
@@ -292,12 +317,16 @@ mod tests {
             git(&work, &["add", "-A"]).await;
             git(&work, &["commit", "-qm", "init"]).await;
             let sha = git(&work, &["rev-parse", "HEAD"]).await.trim().to_string();
+            // Seed through the node (like a real push): the branch mutations
+            // below resolve `from` against the node-synced mirror, and a
+            // local-only ref would not survive the fetch that sync does.
+            let node = crate::source::mirror::project_remote(&self.state.config, &self.app.id);
             git(
                 &work,
                 &[
                     "push",
                     "-q",
-                    bare.to_str().expect("mirror path"),
+                    node.as_str(),
                     "+refs/heads/main:refs/heads/main",
                 ],
             )
@@ -306,6 +335,7 @@ mod tests {
         }
 
         async fn finish(self) {
+            crate::source::mirror::remove_test_remote(&self.app.id);
             self.state.pool.close().await;
             let _ = std::fs::remove_dir_all(&self.dir);
         }
@@ -313,6 +343,7 @@ mod tests {
 
     impl Drop for Harness {
         fn drop(&mut self) {
+            crate::source::mirror::remove_test_remote(&self.app.id);
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
@@ -559,7 +590,7 @@ pub(crate) async fn resolve_read_ref(
     }
 }
 
-/// The app plus its manifest-synced push mirror, resolved by id or slug
+/// The app plus its node-synced forge mirror, resolved by id or slug
 /// under `check` (scope before existence).
 pub(crate) async fn scoped_app_repo(
     state: &AppState,

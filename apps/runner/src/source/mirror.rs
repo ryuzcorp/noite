@@ -1,15 +1,24 @@
-//! Deploy mirror sync: the runner keeps its local bare mirror as a cache,
-//! now synced by `git fetch` from the platform node (operator token), not by
-//! reading tip bundles out of the bucket.
+//! Mirror sync: the runner keeps its local bare mirrors as caches, synced by
+//! `git fetch` from the platform node (operator token), not by reading tip
+//! bundles out of the bucket.
 //!
 //! Two syncs compose here, like the old two-mirror probe:
-//! - [`sync_mirror`] fetches every tracked ref into the deploy mirror
-//!   (`repos/<slug>.git`, the mirror the pipeline reads) after each push
-//!   notification, so deploys materialize from local objects;
+//! - [`sync_mirror`] fetches every tracked ref into a local bare mirror
+//!   (the deploy mirror `repos/<slug>.git` after each push notification, or
+//!   the forge mirror `git-http/<slug>.git` before a server-side read or
+//!   write), so deploys materialize from local objects;
 //! - [`fetch_sha`] fetches one sha by hash (rollbacks and retries whose ref
 //!   already moved on), which needs no ref advertisement at all.
+//!
+//! Server-side ref moves go the other way: [`push_objects`] pushes locally
+//! built objects plus one ref update to the node (Bearer + push-policy
+//! header), after the caller compared-and-swapped against [`node_tip`].
 
+#[cfg(test)]
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::{LazyLock, Mutex};
 
 use tokio::process::Command;
 
@@ -17,6 +26,7 @@ use crate::config::Config;
 
 use super::client::ArtifactsHost;
 use super::identity::{self, NAMESPACE};
+use super::proxy::PushPolicy;
 
 /// Extra header carrying the operator token on every fetch: Bearer over a
 /// loopback listener, never a password in a URL (which would land in logs
@@ -25,13 +35,63 @@ pub fn auth_header(token: &str) -> String {
     format!("Authorization: Bearer {token}")
 }
 
+/// Test seam: point one app's node remote at a local bare repo, so unit
+/// tests exercise the real `git fetch`/`push` transport (CAS, fast-forward,
+/// prune) with no Cello node. Test builds only; production always resolves
+/// the platform node.
+#[cfg(test)]
+static TEST_REMOTES: LazyLock<Mutex<HashMap<String, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Point one app's node remote at a local bare repo for the rest of the
+/// test process. Test-only: production code never calls this.
+#[cfg(test)]
+pub fn set_test_remote(app_id: &str, remote: &str) {
+    TEST_REMOTES
+        .lock()
+        .expect("test remotes")
+        .insert(app_id.to_string(), remote.to_string());
+}
+
+/// Drop one app's test remote (the panic path of a test harness, so a
+/// leftover cannot steer a later test's app id).
+#[cfg(test)]
+pub fn remove_test_remote(app_id: &str) {
+    TEST_REMOTES.lock().expect("test remotes").remove(app_id);
+}
+
+#[cfg(not(test))]
+fn test_remote(_app_id: &str) -> Option<String> {
+    None
+}
+
+#[cfg(test)]
+fn test_remote(app_id: &str) -> Option<String> {
+    TEST_REMOTES
+        .lock()
+        .expect("test remotes")
+        .get(app_id)
+        .cloned()
+}
+
 /// Smart-HTTP remote of one project repo on the platform node.
 pub fn project_remote(cfg: &Config, app_id: &str) -> String {
+    if let Some(remote) = test_remote(app_id) {
+        return remote;
+    }
     ArtifactsHost::git_remote(
         &super::platform::public_base(cfg),
         NAMESPACE,
         &identity::repo_name(app_id),
     )
+}
+
+/// The remote plus whether it is a local test path (no HTTP involved, so no
+/// Bearer or policy headers — git ignores them on local transport, and the
+/// secret must not ride a command line that does not need it).
+fn resolve_remote(cfg: &Config, app_id: &str) -> (String, bool) {
+    let local = test_remote(app_id).is_some();
+    (project_remote(cfg, app_id), local)
 }
 
 /// Fetch every ref of one project repo into the local bare mirror, pruning
@@ -68,16 +128,14 @@ async fn run_fetch(
     mirror: &Path,
     args: &[&str],
 ) -> anyhow::Result<()> {
-    let remote = project_remote(cfg, app_id);
+    let (remote, local) = resolve_remote(cfg, app_id);
     let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(mirror)
-        .arg("-c")
-        .arg(format!("http.extraHeader={}", auth_header(token)))
-        .arg("fetch")
-        .arg("--quiet")
-        .arg(&remote)
-        .args(args);
+    cmd.arg("-C").arg(mirror);
+    if !local {
+        cmd.arg("-c")
+            .arg(format!("http.extraHeader={}", auth_header(token)));
+    }
+    cmd.arg("fetch").arg("--quiet").arg(&remote).args(args);
     // The extra header carries the whole credential: it must never reach a
     // child that does not need it, and this fetch is the only child here.
     let out = cmd.output().await?;
@@ -88,6 +146,145 @@ async fn run_fetch(
             mirror.display(),
             String::from_utf8_lossy(&out.stderr).trim(),
         );
+    }
+    Ok(())
+}
+
+/// The node's tip for one ref: `None` when the ref does not exist there yet
+/// (nothing pushed, or a deleted branch). Any transport/auth/node failure is
+/// an error — the caller heals a missing repo, then retries once.
+pub async fn node_tip(
+    cfg: &Config,
+    token: &str,
+    app_id: &str,
+    refname: &str,
+) -> anyhow::Result<Option<String>> {
+    let (remote, local) = resolve_remote(cfg, app_id);
+    let mut cmd = Command::new("git");
+    if !local {
+        cmd.arg("-c")
+            .arg(format!("http.extraHeader={}", auth_header(token)));
+    }
+    let out = cmd
+        .arg("ls-remote")
+        .arg(&remote)
+        .arg(refname)
+        .output()
+        .await?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "ls-remote {refname} of {app_id} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim(),
+        );
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut tip = None;
+    for line in stdout.lines() {
+        let (sha, name) = line.split_once([' ', '\t']).unwrap_or(("", ""));
+        if name.trim() == refname && !sha.trim().is_empty() {
+            tip = Some(sha.trim().to_lowercase());
+        }
+    }
+    Ok(tip)
+}
+
+/// Every tip under one ref prefix on the platform node: `(refname, sha)`
+/// pairs (the retired-namespace sweep lists this way; single refs go
+/// through [`node_tip`]). The node answers the local `for-each-ref` shape
+/// through `ls-remote` with a pattern.
+pub async fn node_refs(
+    cfg: &Config,
+    token: &str,
+    app_id: &str,
+    prefix: &str,
+) -> anyhow::Result<Vec<(String, String)>> {
+    let (remote, local) = resolve_remote(cfg, app_id);
+    let mut cmd = Command::new("git");
+    if !local {
+        cmd.arg("-c")
+            .arg(format!("http.extraHeader={}", auth_header(token)));
+    }
+    let out = cmd
+        .arg("ls-remote")
+        .arg(&remote)
+        .arg(&format!("{prefix}*"))
+        .output()
+        .await?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "ls-remote {prefix}* of {app_id} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim(),
+        );
+    }
+    let mut tips = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let (sha, name) = line.split_once([' ', '\t']).unwrap_or(("", ""));
+        if name.trim().starts_with(prefix) && !sha.trim().is_empty() {
+            tips.push((name.trim().to_string(), sha.trim().to_lowercase()));
+        }
+    }
+    Ok(tips)
+}
+
+/// Push locally built objects plus one ref update to the node: `new = Some`
+/// moves the ref there, `new = None` deletes it. The caller compared-and-
+/// swapped against [`node_tip`] first and passes the policy the role maps
+/// to (creates/updates stay fast-forward-only; deletes need `any`); the node
+/// is the single enforcer past this point. A failure names the ref and the
+/// node's stderr, so the caller can re-read the tip and tell a lost race
+/// (ref moved: conflict) from a broken transport (retryable).
+pub async fn push_objects(
+    cfg: &Config,
+    token: &str,
+    app_id: &str,
+    mirror: &Path,
+    refname: &str,
+    new: Option<&str>,
+    policy: PushPolicy,
+) -> anyhow::Result<()> {
+    let (remote, local) = resolve_remote(cfg, app_id);
+    let refspec = match new {
+        Some(sha) => format!("{sha}:{refname}"),
+        None => format!(":{refname}"),
+    };
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(mirror);
+    if !local {
+        cmd.arg("-c")
+            .arg(format!("http.extraHeader={}", auth_header(token)));
+        cmd.arg("-c").arg(format!(
+            "http.extraHeader={}: {}",
+            super::proxy::PUSH_POLICY_HEADER,
+            policy.header_value()
+        ));
+    }
+    let out = cmd.arg("push").arg(&remote).arg(&refspec).output().await?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "push {refname} of {app_id} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim(),
+        );
+    }
+    Ok(())
+}
+
+/// Sync one local bare mirror from the node (creating the repo there first
+/// when the node has never seen it: a retried create converges instead of
+/// forking a second incarnation). A failure past the heal is the error the
+/// caller degrades or refuses with.
+pub async fn ensure_synced(
+    cfg: &Config,
+    pool: &sqlx::SqlitePool,
+    app_id: &str,
+    mirror: &Path,
+) -> anyhow::Result<()> {
+    let token = super::platform::platform_operator_token(pool, cfg).await?;
+    if let Err(first) = sync_mirror(cfg, &token, app_id, mirror).await {
+        if test_remote(app_id).is_some() {
+            return Err(first);
+        }
+        super::platform::ensure_repo(pool, cfg, app_id).await?;
+        sync_mirror(cfg, &token, app_id, mirror).await?;
     }
     Ok(())
 }
