@@ -465,19 +465,16 @@ async fn create_inner(
     // (`ALREADY_EXISTS` reads as success) instead of forking a second
     // incarnation. A failure removes the row again so the retry is clean
     // (leftover rows trap it on "slug taken"); if that removal fails, the
-    // tip sweep still heals the missing repo. Skipped when the source plane
-    // is disabled (tests, where no Cello node runs).
-    if state.config.source_enabled {
-        if let Err(e) =
-            crate::source::platform::ensure_repo(&state.pool, &state.config, &app.id).await
-        {
-            let _ = db::delete_app(&state.pool, &app.id).await;
-            let step = step_failure(
-                "could not create the project's source repository",
-                &format!("{e:#}"),
-            );
-            return Err(ApiError::internal(format!("create {slug}: {step}")));
-        }
+    // tip sweep still heals the missing repo.
+    if let Err(e) =
+        crate::source::platform::ensure_repo(&state.pool, &state.config, &app.id).await
+    {
+        let _ = db::delete_app(&state.pool, &app.id).await;
+        let step = step_failure(
+            "could not create the project's source repository",
+            &format!("{e:#}"),
+        );
+        return Err(ApiError::internal(format!("create {slug}: {step}")));
     }
     // The state row committed with the app row, so the edge table can be
     // rebuilt before the response. Best-effort: the reconcile tick pushes the
@@ -1037,18 +1034,15 @@ async fn delete_inner(state: &AppState, id: &str) -> Result<(), ApiError> {
     // The project's source repo goes before the row: identity is the project
     // id (never the slug), so no guard or ordering with the prefix wipe is
     // needed, and a failure fails the delete (a retry converges: the delete
-    // is idempotent and the repo delete is too). Skipped when the source
-    // plane is disabled (tests, where no Cello node runs).
-    if state.config.source_enabled {
-        if let Err(e) =
-            crate::source::platform::delete_repo(&state.pool, &state.config, &app.id).await
-        {
-            let step = step_failure(
-                "could not delete the project's source repository",
-                &format!("{e:#}"),
-            );
-            return Err(ApiError::internal(format!("delete {}: {step}", app.slug)));
-        }
+    // is idempotent and the repo delete is too).
+    if let Err(e) =
+        crate::source::platform::delete_repo(&state.pool, &state.config, &app.id).await
+    {
+        let step = step_failure(
+            "could not delete the project's source repository",
+            &format!("{e:#}"),
+        );
+        return Err(ApiError::internal(format!("delete {}: {step}", app.slug)));
     }
     // Row first. Every edge path resolves a host from the row (`app_for_host`,
     // `app_for_slug`), so from this moment the slug answers "no app" — the

@@ -137,15 +137,13 @@ pub async fn readiness(state: &AppState) -> (bool, serde_json::Value) {
     // API while up. A stopped or unreachable node fails readiness so the
     // edge stops routing pushes to a runner that cannot store them; git
     // routes answer 502 until the node is back.
-    if state.config.source_enabled {
-        match crate::source::platform::host_client(&state.pool, &state.config).await {
-            Ok(client) => {
-                if let Err(detail) = crate::source::platform::probe(&client).await {
-                    failures.push(ReadyFailure::Source(detail));
-                }
+    match crate::source::platform::host_client(&state.pool, &state.config).await {
+        Ok(client) => {
+            if let Err(detail) = crate::source::platform::probe(&client).await {
+                failures.push(ReadyFailure::Source(detail));
             }
-            Err(e) => failures.push(ReadyFailure::Source(format!("no operator token: {e:#}"))),
         }
+        Err(e) => failures.push(ReadyFailure::Source(format!("no operator token: {e:#}"))),
     }
     // Fleet nodes are spawned with `--require-drain-proof`, the strict exit
     // status a migration quiesce trusts. The engine-manifest pin cannot prove

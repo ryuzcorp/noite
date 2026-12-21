@@ -296,16 +296,11 @@ pub async fn transition(
 /// Gate for the git routes (`info/refs`, `upload-pack`, `receive-pack`): a
 /// project with no migration row (never held legacy data, or created on the
 /// node directly) and a `verified` project pass; anything else refuses with
-/// a clear error. Disabled entirely while the source plane is off (legacy
-/// serving is untouched then).
+/// a clear error.
 pub async fn require_imported(
-    cfg: &Config,
     pool: &sqlx::SqlitePool,
     app_id: &str,
 ) -> Result<(), (StatusCode, String)> {
-    if !cfg.source_enabled {
-        return Ok(());
-    }
     let row = find_row(pool, app_id).await.map_err(|e| {
         tracing::warn!(app_id, error = %format!("{e:#}"), "import gate: row read failed");
         (
@@ -1078,20 +1073,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gate_passes_verified_and_disabled_and_refuses_the_rest() {
+    async fn gate_passes_verified_and_refuses_the_rest() {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:")
             .await
             .expect("pool");
         ensure_schema(&pool).await.expect("schema");
-        let mut cfg = crate::config::config_for_tests();
-        cfg.source_enabled = true;
         // No row: nothing to migrate (fresh or node-created project).
-        require_imported(&cfg, &pool, "ghost")
+        require_imported(&pool, "ghost")
             .await
             .expect("no row passes");
         ensure_row(&pool, "a", "demo").await.expect("row");
         // Pending: not finished — retryable.
-        let (status, _) = require_imported(&cfg, &pool, "a")
+        let (status, _) = require_imported(&pool, "a")
             .await
             .expect_err("pending refuses");
         assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
@@ -1099,7 +1092,7 @@ mod tests {
             .await
             .expect("fail");
         // Failed: the detail travels in the refusal.
-        let (status, message) = require_imported(&cfg, &pool, "a")
+        let (status, message) = require_imported(&pool, "a")
             .await
             .expect_err("failed refuses");
         assert_eq!(status, axum::http::StatusCode::CONFLICT);
@@ -1107,15 +1100,9 @@ mod tests {
         transition(&pool, "a", ImportState::Verified, "match")
             .await
             .expect("verify");
-        require_imported(&cfg, &pool, "a")
+        require_imported(&pool, "a")
             .await
             .expect("verified passes");
-        // Source plane off: the legacy serving path is untouched.
-        cfg.source_enabled = false;
-        ensure_row(&pool, "b", "old").await.expect("row");
-        require_imported(&cfg, &pool, "b")
-            .await
-            .expect("disabled passes");
     }
 
     #[tokio::test]

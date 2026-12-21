@@ -2685,7 +2685,6 @@ mod tests {
         // The git surface proxies the advertisement to the platform node.
         let advertise = spawn_advertise_node(&"a".repeat(40)).await;
         let h = Harness::with_config(|cfg| {
-            cfg.source_enabled = true;
             cfg.source_listen_port = advertise;
         })
         .await;
@@ -2942,7 +2941,6 @@ mod tests {
         // it advertises `main`, never the runner-side draft refs.
         let advertise = spawn_advertise_node(&"b".repeat(40)).await;
         let h = Harness::with_config(|cfg| {
-            cfg.source_enabled = true;
             cfg.source_listen_port = advertise;
         })
         .await;

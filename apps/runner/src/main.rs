@@ -753,7 +753,7 @@ async fn main() -> anyhow::Result<()> {
     // webhook route with no secret and the git routes never forward to a node
     // that was never started. A failed secret, schema, credential, or spawn
     // fails the boot rather than serving half a source plane.
-    let _platform_child = if config.source_enabled {
+    let _platform_child = {
         crate::source::receiver::ensure_schema(&pool).await?;
         let operator_token =
             crate::source::platform::platform_operator_token(&pool, &config).await?;
@@ -787,9 +787,7 @@ async fn main() -> anyhow::Result<()> {
             internal = config.source_internal_port,
             "supervising the platform source node"
         );
-        Some(crate::source::platform::supervise(&config, &env))
-    } else {
-        None
+        crate::source::platform::supervise(&config, &env)
     };
 
     let procs = crate::fleet::supervisor::new_procs();
@@ -853,9 +851,7 @@ async fn main() -> anyhow::Result<()> {
     // legacy `git/` manifest exists, import and verify now — before the
     // first request can push. Per-project failures log loudly and leave
     // that project's git routes refusing; they never fail the boot.
-    if config.source_enabled {
-        crate::source::import::run_boot_migration(&state).await;
-    }
+    crate::source::import::run_boot_migration(&state).await;
 
     // Retired workspace previews (`source.preview`, removed): an upgraded
     // install still holds their rows, fleets and bucket prefixes, and the
@@ -1127,13 +1123,11 @@ async fn main() -> anyhow::Result<()> {
             Some(app) => crate::api::github_webhook::WebhookSecret::new(app.webhook_secret),
             None => crate::api::github_webhook::WebhookSecret::new(Vec::new()),
         };
-    let source_webhook_secret = if config.source_enabled {
+    let source_webhook_secret = {
         let secret = crate::source::platform::platform_webhook_secret(&state.pool, &state.config)
             .await
             .map_err(|e| anyhow::anyhow!("platform webhook secret unavailable: {e:#}"))?;
         crate::source::receiver::WebhookSecret::new(secret.into_bytes())
-    } else {
-        crate::source::receiver::WebhookSecret::new(Vec::new())
     };
     let app = api::router::router_with_github(
         state,

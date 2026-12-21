@@ -394,7 +394,6 @@ impl super::Config {
             caddy_admin_url: env::var("CADDY_ADMIN_URL")
                 .unwrap_or_else(|_| "http://127.0.0.1:2019".into()),
             git_public_base,
-            source_enabled: true,
             source_listen_port: source_ports.listen_port,
             source_internal_port: source_ports.internal_port,
             source_max_push_bytes: source_ports.max_push_bytes,

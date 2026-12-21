@@ -922,7 +922,6 @@ async fn legacy_import_verifies_refs_then_purges() {
     cfg.s3_public_endpoint = legacy_s3;
     cfg.s3_bucket = "noite".to_string();
     cfg.work_dir = dir.join("work").to_string_lossy().into_owned();
-    cfg.source_enabled = true;
     cfg.master_key = Some(crate::credentials::master_key::test_key());
     let pool = crate::db::connect(&cfg.database_url)
         .await
@@ -1024,7 +1023,7 @@ async fn legacy_import_verifies_refs_then_purges() {
         let found = node_refs.refs.iter().find(|r| &r.name == git_ref);
         assert_eq!(found.map(|r| &r.hash), Some(sha), "ref {git_ref}");
     }
-    super::import::require_imported(&cfg, &pool, &app.id)
+    super::import::require_imported(&pool, &app.id)
         .await
         .expect("gate passes after verify");
     // Second boot is a no-op: the row is verified, the node keeps its
@@ -1049,7 +1048,7 @@ async fn legacy_import_verifies_refs_then_purges() {
     .execute(&pool)
     .await
     .expect("seed failed row");
-    let (status, _) = super::import::require_imported(&cfg, &pool, "fail1")
+    let (status, _) = super::import::require_imported(&pool, "fail1")
         .await
         .expect_err("failed row refuses");
     assert_eq!(status, axum::http::StatusCode::CONFLICT);

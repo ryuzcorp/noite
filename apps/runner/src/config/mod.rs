@@ -134,9 +134,6 @@ pub struct Config {
     pub caddy_admin_url: String,
     /// Public base for Git smart-HTTP remotes (no trailing slash).
     pub git_public_base: String,
-    /// The platform source node is supervised (always-on) instead of
-    /// emulated. `false` in tests, where no Cello node runs.
-    pub source_enabled: bool,
     /// Loopback port of the platform node's public listener (smart-HTTP).
     pub source_listen_port: u16,
     /// Loopback port of the platform node's internal listener (host API).
@@ -851,7 +848,6 @@ pub(crate) fn config_for_tests() -> Config {
         caddy_api_upstream: API_UPSTREAM.into(),
         caddy_admin_url: "http://127.0.0.1:2019".into(),
         git_public_base: "https://git.localhost".into(),
-        source_enabled: false,
         source_listen_port: crate::config::source::DEFAULT_LISTEN_PORT,
         source_internal_port: crate::config::source::DEFAULT_INTERNAL_PORT,
         source_max_push_bytes: crate::config::source::DEFAULT_MAX_PUSH_BYTES,

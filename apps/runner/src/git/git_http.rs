@@ -365,7 +365,7 @@ pub async fn info_refs(
     // One-shot legacy migration: a project whose import has not verified
     // refuses here, before any read or write reaches the node.
     if let Err((status, message)) =
-        crate::source::import::require_imported(&state.config, &state.pool, &app.id).await
+        crate::source::import::require_imported(&state.pool, &app.id).await
     {
         return (status, message).into_response();
     }
@@ -416,7 +416,7 @@ pub async fn upload_pack(
     // Same migration gate as the advertisement: an unverified project
     // refuses the fetch instead of serving a half-migrated repo.
     if let Err((status, message)) =
-        crate::source::import::require_imported(&state.config, &state.pool, &app.id).await
+        crate::source::import::require_imported(&state.pool, &app.id).await
     {
         return (status, message).into_response();
     }
@@ -832,7 +832,7 @@ pub async fn receive_pack(
     // Same migration gate, before the body spools: an unverified project
     // refuses the push instead of writing history the import would clobber.
     if let Err((status, message)) =
-        crate::source::import::require_imported(&state.config, &state.pool, &app.id).await
+        crate::source::import::require_imported(&state.pool, &app.id).await
     {
         return (status, message).into_response();
     }
@@ -1428,7 +1428,6 @@ mod tests {
             });
             let (state, config, pool) =
                 handler_state_with_source_listen_port(guard.path(), port).await;
-            assert!(config.source_enabled);
             let app_row = seed_app(&pool, &config, "blog").await;
             let bearer = if resource_admin {
                 seed_grant(&pool, scopes, crate::authority::Resource::Instance).await
@@ -1717,7 +1716,6 @@ mod tests {
         port: u16,
     ) -> (AppState, Arc<Config>, sqlx::SqlitePool) {
         let mut cfg = crate::config::config_for_tests();
-        cfg.source_enabled = true;
         cfg.source_listen_port = port;
         cfg.database_url = format!("sqlite:{}?mode=rwc", dir.join("noite.sqlite").display());
         cfg.work_dir = dir.join("work").to_string_lossy().into_owned();

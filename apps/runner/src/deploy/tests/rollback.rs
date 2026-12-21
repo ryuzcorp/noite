@@ -98,7 +98,6 @@ mod driver {
             // The new source path: project source lives on the platform
             // node, so the driver gates on the deploy mirror plus the
             // node — never the S3 bundle listing.
-            cfg.source_enabled = true;
         })
         .await;
         crate::deployment_target::store::apply_schema(&harness.state.pool)
@@ -145,7 +144,6 @@ mod driver {
     async fn missing_harness() -> Harness {
         let control = spawn_fake_control().await;
         let harness = Harness::with_config(|cfg| {
-            cfg.source_enabled = true;
             cfg.source_internal_port = control;
         })
         .await;
