@@ -10,11 +10,17 @@ chrono = { version = "0.4", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"
-sqlx = { version = "0.9", features = [
+# `default-features = false`: sqlx 0.9 defaults (`any`, `macros`, `migrate`,
+# `json`) are unused here — only runtime `query()`/`query_as()` plus
+# `#[derive(FromRow)]` (`derive`), never `query!`/`migrate!`/Json/Migrator —
+# so they only cost codegen on every build. `sqlite` keeps the bundled
+# libsqlite3-sys that rusqlite unifies with below.
+sqlx = { version = "0.9", default-features = false, features = [
   "runtime-tokio",
   "sqlite",
   "chrono",
   "uuid",
+  "derive",
 ] }
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["io"] }
@@ -96,6 +102,18 @@ ryuz_workflow = "0.1"
 ryuz_git = { version = "0.2", default-features = false }
 md5 = "0.8.1"
 blake3 = "1.8.9"
+
+[profile.dev]
+# Line tables only: full debuginfo slows every dev/test link for no build
+# gain. Backtraces keep file:line; locals stay unavailable under lldb.
+debug = "line-tables-only"
+
+# No `[profile.test]`: test must keep inheriting dev exactly, so `cargo
+# clippy` and `cargo test` share one set of dependency artifacts instead
+# of rebuilding every crate per profile. Likewise no
+# per-package `opt-level` overrides: they would trade slower builds for
+# faster test execution; revisit only if test *execution* (not compile)
+# dominates CI wall time.
 
 [dev-dependencies]
 # `time::pause`/`advance` for the DNS-timeout test; tests only.

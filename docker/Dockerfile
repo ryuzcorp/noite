@@ -107,8 +107,24 @@ RUN GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" CGO_ENABLED=0 xcaddy build \
 # --- runner binary ----------------------------------------------------------
 FROM docker.io/library/rust:${RUST_VERSION}-bookworm@${RUST_DIGEST} AS runner-build
 WORKDIR /src
-RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev \
-  && rm -rf /var/lib/apt/lists/*
+# mold: the release link is minutes under GNU ld (measured 168s vs 102s for
+# one-crate-relink locally); pinned 3.0.0 tarball per arch with checked SHA,
+# same pin Cello CI uses. Builder-stage only: never reaches the image.
+ARG TARGETARCH
+RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev curl \
+  && rm -rf /var/lib/apt/lists/* \
+  && case "$TARGETARCH" in \
+       amd64) mold_pkg=x86_64; mold_sha=6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189 ;; \
+       arm64) mold_pkg=aarch64; mold_sha=52c759d3689babaea4c42af2f31062a74ab83e17ffb5a8090232534c67b70577 ;; \
+       *) echo "unsupported arch $TARGETARCH for mold" >&2; exit 1 ;; \
+     esac \
+  && curl -fsSL -o /tmp/mold.tgz "https://github.com/rui314/mold/releases/download/v3.0.0/mold-3.0.0-${mold_pkg}-linux.tar.gz" \
+  && echo "${mold_sha}  /tmp/mold.tgz" | sha256sum -c - \
+  && tar -xzf /tmp/mold.tgz -C /tmp "mold-3.0.0-${mold_pkg}-linux/bin/mold" "mold-3.0.0-${mold_pkg}-linux/bin/ld.mold" \
+  && install -m 755 "/tmp/mold-3.0.0-${mold_pkg}-linux/bin/mold" "/tmp/mold-3.0.0-${mold_pkg}-linux/bin/ld.mold" /usr/local/bin/ \
+  && rm -rf /tmp/mold.tgz "/tmp/mold-3.0.0-${mold_pkg}-linux" \
+  && mold --version
+ENV RUSTFLAGS="-C link-arg=-fuse-ld=mold"
 COPY apps/runner/Cargo.toml apps/runner/Cargo.lock ./
 COPY apps/runner/src ./src
 # The schemas are `include_str!`-embedded: needed to build, never shipped.

@@ -83,6 +83,12 @@ jobs:
       pull-requests: read
 
   rust:
+    # Docs-only pull requests and pushes run no Rust: the `code` filter in
+    # `changes` covers the runner, the CLI, the edge module, the Dockerfile
+    # (the caddy/Cello pins this job consumes) and the compose files. The
+    # merge queue, hand dispatch and the nightly schedule always run.
+    needs: [changes]
+    if: ${{ always() && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || needs.changes.outputs.code == 'true') }}
     runs-on: ubuntu-latest
     # ~3x the 5.3 min p95 (50 runs, 2026-11-11), rounded up.
     timeout-minutes: 20
@@ -104,6 +110,9 @@ jobs:
           - 9000:9000
     env:
       NOITE_TEST_RUSTFS_ENDPOINT: http://localhost:9000
+      # mold out-links GNU ld several-fold on the test binaries below; same
+      # pin Cello CI uses (3.0.0, checked SHA), x86_64 only like this runner.
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
     defaults:
       run:
         working-directory: apps/runner
@@ -120,8 +129,20 @@ jobs:
           workspaces: |
             apps/runner
             apps/cli
+      - name: install mold 3.0.0
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o /tmp/mold.tgz \
+            "https://github.com/rui314/mold/releases/download/v3.0.0/mold-3.0.0-x86_64-linux.tar.gz"
+          echo "6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189  /tmp/mold.tgz" | sha256sum -c -
+          tar -xzf /tmp/mold.tgz -C /tmp mold-3.0.0-x86_64-linux/bin/mold mold-3.0.0-x86_64-linux/bin/ld.mold
+          install -m 755 /tmp/mold-3.0.0-x86_64-linux/bin/mold /tmp/mold-3.0.0-x86_64-linux/bin/ld.mold "$HOME/.local/bin/"
+          rm -rf /tmp/mold.tgz /tmp/mold-3.0.0-x86_64-linux
+          "$HOME/.local/bin/mold" --version
       - run: cargo fmt --check
-      - run: cargo check --locked --all-targets
+      # No bare `cargo check`: clippy type-checks everything check does, and
+      # check's artifacts are not reusable by clippy (separate fingerprints),
+      # so running both paid a full metadata rebuild for nothing.
       - run: cargo clippy --locked --all-targets -- -D warnings
       # The adapt tests pin what the image-built Caddy makes of the render,
       # so this job builds that exact binary: the `caddy-build` stage of the
@@ -206,8 +227,7 @@ jobs:
       # source into the tag's `noite` binaries.
       - run: cargo fmt --check
         working-directory: apps/cli
-      - run: cargo check --locked --all-targets
-        working-directory: apps/cli
+      # No bare `cargo check` here either (see above): clippy subsumes it.
       - run: cargo clippy --locked --all-targets -- -D warnings
         working-directory: apps/cli
       - run: cargo test --locked
@@ -228,8 +248,12 @@ jobs:
   # The Caddy edge module (apps/edge/, a separate Go module): vet, format and
   # race-test it on every runtime change. The image job builds it through
   # xcaddy, but this lane is what catches a request-path or hook regression
-  # before the gate goes green.
+  # before the gate goes green. Skipped unless the `edge` filter in
+  # `changes` fires (the module, the Caddy pin, or this gate itself); the
+  # merge queue and hand dispatch always run it.
   edge:
+    needs: [changes]
+    if: ${{ always() && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.edge == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -248,8 +272,12 @@ jobs:
       - run: go test -race ./...
 
   # The browser-direct Farol dashboard: a standalone VICE app outside the
-  # root workspace (its own lockfile), checked and built on its own.
+  # root workspace (its own lockfile), checked and built on its own. Skipped
+  # unless the `dashboard` filter in `changes` fires; the merge queue and
+  # hand dispatch always run it.
   dashboard:
+    needs: [changes]
+    if: ${{ always() && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.dashboard == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -280,7 +308,14 @@ jobs:
   # tarball, esbuild's asset), which an amd64-only build cannot.
   # Only the amd64 image is loaded and handed to the e2e lanes as an artifact,
   # so no lane rebuilds it (every lane paid ~280 s for its own build before).
+  # Skipped on docs-only pull requests and pushes: `schema` callers are
+  # covered because the `schema` filter is inside `code`, and the `cloud`
+  # lane's extra files (its own workflow) are listed explicitly. The merge
+  # queue, hand dispatch and the nightly schedule (whose void-compat replay
+  # loads this image) always build.
   image:
+    needs: [changes]
+    if: ${{ always() && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || needs.changes.outputs.code == 'true' || needs.changes.outputs.cloud == 'true') }}
     strategy:
       fail-fast: false
       matrix:
@@ -336,7 +371,9 @@ jobs:
 
   # Which runtime-code filter decides the automatic fast run. The `e2e` label
   # upgrades a pull request to the release suite; docs-only PRs (and
-  # docs-only main pushes) run no lane. PR-only: the merge queue runs
+  # docs-only main pushes) run no lane. The same filters also gate the heavy
+  # build jobs (`rust`, `image`, `dashboard`, `edge`): docs-only changes skip
+  # them and `ci-ok` accepts the skip. PR-only: the merge queue runs
   # everything with no paths-filter skip.
   changes:
     if: github.event_name == 'pull_request' || github.event_name == 'push'
@@ -353,6 +390,7 @@ jobs:
       voidcompat: ${{ steps.filter.outputs.voidcompat }}
       dashboard: ${{ steps.filter.outputs.dashboard }}
       cloud: ${{ steps.filter.outputs.cloud }}
+      edge: ${{ steps.filter.outputs.edge }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -390,6 +428,13 @@ jobs:
             # The dogfooded dashboard (dashboard-deploy below).
             dashboard:
               - 'apps/dashboard/**'
+            # The Caddy edge module (apps/edge/, its own Go module): the
+            # `edge` job vets, formats and race-tests it. The Dockerfile's
+            # Caddy pin moves with it, as do this gate's own edge steps.
+            edge:
+              - 'apps/edge/**'
+              - 'docker/Dockerfile'
+              - '.github/workflows/ci.yml'
             # The cloud tenancy gate (`cloud.yml`, called below): the
             # runtime/isolation surface plus everything its two lanes build
             # or boot — the Rust workspace (Cargo, schema, host modules),
@@ -722,6 +767,7 @@ jobs:
           changes_result="${{ needs.changes.result }}"
           e2e_result="${{ needs.e2e.result }}"
           cloud_result="${{ needs.cloud.result }}"
+          upgrade_result="${{ needs.upgrade.result }}"
           voidcompat_result="${{ needs.voidcompat.result }}"
           event_name="${{ github.event_name }}"
           fail=0
@@ -731,11 +777,29 @@ jobs:
               fail=1
             fi
           }
+          require_optional() {
+            # A gated job that ran must pass; `skipped` is accepted only
+            # when its own gate says it should not have run, so a skip for
+            # any other reason (condition error, cancelled ancestor) fails.
+            if [ "$3" = "true" ]; then
+              require_success "$1" "$2"
+            else
+              case "$2" in
+                success|skipped) ;;
+                *) echo "::error::$1 must be success or skipped, was $2"; fail=1 ;;
+              esac
+            fi
+          }
           require_success check "$check_result"
-          require_success rust "$rust_result"
-          require_success dashboard "$dashboard_result"
-          require_success edge "$edge_result"
-          require_success image "$image_result"
+          # Each gated job's expectation mirrors its own `if` exactly.
+          code_expected="${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || needs.changes.outputs.code == 'true' }}"
+          dashboard_expected="${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.dashboard == 'true' }}"
+          edge_expected="${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.edge == 'true' }}"
+          image_expected="${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || needs.changes.outputs.code == 'true' || needs.changes.outputs.cloud == 'true' }}"
+          require_optional rust "$rust_result" "$code_expected"
+          require_optional dashboard "$dashboard_result" "$dashboard_expected"
+          require_optional edge "$edge_result" "$edge_expected"
+          require_optional image "$image_result" "$image_expected"
           # The paths-filter job runs on pull_request and push; elsewhere it is
           # legitimately skipped.
           case "$changes_result" in
@@ -785,6 +849,19 @@ jobs:
               *) echo "::error::void-compat must be success or skipped, was $voidcompat_result"; fail=1 ;;
             esac
           fi
+          # The refusal lane was in `needs` but never required: a red
+          # refusal lane passed the gate. It runs on pull requests and
+          # pushes that touch schema or migration paths (exactly its own
+          # condition); elsewhere `skipped` is accepted.
+          upgrade_expected="${{ (github.event_name == 'pull_request' || github.event_name == 'push') && needs.changes.outputs.schema == 'true' }}"
+          if [ "$upgrade_expected" = "true" ]; then
+            require_success upgrade "$upgrade_result"
+          else
+            case "$upgrade_result" in
+              success|skipped) ;;
+              *) echo "::error::upgrade must be success or skipped, was $upgrade_result"; fail=1 ;;
+            esac
+          fi
           {
             echo "## ci-ok: per-job results (${event_name})"
             echo ""
@@ -798,6 +875,7 @@ jobs:
             echo "| changes | ${changes_result} |"
             echo "| e2e | ${e2e_result} |"
             echo "| cloud | ${cloud_result} |"
+            echo "| upgrade | ${upgrade_result} |"
             echo "| void-compat | ${voidcompat_result} |"
           } >> "${GITHUB_STEP_SUMMARY}"
           if [ "$fail" -ne 0 ]; then

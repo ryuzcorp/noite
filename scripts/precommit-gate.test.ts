@@ -533,12 +533,8 @@ describe("runGate", () => {
 
     expect(withRunner.code).toBe(0);
 
-    for (const name of [
-      "cargo fmt",
-      "cargo check",
-      "cargo clippy",
-      "cargo test",
-    ]) {
+    // No bare `cargo check`: clippy subsumes it (see precommit-gate.ts).
+    for (const name of ["cargo fmt", "cargo clippy", "cargo test"]) {
       expect(
         withRunner.outcomes.some(
           (outcome) => outcome.name === name && outcome.status === "pass"
@@ -557,12 +553,7 @@ describe("runGate", () => {
       tools: { bun, bunx, cargo, docker, sqlite3 },
     });
 
-    for (const name of [
-      "cargo fmt",
-      "cargo check",
-      "cargo clippy",
-      "cargo test",
-    ]) {
+    for (const name of ["cargo fmt", "cargo clippy", "cargo test"]) {
       expect(
         withoutRunner.outcomes.some(
           (outcome) => outcome.name === name && outcome.status === "skip"
@@ -614,7 +605,6 @@ describe("runGate", () => {
 
     for (const name of [
       "cli cargo fmt --check",
-      "cli cargo check",
       "cli cargo clippy",
       "cli cargo test",
     ]) {
@@ -887,8 +877,9 @@ exit 0`
         .code
     ).toBe(0);
 
+    // fmt + clippy + test per commit (no bare `cargo check`: clippy subsumes it).
     const lines = readFileSync(record, "utf-8").trim().split("\n");
-    expect(lines.length).toBe(8);
+    expect(lines.length).toBe(6);
 
     for (const line of lines) {
       if (line.includes("ARGS=fmt")) {
@@ -945,8 +936,9 @@ exit 0`
       // The base compose render still asserts the defaults even with a
       // hostile operator env; the TLS/e2e legs keep their explicit overrides.
       expect(report.code).toBe(0);
+      // fmt + clippy + test (no bare `cargo check`: clippy subsumes it).
       const lines = readFileSync(record, "utf-8").trim().split("\n");
-      expect(lines.length).toBe(4);
+      expect(lines.length).toBe(3);
 
       for (const line of lines) {
         expect(line).toContain("RUSTFS=unset");
