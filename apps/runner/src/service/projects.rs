@@ -1432,14 +1432,27 @@ mod tests {
     }
 
     /// One runner state with a per-account app limit of `max_apps`.
-    async fn test_state(max_apps: u32) -> (AppState, crate::testutil::TempDir) {
+    async fn test_state(
+        max_apps: u32,
+    ) -> (
+        AppState,
+        crate::testutil::TempDir,
+        crate::transfer::fakenode::FakeNode,
+    ) {
         let s3 = spawn_s3_stub().await;
         test_state_with_s3(max_apps, s3).await
     }
 
     /// Same, against a caller-supplied S3 endpoint: a test that must park
     /// the purge mid-flight gates the stub instead of answering at once.
-    async fn test_state_with_s3(max_apps: u32, s3: String) -> (AppState, crate::testutil::TempDir) {
+    async fn test_state_with_s3(
+        max_apps: u32,
+        s3: String,
+    ) -> (
+        AppState,
+        crate::testutil::TempDir,
+        crate::transfer::fakenode::FakeNode,
+    ) {
         test_state_with_s3_and(max_apps, s3, None).await
     }
 
@@ -1450,9 +1463,16 @@ mod tests {
         max_apps: u32,
         s3: String,
         caddy_admin_url: Option<String>,
-    ) -> (AppState, crate::testutil::TempDir) {
+    ) -> (
+        AppState,
+        crate::testutil::TempDir,
+        crate::transfer::fakenode::FakeNode,
+    ) {
         let guard = crate::testutil::TempDir::new("noite-create-tests");
+        let node = crate::transfer::fakenode::FakeNode::spawn().await;
         let mut cfg = crate::config::config_for_tests();
+        cfg.source_listen_port = node.port();
+        cfg.source_internal_port = node.port();
         cfg.database_url = format!(
             "sqlite:{}?mode=rwc",
             guard.path().join("noite.sqlite").display()
@@ -1493,7 +1513,7 @@ mod tests {
             started_at: chrono::Utc::now(),
             source_maps: Default::default(),
         };
-        (state, guard)
+        (state, guard, node)
     }
 
     /// The delete's only fence check after the pre-claim gate is the one that
@@ -1501,7 +1521,7 @@ mod tests {
     /// refuse the purge even though the claim was granted.
     #[tokio::test]
     async fn delete_inside_a_live_fence_refuses_after_the_claim() {
-        let (state, dir) = test_state(1).await;
+        let (state, dir, _node) = test_state(1).await;
         let app = create(&state, "Fenced", "fenced-delete", Some("u1"), None)
             .await
             .expect("create");
@@ -1543,7 +1563,7 @@ mod tests {
     /// same 409 `project_quiesced` as the pre-claim gate, and moves nothing.
     #[tokio::test]
     async fn rename_queued_behind_the_claim_refuses_as_project_quiesced() {
-        let (state, dir) = test_state(1).await;
+        let (state, dir, _node) = test_state(1).await;
         let app = create(&state, "Fenced", "fenced-rename", Some("u1"), None)
             .await
             .expect("create");
@@ -1586,7 +1606,7 @@ mod tests {
     /// fresh mirrors.
     #[tokio::test]
     async fn concurrent_creates_respect_the_quota_and_the_slug() {
-        let (state, dir) = test_state(1).await;
+        let (state, dir, _node) = test_state(1).await;
         // Two different slugs, one account, a hard limit of 1.
         let (first, second) = tokio::join!(
             create(&state, "Alpha", "race-alpha", Some("u1"), None),
@@ -1638,7 +1658,7 @@ mod tests {
     /// finds no row and bails instead of building into the purged prefix.
     #[tokio::test]
     async fn delete_waits_then_leaves_no_row_for_waiters() {
-        let (state, dir) = test_state(10).await;
+        let (state, dir, _node) = test_state(10).await;
         let app = create(&state, "Doomed", "doomed", Some("u1"), None)
             .await
             .expect("create");
@@ -1706,7 +1726,7 @@ mod tests {
     /// frees.
     #[tokio::test]
     async fn a_slow_delete_answers_in_progress_and_still_finishes() {
-        let (state, dir) = test_state(10).await;
+        let (state, dir, _node) = test_state(10).await;
         let app = create(&state, "Slow", "slow-delete", Some("u1"), None)
             .await
             .expect("create");
@@ -1757,7 +1777,7 @@ mod tests {
     /// a rename) would land on a slug the delete is freeing.
     #[tokio::test]
     async fn mutations_refuse_an_app_that_is_being_deleted() {
-        let (state, dir) = test_state(10).await;
+        let (state, dir, _node) = test_state(10).await;
         let app = create(&state, "Doomed", "doomed-app", Some("u1"), None)
             .await
             .expect("create");
@@ -1820,7 +1840,7 @@ mod tests {
     /// conflict.
     #[tokio::test]
     async fn concurrent_renames_onto_one_slug_leave_one_winner() {
-        let (state, dir) = test_state(10).await;
+        let (state, dir, _node) = test_state(10).await;
         let a = create(&state, "Alpha", "r3-alpha", Some("u1"), None)
             .await
             .expect("create a");
@@ -1857,7 +1877,7 @@ mod tests {
     /// instead of wiping a half-written prefix.
     #[tokio::test]
     async fn create_waits_for_an_in_flight_push_guard() {
-        let (state, dir) = test_state(10).await;
+        let (state, dir, _node) = test_state(10).await;
         let _push = state.wal.sync().lock("guarded").await;
         let owned = state.clone();
         let mut creating =
@@ -1889,7 +1909,7 @@ mod tests {
     /// the detached task (the create is canceled on the guard wait).
     #[tokio::test]
     async fn dropped_create_caller_does_not_cancel_the_create() {
-        let (state, dir) = test_state(10).await;
+        let (state, dir, _node) = test_state(10).await;
         let guard = state.wal.sync().lock("slow-create").await;
         let done = crate::service::detached::finished("create:slow-create");
         let owned = state.clone();
@@ -2073,7 +2093,7 @@ mod tests {
     #[tokio::test]
     async fn rename_onto_a_freed_slug_wipes_its_leftover_prefixes() {
         let store = spawn_object_store().await;
-        let (state, dir) = test_state_with_s3(10, store.endpoint.clone()).await;
+        let (state, dir, _node) = test_state_with_s3(10, store.endpoint.clone()).await;
         // Rows directly: this test is about the wipe/rename order, and a
         // full `create` would need the stub to model git manifests too.
         let keeper = db::create_app(
@@ -2143,7 +2163,7 @@ mod tests {
     #[tokio::test]
     async fn a_retried_rename_keeps_data_an_earlier_attempt_moved() {
         let store = spawn_object_store().await;
-        let (state, dir) = test_state_with_s3(10, store.endpoint.clone()).await;
+        let (state, dir, _node) = test_state_with_s3(10, store.endpoint.clone()).await;
         let app = db::create_app(
             &state.pool,
             &state.config,
@@ -2190,7 +2210,7 @@ mod tests {
     /// refused instead of wiping them, and the app's own retry resolves it.
     #[tokio::test]
     async fn a_pending_rename_reserves_its_target_against_another_owner() {
-        let (state, dir) = test_state(10).await;
+        let (state, dir, _node) = test_state(10).await;
         let a = db::create_app(
             &state.pool,
             &state.config,
@@ -2250,7 +2270,7 @@ mod tests {
     /// partially moved data (the marker makes the retry skip the target wipe).
     #[tokio::test]
     async fn an_unfinished_rename_is_resumed_and_its_reservation_released() {
-        let (state, dir) = test_state(10).await;
+        let (state, dir, _node) = test_state(10).await;
         let app = db::create_app(
             &state.pool,
             &state.config,
@@ -2306,7 +2326,7 @@ mod tests {
     /// reservation it carries) alone until the owner retries or cancels.
     #[tokio::test]
     async fn a_stuck_rename_stops_auto_resuming_and_records_an_event() {
-        let (state, dir) = test_state(10).await;
+        let (state, dir, _node) = test_state(10).await;
         let app = db::create_app(
             &state.pool,
             &state.config,
@@ -2415,7 +2435,7 @@ mod tests {
         // bound while answering nothing: a released one could be handed to a
         // parallel test's stub, which would then serve the move.
         let dead = crate::testutil::spawn_unresponsive_endpoint().await;
-        let (state, dir) = test_state_with_s3(10, dead).await;
+        let (state, dir, _node) = test_state_with_s3(10, dead).await;
         let app = db::create_app(
             &state.pool,
             &state.config,
@@ -2468,7 +2488,7 @@ mod tests {
     /// the target is free for another app. The app keeps its slug.
     #[tokio::test]
     async fn a_rename_back_to_the_source_cancels_the_pending_move() {
-        let (state, dir) = test_state(10).await;
+        let (state, dir, _node) = test_state(10).await;
         let app = db::create_app(
             &state.pool,
             &state.config,
@@ -2527,7 +2547,7 @@ mod tests {
     /// never complete the forward rename.
     #[tokio::test]
     async fn an_interrupted_cancel_resumes_as_a_cancel() {
-        let (state, dir) = test_state(10).await;
+        let (state, dir, _node) = test_state(10).await;
         let app = db::create_app(
             &state.pool,
             &state.config,
@@ -2591,7 +2611,7 @@ mod tests {
     /// app's parked data under the new one.
     #[tokio::test]
     async fn a_rename_carries_the_salvage_dirs_to_the_new_slug() {
-        let (state, dir) = test_state(10).await;
+        let (state, dir, _node) = test_state(10).await;
         let app = create(&state, "Salvage", "sv-old", Some("u1"), None)
             .await
             .expect("create");
@@ -2627,7 +2647,7 @@ mod tests {
     /// tenant's fleet and moving its data into the cancelling app.
     #[tokio::test]
     async fn a_cancel_never_moves_a_target_that_a_row_owns_again() {
-        let (state, dir) = test_state(10).await;
+        let (state, dir, _node) = test_state(10).await;
         let app = db::create_app(
             &state.pool,
             &state.config,
@@ -2697,7 +2717,7 @@ mod tests {
     /// nobody. The retry is a conflict until the pending move finishes.
     #[tokio::test]
     async fn a_rename_to_a_third_slug_waits_for_the_pending_target() {
-        let (state, dir) = test_state(10).await;
+        let (state, dir, _node) = test_state(10).await;
         let app = db::create_app(
             &state.pool,
             &state.config,
@@ -2753,7 +2773,7 @@ mod tests {
     /// marker dropped.
     #[tokio::test]
     async fn a_delete_keeps_the_marker_until_its_target_is_wiped() {
-        let (state, dir) = test_state(10).await;
+        let (state, dir, _node) = test_state(10).await;
         let app = db::create_app(
             &state.pool,
             &state.config,
@@ -2834,7 +2854,7 @@ mod tests {
     /// source and only then frees the uid.
     #[tokio::test]
     async fn a_deleted_apps_uid_stays_reserved_until_the_pending_target_is_wiped() {
-        let (state, dir) = test_state(10).await;
+        let (state, dir, _node) = test_state(10).await;
         let app = db::create_app(
             &state.pool,
             &state.config,
@@ -2962,7 +2982,7 @@ mod tests {
     /// that app's moved target unprotected and never wiped).
     #[tokio::test]
     async fn a_reused_source_slug_does_not_forget_another_apps_marker() {
-        let (state, dir) = test_state(10).await;
+        let (state, dir, _node) = test_state(10).await;
         let old = db::create_app(
             &state.pool,
             &state.config,
@@ -3024,7 +3044,7 @@ mod tests {
     /// prefixes under a live git+S3+manifest write.
     #[tokio::test]
     async fn rename_waits_for_an_in_flight_push_guard() {
-        let (state, dir) = test_state(10).await;
+        let (state, dir, _node) = test_state(10).await;
         let app = create(&state, "Mover", "ps-old", Some("u1"), None)
             .await
             .expect("create");
@@ -3055,7 +3075,7 @@ mod tests {
     /// without moving anything: no local dirs, no S3, no row write.
     #[tokio::test]
     async fn rename_onto_a_taken_slug_is_a_conflict() {
-        let (state, dir) = test_state(10).await;
+        let (state, dir, _node) = test_state(10).await;
         let a = create(&state, "Alpha", "ps-a", Some("u1"), None)
             .await
             .expect("create a");
@@ -3080,7 +3100,7 @@ mod tests {
     /// guard no longer blocks it (alpha.22 bug).
     #[tokio::test]
     async fn rename_onto_a_deleted_slug_succeeds() {
-        let (state, dir) = test_state(10).await;
+        let (state, dir, _node) = test_state(10).await;
         let keeper = create(&state, "Keeper", "ps-old", Some("u1"), None)
             .await
             .expect("create keeper");
@@ -3111,7 +3131,7 @@ mod tests {
     /// row on the old slug with dirs or prefixes half moved.
     #[tokio::test]
     async fn dropped_rename_caller_does_not_cancel_the_move() {
-        let (state, dir) = test_state(10).await;
+        let (state, dir, _node) = test_state(10).await;
         let app = create(&state, "Mover", "ps-old", Some("u1"), None)
             .await
             .expect("create");
@@ -3165,7 +3185,7 @@ mod tests {
             }
         });
         let s3 = spawn_s3_stub().await;
-        let (state, dir) = test_state_with_s3_and(10, s3, Some(admin_url)).await;
+        let (state, dir, _node) = test_state_with_s3_and(10, s3, Some(admin_url)).await;
         let app = create(&state, "Doomed", "doomed", Some("u1"), None)
             .await
             .expect("create");
@@ -3201,7 +3221,7 @@ mod tests {
     /// scheduler's.
     #[tokio::test]
     async fn create_of_one_slug_never_waits_on_another_slugs_guard() {
-        let (state, dir) = test_state(10).await;
+        let (state, dir, _node) = test_state(10).await;
         // Stand in for the wipe of a just-deleted app (or a push in flight):
         // `busy-slug`'s guard is held for as long as this test wants.
         let busy = state.wal.lock("busy-slug").await;
@@ -3265,7 +3285,7 @@ mod tests {
     #[tokio::test]
     async fn delete_frees_the_slug_before_the_wipe_finishes() {
         let gated = spawn_gated_s3_stub().await;
-        let (state, dir) = test_state_with_s3(10, gated.endpoint.clone()).await;
+        let (state, dir, _node) = test_state_with_s3(10, gated.endpoint.clone()).await;
         let app = create(&state, "SlowWipe", "slow-wipe", Some("u1"), None)
             .await
             .expect("create");
@@ -3510,7 +3530,7 @@ mod tests {
     #[tokio::test]
     async fn delete_completes_when_caller_goes_away() {
         let gated = spawn_gated_s3_stub().await;
-        let (state, dir) = test_state_with_s3(10, gated.endpoint).await;
+        let (state, dir, _node) = test_state_with_s3(10, gated.endpoint).await;
         let app = create(&state, "Doomed", "doomed", Some("u1"), None)
             .await
             .expect("create");
@@ -3583,7 +3603,7 @@ mod tests {
     #[tokio::test]
     async fn environment_delete_completes_when_caller_goes_away() {
         let gated = spawn_gated_s3_stub().await;
-        let (state, dir) = test_state_with_s3(10, gated.endpoint).await;
+        let (state, dir, _node) = test_state_with_s3(10, gated.endpoint).await;
         let app = create(&state, "EnvApp", "envapp", Some("u1"), None)
             .await
             .expect("create");
@@ -3644,7 +3664,7 @@ mod tests {
     /// app-telemetry wipe: the rows stay until retention prunes them.
     #[tokio::test]
     async fn delete_drops_the_apps_metrics_rows_and_keeps_the_survivors() {
-        let (state, dir) = test_state(10).await;
+        let (state, dir, _node) = test_state(10).await;
         let doomed = create(&state, "Doomed", "doomed-metrics", Some("u1"), None)
             .await
             .expect("create doomed");
@@ -3714,7 +3734,7 @@ mod tests {
     /// before the row lands, so the new app never skips the old ranges.
     #[tokio::test]
     async fn create_on_a_slug_with_stale_marks_starts_from_the_floor() {
-        let (state, dir) = test_state(10).await;
+        let (state, dir, _node) = test_state(10).await;
         db::seed_app_telemetry_rows(&state.pool, "dead-app-id", "retake", "env1", "staging").await;
         assert_eq!(
             db::count_slug_mark_rows(&state.pool, "retake").await,
@@ -3739,7 +3759,7 @@ mod tests {
     #[tokio::test]
     async fn rename_onto_a_slug_with_stale_marks_starts_from_the_floor() {
         let store = spawn_object_store().await;
-        let (state, dir) = test_state_with_s3(10, store.endpoint.clone()).await;
+        let (state, dir, _node) = test_state_with_s3(10, store.endpoint.clone()).await;
         let keeper = db::create_app(
             &state.pool,
             &state.config,
@@ -3777,7 +3797,7 @@ mod tests {
     /// helper: the tombstone went with the wipe.
     #[tokio::test]
     async fn a_poisoned_telemetry_table_keeps_the_tombstone_until_resume_heals() {
-        let (state, dir) = test_state(10).await;
+        let (state, dir, _node) = test_state(10).await;
         let app = create(&state, "Poison", "poison-metrics", Some("u1"), None)
             .await
             .expect("create");

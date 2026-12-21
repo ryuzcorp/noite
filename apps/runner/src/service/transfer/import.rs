@@ -703,7 +703,9 @@ pub(crate) mod test_support {
     use crate::config::TransferDestination;
     use crate::credentials::{CredentialProvider, MintedKey};
     use crate::models::{AppLimit, EnvSource, ProjectEdge};
+    use crate::source::client::ArtifactsHost;
     use crate::testutil::{seed_s3_object_with_headers, spawn_stateful_s3_stub};
+    use crate::transfer::fakenode::FakeNode;
 
     pub(crate) type Objects = Arc<Mutex<BTreeMap<String, String>>>;
 
@@ -837,7 +839,9 @@ pub(crate) mod test_support {
         (status, value)
     }
 
-    pub(crate) async fn artifact_harness() -> (Harness, String, Objects) {
+    pub(crate) async fn artifact_harness() -> (Harness, String, Objects, FakeNode) {
+        let node = FakeNode::spawn().await;
+        let port = node.port();
         let (endpoint, objects) = spawn_stateful_s3_stub().await;
         let ep = endpoint.clone();
         let h = Harness::with_config(move |cfg| {
@@ -848,9 +852,32 @@ pub(crate) mod test_support {
                 session_token: None,
                 region: "us-east-1".into(),
             });
+            // The source plane runs against the hermetic fake node: control
+            // reads hit its JSON routes, object fetches/pushes its
+            // smart-HTTP (real `git http-backend`).
+            cfg.source_listen_port = port;
+            cfg.source_internal_port = port;
         })
         .await;
-        (h, endpoint, objects)
+        (h, endpoint, objects, node)
+    }
+
+    /// Hermetic platform-node client for the fixture's fake (auth is
+    /// presence-checked, so any non-empty token dials).
+    pub(crate) fn fake_host(h: &Harness) -> ArtifactsHost {
+        ArtifactsHost::new(
+            &format!("http://127.0.0.1:{}", h.state.config.source_internal_port),
+            "fixture-token",
+        )
+    }
+
+    /// Smart-HTTP remote of one project repo on the fixture's fake node.
+    pub(crate) fn fake_remote(h: &Harness, app: &App) -> String {
+        ArtifactsHost::git_remote(
+            &format!("http://127.0.0.1:{}", h.state.config.source_listen_port),
+            "noite",
+            &crate::source::identity::repo_name(&app.id),
+        )
     }
 
     pub(crate) fn seed(objects: &Objects, key: &str, body: &str, headers: &[(&str, &str)]) {
@@ -861,57 +888,80 @@ pub(crate) mod test_support {
         objects.lock().unwrap().get(key).cloned()
     }
 
-    pub(crate) fn git(h: &Harness, cwd: &Path, args: &[&str]) -> String {
-        let output = std::process::Command::new("git")
-            .args(args)
-            .current_dir(cwd)
-            .env("GIT_AUTHOR_NAME", "Noite")
-            .env("GIT_AUTHOR_EMAIL", "noite@example.invalid")
-            .env("GIT_COMMITTER_NAME", "Noite")
-            .env("GIT_COMMITTER_EMAIL", "noite@example.invalid")
-            .output()
-            .expect("run git");
-        assert!(
-            output.status.success(),
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+    /// Blocking git subprocesses must never run on a runtime worker: the
+    /// stub S3 and fake node live on this test's runtime, and a blocked
+    /// worker stalls their bucket reads mid-push (rewrite lookup times out,
+    /// the push 401s). Every subprocess goes through the blocking pool.
+    pub(crate) async fn git(h: &Harness, cwd: &Path, args: &[&str]) -> String {
         let _ = h;
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
+        let cwd = cwd.to_path_buf();
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        tokio::task::spawn_blocking(move || {
+            let output = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&cwd)
+                .env("GIT_AUTHOR_NAME", "Noite")
+                .env("GIT_AUTHOR_EMAIL", "noite@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Noite")
+                .env("GIT_COMMITTER_EMAIL", "noite@example.invalid")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .expect("run git");
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        })
+        .await
+        .expect("git task")
     }
 
+    /// Seed one commit on `refs/heads/main` of the project's fake-node repo
+    /// through the real smart-HTTP push path (create + Bearer push with the
+    /// admin policy). Returns the pushed sha.
     pub(crate) async fn seed_git(h: &Harness, app: &App) -> String {
-        let bare = crate::git::git_http::http_bare(&h.state.config, &app.slug);
-        std::fs::create_dir_all(bare.parent().expect("mirror parent")).unwrap();
-        let empty = h.dir.join("git-empty");
-        std::fs::create_dir_all(&empty).unwrap();
-        git(
-            h,
-            &empty,
-            &[
-                "init",
-                "--bare",
-                "-q",
-                "--initial-branch=main",
-                bare.to_str().unwrap(),
-            ],
-        );
-        let work = h.dir.join("git-work");
+        let host = fake_host(h);
+        let name = crate::source::identity::repo_name(&app.id);
+        host.create_repo("noite", &name, "main").await.unwrap();
+        // One worktree per app: the same harness seeds several apps in a
+        // row, and a reused dir would leave the second commit empty.
+        let work = h.dir.join(format!("git-work-{}", app.id));
         std::fs::create_dir_all(&work).unwrap();
-        git(h, &work, &["init", "-q", "--initial-branch=main"]);
+        git(h, &work, &["init", "-q", "--initial-branch=main", "."]).await;
         std::fs::write(work.join("a.txt"), "a\n").unwrap();
-        git(h, &work, &["add", "-A"]);
-        git(h, &work, &["commit", "-qm", "init"]);
-        let sha = git(h, &work, &["rev-parse", "HEAD"]);
-        git(
-            h,
-            &work,
-            &[
-                "push",
-                "-q",
-                bare.to_str().unwrap(),
-                "+refs/heads/main:refs/heads/main",
-            ],
+        git(h, &work, &["add", "-A"]).await;
+        git(h, &work, &["commit", "-qm", "init"]).await;
+        let sha = git(h, &work, &["rev-parse", "HEAD"]).await;
+        // Push through the fake's smart-HTTP like a real client: Bearer
+        // auth plus the admin push policy, recorded by the fake. Blocking
+        // like any other git subprocess (see [`git`]).
+        let remote = fake_remote(h, app);
+        let work_push = work.clone();
+        let out = tokio::task::spawn_blocking(move || {
+            std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "http.extraHeader=Authorization: Bearer fixture-token",
+                    "-c",
+                    "http.extraHeader=X-Artifacts-Push-Policy: any",
+                    "push",
+                    "--quiet",
+                    &remote,
+                    "+refs/heads/main:refs/heads/main",
+                ])
+                .current_dir(&work_push)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .expect("seed push")
+        })
+        .await
+        .expect("push task");
+        assert!(
+            out.status.success(),
+            "seed push: {}",
+            String::from_utf8_lossy(&out.stderr)
         );
         sha
     }

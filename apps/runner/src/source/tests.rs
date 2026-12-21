@@ -31,7 +31,7 @@ use super::{identity, mirror, receiver};
 
 /// `Some(path)` when a real node can boot: `CELLO_BIN` names an executable
 /// cello binary and `git` answers `--version`. `None` = skip the test.
-fn real_node_bin() -> Option<PathBuf> {
+pub(crate) fn real_node_bin() -> Option<PathBuf> {
     let raw = std::env::var("CELLO_BIN").ok()?;
     if raw.trim().is_empty() {
         return None;
@@ -50,7 +50,7 @@ fn real_node_bin() -> Option<PathBuf> {
     Some(path)
 }
 
-fn free_port() -> u16 {
+pub(crate) fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .expect("loopback bind")
         .local_addr()
@@ -63,7 +63,7 @@ fn free_port() -> u16 {
 /// `GET` (+ `Range`), `DELETE`, ListObjectsV2 (`prefix`, `delimiter=/`),
 /// and batch `?delete`. Auth is ignored (loopback test double).
 #[derive(Clone, Default)]
-struct StubS3 {
+pub(crate) struct StubS3 {
     objects: Arc<Mutex<HashMap<String, Vec<u8>>>>,
 }
 
@@ -238,7 +238,7 @@ async fn s3_handler(
     }
 }
 
-async fn spawn_stub_s3() -> (String, StubS3) {
+pub(crate) async fn spawn_stub_s3() -> (String, StubS3) {
     let stub = StubS3::default();
     let app = Router::new()
         .route(
@@ -264,7 +264,7 @@ async fn spawn_stub_s3() -> (String, StubS3) {
 /// feed the exact bytes into the real receiver. `notify` fires per delivery
 /// so the test awaits a real signal instead of polling.
 #[derive(Clone, Default)]
-struct Sink {
+pub(crate) struct Sink {
     bodies: Arc<Mutex<Vec<Vec<u8>>>>,
     notify: Arc<tokio::sync::Notify>,
 }
@@ -275,7 +275,7 @@ async fn sink_handler(State(sink): State<Sink>, body: Bytes) -> Response {
     StatusCode::OK.into_response()
 }
 
-async fn spawn_sink() -> (String, Sink) {
+pub(crate) async fn spawn_sink() -> (String, Sink) {
     let sink = Sink::default();
     let app = Router::new()
         .route("/hook", post(sink_handler))
@@ -294,8 +294,8 @@ async fn spawn_sink() -> (String, Sink) {
 /// S3 and webhook sink servers live on this test's runtime, and a blocked
 /// worker stalls the node's bucket reads mid-push (rewrite lookup times
 /// out, the push 401s). Every subprocess goes through the blocking pool.
-async fn git_output(dir: impl AsRef<Path>, args: &[&str]) -> std::process::Output {
-    let dir = dir.as_ref().to_path_buf();
+pub(crate) async fn git_output(dir: &Path, args: &[&str]) -> std::process::Output {
+    let dir = dir.to_path_buf();
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     tokio::task::spawn_blocking(move || {
         std::process::Command::new("git")
@@ -315,7 +315,7 @@ async fn git_output(dir: impl AsRef<Path>, args: &[&str]) -> std::process::Outpu
     .expect("git task")
 }
 
-async fn git(dir: impl AsRef<Path>, args: &[&str]) -> Vec<u8> {
+pub(crate) async fn git(dir: &Path, args: &[&str]) -> Vec<u8> {
     let out = git_output(dir, args).await;
     assert!(
         out.status.success(),
@@ -328,11 +328,11 @@ async fn git(dir: impl AsRef<Path>, args: &[&str]) -> Vec<u8> {
 /// A booted platform node for the real-node tests: loopback listeners, the
 /// operator token and webhook secret it was spawned with, and the host
 /// client to drive it. Killed on drop.
-struct LiveNode {
+pub(crate) struct LiveNode {
     _kill: Kill,
-    client: ArtifactsHost,
-    listen: u16,
-    internal: u16,
+    pub client: ArtifactsHost,
+    pub listen: u16,
+    pub internal: u16,
     token: String,
     secret: String,
     work: PathBuf,
@@ -347,28 +347,31 @@ impl Drop for Kill {
 }
 
 /// Options for [`boot_node`]: the single helper every real-node test uses
-/// to spawn a platform node. Ports are claimed inside so callers never
-/// juggle raw port pairs; `work` is a per-test scratch dir (never shared,
-/// never wiped — parallel tests must not clobber each other).
-struct NodeOpts<'a> {
-    s3_endpoint: &'a str,
-    webhook_url: &'a str,
-    work: &'a Path,
-    token: &'a str,
-    secret: &'a str,
+/// to spawn a platform node. Ports are claimed inside unless the caller
+/// passes them (a harness whose config must name the ports before the boot
+/// claims them up front with [`free_port`]); `work` is a per-test scratch
+/// dir (never shared, never wiped — parallel tests must not clobber each
+/// other).
+pub(crate) struct NodeOpts<'a> {
+    pub s3_endpoint: &'a str,
+    pub webhook_url: &'a str,
+    pub work: &'a Path,
+    pub token: &'a str,
+    pub secret: &'a str,
+    pub ports: Option<(u16, u16)>,
 }
 
-async fn boot_node(bin: &Path, opts: NodeOpts<'_>) -> LiveNode {
+pub(crate) async fn boot_node(bin: &Path, opts: NodeOpts<'_>) -> LiveNode {
     let NodeOpts {
         s3_endpoint,
         webhook_url,
         work,
         token,
         secret,
+        ports,
     } = opts;
     std::fs::create_dir_all(work).expect("work");
-    let listen = free_port();
-    let internal = free_port();
+    let (listen, internal) = ports.unwrap_or_else(|| (free_port(), free_port()));
     // The node spills bundles under TMPDIR and never creates it itself.
     std::fs::create_dir_all(work.join("tmp")).expect("tmp");
     let child = std::process::Command::new(bin)
@@ -455,6 +458,7 @@ async fn platform_round_trip_push_webhook_fetch() {
             work: &work,
             token: "it-operator-token",
             secret: "it-webhook-secret",
+            ports: None,
         },
     )
     .await;
@@ -690,6 +694,7 @@ async fn web_commit_lands_on_node_and_fires_the_webhook() {
             work: &work,
             token: &operator_token,
             secret: "it-webhook-secret",
+            ports: None,
         },
     )
     .await;
@@ -965,6 +970,7 @@ async fn legacy_import_verifies_refs_then_purges() {
             work: &work,
             token: &token,
             secret: "it-secret",
+            ports: None,
         },
     )
     .await;

@@ -649,7 +649,8 @@ pub(crate) struct Spooled {
 /// Map every artifact object to its destination key. Cell/owner, R2 and both
 /// KV blob families are the verifier's classified view of the manifest; each
 /// entry keeps its fleet-relative source key. The project document becomes
-/// database rows and the git bundle goes through the WAL, so neither is an S3
+/// database rows and the git bundle installs into the destination's node
+/// repo, so neither is an S3
 /// install key.
 pub(crate) fn plan_objects(
     verified: &VerifiedTransfer,
@@ -1142,7 +1143,7 @@ mod tests {
 
     #[tokio::test]
     async fn materialized_d1_refuses_without_scratch_before_destination_contact() {
-        let (h, endpoint, artifacts) = artifact_harness().await;
+        let (h, endpoint, artifacts, _node) = artifact_harness().await;
         let (mut receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
         materialize_d1(&artifacts, &mut receipt);
         assert!(
@@ -1293,7 +1294,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_durable_d1_cell_without_a_declaration_is_refused_before_destination_contact() {
-        let (h, endpoint, artifacts) = artifact_harness().await;
+        let (h, endpoint, artifacts, _node) = artifact_harness().await;
         let (mut receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
         materialize_d1(&artifacts, &mut receipt);
         rewrite_manifest(&artifacts, &mut receipt, |manifest| {
@@ -1414,7 +1415,7 @@ mod tests {
     }
     #[tokio::test]
     async fn refuses_redirected_keys_secret_mismatches_and_d1_alias_confusion() {
-        let (h, endpoint, artifacts) = artifact_harness().await;
+        let (h, endpoint, artifacts, _node) = artifact_harness().await;
         let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
         let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
 
@@ -1468,7 +1469,7 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_userinfo_and_a_source_overlapping_the_destination() {
-        let (h, endpoint, artifacts) = artifact_harness().await;
+        let (h, endpoint, artifacts, _node) = artifact_harness().await;
         let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
         let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
 
@@ -1490,7 +1491,7 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_a_source_host_that_is_not_allowlisted() {
-        let (h, endpoint, artifacts) = artifact_harness().await;
+        let (h, endpoint, artifacts, _node) = artifact_harness().await;
         let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
         let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
 

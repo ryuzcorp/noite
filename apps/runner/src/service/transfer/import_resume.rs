@@ -943,9 +943,10 @@ fn clear_was_called_for(app_id: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Clear the destination's portable state: its fleet prefix and its git
-/// repository (objects, manifest, local mirror). Used after a failed install
-/// and on abandon; a proven-clean stale resume never calls it.
+/// Clear the destination's portable state: its fleet prefix and its source
+/// repo on the platform node (plus the git S3 prefix and any legacy local
+/// mirror). Used after a failed install and on abandon; a proven-clean
+/// stale resume never calls it.
 ///
 /// Each deletion phase is one armed effect, and the row is cleared only after
 /// that phase's own awaited call succeeded and the result was verified. A list,
@@ -995,13 +996,14 @@ pub(crate) async fn clear_destination(
         crate::db::intent::Operation::Delete,
     )
     .await?;
-    state
-        .wal
-        .purge(&app.slug)
+    // The node repo delete converges an absent repo the same way, so a retry
+    // cannot strand a half-cleared destination.
+    crate::source::platform::delete_repo(&state.pool, &state.config, &app.id)
         .await
-        .map_err(|error| Failure::Internal(error.into()))?;
-    // `purge` lists once and deletes; prove the outcome before acknowledging
-    // the cleanup effect.
+        .map_err(Failure::Internal)?;
+    // The S3 git prefix (uploads, plus pre-upgrade leftovers) and any legacy
+    // local mirror must be empty: prove the outcome before acknowledging the
+    // cleanup effect.
     let store = Store::new(
         state.config.s3_endpoint.clone(),
         bucket.to_string(),
@@ -1018,9 +1020,9 @@ pub(crate) async fn clear_destination(
     }
     let mirror = crate::git::git_http::http_bare(&state.config, &app.slug);
     if mirror.exists() {
-        return Err(Failure::Internal(anyhow::anyhow!(
-            "the destination git mirror was not removed"
-        )));
+        tokio::fs::remove_dir_all(&mirror)
+            .await
+            .map_err(|error| Failure::Internal(error.into()))?;
     }
     clear_effect(state, &git).await?;
     Ok(())
@@ -1090,7 +1092,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_stale_running_claim_cannot_clear_unproven_destination_state() {
-        let (h, endpoint, artifacts) = artifact_harness().await;
+        let (h, endpoint, artifacts, _node) = artifact_harness().await;
         let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
         let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
         let body = import_body(&endpoint, &receipt);
@@ -1137,7 +1139,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_clean_stale_held_claim_resumes_without_clearing() {
-        let (h, endpoint, artifacts) = artifact_harness().await;
+        let (h, endpoint, artifacts, _node) = artifact_harness().await;
         let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
         let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
         let body = import_body(&endpoint, &receipt);
@@ -1175,7 +1177,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_clean_stale_claim_on_an_active_project_is_refused_without_clearing() {
-        let (h, endpoint, artifacts) = artifact_harness().await;
+        let (h, endpoint, artifacts, _node) = artifact_harness().await;
         let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
         let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
         let body = import_body(&endpoint, &receipt);
@@ -1213,7 +1215,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_cleanup_claim_never_touches_a_newer_committed_install() {
-        let (h, endpoint, artifacts) = artifact_harness().await;
+        let (h, endpoint, artifacts, _node) = artifact_harness().await;
         let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
         let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
         let body = import_body(&endpoint, &receipt);
@@ -1268,7 +1270,7 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_a_live_claim_and_an_idempotency_mismatch() {
-        let (h, endpoint, artifacts) = artifact_harness().await;
+        let (h, endpoint, artifacts, _node) = artifact_harness().await;
         let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
         let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
         let body = import_body(&endpoint, &receipt);
@@ -1439,7 +1441,7 @@ mod tests {
 
     #[tokio::test]
     async fn abandon_requires_the_matching_embargo_operation() {
-        let (h, endpoint, artifacts) = artifact_harness().await;
+        let (h, endpoint, artifacts, _node) = artifact_harness().await;
         let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
         let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
         let body = import_body(&endpoint, &receipt);
@@ -1473,7 +1475,7 @@ mod tests {
 
     #[tokio::test]
     async fn abandon_refuses_an_unsettled_staging_effect_before_any_delete() {
-        let (h, endpoint, artifacts) = artifact_harness().await;
+        let (h, endpoint, artifacts, _node) = artifact_harness().await;
         let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
         let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
         let body = import_body(&endpoint, &receipt);
@@ -1522,7 +1524,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_operator_can_abandon_a_stuck_claim_before_the_stale_lease() {
-        let (h, endpoint, artifacts) = artifact_harness().await;
+        let (h, endpoint, artifacts, _node) = artifact_harness().await;
         let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
         let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
         let body = import_body(&endpoint, &receipt);
@@ -1600,7 +1602,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_pre_effect_failure_resets_quarantine_and_the_same_key_succeeds() {
-        let (h, endpoint, artifacts) = artifact_harness().await;
+        let (h, endpoint, artifacts, _node) = artifact_harness().await;
         let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
         let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
         let body = import_body(&endpoint, &receipt);
@@ -1663,7 +1665,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_resume_over_an_armed_effect_keeps_bytes_and_blocks_abort_and_delete() {
-        let (h, endpoint, artifacts) = artifact_harness().await;
+        let (h, endpoint, artifacts, _node) = artifact_harness().await;
         let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
         let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
         let mut body = import_body(&endpoint, &receipt);
@@ -1756,7 +1758,7 @@ mod tests {
 
     #[tokio::test]
     async fn abandon_never_revokes_a_cleanup_claim_or_its_scratch_obligation() {
-        let (h, endpoint, artifacts) = artifact_harness().await;
+        let (h, endpoint, artifacts, _node) = artifact_harness().await;
         let (_receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
         let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
         let path = format!("/api/v1/projects/{}/transfer/import/abandon", dest.id);
@@ -2102,7 +2104,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_stale_resume_recovers_existing_scratch_as_cleanup_before_install() {
-        let (h, endpoint, artifacts) = artifact_harness().await;
+        let (h, endpoint, artifacts, _node) = artifact_harness().await;
         let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
         let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
         let mut body = import_body(&endpoint, &receipt);
@@ -2225,7 +2227,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_refused_pre_effect_reset_never_clears_the_destination() {
-        let (h, endpoint, artifacts) = artifact_harness().await;
+        let (h, endpoint, artifacts, _node) = artifact_harness().await;
         let (_receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
         let key = "pre";
         let claim = "2020-01-01T00:00:00.000Z";

@@ -21,10 +21,13 @@ use crate::AppState;
 pub(crate) const TOKEN: &str = "test-token";
 
 /// Shared by every `crate::api` test module (this one and
-/// `super::env_gate_tests`): the same router, state and temp dir.
+/// `super::env_gate_tests`): the same router, state, temp dir, and fake
+/// platform node (every project create/delete publishes through it, so the
+/// harness carries one the way production carries the supervised node).
 pub(crate) struct Harness {
     pub(crate) router: axum::Router,
     pub(crate) state: AppState,
+    pub(crate) node: crate::transfer::fakenode::FakeNode,
     pub(crate) dir: std::path::PathBuf,
     pub(crate) s3_objects:
         std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>,
@@ -44,7 +47,10 @@ impl Harness {
         // HEAD-readable object after PUT), while an empty store answers
         // exactly like the old LIST-only stub (empty listing, 404 objects).
         let (s3, s3_objects) = crate::testutil::spawn_stateful_s3_stub().await;
+        let node = crate::transfer::fakenode::FakeNode::spawn().await;
         let mut cfg = crate::config::config_for_tests();
+        cfg.source_listen_port = node.port();
+        cfg.source_internal_port = node.port();
         cfg.database_url = format!("sqlite:{}?mode=rwc", dir.join("noite.sqlite").display());
         cfg.s3_endpoint = s3.clone();
         cfg.s3_public_endpoint = s3;
@@ -90,6 +96,7 @@ impl Harness {
         Self {
             router,
             state,
+            node,
             dir,
             s3_objects,
         }
@@ -1060,36 +1067,47 @@ async fn caller_refs_refuse_hidden_preview_refs() {
     )
     .await;
     git(
-        &work,
+        &bare,
         &[
-            "push",
+            "fetch",
             "-q",
-            bare.to_str().expect("mirror path"),
+            work.to_str().expect("work path"),
             "HEAD:refs/heads/main",
             "HEAD:refs/heads/feature",
         ],
     )
     .await;
+    // The mirror syncs from the node, so seed through it: the CAS path for
+    // the visible branches…
+    crate::git::forge::publish_refname(&h.state, &app, "refs/heads/main", None, Some(&sha))
+        .await
+        .expect("publish main");
+    crate::git::forge::publish_refname(&h.state, &app, "refs/heads/feature", None, Some(&sha))
+        .await
+        .expect("publish feature");
     // A commit only the hidden workspace-preview ref carries: the sha a
     // deploy or environment row would disclose to a view-only caller.
     git(&work, &["commit", "-q", "--allow-empty", "-m", "wip"]).await;
     let preview_only = git(&work, &["rev-parse", "HEAD"]).await.trim().to_string();
+    // …and a direct push for the retired preview namespace, which no serving
+    // path publishes anymore (what an old runner left behind).
+    let repo = crate::source::identity::repo_name(&app.id);
     git(
         &work,
         &[
             "push",
             "-q",
-            bare.to_str().expect("mirror path"),
+            h.node
+                .repo_dir("noite", &repo)
+                .to_str()
+                .expect("node repo path"),
             "HEAD:refs/previews/user_1/feature",
         ],
     )
     .await;
-    // A bundle fetch leaves this behind in a rehydrated mirror.
-    std::fs::write(
-        bare.join("FETCH_HEAD"),
-        format!("{preview_only}\t\tbranch 'feature' of /tmp/x\n"),
-    )
-    .expect("fetch head");
+    // No FETCH_HEAD planting: the mirror syncs from the node on every read,
+    // so a sync rewrites FETCH_HEAD — the hidden-ref guard below is purely
+    // ref-name based, and these reads prove it.
 
     let preview = "refs/previews/user_1/feature";
     // git's DWIM expands the bare spelling to the same hidden ref.
@@ -1141,23 +1159,6 @@ async fn caller_refs_refuse_hidden_preview_refs() {
         );
         assert!(body.to_string().contains(fragment), "{name} -> {body}");
     }
-    // `git rev-parse` would reach the hidden tip through the pseudo-ref, so
-    // the pinned sha proves the fixture is real.
-    let raw = crate::host::exec::run_cmd(
-        "git",
-        &[
-            &format!("--git-dir={}", bare.display()),
-            "rev-parse",
-            "--verify",
-            "FETCH_HEAD",
-        ],
-        None,
-        &[],
-        std::time::Duration::from_secs(10),
-    )
-    .await
-    .expect("raw fetch head");
-    assert_eq!(raw.trim(), preview_only);
     let (status, body) = h
         .rest(
             "GET",
@@ -1319,17 +1320,31 @@ async fn branch_deploy_resolves_that_branchs_tip() {
     )
     .await;
     git(
-        &work,
+        &bare,
         &[
-            "push",
+            "fetch",
             "-q",
-            bare.to_str().expect("mirror path"),
+            work.to_str().expect("work path"),
             "main:refs/heads/main",
             "feature:refs/heads/feature",
         ],
     )
     .await;
     assert_ne!(main_sha, feature_sha);
+    // Through the node (the mirror syncs from it, so a direct mirror write
+    // would not survive the read): the CAS path server-side writes use.
+    crate::git::forge::publish_refname(&h.state, &app, "refs/heads/main", None, Some(&main_sha))
+        .await
+        .expect("publish main");
+    crate::git::forge::publish_refname(
+        &h.state,
+        &app,
+        "refs/heads/feature",
+        None,
+        Some(&feature_sha),
+    )
+    .await
+    .expect("publish feature");
 
     let prepared =
         crate::service::deploys::prepare_branch_deploy(&h.state, &app.id, "feature", Some("admin"))
@@ -1351,15 +1366,24 @@ async fn branch_deploy_resolves_that_branchs_tip() {
 
     // A name that looks like a sha is still a branch name.
     git(
-        &work,
+        &bare,
         &[
-            "push",
+            "fetch",
             "-q",
-            bare.to_str().expect("mirror path"),
+            work.to_str().expect("work path"),
             "HEAD:refs/heads/20240101",
         ],
     )
     .await;
+    crate::git::forge::publish_refname(
+        &h.state,
+        &app,
+        "refs/heads/20240101",
+        None,
+        Some(&feature_sha),
+    )
+    .await
+    .expect("publish dated branch");
     let dated = crate::service::deploys::prepare_branch_deploy(
         &h.state,
         &app.id,
@@ -1863,6 +1887,7 @@ async fn environment_create_suffixes_a_label_a_retired_row_holds() {
     git(&work, &["init", "-q", "--initial-branch=main", "."]).await;
     git(&work, &["add", "-A"]).await;
     git(&work, &["commit", "-qm", "init"]).await;
+    let sha = git(&work, &["rev-parse", "HEAD"]).await.trim().to_string();
     std::fs::create_dir_all(bare.parent().expect("mirror parent")).expect("mirror parent");
     git(
         &h.dir,
@@ -1876,16 +1901,24 @@ async fn environment_create_suffixes_a_label_a_retired_row_holds() {
     )
     .await;
     git(
-        &work,
+        &bare,
         &[
-            "push",
+            "fetch",
             "-q",
-            bare.to_str().expect("mirror path"),
+            work.to_str().expect("work path"),
             "HEAD:refs/heads/main",
             "HEAD:refs/heads/feature",
         ],
     )
     .await;
+    // The mirror syncs from the node, so the refs the create checks must
+    // live there (a direct mirror write would not survive the read).
+    crate::git::forge::publish_refname(&h.state, &app, "refs/heads/main", None, Some(&sha))
+        .await
+        .expect("publish main");
+    crate::git::forge::publish_refname(&h.state, &app, "refs/heads/feature", None, Some(&sha))
+        .await
+        .expect("publish feature");
     // The row a failed upgrade teardown left for the next boot.
     sqlx::query(
         "INSERT INTO environment (id, app_id, label, kind, git_ref, created_by, \

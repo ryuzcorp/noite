@@ -1229,16 +1229,9 @@ async fn cancel_pending_rename(
         ),
     )
     .await?;
-    // Reverse the forward pass's build-row migration: keys move back to the
-    // old prefix and any rows the forward pass staled stay terminal with a
-    // key the sweep can now delete.
-    crate::deploy::builds::on_slug_moved(
-        pool,
-        &app.id,
-        &format!("{}/{}/", crate::deploy::builds::INPUT_PREFIX, pending.to),
-        &format!("{}/{}/", crate::deploy::builds::INPUT_PREFIX, app.slug),
-    )
-    .await?;
+    // Queued build checks survive a rename untouched: their pins live on
+    // the platform node under the project id, so no build-row migration
+    // runs in either direction.
     // The forward move pointed every environment row (and its in-memory log
     // ring) at the target prefix; put them back on the app's slug, or preview
     // deploys keep writing into a prefix this call frees.
@@ -1597,8 +1590,8 @@ async fn rename_slugged(
         &format!("s3://{}/{}", cfg.s3_bucket, cfg.envs_prefix(new_slug)),
     )
     .await?;
-    // Pinned inputs of build checks: keyed by slug only to make the purge
-    // sweep trivial, so they follow the slug like every other app prefix.
+    // Pre-upgrade build-check input bundles (nothing writes here any more):
+    // move them with the slug so the purge sweep still drains them.
     move_s3_prefix(
         cfg,
         &format!(
@@ -1615,13 +1608,8 @@ async fn rename_slugged(
         ),
     )
     .await?;
-    crate::deploy::builds::on_slug_moved(
-        pool,
-        &app.id,
-        &format!("{}/{}/", crate::deploy::builds::INPUT_PREFIX, app.slug),
-        &format!("{}/{}/", crate::deploy::builds::INPUT_PREFIX, new_slug),
-    )
-    .await?;
+    // Queued build checks survive the rename untouched: their pins live on
+    // the platform node under the project id.
 
     // Carry the in-memory log rings to the new keys (`fleets/<slug>` and each
     // `slug.label` environment ring).
@@ -1693,8 +1681,8 @@ async fn rename_slugged(
         &format!("s3://{}/{}", cfg.s3_bucket, cfg.envs_prefix(new_slug)),
     )
     .await?;
-    // Pinned inputs of build checks: keyed by slug only to make the purge
-    // sweep trivial, so they follow the slug like every other app prefix.
+    // Pre-upgrade build-check input bundles (nothing writes here any more):
+    // move them with the slug so the purge sweep still drains them.
     move_s3_prefix(
         cfg,
         &format!(
@@ -1711,13 +1699,8 @@ async fn rename_slugged(
         ),
     )
     .await?;
-    crate::deploy::builds::on_slug_moved(
-        pool,
-        &app.id,
-        &format!("{}/{}/", crate::deploy::builds::INPUT_PREFIX, app.slug),
-        &format!("{}/{}/", crate::deploy::builds::INPUT_PREFIX, new_slug),
-    )
-    .await?;
+    // Queued build checks survive the re-sweep untouched (pins are
+    // project-id keyed on the platform node).
 
     // The slug (and every host under it) changed: push the table now.
     if let Err(e) = crate::edge::edge_table::push_routes(pool, cfg).await {

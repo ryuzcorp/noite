@@ -123,13 +123,15 @@ pub async fn checkout_into(
 /// Force-checkout `rev` from the bare mirror into `dest` (shared by storage
 /// preview and any other worktree materialization).
 pub async fn checkout_worktree(
+    pool: &sqlx::SqlitePool,
     cfg: &Config,
     slug: &str,
     rev: &str,
     dest: &std::path::Path,
 ) -> anyhow::Result<()> {
     let bare = bare_repo(cfg, slug);
-    // Ephemeral disk: pull the tip bundle then retry once. The test is the
+    // Ephemeral disk: sync the deploy mirror from the platform node, then
+    // retry once. The test is the
     // mirror's state, not `HEAD` alone: a hydrate that crashed between
     // `git init --bare` and its fetch leaves `HEAD` and no objects, and the
     // old check then sent every read at a mirror that could never serve
@@ -137,7 +139,7 @@ pub async fn checkout_worktree(
     // is never touched here, so a live deploy's `main` ref cannot be moved by
     // a read.
     if rehydrate::mirror_state(cfg, slug) != rehydrate::MirrorState::Ready {
-        rehydrate::ensure_deploy_mirror(cfg, slug).await?;
+        rehydrate::ensure_deploy_mirror(pool, cfg, slug).await?;
     }
     if rehydrate::mirror_state(cfg, slug) == rehydrate::MirrorState::Absent {
         anyhow::bail!("no bare mirror for {slug} yet");
@@ -367,6 +369,7 @@ mod tests {
     //! Checkout and tree reads against a real bare mirror.
 
     use super::*;
+    use crate::api::tests::Harness;
 
     /// A mirror that cannot serve the requested revision is a runtime error
     /// naming the mirror's state, never a panic: a debug assertion used to fire
@@ -375,22 +378,20 @@ mod tests {
     /// environment ref), so the failure has to come from the checkout itself.
     #[tokio::test]
     async fn a_checkout_of_a_missing_revision_names_the_mirror_state() {
-        let dir = std::env::temp_dir().join(format!("noite-src2-{}", crate::models::new_id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let mut cfg = crate::config::config_for_tests();
-        cfg.work_dir = dir.to_string_lossy().into_owned();
-        let bare = bare_repo(&cfg, "readybrew");
+        let h = Harness::new().await;
+        let cfg = &h.state.config;
+        let bare = bare_repo(cfg, "readybrew");
         std::fs::create_dir_all(bare.join("refs/heads")).expect("bare dir");
         std::fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").expect("head");
         std::fs::write(bare.join("refs/heads/main"), "0".repeat(40)).expect("main ref");
         assert_eq!(
-            crate::transfer::rehydrate::mirror_state(&cfg, "readybrew"),
+            crate::transfer::rehydrate::mirror_state(cfg, "readybrew"),
             crate::transfer::rehydrate::MirrorState::Ready,
             "a Ready mirror is never hydrated from a read"
         );
-        let dest = dir.join("dest");
+        let dest = h.dir.join("dest");
 
-        let err = checkout_worktree(&cfg, "readybrew", "no-such-rev", &dest)
+        let err = checkout_worktree(&h.state.pool, cfg, "readybrew", "no-such-rev", &dest)
             .await
             .expect_err("the revision does not exist");
 
@@ -399,7 +400,6 @@ mod tests {
             text.contains("no-such-rev") && text.contains("Ready"),
             "the error names the revision and the mirror state: {text}"
         );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A checkout against a half-hydrated mirror must try to finish the
@@ -408,29 +408,29 @@ mod tests {
     /// "unknown revision" — the mirror looked present forever.
     #[tokio::test]
     async fn a_checkout_retries_a_half_hydrated_mirror() {
-        let dir = std::env::temp_dir().join(format!("noite-src-{}", crate::models::new_id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let mut cfg = crate::config::config_for_tests();
-        cfg.work_dir = dir.to_string_lossy().into_owned();
+        let h = Harness::new().await;
+        h.seed_app("halfbrew").await;
+        let cfg = &h.state.config;
         // The debris: a bare repo with `HEAD` and no `main` ref.
-        let bare = bare_repo(&cfg, "halfbrew");
+        let bare = bare_repo(cfg, "halfbrew");
         std::fs::create_dir_all(bare.join("refs/heads")).expect("bare dir");
         std::fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").expect("head");
         assert_eq!(
-            crate::transfer::rehydrate::mirror_state(&cfg, "halfbrew"),
+            crate::transfer::rehydrate::mirror_state(cfg, "halfbrew"),
             crate::transfer::rehydrate::MirrorState::Incomplete
         );
-        let dest = dir.join("dest");
+        let dest = h.dir.join("dest");
 
-        let err = checkout_worktree(&cfg, "halfbrew", "main", &dest)
+        let err = checkout_worktree(&h.state.pool, cfg, "halfbrew", "main", &dest)
             .await
-            .expect_err("the hydrate cannot reach the store in a test");
+            .expect_err("the hydrate cannot reach the node in a test");
 
         // The error is the hydrate's, not a checkout of a mirror that has no
-        // objects: the retry happened.
+        // objects: the retry happened (the node sync fails with no node
+        // behind the test's loopback port).
         let text = format!("{err:#}");
         assert!(
-            text.contains("s3") || text.contains("transport") || text.contains("tip bundle"),
+            text.contains("fetch") || text.contains("token"),
             "the checkout tried to finish the hydrate: {text}"
         );
         for checkout_error in ["unknown revision", "not a valid object name"] {
@@ -439,7 +439,6 @@ mod tests {
                 "it failed in the hydrate, not in a checkout of an empty mirror: {text}"
             );
         }
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     const GIT_ENV: &[(&str, &str)] = &[
@@ -507,15 +506,13 @@ mod tests {
     /// the tree comes out with the modes and links git recorded.
     #[tokio::test]
     async fn a_stale_index_lock_in_the_mirror_does_not_fail_a_checkout() {
-        let dir = std::env::temp_dir().join(format!("noite-src-{}", crate::models::new_id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let mut cfg = crate::config::config_for_tests();
-        cfg.work_dir = dir.to_string_lossy().into_owned();
-        let bare = bare_mirror(&dir, "lockbrew").await;
+        let h = Harness::new().await;
+        let cfg = &h.state.config;
+        let bare = bare_mirror(&h.dir, "lockbrew").await;
         std::fs::write(bare.join("index.lock"), "").expect("stale lock");
 
-        let dest = dir.join("dest");
-        checkout_worktree(&cfg, "lockbrew", "refs/heads/main", &dest)
+        let dest = h.dir.join("dest");
+        checkout_worktree(&h.state.pool, cfg, "lockbrew", "refs/heads/main", &dest)
             .await
             .expect("a stale lock in the mirror is not the checkout's state");
 
@@ -536,7 +533,6 @@ mod tests {
                 std::path::Path::new("app.js")
             );
         }
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Two checkouts of one mirror at different revs, into different

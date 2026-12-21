@@ -1,18 +1,20 @@
-//! Rehydrate deploy bare mirrors from S3 tip bundles when the work dir is fresh.
+//! Rehydrate deploy bare mirrors from the platform node when the work dir is
+//! fresh.
 //!
-//! `git-http/{slug}.git` already hydrates on demand (`git_http::ensure_bare`);
-//! this covers the deploy/source mirror `repos/{slug}.git` the same way:
-//! any read of a missing mirror pulls the tip bundle then retries once.
-//! Boot calls `rehydrate_all` so fleets and source preview work immediately
-//! after a work-dir wipe (volume loss, host move) without a re-push.
+//! This covers the deploy/source mirror `repos/{slug}.git`: any read of a
+//! missing mirror syncs every ref from the project's node repo, then retries
+//! once. Boot calls `rehydrate_all` so fleets and source preview work
+//! immediately after a work-dir wipe (volume loss, host move) without a
+//! re-push. A project with no repo yet (never pushed) is success with
+//! `false`, like a missing tip was.
 use std::time::Duration;
 
 use crate::config::Config;
 use crate::db;
 use crate::{
     deploy::source,
-    git::tips,
-    host::{exec, s3},
+    host::exec,
+    source::{mirror, platform},
 };
 use sqlx::SqlitePool;
 
@@ -63,17 +65,25 @@ pub fn mirror_state(cfg: &Config, slug: &str) -> MirrorState {
     MirrorState::Incomplete
 }
 
-/// Ensure `repos/{slug}.git` exists with at least the tip commit.
-/// Returns true when it fetched something. Missing tip (never pushed) is
-/// success with `false` — callers treat that as "not deployed yet".
-pub async fn ensure_deploy_mirror(cfg: &Config, slug: &str) -> anyhow::Result<bool> {
+/// Ensure `repos/{slug}.git` exists with every ref the platform node serves.
+/// Returns true when it fetched something. A project with no row or no repo
+/// yet (never pushed) is success with `false` — callers treat that as "not
+/// deployed yet".
+pub async fn ensure_deploy_mirror(
+    pool: &SqlitePool,
+    cfg: &Config,
+    slug: &str,
+) -> anyhow::Result<bool> {
     let bare = source::bare_repo(cfg, slug);
     if mirror_state(cfg, slug) == MirrorState::Ready {
         return Ok(false);
     }
-    let Some(tip) = tips::head_main_bundle(cfg, slug).await? else {
+    let Some(app) = db::get_app_by_slug(pool, slug).await? else {
         return Ok(false);
     };
+    let token = platform::platform_operator_token(pool, cfg)
+        .await
+        .map_err(|e| anyhow::anyhow!("rehydrate has no operator token: {e:#}"))?;
     let root = exec::work_root(cfg);
     tokio::fs::create_dir_all(&bare).await.ok();
     tokio::fs::create_dir_all(&root).await.ok();
@@ -92,38 +102,14 @@ pub async fn ensure_deploy_mirror(cfg: &Config, slug: &str) -> anyhow::Result<bo
         )
         .await?;
     }
-    // Download the tip bundle to a temp file inside the work dir, then fetch
-    // it into the bare mirror (same refspec the deploy pipeline uses).
-    let tmp = root.join(format!(".rehydrate-{slug}-{}.bundle", tip.sha));
-    let uri = cfg.s3_uri(&tip.key);
-    if let Err(e) = s3::s3_cp_download(cfg, &uri, &tmp).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        anyhow::bail!("download tip bundle for {slug} failed: {e:#}");
-    }
-    let refspec = format!("+{}:refs/heads/main", tip.sha);
-    let Some(tmp_arg) = tmp.to_str() else {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        anyhow::bail!("bundle path is not valid UTF-8: {}", tmp.display());
-    };
-    let fetched = exec::run_cmd(
-        "git",
-        &[
-            &format!("--git-dir={}", bare.display()),
-            "fetch",
-            tmp_arg,
-            &refspec,
-        ],
-        Some(&root),
-        &[],
-        Duration::from_secs(60),
-    )
-    .await;
-    let _ = tokio::fs::remove_file(&tmp).await;
-    fetched?;
+    // Every ref the node serves, pruning refs a delete removed (the same
+    // refspec the post-push sync uses, so an interrupted hydrate converges
+    // by fetching again).
+    mirror::sync_mirror(cfg, &token, &app.id, &bare).await?;
     // Only now is the mirror complete: the marker is what stops a half-fetched
     // repo from ever looking present again.
-    let _ = tokio::fs::write(bare.join(MARKER), &tip.sha).await;
-    tracing::info!(slug, sha = %&tip.sha[..12.min(tip.sha.len())], "rehydrated deploy mirror from S3 tip");
+    let _ = tokio::fs::write(bare.join(MARKER), "node-synced").await;
+    tracing::info!(slug, "rehydrated deploy mirror from the platform node");
     Ok(true)
 }
 
@@ -138,7 +124,7 @@ pub async fn rehydrate_all(pool: &SqlitePool, cfg: &Config) {
         }
     };
     for app in &apps {
-        if let Err(e) = ensure_deploy_mirror(cfg, &app.slug).await {
+        if let Err(e) = ensure_deploy_mirror(pool, cfg, &app.slug).await {
             tracing::warn!(slug = %app.slug, error = %e, "rehydrate deploy mirror failed");
         }
     }

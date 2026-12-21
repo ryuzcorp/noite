@@ -164,6 +164,15 @@ pub async fn deployed_wrangler(
     if let Some(json) = app.deployed_config.as_deref() {
         return Ok(Some(serde_json::from_str(json)?));
     }
+    // Cold mirror (never synced, or wiped): nothing was ever pushed, so
+    // there is no source tree to read a wrangler config from. This is the
+    // same "nothing to read yet" as an empty repo — not a failure.
+    if !crate::git::git_http::http_bare(cfg, &app.slug)
+        .join("HEAD")
+        .exists()
+    {
+        return Ok(None);
+    }
     let bare = forge::read_mirror_cfg(cfg, &app.slug).await?;
     let Some(rev) = forge::read_rev(&bare, app, None).await? else {
         return Ok(None);
