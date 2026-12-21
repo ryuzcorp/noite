@@ -46,8 +46,17 @@ pub async fn ensure_schema(pool: &sqlx::SqlitePool) -> Result<(), sqlx::Error> {
 /// The configured webhook secret, injected through [`router`]. An empty
 /// secret refuses every delivery (an HMAC under an empty key proves
 /// nothing), so a misconfigured install fails closed.
-#[derive(Clone, Debug)]
+///
+/// `Debug` is redacted by hand: the secret must never land in a log line,
+/// a panic, or an error chain that formats the secret.
+#[derive(Clone)]
 pub struct WebhookSecret(std::sync::Arc<[u8]>);
+
+impl std::fmt::Debug for WebhookSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("WebhookSecret").field(&"<redacted>").finish()
+    }
+}
 
 impl WebhookSecret {
     pub fn new(secret: Vec<u8>) -> Self {
@@ -382,6 +391,17 @@ mod tests {
             .expect("pool");
         ensure_schema(&pool).await.expect("schema");
         pool
+    }
+
+    #[test]
+    fn secrets_never_render() {
+        let rendered = format!(
+            "{:?} {:?}",
+            WebhookSecret::new(b"super-secret".to_vec()),
+            crate::source::client::ArtifactsHost::new("http://127.0.0.1:9", "operator-token"),
+        );
+        assert!(!rendered.contains("super-secret"), "{rendered}");
+        assert!(!rendered.contains("operator-token"), "{rendered}");
     }
 
     #[test]

@@ -17,11 +17,23 @@ use super::identity::NAMESPACE;
 
 /// The host control surface one platform node answers. Every method takes the
 /// namespace explicitly; the runner always passes [`NAMESPACE`].
-#[derive(Debug, Clone)]
+///
+/// `Debug` is redacted by hand: the operator token must never land in a log
+/// line, a panic, or an error chain that formats the client.
+#[derive(Clone)]
 pub struct ArtifactsHost {
     client: reqwest::Client,
     base: String,
     token: String,
+}
+
+impl std::fmt::Debug for ArtifactsHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ArtifactsHost")
+            .field("base", &self.base)
+            .field("token", &"<redacted>")
+            .finish()
+    }
 }
 
 impl ArtifactsHost {
