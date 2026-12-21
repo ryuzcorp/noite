@@ -1247,11 +1247,20 @@ mod tests {
         .unwrap_or_else(|e| panic!("git {args:?}: {e:#}"))
     }
 
-    async fn seed_main(h: &Harness, slug: &str, message: &str) -> String {
+    async fn seed_main(
+        h: &Harness,
+        slug: &str,
+        message: &str,
+    ) -> (String, crate::source::mirror::FakeNode) {
         let app = crate::db::get_app_by_slug(&h.state.pool, slug)
             .await
             .expect("app row")
             .expect("app seeded");
+        // The test's platform node: outlives the publish below and every
+        // mirror read the deployment/tree paths do after.
+        let fake = crate::source::mirror::FakeNode::seed(&h.dir, &app.id)
+            .await
+            .expect("fake node");
         let work = h.dir.join(format!("work-{slug}"));
         std::fs::create_dir_all(work.join("src")).expect("worktree");
         std::fs::write(work.join("src/index.ts"), "export const a = 1;\n").expect("source");
@@ -1275,7 +1284,7 @@ mod tests {
         crate::git::forge::publish_ref(&h.state, &app, "main", None, Some(&sha))
             .await
             .expect("publish main");
-        sha
+        (sha, fake)
     }
 
     #[tokio::test]
@@ -1976,7 +1985,7 @@ mod tests {
     async fn deployment_metadata_and_cancel_over_v1() {
         let h = Harness::new().await;
         let app = h.seed_app("deploymeta").await;
-        let sha = seed_main(&h, "deploymeta", "feat: first line\n\nbody text").await;
+        let (sha, _fake) = seed_main(&h, "deploymeta", "feat: first line\n\nbody text").await;
         let (_deployer, deployer_bearer) = grant(
             &h,
             &[Scope::ProjectRead, Scope::ProjectDeploy],
@@ -2292,7 +2301,7 @@ mod tests {
     async fn slug_works_on_non_self_resolving_routes() {
         let h = Harness::new().await;
         let app = h.seed_app("slugroutes").await;
-        let _sha = seed_main(&h, "slugroutes", "feat: slug routes").await;
+        let (_sha, _fake) = seed_main(&h, "slugroutes", "feat: slug routes").await;
         let (_p, bearer) = grant(
             &h,
             &[Scope::ProjectRead, Scope::ProjectDeploy],

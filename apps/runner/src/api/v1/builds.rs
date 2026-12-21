@@ -166,9 +166,22 @@ mod tests {
     }
 
     /// A project with one commit on `refs/drafts/<draft>` in the push mirror,
-    /// published through the same CAS path a server-side commit uses.
-    async fn seed_draft(h: &Harness, slug: &str, draft: &str) -> (crate::models::App, String) {
+    /// published through the same CAS path a server-side commit uses. The
+    /// returned fake is the test's platform node: it must stay alive (keep
+    /// the binding) until the test's last mirror read or publish.
+    async fn seed_draft(
+        h: &Harness,
+        slug: &str,
+        draft: &str,
+    ) -> (
+        crate::models::App,
+        String,
+        crate::source::mirror::FakeNode,
+    ) {
         let app = h.seed_app(slug).await;
+        let _fake = crate::source::mirror::FakeNode::seed(&h.dir, &app.id)
+            .await
+            .expect("fake node");
         let work = h.dir.join(format!("work-{slug}-{draft}"));
         std::fs::create_dir_all(work.join("src")).expect("worktree");
         std::fs::write(work.join("src/index.ts"), "export const a = 1;\n").expect("source");
@@ -193,7 +206,7 @@ mod tests {
         crate::git::forge::publish_refname(&h.state, &app, &refname, None, Some(&sha))
             .await
             .expect("publish draft");
-        (app, sha)
+        (app, sha, _fake)
     }
 
     async fn grant_token(h: &Harness, scopes: &str, project: &str) -> String {
@@ -305,7 +318,7 @@ mod tests {
     #[tokio::test]
     async fn admission_rejects_bad_inputs_and_scopes() {
         let h = Harness::new().await;
-        let (app, sha) = seed_draft(&h, "builds-bad", "d1").await;
+        let (app, sha, _fake) = seed_draft(&h, "builds-bad", "d1").await;
         let reader = grant_token(&h, r#"["project:read"]"#, &app.id).await;
         let deploy = grant_token(&h, r#"["project:deploy"]"#, &app.id).await;
         let base = format!("/api/v1/projects/{}/builds", app.id);
@@ -363,7 +376,7 @@ mod tests {
     #[tokio::test]
     async fn admission_pins_exact_source_and_replays_without_deploy_state() {
         let h = Harness::new().await;
-        let (app, sha) = seed_draft(&h, "builds-pin", "d1").await;
+        let (app, sha, _fake) = seed_draft(&h, "builds-pin", "d1").await;
         let token = grant_token(&h, r#"["project:deploy"]"#, &app.id).await;
         let base = format!("/api/v1/projects/{}/builds", app.id);
 
@@ -423,8 +436,8 @@ mod tests {
     #[tokio::test]
     async fn reused_key_with_different_body_is_a_typed_conflict() {
         let h = Harness::new().await;
-        let (app, _) = seed_draft(&h, "builds-conflict", "d1").await;
-        let (_, _) = seed_draft(&h, "builds-conflict-d2", "d2").await;
+        let (app, _, _fake) = seed_draft(&h, "builds-conflict", "d1").await;
+        let (_, _, _fake2) = seed_draft(&h, "builds-conflict-d2", "d2").await;
         let token = grant_token(&h, r#"["project:deploy"]"#, &app.id).await;
         let base = format!("/api/v1/projects/{}/builds", app.id);
         // Publish d2 on the same app.
@@ -448,7 +461,7 @@ mod tests {
     #[tokio::test]
     async fn per_project_queue_cap_and_reads_are_typed_and_confined() {
         let h = Harness::new().await;
-        let (app, sha) = seed_draft(&h, "builds-cap", "d1").await;
+        let (app, sha, _fake) = seed_draft(&h, "builds-cap", "d1").await;
         let token = grant_token(&h, r#"["project:deploy"]"#, &app.id).await;
         let base = format!("/api/v1/projects/{}/builds", app.id);
 
@@ -528,7 +541,7 @@ mod tests {
     #[tokio::test]
     async fn restart_recovery_is_stale_and_queue_sweep_fails_old_rows() {
         let h = Harness::new().await;
-        let (app, sha) = seed_draft(&h, "builds-recover", "d1").await;
+        let (app, sha, _fake) = seed_draft(&h, "builds-recover", "d1").await;
         let now = now_iso();
         let id = crate::models::new_id();
         sqlx::query(
@@ -811,7 +824,7 @@ mod tests {
     #[tokio::test]
     async fn replay_after_expiry_is_typed_gone() {
         let h = Harness::new().await;
-        let (app, _) = seed_draft(&h, "builds-expire", "d1").await;
+        let (app, _, _fake) = seed_draft(&h, "builds-expire", "d1").await;
         let token = grant_token(&h, r#"["project:deploy"]"#, &app.id).await;
         let base = format!("/api/v1/projects/{}/builds", app.id);
         let (status, body) = req(&h, "POST", &base, &token, Some(start_body("d1", "exp-1"))).await;

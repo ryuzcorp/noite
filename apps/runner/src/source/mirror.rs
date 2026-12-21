@@ -74,6 +74,68 @@ fn test_remote(app_id: &str) -> Option<String> {
         .cloned()
 }
 
+/// A fake platform node for tests above the transport: one bare repo per
+/// app, wired through the [`set_test_remote`] seam so `node_tip`,
+/// `push_objects` and mirror syncs drive the real `git fetch`/`push`
+/// transport with no Cello node. This is the one shared fake — the forge
+/// harness, the API suites and the transfer tests all seed through here.
+/// Dropping the fake unpoints the seam, so a later test can never steer
+/// into a deleted dir.
+#[cfg(test)]
+pub struct FakeNode {
+    app_id: String,
+}
+
+#[cfg(test)]
+impl FakeNode {
+    /// Create the bare repo under `dir` and point `app_id` at it for the
+    /// guard's lifetime.
+    pub async fn seed(dir: &Path, app_id: &str) -> anyhow::Result<Self> {
+        let node = dir.join(format!("fakenode-{app_id}.git"));
+        let out = Command::new("git")
+            .arg("init")
+            .arg("--quiet")
+            .arg("--bare")
+            .arg("--initial-branch=main")
+            .arg(&node)
+            .output()
+            .await?;
+        if !out.status.success() {
+            anyhow::bail!(
+                "git init --bare failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        // HEAD stays unborn (the node has no checkout): deleting the
+        // default branch is allowed, like on the real node.
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&node)
+            .arg("symbolic-ref")
+            .arg("HEAD")
+            .arg("refs/heads/_fake-unborn")
+            .output()
+            .await?;
+        if !out.status.success() {
+            anyhow::bail!(
+                "fake node unborn HEAD failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        set_test_remote(app_id, node.to_str().expect("node path"));
+        Ok(Self {
+            app_id: app_id.to_string(),
+        })
+    }
+}
+
+#[cfg(test)]
+impl Drop for FakeNode {
+    fn drop(&mut self) {
+        remove_test_remote(&self.app_id);
+    }
+}
+
 /// Smart-HTTP remote of one project repo on the platform node.
 pub fn project_remote(cfg: &Config, app_id: &str) -> String {
     if let Some(remote) = test_remote(app_id) {
