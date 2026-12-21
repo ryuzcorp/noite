@@ -2582,6 +2582,18 @@ enum Delivery {
     Unknown { code: String, message: String },
 }
 
+/// The project-mail delivery code for one SMTP outcome. The shared submit
+/// path distinguishes a permanent RCPT 5xx (`RECIPIENT_REJECTED`) for the
+/// instance route, but the project runtime contract predates that code, so
+/// project deliveries — bodies and `email_log` rows alike — keep reporting
+/// `UPSTREAM_ERROR` there.
+fn project_outcome_code(outcome: &email::RecipientOutcome) -> String {
+    match outcome.code.as_deref() {
+        Some("RECIPIENT_REJECTED") | None => "UPSTREAM_ERROR".to_string(),
+        Some(code) => code.to_string(),
+    }
+}
+
 /// The Void runtime outcome shape both engines answer: `{ok: true, ids,
 /// operationId}` when every recipient was accepted, `{ok: false,
 /// deliveries, operationId}` otherwise. The platform proxy forwards the
@@ -3137,10 +3149,7 @@ async fn handle_send(state: &AppState, app: &App, body: &Map<String, Value>) -> 
                         message_id: outcome.message_id.clone().unwrap_or_default(),
                     },
                     Some(outcome) => {
-                        let code = outcome
-                            .code
-                            .clone()
-                            .unwrap_or_else(|| "UPSTREAM_ERROR".to_string());
+                        let code = project_outcome_code(outcome);
                         let message = outcome
                             .message
                             .clone()
@@ -3375,10 +3384,7 @@ async fn handle_platform_send(state: &AppState, app: &App, body: &Map<String, Va
                     message_id: outcome.message_id.clone().unwrap_or_default(),
                 },
                 Some(outcome) => {
-                    let code = outcome
-                        .code
-                        .clone()
-                        .unwrap_or_else(|| "UPSTREAM_ERROR".to_string());
+                    let code = project_outcome_code(outcome);
                     let message = outcome
                         .message
                         .clone()
@@ -4310,6 +4316,7 @@ mod tests {
 
     async fn sink_conn(
         stream: TcpStream,
+        rcpt_reply: &'static str,
         data: Arc<Mutex<Vec<String>>>,
         mail_from: Arc<Mutex<Vec<String>>>,
         rcpt: Arc<Mutex<Vec<String>>>,
@@ -4353,7 +4360,9 @@ mod tests {
                     rcpt.lock()
                         .expect("sink rcpt")
                         .push(line.trim().to_string());
-                    let _ = write.write_all(b"250 2.1.5 ok\r\n").await;
+                    let _ = write
+                        .write_all(format!("{rcpt_reply}\r\n").as_bytes())
+                        .await;
                 } else if upper == "DATA" {
                     in_data = true;
                     let _ = write.write_all(b"354 end with .\r\n").await;
@@ -4423,7 +4432,7 @@ mod tests {
         PlatformProxyGuard { _server: server }
     }
 
-    async fn start_sink() -> Sink {
+    async fn start_sink(rcpt_reply: &'static str) -> Sink {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind sink");
         let port = listener.local_addr().expect("sink addr").port();
         let data = Arc::new(Mutex::new(Vec::new()));
@@ -4433,7 +4442,7 @@ mod tests {
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let (d, f, r) = (d.clone(), f.clone(), r.clone());
-                tokio::spawn(sink_conn(stream, d, f, r));
+                tokio::spawn(sink_conn(stream, rcpt_reply, d, f, r));
             }
         });
         Sink {
@@ -4591,7 +4600,7 @@ mod tests {
 
     #[tokio::test]
     async fn verified_policy_rejects_unverified_and_any_policy_sends_real_mime() {
-        let sink = start_sink().await;
+        let sink = start_sink("250 2.1.5 ok").await;
         let (state, _) = test_state(Some(sink.port), EmailRecipientsPolicy::Verified).await;
         insert_app(&state, "app_1", "app-one").await;
         let app = db::get_app(&state.pool, "app_1").await.unwrap().unwrap();
@@ -4661,10 +4670,51 @@ mod tests {
         );
     }
 
+    /// A permanent 5xx on RCPT stays `UPSTREAM_ERROR` on the project path:
+    /// the shared submitter's `RECIPIENT_REJECTED` code is the instance
+    /// route's vocabulary only, and project bodies and `email_log` rows
+    /// keep the code project clients already match on.
+    #[tokio::test]
+    async fn project_send_keeps_upstream_error_on_permanent_rcpt_refusal() {
+        let sink = start_sink("550 5.1.1 user unknown").await;
+        let (state, _) = test_state(Some(sink.port), EmailRecipientsPolicy::Any).await;
+        insert_app(&state, "app_1", "app-one").await;
+        let app = db::get_app(&state.pool, "app_1").await.unwrap().unwrap();
+        let (status, body) = body_json(
+            handle_send(
+                &state,
+                &app,
+                &send_body(
+                    "app-one@mail.example.test",
+                    "gone@example.org",
+                    Some("idem-550"),
+                    "Hello",
+                ),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ok"], false, "{body}");
+        assert_eq!(
+            body["deliveries"][0]["error"]["code"], "UPSTREAM_ERROR",
+            "{body}"
+        );
+        let rows: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT status, error_code FROM email_log WHERE project_id = 'app_1'")
+                .fetch_all(&state.pool)
+                .await
+                .expect("log rows");
+        assert_eq!(
+            rows,
+            vec![("failed".to_string(), Some("UPSTREAM_ERROR".to_string()))]
+        );
+    }
+
     #[tokio::test]
     async fn allow_verifies_then_sends_and_creator_fallback_registers_on_first_allow() {
         let _lock = PLATFORM_PROXY_TEST_LOCK.lock().await;
-        let sink = start_sink().await;
+        let sink = start_sink("250 2.1.5 ok").await;
         let (state, _) = test_state(Some(sink.port), EmailRecipientsPolicy::Verified).await;
         let _proxy = start_platform_proxy(&state).await;
         insert_app(&state, "app_1", "app-one").await;
@@ -4737,7 +4787,7 @@ mod tests {
     #[tokio::test]
     async fn creator_display_email_registers_at_project_creation() {
         let _lock = PLATFORM_PROXY_TEST_LOCK.lock().await;
-        let sink = start_sink().await;
+        let sink = start_sink("250 2.1.5 ok").await;
         let (state, _) = test_state(Some(sink.port), EmailRecipientsPolicy::Verified).await;
         let _proxy = start_platform_proxy(&state).await;
         insert_app(&state, "app_1", "app-one").await;
@@ -4762,7 +4812,7 @@ mod tests {
 
     #[tokio::test]
     async fn monthly_and_minute_quotas_count_attempts_and_fail_with_quota_exceeded() {
-        let sink = start_sink().await;
+        let sink = start_sink("250 2.1.5 ok").await;
         let (state, _) = test_state(Some(sink.port), EmailRecipientsPolicy::Any).await;
         insert_app(&state, "app_1", "app-one").await;
         let app = db::get_app(&state.pool, "app_1").await.unwrap().unwrap();
@@ -4841,7 +4891,7 @@ mod tests {
 
     #[tokio::test]
     async fn idempotency_key_matches_void_character_set_and_error_code() {
-        let sink = start_sink().await;
+        let sink = start_sink("250 2.1.5 ok").await;
         let (state, _) = test_state(Some(sink.port), EmailRecipientsPolicy::Any).await;
         insert_app(&state, "app_1", "app-one").await;
         let app = db::get_app(&state.pool, "app_1").await.unwrap().unwrap();
@@ -4874,7 +4924,7 @@ mod tests {
 
     #[tokio::test]
     async fn idempotency_replays_and_conflicts_for_thirty_days() {
-        let sink = start_sink().await;
+        let sink = start_sink("250 2.1.5 ok").await;
         let (state, _) = test_state(Some(sink.port), EmailRecipientsPolicy::Any).await;
         insert_app(&state, "app_1", "app-one").await;
         let app = db::get_app(&state.pool, "app_1").await.unwrap().unwrap();
@@ -4933,7 +4983,7 @@ mod tests {
         let fixture_b = include_bytes!("../../../tests/fixtures/void-email/nested-b.eml");
         let fixture_other = include_bytes!("../../../tests/fixtures/void-email/nested-other.eml");
         assert_ne!(&fixture_a[..], &fixture_b[..]);
-        let sink = start_sink().await;
+        let sink = start_sink("250 2.1.5 ok").await;
         let (state, _) = test_state(Some(sink.port), EmailRecipientsPolicy::Any).await;
         insert_app(&state, "app_1", "app-one").await;
         let app = db::get_app(&state.pool, "app_1").await.unwrap().unwrap();
@@ -5013,7 +5063,7 @@ mod tests {
 
     #[tokio::test]
     async fn alias_domain_verification_and_invalid_from() {
-        let sink = start_sink().await;
+        let sink = start_sink("250 2.1.5 ok").await;
         let (state, dns) = test_state(Some(sink.port), EmailRecipientsPolicy::Any).await;
         insert_app(&state, "app_1", "app-one").await;
         let app = db::get_app(&state.pool, "app_1").await.unwrap().unwrap();
@@ -5143,7 +5193,7 @@ mod tests {
 
     #[tokio::test]
     async fn operator_email_routes_use_preview_then_apply() {
-        let sink = start_sink().await;
+        let sink = start_sink("250 2.1.5 ok").await;
         let (state, _) = test_state(Some(sink.port), EmailRecipientsPolicy::Verified).await;
         insert_app(&state, "app_1", "app-one").await;
         let auth = OperatorAuth {
@@ -5223,7 +5273,7 @@ mod tests {
     #[tokio::test]
     async fn verification_mail_cooldown_and_fragment_confirm_page() {
         let _lock = PLATFORM_PROXY_TEST_LOCK.lock().await;
-        let sink = start_sink().await;
+        let sink = start_sink("250 2.1.5 ok").await;
         let (state, _) = test_state(Some(sink.port), EmailRecipientsPolicy::Verified).await;
         let _proxy = start_platform_proxy(&state).await;
         insert_app(&state, "app_1", "app-one").await;
@@ -5273,7 +5323,7 @@ mod tests {
 
     #[tokio::test]
     async fn idempotency_pending_replays_unknown_and_unsafe_mime_refused() {
-        let sink = start_sink().await;
+        let sink = start_sink("250 2.1.5 ok").await;
         let (state, _) = test_state(Some(sink.port), EmailRecipientsPolicy::Any).await;
         insert_app(&state, "app_1", "app-one").await;
         let app = db::get_app(&state.pool, "app_1").await.unwrap().unwrap();
@@ -5317,7 +5367,7 @@ mod tests {
 
     #[tokio::test]
     async fn reserved_names_sender_and_admin_managed_domains() {
-        let sink = start_sink().await;
+        let sink = start_sink("250 2.1.5 ok").await;
         let (state, _) = test_state(Some(sink.port), EmailRecipientsPolicy::Any).await;
         insert_app(&state, "app_1", "app-one").await;
         let app = db::get_app(&state.pool, "app_1").await.unwrap().unwrap();

@@ -27,16 +27,21 @@ use crate::api::v1::V1RouteExt;
 use crate::authority::{self, Access, Resource, Scope};
 use crate::{email, AppState};
 
-/// Extra `headers` entries the instance route forwards. Case-insensitive
-/// match; anything else is refused with `invalid_argument`. Covers what
-/// Outer sends today: one-click unsubscribes on alert mail, and the
-/// per-app tag on notify mail.
-const ALLOWED_HEADERS: &[&str] = &[
-    "list-unsubscribe",
-    "list-unsubscribe-post",
-    "reply-to",
-    "x-outer-app",
-];
+/// The canonical wire casing for one allowlisted extra header, keyed by its
+/// lowercase form. The body is a JSON object, so `X-Outer-App` next to
+/// `x-outer-app` would otherwise both be emitted; names are matched
+/// case-insensitively, case-variant duplicates are refused, and the
+/// canonical form is what goes on the wire. Covers what Outer sends today:
+/// one-click unsubscribes on alert mail, and the per-app tag on notify mail.
+fn canonical_header_name(lower: &str) -> Option<&'static str> {
+    match lower {
+        "list-unsubscribe" => Some("List-Unsubscribe"),
+        "list-unsubscribe-post" => Some("List-Unsubscribe-Post"),
+        "reply-to" => Some("Reply-To"),
+        "x-outer-app" => Some("X-Outer-App"),
+        _ => None,
+    }
+}
 
 const LOG_RETENTION_DAYS: i64 = 30;
 const MAX_NAME_CHARS: usize = 200;
@@ -155,16 +160,21 @@ fn header_word(value: &str) -> String {
     }
 }
 
-/// Quote a display name when it carries specials; the caller already refused
-/// line breaks, so quoting cannot smuggle a header.
-fn quote_name(name: &str) -> String {
+/// Format a display name for a `From:` header: plain names pass through
+/// (quoted when they carry ASCII specials), anything else becomes one bare
+/// RFC 2047 encoded-word. An encoded-word must never be quoted — MUAs
+/// render the quotes literally. The caller already refused line breaks, so
+/// quoting cannot smuggle a header.
+fn format_display_name(name: &str) -> String {
     if name
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b' ' || b == b'-' || b == b'.')
     {
         name.to_string()
-    } else {
+    } else if name.is_ascii() {
         format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        header_word(name)
     }
 }
 
@@ -206,7 +216,7 @@ fn build_mime(input: &MimeInput<'_>) -> Vec<u8> {
     let mut raw = String::new();
     raw.push_str(&format!(
         "From: {} <{}>\r\n",
-        quote_name(&header_word(input.from_name)),
+        format_display_name(input.from_name),
         input.from_address
     ));
     raw.push_str(&format!("To: {}\r\n", input.to));
@@ -393,14 +403,24 @@ async fn instance_send_handler(
         }
     }
     let mut extra: Vec<(String, String)> = Vec::with_capacity(parsed.headers.len());
+    let mut seen: Vec<String> = Vec::with_capacity(parsed.headers.len());
     for (name, value) in &parsed.headers {
-        if !ALLOWED_HEADERS.contains(&name.to_ascii_lowercase().as_str()) {
+        let lower = name.to_ascii_lowercase();
+        let Some(canonical) = canonical_header_name(&lower) else {
             return refusal(
                 StatusCode::BAD_REQUEST,
                 "invalid_argument",
                 format!("header {name:?} is not allowlisted"),
             );
+        };
+        if seen.contains(&lower) {
+            return refusal(
+                StatusCode::BAD_REQUEST,
+                "invalid_argument",
+                format!("header {name:?} duplicates another header"),
+            );
         }
+        seen.push(lower);
         if value.chars().count() > MAX_HEADER_VALUE_CHARS || has_line_break(value) {
             return refusal(
                 StatusCode::BAD_REQUEST,
@@ -408,7 +428,7 @@ async fn instance_send_handler(
                 format!("header {name:?} must be at most 2000 characters with no line breaks"),
             );
         }
-        extra.push((name.clone(), value.clone()));
+        extra.push((canonical.to_string(), value.clone()));
     }
     let raw = build_mime(&MimeInput {
         from_name: &from_name,
@@ -532,6 +552,30 @@ async fn instance_send_handler(
         .bind(&cutoff)
         .execute(&mut *tx)
         .await;
+    // Reserve one pending attempt row under the same write lock: the budget
+    // read above and this row land atomically, so concurrent sends serialize
+    // on BEGIN IMMEDIATE and each sees the earlier sends' pending rows —
+    // exactly the budget fits, never more. The row is updated to its final
+    // state after the relay answers, the way the verification-mail reserve
+    // does.
+    if let Err(e) = sqlx::query(
+        "INSERT INTO instance_email_log \
+         (operation_id, timestamp, recipient, status, error_code) \
+         VALUES (?, ?, ?, 'attempt_started', NULL)",
+    )
+    .bind(&operation_id)
+    .bind(&now_iso)
+    .bind(&to)
+    .execute(&mut *tx)
+    .await
+    {
+        tracing::error!(error = %e, "instance email attempt reserve failed");
+        return refusal(
+            StatusCode::BAD_GATEWAY,
+            "upstream_error",
+            "email store unavailable".to_string(),
+        );
+    }
     if let Err(e) = tx.commit().await {
         tracing::error!(error = %e, "instance email reservation commit failed");
         return refusal(
@@ -578,14 +622,11 @@ async fn instance_send_handler(
         }
     };
     if let Err(e) = sqlx::query(
-        "INSERT INTO instance_email_log (operation_id, timestamp, recipient, status, error_code) \
-         VALUES (?, ?, ?, ?, ?)",
+        "UPDATE instance_email_log SET status = ?, error_code = ? WHERE operation_id = ?",
     )
-    .bind(&operation_id)
-    .bind(&now_iso)
-    .bind(&to)
     .bind(status_text)
     .bind(error_code)
+    .bind(&operation_id)
     .execute(&state.pool)
     .await
     {
@@ -908,6 +949,105 @@ mod tests {
         let (status, body, _) = post(&harness, Some(&other), evil).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
         harness.finish().await;
+    }
+
+    /// Concurrent sends serialize on the reservation lock: with a budget of
+    /// 3, four simultaneous sends admit exactly three and refuse the fourth,
+    /// because each admitted send's pending row is visible to the next.
+    #[tokio::test]
+    async fn concurrent_sends_fit_exactly_the_budget() {
+        let (harness, _sink, bearer) = mail_harness("250 2.1.5 ok", 3).await;
+        let f0 = post(&harness, Some(&bearer), send_body("user0@example.com"));
+        let f1 = post(&harness, Some(&bearer), send_body("user1@example.com"));
+        let f2 = post(&harness, Some(&bearer), send_body("user2@example.com"));
+        let f3 = post(&harness, Some(&bearer), send_body("user3@example.com"));
+        let (a, b, c, d) = tokio::join!(f0, f1, f2, f3);
+        let mut oks = 0;
+        let mut limited = 0;
+        for (status, body, _) in [a, b, c, d] {
+            match status {
+                StatusCode::OK => oks += 1,
+                StatusCode::TOO_MANY_REQUESTS => {
+                    limited += 1;
+                    assert_eq!(body["code"], "rate_limited", "{body}");
+                }
+                other => panic!("unexpected status {other}: {body}"),
+            }
+        }
+        assert_eq!((oks, limited), (3, 1));
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM instance_email_log")
+            .fetch_one(&harness.state.pool)
+            .await
+            .expect("log count");
+        assert_eq!(count, 3);
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn case_variant_duplicate_headers_are_refused() {
+        let (harness, _sink, bearer) = mail_harness("250 2.1.5 ok", 60).await;
+        let body: Value = serde_json::from_str(
+            r#"{
+                "from": {"name": "Outer", "address": "hello@mail.example.test"},
+                "to": "a@example.com",
+                "subject": "s",
+                "text": "t",
+                "headers": {"X-Outer-App": "shop", "x-outer-app": "shop"}
+            }"#,
+        )
+        .expect("body");
+        let (status, refused, _) = post(&harness, Some(&bearer), body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert_eq!(refused["code"], "invalid_argument", "{refused}");
+        // One canonical emission for a lone mixed-case name.
+        let lone: Value = serde_json::from_str(
+            r#"{
+                "from": {"name": "Outer", "address": "hello@mail.example.test"},
+                "to": "b@example.com",
+                "subject": "s",
+                "text": "t",
+                "headers": {"x-outer-app": "shop"}
+            }"#,
+        )
+        .expect("body");
+        let (status, _, _) = post(&harness, Some(&bearer), lone).await;
+        assert_eq!(status, StatusCode::OK);
+        harness.finish().await;
+    }
+
+    #[test]
+    fn display_names_quote_ascii_only_and_encode_the_rest_bare() {
+        assert_eq!(format_display_name("Outer"), "Outer");
+        assert_eq!(format_display_name("O'Brien"), "\"O'Brien\"");
+        let encoded = format_display_name("Jürgen Müller");
+        assert!(
+            encoded.starts_with("=?UTF-8?B?") && encoded.ends_with("?="),
+            "{encoded}"
+        );
+        assert!(
+            !encoded.contains('"'),
+            "an encoded-word must never be quoted: {encoded}"
+        );
+        let mime = build_mime(&MimeInput {
+            from_name: "Jürgen Müller",
+            from_address: "hello@mail.example.test",
+            to: "a@example.com",
+            subject: "s",
+            text: "t",
+            html: None,
+            headers: &[],
+            operation_id: "op-1",
+        });
+        let text = String::from_utf8(mime).expect("mime is text");
+        let from_line = text
+            .lines()
+            .find(|line| line.starts_with("From: "))
+            .expect("From line");
+        assert!(
+            from_line.starts_with("From: =?UTF-8?B?")
+                && from_line.ends_with("<hello@mail.example.test>"),
+            "{from_line}"
+        );
     }
 
     #[tokio::test]
