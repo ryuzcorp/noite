@@ -488,6 +488,36 @@ pub fn smtp_params(cfg: &Config) -> Option<SmtpParams<'_>> {
     })
 }
 
+/// Relay settings for the instance-mail route. Same relay as
+/// [`smtp_params`], but gated on
+/// [`VoidProxyConfig::instance_email_enabled`](crate::config::VoidProxyConfig::instance_email_enabled)
+/// instead of project mail: with an empty shared domain the EHLO name is
+/// the first allowlisted instance domain. `None` exactly when the instance
+/// route must answer `mail_not_configured`.
+pub fn instance_smtp_params(cfg: &Config) -> Option<SmtpParams<'_>> {
+    let proxy = &cfg.void_proxy;
+    if !proxy.instance_email_enabled() {
+        return None;
+    }
+    let ehlo_name = if proxy.email_domain.is_empty() {
+        proxy
+            .instance_email_from_domains
+            .first()
+            .map(String::as_str)
+            .unwrap_or("localhost")
+    } else {
+        &proxy.email_domain
+    };
+    Some(SmtpParams {
+        host: &proxy.smtp_host,
+        port: proxy.effective_smtp_port(),
+        security: proxy.smtp_security,
+        username: proxy.smtp_username.as_deref(),
+        password: proxy.smtp_password.as_deref().unwrap_or(""),
+        ehlo_name,
+    })
+}
+
 /// The platform's default sender on the shared mail domain
 /// (`noreply@<mail domain>`), used for verification mail and other platform
 /// notifications.

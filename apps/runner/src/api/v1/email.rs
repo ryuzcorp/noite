@@ -311,14 +311,14 @@ async fn instance_send_handler(
             "sending instance mail requires the instance:email scope".to_string(),
         );
     }
-    if !state.config.void_proxy.email_enabled() {
+    if !state.config.void_proxy.instance_email_enabled() {
         return refusal(
             StatusCode::SERVICE_UNAVAILABLE,
             "mail_not_configured",
             "email sending is not configured".to_string(),
         );
     }
-    let Some(params) = email::smtp_params(&state.config) else {
+    let Some(params) = email::instance_smtp_params(&state.config) else {
         return refusal(
             StatusCode::SERVICE_UNAVAILABLE,
             "mail_not_configured",
@@ -742,14 +742,27 @@ mod tests {
     /// A harness pointed at the sink, with the void schema and an
     /// `instance:email` instance grant bearer.
     async fn mail_harness(rcpt_reply: &'static str, minute_limit: u32) -> (Harness, Sink, String) {
+        mail_harness_with_domains(rcpt_reply, minute_limit, "mail.example.test", Vec::new()).await
+    }
+
+    /// [`mail_harness`] with an explicit shared domain and instance
+    /// allowlist: empty shared domain plus an allowlist is instance-only
+    /// mode (project mail off, instance mail on).
+    async fn mail_harness_with_domains(
+        rcpt_reply: &'static str,
+        minute_limit: u32,
+        email_domain: &str,
+        instance_domains: Vec<String>,
+    ) -> (Harness, Sink, String) {
         let sink = start_sink(rcpt_reply).await;
         let port = sink.port;
         let harness = Harness::with_config(|cfg| {
-            cfg.void_proxy.email_domain = "mail.example.test".into();
+            cfg.void_proxy.email_domain = email_domain.into();
             cfg.void_proxy.smtp_host = "127.0.0.1".into();
             cfg.void_proxy.smtp_port = Some(port);
             cfg.void_proxy.smtp_security = crate::config::SmtpSecurity::None;
             cfg.void_proxy.instance_email_minute_limit = minute_limit;
+            cfg.void_proxy.instance_email_from_domains = instance_domains;
         })
         .await;
         crate::api::void_platform::schema::apply_schema(&harness.state.pool)
@@ -1070,6 +1083,29 @@ mod tests {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
             assert_eq!(refused["code"], "invalid_argument", "{refused}");
         }
+        harness.finish().await;
+    }
+
+    /// Instance-only mode (no shared domain, allowlisted sender domains):
+    /// the instance route sends through the relay while project mail stays
+    /// off (covered on the project path in `void_platform::email`).
+    #[tokio::test]
+    async fn instance_only_mode_sends_without_shared_domain() {
+        let (harness, sink, bearer) = mail_harness_with_domains(
+            "250 2.1.5 ok",
+            60,
+            "",
+            vec!["mail.example.test".to_string()],
+        )
+        .await;
+        assert!(!harness.state.config.void_proxy.email_enabled());
+        assert!(harness.state.config.void_proxy.instance_email_enabled());
+        let (status, body, _) = post(&harness, Some(&bearer), send_body("ana@example.com")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["ok"], true);
+        let stored = sink.data.lock().unwrap().join("\n");
+        assert!(stored.contains("To: ana@example.com"), "{stored}");
+        assert!(stored.contains("Your sign-in code is 123456"), "{stored}");
         harness.finish().await;
     }
 

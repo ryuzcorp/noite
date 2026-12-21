@@ -203,15 +203,15 @@ See [Edge protection](/self-hosting/protection) for how these fit together.
 
 | Var | Default | Effect | Owner |
 | --- | --- | --- | --- |
-| `NOITE_SMTP_HOST` | _(empty)_ | SMTP relay host; email is enabled iff set | runner-owned |
+| `NOITE_SMTP_HOST` | _(empty)_ | SMTP relay host; email is enabled iff set alongside a sender domain (project, instance, or both) | runner-owned |
 | `NOITE_SMTP_PORT` | _(empty)_ | Relay port; unset = `587`/`465`/`25` by security mode | runner-owned |
 | `NOITE_SMTP_SECURITY` | `starttls` | `starttls`, `tls` or `none` (`none` only for loopback hosts) | runner-owned |
 | `NOITE_SMTP_USERNAME` / `NOITE_SMTP_PASSWORD` | _(empty)_ | Optional relay AUTH credentials; absent disables AUTH | runner-owned |
-| `NOITE_EMAIL_DOMAIN` | _(empty)_ | Shared mail domain (`<slug>[+tag]@<domain>` and `noreply@<domain>`); required when SMTP is set | runner-owned |
+| `NOITE_EMAIL_DOMAIN` | _(empty)_ | Shared project-mail domain (`<slug>[+tag]@<domain>` and `noreply@<domain>`); required when SMTP is set without `NOITE_INSTANCE_EMAIL_FROM_DOMAINS`. Empty disables tenant project mail while instance mail can stay on | runner-owned |
 | `NOITE_EMAIL_RECIPIENTS` | `verified` | `verified` (only verified destinations) or `any` | runner-owned |
 | `NOITE_EMAIL_MONTHLY_LIMIT` | `200` | Per-project recipient attempts per UTC calendar month | runner-owned |
 | `NOITE_EMAIL_MINUTE_LIMIT` | `10` | Per-project recipient attempts per rolling 60 seconds | runner-owned |
-| `NOITE_INSTANCE_EMAIL_FROM_DOMAINS` | `NOITE_EMAIL_DOMAIN` | Sender-domain allowlist for instance mail (`POST /api/v1/email/send`): comma/whitespace-separated bare domains; the `from` address must land on one of them | runner-owned |
+| `NOITE_INSTANCE_EMAIL_FROM_DOMAINS` | `NOITE_EMAIL_DOMAIN` | Sender-domain allowlist for instance mail (`POST /api/v1/email/send`): comma/whitespace-separated bare domains; the `from` address must land on one of them. Set this without `NOITE_EMAIL_DOMAIN` for instance-only mail (no tenant project mail) | runner-owned |
 | `NOITE_INSTANCE_EMAIL_MONTHLY_LIMIT` | `3000` | Instance-mail sends per UTC calendar month; a separate bucket from the per-project limits | runner-owned |
 | `NOITE_INSTANCE_EMAIL_MINUTE_LIMIT` | `60` | Instance-mail sends per rolling 60 seconds | runner-owned |
 | `NOITE_AI_BASE_URL` | _(empty)_ | OpenAI-compatible base URL; setting it enables AI, empty disables it (every `/ai/*` call answers `501`) | runner-owned |

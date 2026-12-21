@@ -117,10 +117,24 @@ impl Default for VoidProxyConfig {
 }
 
 impl VoidProxyConfig {
-    /// Email is enabled when the SMTP relay host is configured (boot
+    /// Project mail is enabled when the SMTP relay host is configured (boot
     /// validation guarantees the shared sender domain is present too).
+    /// With an empty sender domain project mail stays fully off even when
+    /// the relay is set for instance mail below.
     pub fn email_enabled(&self) -> bool {
         !self.smtp_host.is_empty() && !self.email_domain.is_empty()
+    }
+
+    /// Instance mail (`POST /api/v1/email/send`) is enabled when the SMTP
+    /// relay host is configured and a sender domain exists for it: either
+    /// the shared project-mail domain or an explicit
+    /// [`Self::instance_email_from_domains`] allowlist. An operator can
+    /// therefore point the relay at instance-only sender domains without
+    /// turning on tenant project mail (`<slug>@<domain>` stays refused
+    /// while [`Self::email_domain`] is empty).
+    pub fn instance_email_enabled(&self) -> bool {
+        !self.smtp_host.is_empty()
+            && (!self.email_domain.is_empty() || !self.instance_email_from_domains.is_empty())
     }
 
     /// The effective SMTP port: explicit override or the security default.
@@ -312,9 +326,12 @@ impl VoidProxyConfig {
                 self.smtp_host
             ));
         }
-        if !self.smtp_host.is_empty() && self.email_domain.is_empty() {
+        if !self.smtp_host.is_empty()
+            && self.email_domain.is_empty()
+            && self.instance_email_from_domains.is_empty()
+        {
             problems.push(
-                "NOITE_SMTP_HOST is set but NOITE_EMAIL_DOMAIN is empty (the platform sends from <slug>@<domain>)"
+                "NOITE_SMTP_HOST is set but neither NOITE_EMAIL_DOMAIN nor NOITE_INSTANCE_EMAIL_FROM_DOMAINS is set (instance mail needs an allowlisted sender domain)"
                     .into(),
             );
         }
@@ -412,6 +429,45 @@ mod tests {
             assert!(proxy.ai_base_url.is_empty());
             assert!(proxy.ai_api_key.is_empty());
             assert!(proxy.ai_models.is_empty());
+        });
+    }
+
+    /// SMTP plus instance-only sender domains boots without the shared
+    /// project-mail domain: project mail stays fully off while instance
+    /// mail is on, so a tenant app can never send from the relay.
+    #[test]
+    fn smtp_with_instance_domains_boots_without_shared_domain() {
+        with_env(
+            &[
+                ("NOITE_SMTP_HOST", "smtp.example.com"),
+                (
+                    "NOITE_INSTANCE_EMAIL_FROM_DOMAINS",
+                    "outer.now, notify.outer.now",
+                ),
+            ],
+            || {
+                let cfg = Config::from_env().expect("instance-only relay must boot");
+                let proxy = &cfg.void_proxy;
+                assert!(proxy.email_domain.is_empty());
+                assert!(!proxy.email_enabled());
+                assert!(proxy.instance_email_enabled());
+                assert_eq!(
+                    proxy.effective_instance_email_from_domains(),
+                    vec!["outer.now".to_string(), "notify.outer.now".to_string()]
+                );
+                assert!(crate::email::instance_smtp_params(&cfg).is_some());
+                assert!(crate::email::smtp_params(&cfg).is_none());
+            },
+        );
+    }
+
+    /// SMTP with neither sender domain refuses the boot, naming the choice.
+    #[test]
+    fn smtp_without_any_sender_domain_refuses_boot() {
+        with_env(&[("NOITE_SMTP_HOST", "smtp.example.com")], || {
+            let err = Config::from_env().expect_err("relay with no sender domain must fail boot");
+            let msg = format!("{err:#}");
+            assert!(msg.contains("NOITE_INSTANCE_EMAIL_FROM_DOMAINS"), "{msg}");
         });
     }
 

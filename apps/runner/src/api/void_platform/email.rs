@@ -4457,6 +4457,15 @@ mod tests {
         port: Option<u16>,
         policy: EmailRecipientsPolicy,
     ) -> (AppState, Arc<crate::dns::FakeResolver>) {
+        test_state_with_domains(port, policy, "mail.example.test", Vec::new()).await
+    }
+
+    async fn test_state_with_domains(
+        port: Option<u16>,
+        policy: EmailRecipientsPolicy,
+        email_domain: &str,
+        instance_domains: Vec<String>,
+    ) -> (AppState, Arc<crate::dns::FakeResolver>) {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
@@ -4478,13 +4487,14 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         cfg.void_proxy = crate::config::VoidProxyConfig {
-            email_domain: "mail.example.test".into(),
+            email_domain: email_domain.into(),
             smtp_host: port.map(|_| "127.0.0.1".to_string()).unwrap_or_default(),
             smtp_port: port,
             smtp_security: crate::config::SmtpSecurity::None,
             email_recipients: policy,
             email_monthly_limit: 200,
             email_minute_limit: 10,
+            instance_email_from_domains: instance_domains,
             ..crate::config::VoidProxyConfig::default()
         };
         let dns = Arc::new(crate::dns::FakeResolver::default());
@@ -4708,6 +4718,48 @@ mod tests {
         assert_eq!(
             rows,
             vec![("failed".to_string(), Some("UPSTREAM_ERROR".to_string()))]
+        );
+    }
+
+    /// Instance-only mode (relay plus instance allowlist, no shared
+    /// domain): the project send route answers not-configured exactly as
+    /// it does with no SMTP, so tenant apps cannot send from the relay.
+    #[tokio::test]
+    async fn project_send_answers_not_configured_without_shared_domain() {
+        let sink = start_sink("250 2.1.5 ok").await;
+        let (state, _) = test_state_with_domains(
+            Some(sink.port),
+            EmailRecipientsPolicy::Any,
+            "",
+            vec!["mail.example.test".to_string()],
+        )
+        .await;
+        insert_app(&state, "app_1", "app-one").await;
+        db::set_env(&state.pool, "app_1", "__VOID_PROXY_TOKEN", "fleet-token")
+            .await
+            .expect("fleet token");
+        let mut body = send_body(
+            "app-one@mail.example.test",
+            "user@example.org",
+            None,
+            "Hello",
+        );
+        body.insert("projectId".into(), json!("app_1"));
+        body.insert("aiToken".into(), json!("fleet-token"));
+        let (status, refused) = body_json(
+            proxy_send_handler(
+                State(state.clone()),
+                HeaderMap::new(),
+                Bytes::from(Value::Object(body).to_string()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{refused}");
+        assert_eq!(refused["error"], "email not configured", "{refused}");
+        assert!(
+            sink.data.lock().unwrap().is_empty(),
+            "project mail must not reach the relay in instance-only mode"
         );
     }
 

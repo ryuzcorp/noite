@@ -152,6 +152,20 @@ NOITE_EMAIL_MONTHLY_LIMIT=200
 NOITE_EMAIL_MINUTE_LIMIT=10
 ```
 
+Instance-only mail needs no project-mail domain: set the relay plus the instance allowlist and leave `NOITE_EMAIL_DOMAIN` empty. Tenant project mail (`sendEmail()`, destination verification, the shared `<slug>@<domain>` senders and `__VOID_EMAIL_DOMAIN`) then stays fully off — project send routes answer not-configured exactly as with no SMTP, so a tenant app can never send from the relay, let alone spoof an operator sender — while `POST /api/v1/email/send` serves operator principals:
+
+```bash
+NOITE_SMTP_HOST=smtp.example.com
+NOITE_SMTP_PORT=587
+NOITE_SMTP_SECURITY=starttls
+NOITE_SMTP_USERNAME=relay-user
+NOITE_SMTP_PASSWORD=relay-password
+NOITE_EMAIL_DOMAIN=                          # empty: project mail off
+NOITE_INSTANCE_EMAIL_FROM_DOMAINS=outer.now,notify.outer.now
+NOITE_INSTANCE_EMAIL_MONTHLY_LIMIT=3000
+NOITE_INSTANCE_EMAIL_MINUTE_LIMIT=60
+```
+
 Senders use `<slug>[+tag]@<domain>` (or the project alias, or a verified custom domain); the relay must accept those senders. With `verified` recipients, only verified destinations receive mail and anything else fails per-recipient with `UNVERIFIED_DESTINATION`; `any` lets the operator's own relay send to anyone. Recipient attempts are counted per project per UTC month and per rolling 60 seconds (including failures and unknown outcomes), and over-limit sends answer `QUOTA_EXCEEDED`. Idempotency records are kept for 30 days. Verification mail links point at `https://api.<base-domain>/email/verify/<token>`, and custom domains are proven by the TXT record the domain API returns, checked by `sync`. See [Email (Void compatible)](/apps/email) for the full API and differences.
 
 AI uses one operator-configured OpenAI-compatible endpoint:
