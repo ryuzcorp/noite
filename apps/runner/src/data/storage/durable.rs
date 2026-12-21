@@ -5,9 +5,9 @@ use anyhow::Context;
 use futures::StreamExt as _;
 use serde::Serialize;
 
+use super::admin::{self, Admin};
 use super::TargetStore;
 use crate::config::Config;
-use crate::host::{exec, s3};
 use sqlx::SqlitePool;
 
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
@@ -30,12 +30,57 @@ pub struct DoPreview {
     pub instances: Vec<DoInstance>,
 }
 
-/// A DO class name bound for `cello cell list`'s positional: nonempty and
-/// never leading with `-`. Cello's parser has no `--` terminator, so a
-/// dash-led name either refuses as `unknown option` or parses as an
-/// option; anything else resolves against the fleet's cells downstream.
+/// A DO class name for the `cells` listing: nonempty and never leading with
+/// `-`. Anything else resolves against the fleet's cells downstream; a
+/// dash-led name is refused up front so option-shaped input never travels.
 fn class_name_ok(class_name: &str) -> bool {
     !class_name.is_empty() && !class_name.starts_with('-')
+}
+
+/// One `GET /cells` page: the scopes under the class, plus the opaque
+/// token that continues past them when the listing truncated.
+#[derive(Debug, serde::Deserialize)]
+struct CellsPage {
+    #[serde(default)]
+    scopes: Vec<String>,
+    #[serde(default)]
+    page_token: Option<String>,
+}
+
+/// The class's cell scopes, walking every `GET /cells` page: the API serves
+/// 1000 scopes a page, and one page token continues past exactly what the
+/// last page consumed. `GET /cells` reads the fleet store, so unlike the
+/// probes below it needs no live app code — but over HTTP it still needs
+/// the node's listener, like every other admin call.
+async fn cell_scopes(admin: &Admin, class_name: &str) -> anyhow::Result<Vec<String>> {
+    let mut scopes = Vec::new();
+    let mut page_token: Option<String> = None;
+    loop {
+        let mut query = vec![
+            ("class".to_string(), class_name.to_string()),
+            ("limit".to_string(), "1000".to_string()),
+        ];
+        if let Some(token) = page_token {
+            query.push(("page_token".to_string(), token));
+        }
+        let query_refs: Vec<(&str, &str)> = query
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let (status, bytes) = admin
+            .get_json("/cells", &query_refs, admin::R2_TIMEOUT)
+            .await?;
+        if status != reqwest::StatusCode::OK {
+            return Err(super::d1::refused("cells", "list", status, &bytes));
+        }
+        let page: CellsPage =
+            serde_json::from_slice(&bytes).with_context(|| "parse the cells page as JSON")?;
+        scopes.extend(page.scopes);
+        match page.page_token {
+            Some(token) => page_token = Some(token),
+            None => return Ok(scopes),
+        }
+    }
 }
 
 /// How many instances one inspection probes at most: the list is cut before
@@ -45,15 +90,14 @@ pub const DO_PROBE_CAP: usize = 200;
 /// How many `?read=1` probes run at once.
 const DO_PROBE_CONCURRENCY: usize = 8;
 
-/// Durable Object instance list for one class: `cello cell list` walks the
-/// fleet bucket directly (no live node needed) and prints one JSON row per
-/// instance. Cello exposes no generic storage read route for a Durable
-/// Object instance, so each instance is also probed with `GET /do/{scope}
-/// ?read=1` — the object's own handler decides what its preview says. That
-/// makes the preview a convention, not a guarantee: a well-behaved handler
-/// answers without side effects, but the runner cannot stop an app from
-/// mutating on fetch. Callers must treat inspection as read-only by
-/// convention.
+/// Durable Object instance list for one class: `GET /cells` walks the fleet
+/// store and answers one scope per instance. Cello exposes no generic
+/// storage read route for a Durable Object instance, so each instance is
+/// also probed with `GET /do/{scope} ?read=1` — the object's own handler
+/// decides what its preview says. That makes the preview a convention, not
+/// a guarantee: a well-behaved handler answers without side effects, but the
+/// runner cannot stop an app from mutating on fetch. Callers must treat
+/// inspection as read-only by convention.
 pub async fn do_instances(
     cfg: &Config,
     pool: &SqlitePool,
@@ -64,43 +108,18 @@ pub async fn do_instances(
     if !class_name_ok(class_name) {
         anyhow::bail!("invalid class");
     }
-    let bucket = store.bucket();
-    let env_owned = s3::cello_cli_env_scoped(pool, cfg, store).await?;
-    let env: Vec<(&str, &str)> = env_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let out = exec::run_cmd(
-        &cfg.cello_bin,
-        &["cell", "list", class_name, "--json", "--bucket", bucket],
-        None,
-        &env,
-        Duration::from_secs(30),
-    )
-    .await
-    .with_context(|| format!("cello cell list {class_name}"))?;
-
-    let mut instances = Vec::new();
-    for line in out.split('\n') {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(row) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        // Cello's own cells (D1, KV, queues...) carry reserved class names;
-        // a user class never collides with one, but refuse them anyway.
-        if row.get("reserved").and_then(|v| v.as_bool()) == Some(true) {
-            continue;
-        }
-        let Some(id) = row.get("id").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let scope = row.get("scope").and_then(|v| v.as_str()).unwrap_or(id);
-        instances.push(DoInstance {
-            id: id.to_string(),
-            scope: scope.to_string(),
+    let admin = Admin::resolve(cfg, pool, store).await?;
+    // The listing is class-scoped server-side, so every scope returned is
+    // one of the class's instances — no reserved-class filtering needed.
+    let mut instances: Vec<DoInstance> = cell_scopes(&admin, class_name)
+        .await?
+        .into_iter()
+        .map(|scope| DoInstance {
+            id: scope.clone(),
+            scope,
             preview: None,
-        });
-    }
+        })
+        .collect();
 
     // Cut before probing: each probe runs app code once per instance, so
     // the cap bounds fetches, not just the served list.
@@ -366,13 +385,105 @@ mod tests {
         pool.close().await;
     }
 
-    /// The class name rides as `cello cell list`'s positional, and Cello
-    /// has no `--` terminator: a dash-led name must never reach the argv.
+    /// The class name rides on the `cells` listing, and a dash-led name
+    /// must never travel: the server would read it as an option-shaped
+    /// value rather than a class.
     #[test]
     fn class_names_reject_option_spelling() {
         assert!(class_name_ok("Cart"));
         assert!(!class_name_ok(""));
         assert!(!class_name_ok("--json"));
         assert!(!class_name_ok("-Cart"));
+    }
+
+    /// One pointed test app: the memory pool carries the app row, and the
+    /// fake's port and token are wired in.
+    async fn fake_setup() -> (
+        Config,
+        sqlx::SqlitePool,
+        crate::data::storage::fake_admin::FakeAdmin,
+        App,
+    ) {
+        let pool = crate::db::connect("sqlite::memory:").await.expect("pool");
+        let cfg = crate::config::config_for_tests();
+        let app = seed_app_on(&pool, 0).await;
+        let fake = crate::data::storage::fake_admin::FakeAdmin::new();
+        let mut app = app;
+        app.internal_port = Some(fake.addr.port() as i64);
+        crate::credentials::cache_operator_token_for_test(
+            &format!("app:{}", app.id),
+            &fake.token(),
+        );
+        (cfg, pool, fake, app)
+    }
+
+    /// The listing walks every `GET /cells` page: 2500 scopes arrive in
+    /// three requests, and the probe flag reports the cut.
+    #[tokio::test]
+    async fn cells_page_through_scopes_and_report_the_cut() {
+        let (cfg, pool, fake, app) = fake_setup().await;
+        let scopes: Vec<String> = (0..2500).map(|i| format!("scope-{i:04}")).collect();
+        fake.set_cells(scopes.clone());
+        let (preview, truncated) = do_instances(
+            &cfg,
+            &pool,
+            crate::data::storage::TargetStore {
+                app: &app,
+                env: None,
+            },
+            "Cart",
+            2000,
+        )
+        .await
+        .expect("cells list");
+        assert_eq!(preview.class_name, "Cart");
+        assert_eq!(preview.app_id, app.id);
+        assert_eq!(
+            preview
+                .instances
+                .iter()
+                .map(|i| &i.scope)
+                .collect::<Vec<_>>(),
+            scopes.iter().collect::<Vec<_>>()
+        );
+        // Every instance previews blank: the fake has no /do/ route, so
+        // each probe is refused — like a gone instance.
+        assert!(preview.instances.iter().all(|i| i.preview.is_none()));
+        assert!(truncated);
+        let log = fake.log();
+        assert_eq!(log.len(), 3, "{log:?}");
+        assert!(
+            log.iter()
+                .all(|line| line.starts_with("GET /_cello/admin/v1/cells")),
+            "{log:?}"
+        );
+        pool.close().await;
+    }
+
+    /// A parked fleet has no internal listener to dial: the listing fails
+    /// before any HTTP.
+    #[tokio::test]
+    async fn parked_cells_bail_before_http() {
+        let pool = crate::db::connect("sqlite::memory:").await.expect("pool");
+        let cfg = crate::config::config_for_tests();
+        let mut app = seed_app_on(&pool, 0).await;
+        app.internal_port = None;
+        let error = do_instances(
+            &cfg,
+            &pool,
+            crate::data::storage::TargetStore {
+                app: &app,
+                env: None,
+            },
+            "Cart",
+            200,
+        )
+        .await
+        .expect_err("parked fleet");
+        assert!(
+            format!("{error:#}").contains("no internal listener"),
+            "{error:#}"
+        );
+        pool.close().await;
     }
 }

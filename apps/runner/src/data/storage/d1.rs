@@ -1,30 +1,28 @@
 //! D1 table editor: table list, schema introspection, and server-side
-//! paging/sort/filter via `cello d1 execute --json`, plus curated writes.
+//! paging/sort/filter over the fleet's `/_cello/admin/v1` HTTP API, plus
+//! curated writes.
 //!
-//! Reads go through `cello d1 execute`, one subprocess per statement, except
-//! where one action needs several independent statements: those share one
-//! `cello d1 execute --batch --json` call (one subprocess, one transaction).
-//! Only JSON output is ever parsed (the CLI's table output is not). Identifiers
-//! only ever come from the `PRAGMA` allowlist; values go through the
-//! escaped-literal helper. The editor contract lives in `local://d1-contract.md`.
+//! Reads go through `POST /d1/execute`, one call per statement, except where
+//! one action needs several independent statements: those share one
+//! `POST /d1/batch` call (one transaction). Whole SQL bodies run as-is
+//! through `POST /d1/execute`, the snapshot export through `POST /d1/export`.
+//! Only the operation answers are ever parsed — shaped
+//! back into the row text the CLI used to print, so every consumer below
+//! reads exactly what it read before. Identifiers only ever come from the
+//! `PRAGMA` allowlist; values go through the escaped-literal helper. The
+//! editor contract lives in `local://d1-contract.md`.
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{bail, Context};
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::io::AsyncWriteExt;
 
+use super::admin::{self, Admin};
 use super::TargetStore;
 use crate::config::Config;
-use crate::deploy::source;
-use crate::{
-    git::forge,
-    host::{exec, s3},
-};
+use crate::git::forge;
 use sqlx::SqlitePool;
 
 /// Filters are AND-ed and bounded so a query can't grow without limit.
@@ -586,14 +584,13 @@ pub fn build_table_counts(tables: &[String]) -> Vec<String> {
 // Cello plumbing
 // ---------------------------------------------------------------------------
 
-/// `cello d1 execute` against one target's fleet. Holds the materialized project
-/// so a multi-exec operation pays the checkout once.
-struct D1<'a> {
-    cfg: &'a Config,
-    pool: &'a SqlitePool,
-    store: TargetStore<'a>,
+/// `POST /d1/*` against one target's fleet, over its internal admin
+/// listener. Holds the resolved admin surface so a multi-exec operation
+/// pays the token mint once.
+struct D1 {
+    admin: Admin,
     database_id: String,
-    proj: PathBuf,
+    snapshot_cap: u64,
 }
 
 /// A D1 database name bound for a `cello d1` positional: nonempty and never
@@ -605,249 +602,268 @@ fn database_id_ok(id: &str) -> bool {
     !id.is_empty() && !id.starts_with('-')
 }
 
-/// Spool names for [`D1::exec_file`]: one process-wide counter keeps
-/// concurrent compound applies from sharing a file.
-static EXEC_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// One exclusive `0600` spool file under the per-pid `0700` dir, for the
-/// `--file` exec paths: stale files from a previous process under a recycled
-/// pid must not collide, so an exclusive-created name retries with the next
-/// sequence number. Shared by the SQL-string and dump-file paths so both
-/// keep the same permissions discipline.
-async fn spool_new_file() -> anyhow::Result<(PathBuf, tokio::fs::File)> {
-    let dir = std::env::temp_dir().join(format!("noite-void-exec-{}", std::process::id()));
-    if let Err(error) = tokio::fs::create_dir_all(&dir).await {
-        anyhow::bail!("spool exec dir: {error:#}");
-    }
-    if let Err(error) =
-        tokio::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).await
-    {
-        anyhow::bail!("spool exec dir: {error:#}");
-    }
-    // Stale files from a previous process under a recycled pid must not
-    // collide: retry with the next sequence number on an exclusive hit.
-    for _ in 0..8 {
-        let candidate = dir.join(format!(
-            "exec-{}.sql",
-            EXEC_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        match tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&candidate)
-            .await
-        {
-            Ok(file) => return Ok((candidate, file)),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => anyhow::bail!("spool exec SQL: {error:#}"),
-        }
-    }
-    anyhow::bail!("spool exec SQL: spool file already exists");
-}
-
-impl<'a> D1<'a> {
+impl D1 {
     async fn connect(
-        cfg: &'a Config,
-        pool: &'a SqlitePool,
-        store: TargetStore<'a>,
+        cfg: &Config,
+        pool: &SqlitePool,
+        store: TargetStore<'_>,
         database_id: &str,
-    ) -> anyhow::Result<D1<'a>> {
+    ) -> anyhow::Result<D1> {
         if !database_id_ok(database_id) {
             anyhow::bail!("invalid database");
         }
-        let proj = ensure_project(cfg, store).await?;
+        ensure_deployed_source(cfg, store.app).await?;
+        let admin = Admin::resolve(cfg, pool, store).await?;
         Ok(D1 {
-            cfg,
-            pool,
-            store,
+            admin,
             database_id: database_id.to_string(),
-            proj,
+            snapshot_cap: cfg.snapshot_max_bytes,
         })
     }
 
-    /// One `cello d1 execute` statement (or several) against the target's fleet.
-    /// Single place where tenant-DB SQL meets the shell: callers pass
+    /// One `POST /d1/execute` statement (or several) against the target's
+    /// fleet. Single place where tenant-DB SQL meets the fleet: callers pass
     /// validated SQL only — never raw browser input.
     async fn exec(&self, sql: &str, json: bool) -> anyhow::Result<String> {
-        let bucket = self.store.bucket();
-        let mut args = vec!["d1", "execute", self.database_id.as_str(), "--command", sql];
-        if json {
-            args.push("--json");
+        let sets = self.exec_sets(sql, admin::D1_TIMEOUT).await?;
+        if !json {
+            return Ok(String::new());
         }
-        args.extend(["--bucket", bucket]);
-        let out = self.cello(&args, None).await?;
-        Ok(String::from_utf8_lossy(&out).into_owned())
+        // The CLI's one-object-per-line printing, in SELECT order: every
+        // consumer below parses exactly this.
+        let mut out = String::new();
+        for answer in &sets {
+            for row in answer_ordered_pairs(answer) {
+                out.push_str(&row_to_json_line(&row));
+                out.push('\n');
+            }
+        }
+        Ok(out)
     }
 
-    /// Several statements from a file in one `cello d1 execute --file` call:
-    /// the worker's `db.exec()` fallback for compound bodies the splitter
-    /// cannot divide (a trigger body hides inner semicolons, so the batch
-    /// path's single-statement prepare refuses it). The SQL rides a file,
-    /// never the argv (one argv string caps at 128 KiB); the file is
-    /// removed afterwards, best-effort. The spool directory is `0700` and
-    /// each file is created exclusively (`0600`), so a tenant's migration
-    /// SQL is never readable by other local users between write and run.
+    /// Several whole statements in one `POST /d1/execute` call: the worker's
+    /// `db.exec()` fallback for compound bodies the splitter cannot divide
+    /// (a trigger body hides inner semicolons, so the batch path's
+    /// single-statement prepare refuses it). The SQL rides the JSON body,
+    /// never the argv.
     async fn exec_file(&self, sql: &str) -> anyhow::Result<()> {
-        let (path, mut spool) = spool_new_file().await?;
-        if let Err(error) = spool.write_all(sql.as_bytes()).await {
-            let _ = tokio::fs::remove_file(&path).await;
-            anyhow::bail!("spool exec SQL: {error:#}");
-        }
-        drop(spool);
-        self.run_spooled_file(&path, Duration::from_secs(30)).await
+        self.exec_sets(sql, admin::D1_TIMEOUT).await?;
+        Ok(())
     }
 
-    /// One `cello d1 execute --file` call for a dump already on disk (a
-    /// snapshot restore): the dump streams spool-to-spool through the kernel
-    /// (never buffered whole in memory) and Cello reads the spool, like the
-    /// string path but without the 1 MiB statement cap — a restorable dump
-    /// is routinely bigger than one statement. The 300 s deadline matches
-    /// the export side: a 32 MiB replay can run past the 30 s query budget.
+    /// One `POST /d1/execute` call replaying a dump already on disk (a
+    /// snapshot restore): the file is bounded by the service's snapshot
+    /// gate before this call, and `POST /d1/execute` runs it as-is — like
+    /// the string path but without the 1 MiB statement cap. The 300 s
+    /// deadline matches the export side: a 32 MiB replay can run past the
+    /// 30 s query budget.
     async fn exec_dump_file(&self, src: &std::path::Path) -> anyhow::Result<()> {
-        let (path, mut spool) = spool_new_file().await?;
-        let outcome = async {
-            let mut input = tokio::fs::File::open(src)
-                .await
-                .with_context(|| "spool restore dump: open")?;
-            tokio::io::copy(&mut input, &mut spool)
-                .await
-                .with_context(|| "spool restore dump: copy")?;
-            drop(spool);
-            self.run_spooled_file(&path, Duration::from_secs(300)).await
-        }
-        .await;
-        // The copy above may have failed mid-spool: the run helper removes
-        // its file on every path, but a copy failure never reaches it.
-        if outcome.is_err() {
-            let _ = tokio::fs::remove_file(&path).await;
-        }
-        outcome
+        let sql = tokio::fs::read_to_string(src)
+            .await
+            .with_context(|| "read restore dump")?;
+        self.exec_sets(&sql, admin::D1_EXPORT_TIMEOUT).await?;
+        Ok(())
     }
 
-    /// Run `cello d1 execute --file` on one spool file, then remove the file
-    /// on every path: the SQL is never readable past its own call.
-    async fn run_spooled_file(
-        &self,
-        path: &std::path::Path,
-        timeout: Duration,
-    ) -> anyhow::Result<()> {
-        let outcome = async {
-            let bucket = self.store.bucket();
-            let Some(path) = path.to_str() else {
-                anyhow::bail!("spool path is not valid UTF-8");
-            };
-            let args = [
-                "d1",
-                "execute",
-                self.database_id.as_str(),
-                "--file",
-                path,
-                "--bucket",
-                bucket,
-            ];
-            self.cello_timeout(&args, None, timeout).await.map(|_| ())
-        }
-        .await;
-        let _ = tokio::fs::remove_file(path).await;
-        outcome
+    /// `POST /d1/execute` with an explicit deadline: the envelope's result
+    /// sets in order (as the CLI's one-object-per-line printing was
+    /// ordered).
+    async fn exec_sets(&self, sql: &str, timeout: Duration) -> anyhow::Result<Vec<Value>> {
+        let body = serde_json::json!({
+            "database_id": self.database_id,
+            "sql": sql,
+        });
+        let (status, bytes) = self.admin.post_json("/d1/execute", &body, timeout).await?;
+        let value = ok_json("execute", status, &bytes)?;
+        Ok(value
+            .get("results")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default())
     }
 
-    /// Several independent statements in one `cello d1 execute --batch --json`
-    /// call: one subprocess and one transaction instead of one subprocess per
-    /// statement. Returns one row-set per statement, in order. Every element
-    /// must be a single statement (the batch path prepares each one).
+    /// Several independent statements in one `POST /d1/batch` call: one
+    /// transaction instead of one call per statement. Returns one row-set
+    /// per statement, in order. Every element must be a single statement
+    /// (the batch path prepares each one).
     async fn exec_batch(
         &self,
         stmts: &[String],
     ) -> anyhow::Result<Vec<Vec<serde_json::Map<String, Value>>>> {
-        let bucket = self.store.bucket();
-        let args = [
-            "d1",
-            "execute",
-            self.database_id.as_str(),
-            "--batch",
-            "--json",
-            "--bucket",
-            bucket,
-        ];
-        let out = self
-            .cello(&args, Some(build_batch_input(stmts).as_bytes()))
+        let statements: Vec<Value> = stmts
+            .iter()
+            .map(|sql| serde_json::json!({ "sql": sql, "params": [] }))
+            .collect();
+        let body = serde_json::json!({
+            "database_id": self.database_id,
+            "statements": statements,
+        });
+        let (status, bytes) = self
+            .admin
+            .post_json("/d1/batch", &body, admin::D1_TIMEOUT)
             .await?;
-        parse_batch_output(&String::from_utf8_lossy(&out), stmts.len())
-    }
-
-    /// Run one `cello d1` subprocess, turning a refused exit into Cello's own
-    /// message. The argv names the bucket and the generated SQL, and stderr
-    /// can carry paths: both go to the runner log only, never to the client.
-    async fn cello(&self, args: &[&str], stdin: Option<&[u8]>) -> anyhow::Result<Vec<u8>> {
-        self.cello_timeout(args, stdin, Duration::from_secs(30))
-            .await
-    }
-
-    /// [`Self::cello`] with an explicit deadline: the export dump can scan a
-    /// large database, so it carries the deploy's 300 s timeout.
-    async fn cello_timeout(
-        &self,
-        args: &[&str],
-        stdin: Option<&[u8]>,
-        timeout: Duration,
-    ) -> anyhow::Result<Vec<u8>> {
-        let env_owned = s3::cello_cli_env_scoped(self.pool, self.cfg, self.store).await?;
-        let env: Vec<(&str, &str)> = env_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let output = match stdin {
-            Some(input) => {
-                exec::run_cmd_output_stdin(
-                    &self.cfg.cello_bin,
-                    args,
-                    Some(input),
-                    Some(&self.proj),
-                    &env,
-                    timeout,
-                )
-                .await
-            }
-            None => {
-                exec::run_cmd_output(&self.cfg.cello_bin, args, Some(&self.proj), &env, timeout)
-                    .await
-            }
-        }
-        .with_context(|| format!("spawn cello for {}", self.database_id))?;
-        if output.status.success() {
-            return Ok(output.stdout);
-        }
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        tracing::warn!(
-            database = %self.database_id,
-            argv = ?args,
-            exit = ?output.status.code(),
-            stderr = %stderr.trim(),
-            stdout = %String::from_utf8_lossy(&output.stdout).trim(),
-            "cello d1 failed"
-        );
-        let line = scrub_bucket(cello_failure(&stderr), self.store.bucket());
-        if is_engine_error_line(&line) {
-            return Err(TenantSqlError::new(line).into());
-        }
-        // Runner/fleet internals, never the tenant's SQL: config-reader
-        // paths, the spool file, node addresses, S3 and lease errors. The
-        // full line is already in the runner log above, and stays in this
-        // chain for internal matchers (`unopened_database`) — but the data
-        // plane boundary scrubs it to the generic store error.
-        Err(anyhow::anyhow!("cello d1 failed: {line}"))
+        let value = ok_json("batch", status, &bytes)?;
+        batch_answer_sets(&value, stmts.len())
     }
 }
-/// Whether a Cello stderr line is the engine's own refusal about the
+
+/// Classify an answered admin call: 200 parses as the operation answer; a
+/// 400 naming the engine's own refusal becomes [`TenantSqlError`] (quoted
+/// back downstream, exactly like the CLI's engine line); anything else is
+/// an anyhow chain the data-plane boundary scrubs — while the internal
+/// matchers (`unopened_database`, `missing_table`) still scan it.
+fn ok_json(action: &str, status: reqwest::StatusCode, body: &[u8]) -> anyhow::Result<Value> {
+    if status == reqwest::StatusCode::OK {
+        return serde_json::from_slice(body)
+            .with_context(|| format!("the fleet admin answered {action} with an unreadable body"));
+    }
+    Err(refused("d1", action, status, body))
+}
+
+/// The error for an answered-but-failed admin call: a 400 naming the
+/// engine's own refusal becomes [`TenantSqlError`] (quoted back downstream,
+/// exactly like the CLI's engine line); anything else is an anyhow chain
+/// the data-plane boundary scrubs — while the internal matchers
+/// (`unopened_database`, `missing_table`) still scan it.
+pub(crate) fn refused(
+    backend: &str,
+    action: &str,
+    status: reqwest::StatusCode,
+    body: &[u8],
+) -> anyhow::Error {
+    tracing::warn!(
+        backend,
+        action,
+        %status,
+        body = %String::from_utf8_lossy(body).trim(),
+        "fleet admin call failed"
+    );
+    let raw = cell_error_text(body);
+    if status == reqwest::StatusCode::BAD_REQUEST && is_engine_error_line(&raw) {
+        // The line rides the context as well as the typed carrier, so the
+        // chain matchers (`missing_table` on the outer message) keep working
+        // exactly like the CLI failure text did.
+        return anyhow::Error::new(TenantSqlError::new(raw.clone()))
+            .context(format!("fleet {backend} {action} failed: {raw}"));
+    }
+    anyhow::anyhow!("fleet {backend} {action} failed: {raw}")
+}
+
+/// The refusal text of an answered-but-failed admin call: the cell's own
+/// `{"error":...}` when it names one, else the raw body truncated.
+fn cell_error_text(body: &[u8]) -> String {
+    if let Ok(value) = serde_json::from_slice::<Value>(body) {
+        if let Some(error) = value.get("error").and_then(Value::as_str) {
+            return capped_error(error.to_string());
+        }
+    }
+    capped_error(String::from_utf8_lossy(body).into_owned())
+}
+
+/// Cap an admin error line the way the CLI failure lines were capped: the
+/// first line, bounded, never the whole body.
+fn capped_error(mut text: String) -> String {
+    if let Some(line) = text.lines().next() {
+        text = line.to_string();
+    }
+    if text.len() > 1024 {
+        text.truncate(1024);
+    }
+    if text.is_empty() {
+        text = "the fleet admin refused without a message".to_string();
+    }
+    text
+}
+
+/// One exec answer's rows as SELECT-ordered pairs: columns zipped with each
+/// row's cells. A repeated name keeps its first position and its last
+/// value, as the CLI's row printer did.
+fn answer_ordered_pairs(answer: &Value) -> Vec<Vec<(String, Value)>> {
+    let columns: Vec<&str> = answer
+        .get("columns")
+        .and_then(Value::as_array)
+        .map(|columns| columns.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let rows = answer
+        .get("rows")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    rows.iter()
+        .filter_map(Value::as_array)
+        .map(|cells| {
+            let mut pairs: Vec<(String, Value)> = Vec::with_capacity(columns.len());
+            for (name, cell) in columns.iter().zip(cells.iter()) {
+                if let Some(slot) = pairs.iter_mut().find(|(seen, _)| seen == name) {
+                    slot.1 = cell.clone();
+                } else {
+                    pairs.push((name.to_string(), cell.clone()));
+                }
+            }
+            pairs
+        })
+        .collect()
+}
+
+/// One exec answer's rows keyed by column name (the crate `Map`'s sort),
+/// like the Worker's `batch()` result rows the batch path used to parse.
+fn answer_maps(answer: &Value) -> Vec<serde_json::Map<String, Value>> {
+    answer_ordered_pairs(answer)
+        .into_iter()
+        .map(|pairs| pairs.into_iter().collect())
+        .collect()
+}
+
+/// One CLI-equivalent JSON row line, keys in SELECT order.
+fn row_to_json_line(pairs: &[(String, Value)]) -> String {
+    let mut out = String::from("{");
+    for (index, (key, value)) in pairs.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str(&serde_json::to_string(key).unwrap_or_else(|_| "\"?\"".to_string()));
+        out.push(':');
+        out.push_str(&serde_json::to_string(value).unwrap_or_else(|_| "null".to_string()));
+    }
+    out.push('}');
+    out
+}
+
+/// `POST /d1/batch` answers: one JSON array shaped like the Worker's
+/// `batch()` result, one element per statement in order. Returns one row-set
+/// per statement. A length mismatch is a contract break, not an empty page.
+fn batch_answer_sets(
+    value: &Value,
+    expected: usize,
+) -> anyhow::Result<Vec<Vec<serde_json::Map<String, Value>>>> {
+    let items = value
+        .as_array()
+        .with_context(|| "the batch reply must be a JSON array")?;
+    if items.len() != expected {
+        bail!(
+            "the batch reply carries {} result(s) for {expected} statement(s)",
+            items.len()
+        );
+    }
+    for (index, item) in items.iter().enumerate() {
+        if !item.is_object() {
+            bail!("batch result {index} carries a non-object answer");
+        }
+    }
+    Ok(items.iter().map(answer_maps).collect())
+}
+/// Whether an admin refusal line is the engine's own refusal about the
 /// tenant's SQL — safe to quote back — rather than runner/fleet internals.
 /// Engine failures carry the `D1_*` family prefix (`D1_ERROR`,
-/// `D1_EXEC_ERROR`, `D1_TYPE_ERROR`); everything else (absolute paths,
-/// node addresses, S3 and lease errors) is only in the runner log.
+/// `D1_EXEC_ERROR`, `D1_TYPE_ERROR`); everything else (node addresses,
+/// store errors) is only in the runner log.
 fn is_engine_error_line(line: &str) -> bool {
     line.starts_with("D1_ERROR:")
         || line.starts_with("D1_EXEC_ERROR:")
         || line.starts_with("D1_TYPE_ERROR:")
 }
-/// A failed Cello run carrying its engine refusal: the tenant's own engine
-/// error about the tenant's own SQL carries no runner internals (the argv,
+/// A failed admin call carrying its engine refusal: the tenant's own engine
+/// error about the tenant's own SQL carries no runner internals (the request,
 /// bucket and generated SQL stay in the runner log), so the data plane may
 /// quote it back — a migration failure then reads as the constraint or
 /// syntax error it is, instead of the scrubbed store outage. Only
@@ -889,226 +905,22 @@ pub fn tenant_sql_message(error: &anyhow::Error) -> Option<String> {
         .map(|tenant| tenant.message().to_string())
 }
 
-/// The tenant-facing text of a failed Cello run: its first error line without
-/// the `Error:` prefix. The rest of the chain (the argv, the bucket and the
-/// generated SQL) stays in the runner log.
-fn cello_failure(stderr: &str) -> String {
-    let line = stderr
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or_default();
-    let message = line.strip_prefix("Error: ").unwrap_or(line).trim();
-    if message.is_empty() {
-        "cello exited without a message".to_string()
-    } else {
-        message.to_string()
-    }
-}
-
-/// A Cello error line with the app's bucket path removed: a store refusal can
-/// name it, and the install's object layout is not the tenant's to read.
-fn scrub_bucket(message: String, fleet_bucket: &str) -> String {
-    if fleet_bucket.is_empty() {
-        return message;
-    }
-    message.replace(fleet_bucket, "<app bucket>")
-}
-
-/// Whether Cello refused because the D1 cell has never been opened. The cell
-/// is created empty on first use, so this is "no tables yet", not a failure.
+/// Whether the fleet refused because the D1 cell has never been opened. The
+/// cell is created empty on first use, so this is "no tables yet", not a failure.
 pub(crate) fn unopened_database(error: &anyhow::Error) -> bool {
     format!("{error:#}").contains("no db for ")
 }
 
-/// Per-target project dir for `cello d1`: production materializes into
-/// `projects/<slug>`, a preview into its own `projects/<slug>.env-<label>`
-/// sibling (the dot is outside the slug grammar, so no app slug can collide
-/// with a preview dir, and no preview dir nests inside another target's).
-/// The split is load-bearing: `checkout_into` (`read-tree -u --reset` on a
-/// fresh index) never removes untracked files, so sharing one dir let a
-/// preview's recorded config linger next to a later production call, and
-/// production's `wrangler.jsonc` linger next to a preview call — each
-/// resolving the other's bindings (F3).
-async fn project_dir(cfg: &Config, store: super::TargetStore<'_>) -> PathBuf {
-    let root = exec::work_root(cfg).join("projects");
-    match store.env {
-        Some(env) => root.join(format!("{}.env-{}", store.app.slug, env.label)),
-        None => root.join(&store.app.slug),
-    }
-}
-
-/// Whether these config bytes are a project config Cello can act on: they
-/// parse (JSONC-tolerant, like Cello's own reader) and carry a top-level
-/// `name` plus at least one `d1_databases` entry. Upload-staged trees check
-/// in a root stub (`{"build": …}`) that is only a prebuilt marker — the
-/// real config lives under `dist/ssr/` and in the recorded deployed config
-/// — so a stub-like file must never shadow the record.
-fn is_d1_project_config(text: &str) -> bool {
-    let value = match super::parse_wrangler(text) {
-        Ok(value) => value,
-        Err(_) => return false,
-    };
-    let Some(object) = value.as_object() else {
-        return false;
-    };
-    let named = object
-        .get("name")
-        .and_then(Value::as_str)
-        .is_some_and(|name| !name.is_empty());
-    let declares_d1 = object
-        .get("d1_databases")
-        .and_then(Value::as_array)
-        .is_some_and(|dbs| !dbs.is_empty());
-    named && declares_d1
-}
-
-/// Stamp the app's slug as the top-level `name` when the config lacks one.
-/// Configs recorded before naming was enforced predate the requirement, and
-/// Cello refuses a nameless project outright — a present name is never
-/// overwritten, and bytes that do not parse pass through untouched for
-/// Cello to reject as before.
-fn with_project_name(text: &str, slug: &str) -> String {
-    let mut value = match super::parse_wrangler(text) {
-        Ok(value) => value,
-        Err(_) => return text.to_string(),
-    };
-    let missing = !value
-        .get("name")
-        .and_then(Value::as_str)
-        .is_some_and(|name| !name.is_empty());
-    if !missing {
-        return text.to_string();
-    }
-    if let Some(object) = value.as_object_mut() {
-        object.insert("name".to_string(), Value::String(slug.to_string()));
-        if let Ok(stamped) = serde_json::to_string(&value) {
-            return stamped;
-        }
-    }
-    text.to_string()
-}
-
-/// Materialize the deployed source into the target's project dir so Cello's
-/// `d1` can find wrangler.json(c) (resolve_config reads it from the cwd).
-///
-/// Config priority: a preview's own recorded `environment.deployed_config`
-/// (JSON that parses, written by its last deploy) wins outright — stamped
-/// with the slug when it predates naming — so a preview never resolves
-/// production's bindings; a preview with no parseable record yet (deployed
-/// before config recording) falls back to the checked-out files, then the
-/// app's deployed config — the pre-F3 chain its next deploy repairs.
-/// Production keeps its old chain: checked-out files, then
-/// `app.deployed_config`. A checked-in file only counts when it is a
-/// project config Cello can act on (top-level `name` plus a
-/// `d1_databases` entry): an upload stub or a legacy fragment falls
-/// through instead of shadowing the record. Both wrangler names are
-/// removed before the chosen bytes are
-/// written back under their own name(s), so a config left by an earlier
-/// call for the other target (or the other name) can never shadow the
-/// chosen one; production with both names checked in keeps both,
-/// byte-identical.
-async fn ensure_project(cfg: &Config, store: super::TargetStore<'_>) -> anyhow::Result<PathBuf> {
-    let app = store.app;
+/// Whether the app has any deployed source to resolve databases against: a
+/// project that was never pushed reads as "no deployed source", exactly as
+/// the checkout gate read before the HTTP cutover (the fleet resolves the
+/// live wrangler config itself now, so nothing is materialized here).
+async fn ensure_deployed_source(cfg: &Config, app: &crate::models::App) -> anyhow::Result<()> {
     let bare = forge::read_mirror_cfg(cfg, &app.slug).await?;
-    let Some(rev) = forge::read_rev(&bare, app, None).await? else {
+    if forge::read_rev(&bare, app, None).await?.is_none() {
         bail!("no deployed source — push to main first");
-    };
-    let proj = project_dir(cfg, store).await;
-    // Remove both names before checkout: `checkout_into` never removes
-    // untracked files, so a config an earlier call wrote here would otherwise
-    // survive the checkout and be misread below as a checked-in source file
-    // (e.g. a stale app-config `wrangler.json` shadowing a freshly added
-    // source `wrangler.jsonc`).
-    let _ = tokio::fs::remove_file(proj.join("wrangler.jsonc")).await;
-    let _ = tokio::fs::remove_file(proj.join("wrangler.json")).await;
-    source::checkout_worktree(cfg, &app.slug, &rev, &proj).await?;
-    // Configs generated at deploy time (cloudflare.config.ts, a built
-    // dist/wrangler.json) are not in the source tree; write what the last
-    // deploy uploaded so Cello can resolve the database bindings.
-    let src_jsonc = tokio::fs::read(proj.join("wrangler.jsonc")).await.ok();
-    let src_json = tokio::fs::read(proj.join("wrangler.json")).await.ok();
-    // Remove both names again before writing the chosen bytes back (the
-    // names present now are exactly the tracked ones — the pre-checkout
-    // removal took any leftovers), so a config for the other name cannot
-    // shadow the chosen one.
-    let _ = tokio::fs::remove_file(proj.join("wrangler.jsonc")).await;
-    let _ = tokio::fs::remove_file(proj.join("wrangler.json")).await;
-    // A checked-in file only wins when Cello can act on it; eligible files
-    // keep their exact bytes.
-    let usable = |bytes: &[u8]| {
-        std::str::from_utf8(bytes)
-            .ok()
-            .filter(|text| is_d1_project_config(text))
-            .is_some()
-    };
-    if let Some(env) = store.env {
-        // A parseable preview record wins outright: it is this target's own
-        // last deploy, so it never falls through to the checked-out files
-        // or (worse) production's config. The slug is stamped in as `name`
-        // when the record predates naming; a present name is never
-        // overwritten. An unreadable record reads as absent (like the old
-        // bucket object): fall back rather than materializing bytes Cello
-        // would choke on.
-        let recorded = env
-            .deployed_config
-            .as_deref()
-            .filter(|text| !text.trim().is_empty())
-            .filter(|text| serde_json::from_str::<serde_json::Value>(text).is_ok());
-        if let Some(json) = recorded {
-            let stamped = with_project_name(json, &app.slug);
-            tokio::fs::write(proj.join("wrangler.json"), stamped).await?;
-            return Ok(proj);
-        }
     }
-    if let Some(bytes) = src_jsonc.as_deref().filter(|bytes| usable(bytes)) {
-        tokio::fs::write(proj.join("wrangler.jsonc"), bytes).await?;
-        return Ok(proj);
-    }
-    if let Some(bytes) = src_json.as_deref().filter(|bytes| usable(bytes)) {
-        tokio::fs::write(proj.join("wrangler.json"), bytes).await?;
-        return Ok(proj);
-    }
-    if let Some(json) = app
-        .deployed_config
-        .as_deref()
-        .filter(|text| is_d1_project_config(text))
-    {
-        tokio::fs::write(proj.join("wrangler.json"), json).await?;
-        return Ok(proj);
-    }
-    // Legacy tolerance: nothing Cello can act on (a stub-only tree with a
-    // nameless record, or a config from before naming was enforced).
-    // Materialize the first available bytes in the old priority order with
-    // the slug stamped in as `name`, rather than bytes Cello refuses
-    // outright; a present name is never overwritten.
-    let legacy = store
-        .env
-        .and_then(|env| env.deployed_config.as_deref())
-        .filter(|text| !text.trim().is_empty())
-        .map(|text| ("wrangler.json", text.to_string()))
-        .or_else(|| {
-            src_jsonc
-                .as_deref()
-                .and_then(|bytes| std::str::from_utf8(bytes).ok())
-                .map(|text| ("wrangler.jsonc", text.to_string()))
-        })
-        .or_else(|| {
-            src_json
-                .as_deref()
-                .and_then(|bytes| std::str::from_utf8(bytes).ok())
-                .map(|text| ("wrangler.json", text.to_string()))
-        })
-        .or_else(|| {
-            app.deployed_config
-                .as_deref()
-                .filter(|text| !text.trim().is_empty())
-                .map(|text| ("wrangler.json", text.to_string()))
-        });
-    if let Some((name, text)) = legacy {
-        tokio::fs::write(proj.join(name), with_project_name(&text, &app.slug)).await?;
-    }
-    Ok(proj)
+    Ok(())
 }
 
 /// Parse `--json` output: one JSON object per line (informational lines are
@@ -1220,20 +1032,11 @@ fn shape_ordered_rows(
     (columns, rows)
 }
 
-/// Stdin document for `cello d1 execute --batch --json`: a JSON array of
-/// `{"sql"}` objects (`params` defaults to `[]`, and the editor never binds).
-fn build_batch_input(stmts: &[String]) -> String {
-    let items: Vec<Value> = stmts
-        .iter()
-        .map(|sql| serde_json::json!({ "sql": sql }))
-        .collect();
-    Value::Array(items).to_string()
-}
-/// One `cello d1 execute --batch --json` call against the target's fleet:
-/// one subprocess and one transaction for the whole statement list. The
-/// row-sets are discarded — this is the write path (migration apply,
-/// tracking-table writes). Every element must be a single statement (the
-/// batch path prepares each one); callers split first.
+/// One `POST /d1/batch` call against the target's fleet: one transaction
+/// for the whole statement list. The row-sets are discarded — this is the
+/// write path (migration apply, tracking-table writes). Every element must
+/// be a single statement (the batch path prepares each one); callers split
+/// first.
 pub async fn d1_exec_batch_raw(
     cfg: &Config,
     pool: &SqlitePool,
@@ -1246,8 +1049,8 @@ pub async fn d1_exec_batch_raw(
     Ok(())
 }
 
-/// One `cello d1 execute --file` call against the target's fleet: the whole
-/// SQL runs as-is (multi-statement included), like the worker's `db.exec()`
+/// One `POST /d1/execute` call against the target's fleet: the whole SQL
+/// runs as-is (multi-statement included), like the worker's `db.exec()`
 /// fallback for compound bodies the splitter cannot divide. Row-sets are
 /// discarded — this is the write path for whole-file migration bodies.
 pub async fn d1_exec_sql_raw(
@@ -1285,7 +1088,7 @@ pub async fn d1_restore_dump_file(
 /// tenant input, and are quoted — the only identifier splicing in this
 /// path. Pure statement building lives in [`reset_statements`] so the order
 /// and quoting stay unit-testable without a fleet.
-async fn reset_database(d1: &D1<'_>) -> anyhow::Result<()> {
+async fn reset_database(d1: &D1) -> anyhow::Result<()> {
     let out = match d1
         .exec(
             "SELECT name, type FROM sqlite_master \
@@ -1350,9 +1153,13 @@ pub(crate) fn reset_statements(found: &[(String, String)]) -> Vec<String> {
     views
 }
 
-/// One `cello d1 export DATABASE --output PATH` against the target's fleet:
-/// the pre-migration snapshot dump. A dump can scan a large database, so
-/// this carries the deploy's 300 s timeout rather than the 30 s query one.
+/// One `POST /d1/export` against the target's fleet: the pre-migration
+/// snapshot dump, written to `out`. The reply streams with the snapshot cap
+/// enforced across chunks (like the restore gate bounds the replay), so a
+/// large database cannot swell the runner past what the restore would
+/// accept; the cap is checked on the content length first, failing fast
+/// before a byte is read. A dump can scan a large database, so this carries
+/// the deploy's 300 s timeout rather than the 30 s query one.
 pub async fn d1_export_dump(
     cfg: &Config,
     pool: &SqlitePool,
@@ -1361,58 +1168,45 @@ pub async fn d1_export_dump(
     out: &std::path::Path,
 ) -> anyhow::Result<()> {
     let d1 = D1::connect(cfg, pool, store, database_id).await?;
-    let bucket = d1.store.bucket();
-    let out = out
-        .to_str()
-        .with_context(|| "snapshot path is not valid UTF-8")?;
-    let args = [
-        "d1",
-        "export",
-        d1.database_id.as_str(),
-        "--output",
-        out,
-        "--bucket",
-        bucket,
-    ];
-    d1.cello_timeout(&args, None, Duration::from_secs(300))
+    let cap = d1.snapshot_cap;
+    let body = serde_json::json!({ "database_id": d1.database_id });
+    let response = d1
+        .admin
+        .post_stream("/d1/export", &body, admin::D1_EXPORT_TIMEOUT)
         .await?;
-    Ok(())
-}
-
-/// Parse `--batch --json` stdout: one JSON array shaped like the Worker's
-/// `batch()` result, one element per statement in order. Returns one row-set
-/// per statement. A length mismatch is a contract break, not an empty page.
-fn parse_batch_output(
-    out: &str,
-    expected: usize,
-) -> anyhow::Result<Vec<Vec<serde_json::Map<String, Value>>>> {
-    let value: Value =
-        serde_json::from_str(out).with_context(|| "parse the batch reply as JSON")?;
-    let items = value
-        .as_array()
-        .with_context(|| "the batch reply must be a JSON array")?;
-    if items.len() != expected {
-        bail!(
-            "the batch reply carries {} result(s) for {expected} statement(s)",
-            items.len()
-        );
+    let status = response.status();
+    if status != reqwest::StatusCode::OK {
+        let bytes = response
+            .bytes()
+            .await
+            .with_context(|| "read the fleet export refusal")?;
+        return Err(refused("d1", "export", status, &bytes));
     }
-    items
-        .iter()
-        .enumerate()
-        .map(|(index, item)| {
-            item.get("results")
-                .and_then(Value::as_array)
-                .with_context(|| format!("batch result {index} carries no rows"))?
-                .iter()
-                .map(|row| {
-                    row.as_object()
-                        .cloned()
-                        .with_context(|| format!("batch result {index} carries a non-object row"))
-                })
-                .collect()
-        })
-        .collect()
+    if let Some(len) = response.content_length() {
+        if len > cap {
+            anyhow::bail!("d1 export exceeded the snapshot cap of {cap} bytes");
+        }
+    }
+    use futures::StreamExt as _;
+    let mut stream = response.bytes_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.with_context(|| "read the fleet export stream")?;
+        bytes.extend_from_slice(&chunk);
+        if bytes.len() as u64 > cap {
+            anyhow::bail!("d1 export exceeded the snapshot cap of {cap} bytes");
+        }
+    }
+    let value: Value =
+        serde_json::from_slice(&bytes).with_context(|| "parse the export reply as JSON")?;
+    let sql = value
+        .get("sql")
+        .and_then(Value::as_str)
+        .with_context(|| "the export reply carries no SQL dump")?;
+    tokio::fs::write(out, sql)
+        .await
+        .with_context(|| "write the snapshot dump")?;
+    Ok(())
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -1453,7 +1247,7 @@ fn json_str<'a>(row: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'
 }
 
 /// Real, user-facing table names, alphabetically.
-async fn table_names(d1: &D1<'_>) -> anyhow::Result<Vec<String>> {
+async fn table_names(d1: &D1) -> anyhow::Result<Vec<String>> {
     let out = d1.exec("PRAGMA table_list", true).await?;
     let mut names: Vec<String> = Vec::new();
     for row in parse_json_rows(&out) {
@@ -1495,7 +1289,7 @@ fn parse_columns(rows: &[serde_json::Map<String, Value>]) -> Vec<D1Column> {
 }
 
 /// Columns from `PRAGMA table_info` (empty = unknown table).
-async fn load_columns(d1: &D1<'_>, table: &str) -> anyhow::Result<Vec<D1Column>> {
+async fn load_columns(d1: &D1, table: &str) -> anyhow::Result<Vec<D1Column>> {
     let out = d1
         .exec(&format!("PRAGMA table_info({})", quote_ident(table)), true)
         .await?;
@@ -1503,7 +1297,7 @@ async fn load_columns(d1: &D1<'_>, table: &str) -> anyhow::Result<Vec<D1Column>>
 }
 
 /// `table_info` only — enough to validate and build a read/write.
-async fn load_table(d1: &D1<'_>, table: &str) -> anyhow::Result<TableSchema> {
+async fn load_table(d1: &D1, table: &str) -> anyhow::Result<TableSchema> {
     let columns = load_columns(d1, table).await?;
     if columns.is_empty() {
         bail!("unknown table {table}");
@@ -1518,7 +1312,7 @@ async fn load_table(d1: &D1<'_>, table: &str) -> anyhow::Result<TableSchema> {
 /// Two subprocesses at most: one batch for the four table-level statements,
 /// then one batch for every index's columns (the index names come from the
 /// first batch, so the two cannot merge).
-async fn load_schema(d1: &D1<'_>, table: &str) -> anyhow::Result<D1TableSchemaRaw> {
+async fn load_schema(d1: &D1, table: &str) -> anyhow::Result<D1TableSchemaRaw> {
     let quoted = quote_ident(table);
     let sets = d1
         .exec_batch(&[
@@ -2285,30 +2079,6 @@ mod tests {
     }
 
     #[test]
-    fn cello_failures_hide_the_bucket_path() {
-        let message = "read s3://noite/fleets/x/data.sqlite: access denied".to_string();
-        assert_eq!(
-            scrub_bucket(message, "s3://noite/fleets/x"),
-            "read <app bucket>/data.sqlite: access denied"
-        );
-        assert_eq!(
-            scrub_bucket("plain".to_string(), ""),
-            "plain",
-            "an empty bucket leaves the message alone"
-        );
-    }
-
-    #[test]
-    fn cello_failure_keeps_only_the_first_error_line() {
-        let stderr = "Error: D1_EXEC_ERROR: too many terms in compound SELECT\nsecond line\n";
-        assert_eq!(
-            cello_failure(stderr),
-            "D1_EXEC_ERROR: too many terms in compound SELECT"
-        );
-        assert_eq!(cello_failure("\n\n"), "cello exited without a message");
-    }
-
-    #[test]
     fn only_engine_lines_become_tenant_sql_errors() {
         // The engine's own refusals about the tenant's SQL quote back.
         assert!(is_engine_error_line("D1_ERROR: no such table: t"));
@@ -2319,24 +2089,23 @@ mod tests {
             "D1_TYPE_ERROR: cannot bind TEXT to INTEGER"
         ));
         // Runner/fleet internals never do: they go through the scrub
-        // boundary instead (paths, node addresses, S3 and lease errors).
+        // boundary instead (node addresses, store errors, refusals).
         assert!(!is_engine_error_line(
-            "d1 database \"db\" `migrations_dir` escapes the project directory: /data/runner/projects/slug/…"
+            "fleet d1 execute failed: reach the fleet admin at 127.0.0.1:22001: refused"
         ));
         assert!(!is_engine_error_line(
-            "read /tmp/noite-void-exec-123-0.sql: no such file"
-        ));
-        assert!(!is_engine_error_line(
-            "reach the database at http://10.0.0.4:8032/runtime/scope: refused"
+            "fleet d1 execute failed: the fleet has no internal listener"
         ));
         assert!(!is_engine_error_line(
             "the database refused the request (500): <html>…</html>"
         ));
         assert!(!is_engine_error_line(
-            "s3: NoSuchBucket: my-bucket/data.sqlite"
+            "fleet d1 batch failed: the store has no deployment bucket"
         ));
         assert!(!is_engine_error_line("no db for scope-abc"));
-        assert!(!is_engine_error_line("cello exited without a message"));
+        assert!(!is_engine_error_line(
+            "the fleet admin refused without a message"
+        ));
     }
 
     #[test]
@@ -2396,22 +2165,15 @@ mod tests {
     }
 
     #[test]
-    fn batch_input_is_a_sql_array() {
-        let input = build_batch_input(&[
-            "SELECT 1".to_string(),
-            "PRAGMA table_info(\"t\")".to_string(),
+    fn batch_answers_shape_one_row_set_per_statement() {
+        // Raw admin answers: each statement's columns beside its positional
+        // rows, in order.
+        let value = serde_json::json!([
+            {"columns": ["id", "name", "note"], "rows": [[7, "ada", null]], "meta": {"duration": 1.5}},
+            {"columns": ["n"], "rows": [[42]], "meta": {"duration": 0.5}},
+            {"columns": [], "rows": [], "meta": {}},
         ]);
-        assert_eq!(
-            input,
-            r#"[{"sql":"SELECT 1"},{"sql":"PRAGMA table_info(\"t\")"}]"#
-        );
-    }
-
-    #[test]
-    fn batch_output_parses_one_row_set_per_statement() {
-        // Shaped like the Worker's `batch()` result, as Cello prints it.
-        let out = r#"[{"success":true,"meta":{"duration":1.5},"results":[{"id":7,"name":"ada","note":null}]},{"success":true,"meta":{"duration":0.5},"results":[{"n":42}]},{"success":true,"meta":{},"results":[]}]"#;
-        let sets = parse_batch_output(out, 3).unwrap();
+        let sets = batch_answer_sets(&value, 3).unwrap();
         assert_eq!(sets.len(), 3);
         assert_eq!(sets[0].len(), 1);
         assert_eq!(
@@ -2424,16 +2186,37 @@ mod tests {
     }
 
     #[test]
-    fn batch_output_rejects_shape_breaks() {
-        let one = r#"[{"success":true,"meta":{},"results":[{"n":1}]}]"#;
+    fn batch_answers_reject_shape_breaks() {
+        let one = serde_json::json!([
+            {"columns": ["n"], "rows": [[1]]},
+        ]);
         // Fewer or more results than statements: a contract break, not a page.
-        assert!(parse_batch_output(one, 2).is_err());
-        assert!(parse_batch_output(one, 0).is_err());
-        // Not an array, or results missing / not rows.
-        assert!(parse_batch_output(r#"{"results":[]}"#, 1).is_err());
-        assert!(parse_batch_output("not json", 1).is_err());
-        assert!(parse_batch_output(r#"[{"success":true}]"#, 1).is_err());
-        assert!(parse_batch_output(r#"[{"results":[7]}]"#, 1).is_err());
+        assert!(batch_answer_sets(&one, 2).is_err());
+        assert!(batch_answer_sets(&one, 0).is_err());
+        // Not an array, or a set that is not an object.
+        assert!(batch_answer_sets(&serde_json::json!({"results": []}), 1).is_err());
+        assert!(batch_answer_sets(&serde_json::json!([7]), 1).is_err());
+    }
+
+    #[test]
+    fn exec_rows_keep_select_order_in_cli_text() {
+        // The admin answers positional rows; the CLI-equivalent text keeps
+        // SELECT order (not the crate Map's alphabetical sort), so the raw
+        // path's positional columns survive the reshape.
+        let answer = serde_json::json!({
+            "columns": ["b", "a"],
+            "rows": [[1, 2]],
+        });
+        let mut out = String::new();
+        for row in answer_ordered_pairs(&answer) {
+            out.push_str(&row_to_json_line(&row));
+            out.push('\n');
+        }
+        assert_eq!(out, "{\"b\":1,\"a\":2}\n");
+        let parsed = parse_json_rows_ordered(&out);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0][0].0, "b");
+        assert_eq!(parsed[0][1].0, "a");
     }
 
     #[test]
@@ -2513,409 +2296,9 @@ mod tests {
         );
     }
 
-    /// Per-target project materialization (F3): a scratch mirror with real
-    /// commits, so `ensure_project` checks out exactly like production.
-    struct ProjectHarness {
-        dir: std::path::PathBuf,
-        cfg: Config,
-        pool: sqlx::SqlitePool,
-        app: crate::models::App,
-    }
-
-    impl ProjectHarness {
-        async fn new(slug: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "noite-proj-{}-{}",
-                slug,
-                crate::models::new_id()
-            ));
-            std::fs::create_dir_all(&dir).expect("temp dir");
-            let mut cfg = crate::config::config_for_tests();
-            cfg.work_dir = dir.to_string_lossy().into_owned();
-            let pool = crate::db::connect("sqlite::memory:").await.expect("pool");
-            let app = crate::db::create_app(
-                &pool,
-                &cfg,
-                crate::db::NewApp {
-                    name: slug,
-                    slug,
-                    user_id: "local",
-                    subdomain: &format!("{slug}.localhost"),
-                    listen: 32000,
-                    internal: 32001,
-                },
-            )
-            .await
-            .expect("seed app");
-            Self {
-                dir,
-                cfg,
-                pool,
-                app,
-            }
-        }
-
-        async fn git(&self, dir: &std::path::Path, args: &[&str]) -> String {
-            crate::host::exec::run_cmd(
-                "git",
-                args,
-                Some(dir),
-                &[
-                    ("GIT_AUTHOR_NAME", "t"),
-                    ("GIT_AUTHOR_EMAIL", "t@t"),
-                    ("GIT_COMMITTER_NAME", "t"),
-                    ("GIT_COMMITTER_EMAIL", "t@t"),
-                    ("GIT_CONFIG_NOSYSTEM", "1"),
-                    ("HOME", "/nonexistent"),
-                ],
-                std::time::Duration::from_secs(30),
-            )
-            .await
-            .unwrap_or_else(|e| panic!("git {args:?} in {}: {e:#}", dir.display()))
-            .trim()
-            .to_string()
-        }
-
-        /// Commit `files` on main and publish the tip into both mirrors
-        /// the D1 path reads: the push mirror (`git-http/git/<slug>.git`,
-        /// where `read_rev` resolves the deployed SHA) and the deploy
-        /// mirror (`repos/<slug>.git`, where `checkout_worktree` materializes
-        /// it — Ready state, so no hydration runs).
-        async fn push_main(&mut self, files: &[(&str, &str)]) {
-            let work = self.dir.join("work");
-            std::fs::create_dir_all(&work).expect("work");
-            self.git(&work, &["init", "-q", "--initial-branch=main", "."])
-                .await;
-            for (path, content) in files {
-                let full = work.join(path);
-                if let Some(parent) = full.parent() {
-                    std::fs::create_dir_all(parent).expect("parent");
-                }
-                std::fs::write(&full, content).expect("write");
-            }
-            self.git(&work, &["add", "-A"]).await;
-            self.git(&work, &["commit", "-qm", "seed"]).await;
-            let sha = self.git(&work, &["rev-parse", "HEAD"]).await;
-            for bare in [
-                crate::git::git_store::build_wal(&self.cfg).mirror_path(&self.app.slug),
-                crate::deploy::source::bare_repo(&self.cfg, &self.app.slug),
-            ] {
-                std::fs::create_dir_all(bare.parent().expect("mirror parent"))
-                    .expect("mirror parent");
-                self.git(
-                    &self.dir,
-                    &["init", "-q", "--bare", bare.to_str().expect("utf8")],
-                )
-                .await;
-                self.git(
-                    &bare,
-                    &[
-                        "fetch",
-                        "-q",
-                        work.to_str().expect("utf8"),
-                        "+refs/heads/main:refs/heads/main",
-                    ],
-                )
-                .await;
-            }
-            // Pin the deployed SHA on the row, like a finished deploy would.
-            sqlx::query("UPDATE app SET last_deploy_sha = ? WHERE id = ?")
-                .bind(&sha)
-                .bind(&self.app.id)
-                .execute(&self.pool)
-                .await
-                .expect("pin sha");
-            self.app = crate::db::get_app(&self.pool, &self.app.id)
-                .await
-                .expect("reread")
-                .expect("app row");
-        }
-
-        async fn seed_env(
-            &self,
-            label: &str,
-            deployed_config: Option<&str>,
-        ) -> crate::models::Environment {
-            let env = crate::db::create_environment(
-                &self.pool,
-                &self.cfg,
-                crate::db::NewEnvironment {
-                    app_id: &self.app.id,
-                    slug: &self.app.slug,
-                    label,
-                    kind: crate::models::EnvironmentKind::Branch,
-                    git_ref: &format!("refs/heads/{label}"),
-                    created_by: "test",
-                    listen: 32010,
-                    internal: 32011,
-                },
-            )
-            .await
-            .expect("seed env");
-            crate::db::set_environment_deployed_config(&self.pool, &env.id, deployed_config)
-                .await
-                .expect("record config");
-            crate::db::get_environment(&self.pool, &env.id)
-                .await
-                .expect("reread")
-                .expect("env row")
-        }
-
-        fn store<'a>(
-            &'a self,
-            env: Option<&'a crate::models::Environment>,
-        ) -> super::super::TargetStore<'a> {
-            super::super::TargetStore {
-                app: &self.app,
-                env,
-            }
-        }
-
-        fn finish(self) {
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
-    }
-
-    fn prod_config(slug: &str, db: &str) -> String {
-        serde_json::json!({
-            "name": slug,
-            "d1_databases": [{"binding": "DB", "database_name": db, "database_id": "prod-id"}],
-        })
-        .to_string()
-    }
-
-    /// A config from before naming was enforced: a `d1_databases` entry but
-    /// no top-level `name`, the shape the legacy tolerance stamps.
-    fn legacy_config(db: &str) -> String {
-        serde_json::json!({
-            "d1_databases": [{"binding": "DB", "database_name": db, "database_id": "prod-id"}],
-        })
-        .to_string()
-    }
-
-    /// A preview beside a `wrangler.jsonc` source: the preview resolves its
-    /// own recorded config in its own dir, production keeps the checked-in
-    /// `.jsonc` in its — neither leaks into the other's folder.
-    #[tokio::test]
-    async fn preview_and_production_materialize_into_separate_dirs() {
-        let mut h = ProjectHarness::new("shop").await;
-        let prod_wrangler = prod_config("shop", "PRODDB");
-        let preview_wrangler = prod_config("shop", "PREVIEWDB");
-        h.push_main(&[("wrangler.jsonc", prod_wrangler.as_str())])
-            .await;
-        let env = h.seed_env("feat", Some(preview_wrangler.as_str())).await;
-
-        let preview_proj = ensure_project(&h.cfg, h.store(Some(&env)))
-            .await
-            .expect("preview materializes");
-        assert_eq!(
-            preview_proj.file_name().and_then(|n| n.to_str()),
-            Some("shop.env-feat"),
-            "previews get their own sibling dir"
-        );
-        assert_eq!(
-            std::fs::read_to_string(preview_proj.join("wrangler.json")).expect("preview config"),
-            prod_config("shop", "PREVIEWDB"),
-        );
-        assert!(
-            !preview_proj.join("wrangler.jsonc").exists(),
-            "production's .jsonc must not linger in the preview dir"
-        );
-
-        let prod_proj = ensure_project(&h.cfg, h.store(None))
-            .await
-            .expect("production materializes");
-        assert_eq!(prod_proj.file_name().and_then(|n| n.to_str()), Some("shop"),);
-        assert_eq!(
-            std::fs::read_to_string(prod_proj.join("wrangler.jsonc")).expect("prod config"),
-            prod_config("shop", "PRODDB"),
-        );
-        assert!(
-            !prod_proj.join("wrangler.json").exists(),
-            "the preview's wrangler.json must not linger in the production dir"
-        );
-
-        // Idempotent and non-interfering in both orders.
-        let again = ensure_project(&h.cfg, h.store(Some(&env)))
-            .await
-            .expect("preview re-materializes");
-        assert_eq!(
-            std::fs::read_to_string(again.join("wrangler.json")).expect("preview config"),
-            prod_config("shop", "PREVIEWDB"),
-        );
-        assert_eq!(
-            std::fs::read_to_string(prod_proj.join("wrangler.jsonc")).expect("prod config"),
-            prod_config("shop", "PRODDB"),
-            "a preview call must not touch production's folder"
-        );
-        h.finish();
-    }
-
-    /// Delta F3(a): a generated-config app has no wrangler file in source, so
-    /// the old code wrote production's recorded config for the preview. The
-    /// preview must resolve its own recorded config instead.
-    #[tokio::test]
-    async fn preview_without_a_source_file_uses_its_record_not_productions() {
-        let mut h = ProjectHarness::new("genapp").await;
-        h.push_main(&[("src/index.ts", "export default {};")]).await;
-        crate::db::set_deployed_config(&h.pool, &h.app.id, Some(&prod_config("genapp", "PRODDB")))
-            .await
-            .expect("production config");
-        h.app = crate::db::get_app(&h.pool, &h.app.id)
-            .await
-            .expect("reread")
-            .expect("app row");
-        let env = h
-            .seed_env("feat", Some(&prod_config("genapp", "PREVIEWDB")))
-            .await;
-
-        let preview_proj = ensure_project(&h.cfg, h.store(Some(&env)))
-            .await
-            .expect("preview materializes");
-        assert_eq!(
-            std::fs::read_to_string(preview_proj.join("wrangler.json")).expect("preview config"),
-            prod_config("genapp", "PREVIEWDB"),
-            "generated-config previews resolve their own record"
-        );
-        h.finish();
-    }
-
-    /// A preview deployed before config recording keeps the old chain
-    /// (checked-in files, then the app's config) until its next deploy
-    /// records the row.
-    #[tokio::test]
-    async fn legacy_preview_without_a_record_keeps_the_old_chain() {
-        let mut h = ProjectHarness::new("legacy").await;
-        h.push_main(&[("src/index.ts", "export default {};")]).await;
-        crate::db::set_deployed_config(&h.pool, &h.app.id, Some(&prod_config("legacy", "PRODDB")))
-            .await
-            .expect("production config");
-        h.app = crate::db::get_app(&h.pool, &h.app.id)
-            .await
-            .expect("reread")
-            .expect("app row");
-        let env = h.seed_env("feat", None).await;
-
-        let preview_proj = ensure_project(&h.cfg, h.store(Some(&env)))
-            .await
-            .expect("preview materializes");
-        assert_eq!(
-            std::fs::read_to_string(preview_proj.join("wrangler.json")).expect("preview config"),
-            prod_config("legacy", "PRODDB"),
-        );
-        h.finish();
-    }
-
-    /// A parseable preview record wins outright even without `name`: the
-    /// slug is stamped in, and the preview never falls through to
-    /// production's bindings (the F3 class). Before the fix a nameless
-    /// preview record fell through to the checked-out files and then the
-    /// app's production config.
-    #[tokio::test]
-    async fn nameless_preview_record_wins_with_the_slug_stamped() {
-        let mut h = ProjectHarness::new("prev").await;
-        h.push_main(&[("src/index.ts", "export default {};")]).await;
-        crate::db::set_deployed_config(&h.pool, &h.app.id, Some(&prod_config("prev", "PRODDB")))
-            .await
-            .expect("production config");
-        h.app = crate::db::get_app(&h.pool, &h.app.id)
-            .await
-            .expect("reread")
-            .expect("app row");
-        let env = h.seed_env("feat", Some(&legacy_config("PREVIEWDB"))).await;
-
-        let preview_proj = ensure_project(&h.cfg, h.store(Some(&env)))
-            .await
-            .expect("preview materializes");
-        let text =
-            std::fs::read_to_string(preview_proj.join("wrangler.json")).expect("preview config");
-        let value: serde_json::Value = serde_json::from_str(&text).expect("parse");
-        assert_eq!(value["name"], "prev", "{text}");
-        assert_eq!(
-            value["d1_databases"][0]["database_name"], "PREVIEWDB",
-            "{text}"
-        );
-        h.finish();
-    }
-
-    /// The Void regression: an upload-staged tree checks in a nameless root
-    /// stub, while the recorded config carries the project. The D1 plane
-    /// must materialize the record — Cello refuses the stub outright
-    /// (`…/wrangler.json has no 'name'`).
-    #[tokio::test]
-    async fn upload_stub_never_shadows_the_recorded_config() {
-        let mut h = ProjectHarness::new("vcb").await;
-        h.push_main(&[
-            ("wrangler.json", r#"{"build":{"command":"true"}}"#),
-            ("dist/ssr/wrangler.json", &prod_config("vcb", "db")),
-        ])
-        .await;
-        let recorded = prod_config("vcb", "db");
-        crate::db::set_deployed_config(&h.pool, &h.app.id, Some(&recorded))
-            .await
-            .expect("production config");
-        h.app = crate::db::get_app(&h.pool, &h.app.id)
-            .await
-            .expect("reread")
-            .expect("app row");
-
-        let proj = ensure_project(&h.cfg, h.store(None))
-            .await
-            .expect("production materializes");
-        assert_eq!(
-            std::fs::read_to_string(proj.join("wrangler.json")).expect("prod config"),
-            recorded,
-            "the upload stub must not shadow the recorded config"
-        );
-        h.finish();
-    }
-
-    /// Legacy tolerance: a tree with no usable config and a nameless record
-    /// (recorded before naming was enforced) still materializes with the
-    /// slug stamped in as `name`.
-    #[tokio::test]
-    async fn legacy_nameless_record_gets_the_slug_stamped() {
-        let mut h = ProjectHarness::new("oldapp").await;
-        h.push_main(&[("src/index.ts", "export default {};")]).await;
-        crate::db::set_deployed_config(&h.pool, &h.app.id, Some(&legacy_config("db")))
-            .await
-            .expect("production config");
-        h.app = crate::db::get_app(&h.pool, &h.app.id)
-            .await
-            .expect("reread")
-            .expect("app row");
-
-        let proj = ensure_project(&h.cfg, h.store(None))
-            .await
-            .expect("production materializes");
-        let text = std::fs::read_to_string(proj.join("wrangler.json")).expect("prod config");
-        let value: serde_json::Value = serde_json::from_str(&text).expect("parse");
-        assert_eq!(value["name"], "oldapp", "{text}");
-        assert_eq!(value["d1_databases"][0]["database_name"], "db", "{text}");
-        h.finish();
-    }
-
-    #[test]
-    fn project_name_stamping_keeps_healthy_configs_byte_identical() {
-        let healthy = prod_config("shop", "PRODDB");
-        assert_eq!(with_project_name(&healthy, "shop"), healthy);
-        // JSONC survives untouched when the name is present.
-        let jsonc = "{\n  // the worker\n  \"name\": \"shop\",\n  \"d1_databases\": [],\n}";
-        assert_eq!(with_project_name(jsonc, "shop"), jsonc);
-    }
-
-    #[test]
-    fn project_name_stamping_fills_a_missing_name() {
-        let stamped = with_project_name(&legacy_config("db"), "oldapp");
-        let value: serde_json::Value = serde_json::from_str(&stamped).expect("parse");
-        assert_eq!(value["name"], "oldapp", "{stamped}");
-        assert_eq!(value["d1_databases"][0]["database_name"], "db", "{stamped}");
-        // Unparseable bytes pass through for Cello to reject as before.
-        assert_eq!(with_project_name("{nope", "oldapp"), "{nope");
-    }
-
-    /// The database name rides as `cello d1`'s positional, and Cello has
-    /// no `--` terminator: a dash-led name must never reach the argv.
+    /// The database name resolves against the fleet's deployed databases
+    /// downstream; a dash-led name is refused up front so option-shaped
+    /// input never travels further.
     #[test]
     fn database_names_reject_option_spelling() {
         assert!(database_id_ok("db"));
@@ -2963,5 +2346,417 @@ mod tests {
         assert!(!reserved_sql_name("d1_migrations"));
         assert!(!reserved_sql_name("migration_probe"));
         assert!(!reserved_sql_name("sqlite_sequence"));
+    }
+
+    /// One pointed test app: the memory pool carries the app row with a
+    /// deployed SHA (so the deployed-source gate passes), the mirror stub
+    /// exists, and the fake's port and token are wired in.
+    async fn test_setup() -> (
+        Config,
+        sqlx::SqlitePool,
+        crate::data::storage::fake_admin::FakeAdmin,
+        crate::models::App,
+    ) {
+        let dir = std::env::temp_dir().join(format!("noite-d1-http-{}", crate::models::new_id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let mut cfg = crate::config::config_for_tests();
+        cfg.work_dir = dir.to_string_lossy().into_owned();
+        let pool = crate::db::connect("sqlite::memory:").await.expect("pool");
+        sqlx::query(
+            "INSERT INTO app (id, slug, name, subdomain, git_prefix, fleet_bucket, last_deploy_sha, created_at, updated_at) \
+             VALUES ('app-d1', 'd1app', 'd1app', 'd1app.localhost', 'git/d1app', 's3://noite/fleets/d1app', 'abc123', 't', 't')",
+        )
+        .execute(&pool)
+        .await
+        .expect("app row");
+        stub_mirror(&cfg, "d1app");
+        let fake = crate::data::storage::fake_admin::FakeAdmin::new();
+        let port = fake.addr.port() as i64;
+        crate::credentials::cache_operator_token_for_test("app:app-d1", &fake.token());
+        let app = crate::models::App {
+            id: "app-d1".into(),
+            slug: "d1app".into(),
+            name: "d1app".into(),
+            user_id: "local".into(),
+            status: crate::models::AppStatus::Running,
+            subdomain: "d1app.localhost".into(),
+            git_prefix: "git/d1app".into(),
+            fleet_bucket: "s3://noite/fleets/d1app".into(),
+            listen_port: None,
+            internal_port: Some(port),
+            last_deploy_sha: Some("abc123".into()),
+            last_error: None,
+            desired_state: crate::models::DesiredState::Running,
+            created_at: "t".into(),
+            updated_at: "t".into(),
+            asleep_since: None,
+            woke_at: None,
+            deployed_config: None,
+            import_source: None,
+            last_sync_sha: None,
+            imported: false,
+            fleet_hold: None,
+            auto_deploy: crate::models::AutoDeploy::Eligible,
+        };
+        (cfg, pool, fake, app)
+    }
+
+    fn test_store(app: &crate::models::App) -> super::TargetStore<'_> {
+        super::TargetStore { app, env: None }
+    }
+
+    /// Mirror stub so the deployed-source gate serves local: the rev comes
+    /// from the app row, and the hot mirror path short-circuits hydration.
+    fn stub_mirror(cfg: &Config, slug: &str) {
+        let bare = crate::git::git_store::build_wal(cfg).mirror_path(slug);
+        std::fs::create_dir_all(&bare).expect("mirror dir");
+        std::fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").expect("mirror HEAD");
+    }
+
+    /// Table listing reads `PRAGMA table_list`, then counts every table in
+    /// one batch: one statement per table, in order, with the database id
+    /// beside them.
+    #[tokio::test]
+    async fn tables_list_counts_through_one_batch() {
+        let (cfg, pool, fake, app) = test_setup().await;
+        fake.d1_script_exec(
+            "PRAGMA table_list",
+            200,
+            serde_json::json!({"results": [{
+                "columns": ["type", "name"],
+                "rows": [["table", "users"], ["table", "orders"], ["table", "d1_migrations"]],
+            }]}),
+        );
+        fake.d1_script_batch(
+            200,
+            serde_json::json!([
+                {"columns": ["n"], "rows": [[3]]},
+                {"columns": ["n"], "rows": [[5]]},
+            ]),
+        );
+        let tables = d1_tables(&cfg, &pool, test_store(&app), "db")
+            .await
+            .expect("tables");
+        assert_eq!(tables.database_id, "db");
+        let names: Vec<(&str, i64)> = tables
+            .tables
+            .iter()
+            .map(|t| (t.name.as_str(), t.row_count))
+            .collect();
+        // The migration bookkeeping table stays hidden, like the dashboard.
+        // Names sort alphabetically; each count zips with its own table.
+        assert_eq!(names, vec![("orders", 3), ("users", 5)]);
+        let batches = fake.bodies("/_cello/admin/v1/d1/batch");
+        assert_eq!(batches.len(), 1, "{batches:?}");
+        let batch: serde_json::Value = serde_json::from_str(&batches[0]).expect("batch body");
+        assert_eq!(batch["database_id"], "db");
+        let stmts = batch["statements"].as_array().expect("statements");
+        assert_eq!(stmts.len(), 2);
+        assert!(stmts[0]["sql"].as_str().unwrap().contains("COUNT(*)"));
+        assert_eq!(stmts[1]["params"], serde_json::json!([]));
+    }
+
+    /// One page plus its total share one batch: the page and the count run
+    /// under the same snapshot, one statement each.
+    #[tokio::test]
+    async fn rows_page_and_total_share_one_batch() {
+        let (cfg, pool, fake, app) = test_setup().await;
+        fake.d1_script_exec(
+            "table_info",
+            200,
+            serde_json::json!({"results": [{
+                "columns": ["cid", "name", "type", "notnull", "dflt_value", "pk"],
+                "rows": [[0, "id", "INTEGER", 1, null, 1], [1, "note", "TEXT", 0, null, 0]],
+            }]}),
+        );
+        fake.d1_script_batch(
+            200,
+            serde_json::json!([
+                {"columns": ["id", "note"], "rows": [[1, "one"], [2, "two"]]},
+                {"columns": ["n"], "rows": [[2]]},
+            ]),
+        );
+        let query = D1RowsQuery {
+            table: "users".to_string(),
+            filters: Vec::new(),
+            search: String::new(),
+            sort: None,
+            page: 0,
+            page_size: 25,
+        };
+        let page = d1_rows(&cfg, &pool, test_store(&app), "db", &query)
+            .await
+            .expect("rows");
+        assert_eq!(page.columns, vec!["id".to_string(), "note".to_string()]);
+        assert_eq!(page.total, 2);
+        assert_eq!(page.rows.len(), 2);
+        let batches = fake.bodies("/_cello/admin/v1/d1/batch");
+        assert_eq!(batches.len(), 1, "{batches:?}");
+    }
+
+    /// Curated writes run their exact SQL through execute; deletes count
+    /// through the trailing `changes()` read.
+    #[tokio::test]
+    async fn writes_run_exact_sql_through_execute() {
+        let (cfg, pool, fake, app) = test_setup().await;
+        fake.d1_script_exec(
+            "table_info",
+            200,
+            serde_json::json!({"results": [{
+                "columns": ["cid", "name", "type", "notnull", "dflt_value", "pk"],
+                "rows": [[0, "id", "INTEGER", 1, null, 1], [1, "note", "TEXT", 0, null, 0]],
+            }]}),
+        );
+        fake.d1_script_exec(
+            "INSERT INTO",
+            200,
+            serde_json::json!({"results": [], "count": 1}),
+        );
+        let mut values = std::collections::BTreeMap::new();
+        values.insert("id".to_string(), Some("1".to_string()));
+        values.insert("note".to_string(), Some("one".to_string()));
+        d1_write(
+            &cfg,
+            &pool,
+            test_store(&app),
+            "db",
+            "insert",
+            "users",
+            &values,
+            &values,
+        )
+        .await
+        .expect("insert");
+        let execs = fake.bodies("/_cello/admin/v1/d1/execute");
+        assert!(execs.iter().any(|b| b.contains("INSERT INTO")), "{execs:?}");
+
+        fake.d1_script_exec(
+            "changes()",
+            200,
+            serde_json::json!({"results": [{"columns": ["n"], "rows": [[2]]}]}),
+        );
+        let mut key = std::collections::BTreeMap::new();
+        key.insert("id".to_string(), Some("1".to_string()));
+        let deleted = d1_delete_rows(&cfg, &pool, test_store(&app), "db", "users", &[key])
+            .await
+            .expect("delete");
+        assert_eq!(deleted, 2);
+    }
+
+    /// A 400 naming the engine's own refusal carries the tenant-safe line;
+    /// anything else stays an anyhow chain the boundary scrubs.
+    #[tokio::test]
+    async fn engine_errors_quote_and_infra_scrubs() {
+        let (cfg, pool, fake, app) = test_setup().await;
+        fake.d1_script_exec(
+            "PRAGMA table_list",
+            400,
+            serde_json::json!({ "error": "D1_ERROR: no such table: t" }),
+        );
+        let error = d1_tables(&cfg, &pool, test_store(&app), "db")
+            .await
+            .expect_err("engine refusal");
+        assert_eq!(
+            tenant_sql_message(&error).as_deref(),
+            Some("D1_ERROR: no such table: t")
+        );
+        assert!(!unopened_database(&error));
+
+        fake.d1_script_exec(
+            "PRAGMA table_list",
+            503,
+            serde_json::json!({ "error": "no deployment bucket" }),
+        );
+        let error = d1_tables(&cfg, &pool, test_store(&app), "db")
+            .await
+            .expect_err("infra refusal");
+        assert_eq!(tenant_sql_message(&error), None);
+        // The chain carries the cell's own words for the log, but no
+        // address and no token: the service boundary scrubs the rest.
+        let chain = format!("{error:#}");
+        assert!(!chain.contains("127.0.0.1"));
+        assert!(!chain.contains("fake-operator-token"));
+    }
+
+    #[test]
+    fn refusals_cap_the_cell_body() {
+        let big = "x".repeat(3000);
+        let chain = format!(
+            "{:?}",
+            refused(
+                "d1",
+                "tables",
+                reqwest::StatusCode::BAD_GATEWAY,
+                big.as_bytes()
+            )
+        );
+        assert!(chain.len() < 1500, "{chain}");
+        let empty = format!(
+            "{:?}",
+            refused("d1", "tables", reqwest::StatusCode::BAD_GATEWAY, b"")
+        );
+        assert!(empty.contains("without a message"), "{empty}");
+    }
+
+    /// A declared database whose cell was never opened reads as the empty
+    /// view, not a failure — for the table listing and the ledger read.
+    #[tokio::test]
+    async fn unopened_database_reads_empty() {
+        let (cfg, pool, fake, app) = test_setup().await;
+        fake.d1_script_exec(
+            "PRAGMA table_list",
+            400,
+            serde_json::json!({ "error": "D1_ERROR: no db for scope-x" }),
+        );
+        let tables = d1_tables(&cfg, &pool, test_store(&app), "db")
+            .await
+            .expect("unopened reads empty");
+        assert!(tables.tables.is_empty());
+
+        fake.d1_script_exec(
+            "d1_migrations",
+            400,
+            serde_json::json!({ "error": "D1_ERROR: no such table: d1_migrations" }),
+        );
+        let names = d1_migration_names(&cfg, &pool, test_store(&app), "db")
+            .await
+            .expect("missing ledger reads empty");
+        assert!(names.is_empty());
+    }
+
+    /// The export streams the dump into the snapshot file; a declared
+    /// length past the snapshot cap refuses before a byte is read.
+    #[tokio::test]
+    async fn export_streams_dump_with_cap() {
+        let (cfg, pool, fake, app) = test_setup().await;
+        let dump = "CREATE TABLE t (x TEXT);\nINSERT INTO t VALUES ('one');\n";
+        fake.d1_script_export(200, serde_json::json!({ "sql": dump, "tables": ["t"] }));
+        let dir = std::env::temp_dir().join(format!("noite-d1-exp-{}", crate::models::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("dump.sql");
+        d1_export_dump(&cfg, &pool, test_store(&app), "db", &out)
+            .await
+            .expect("export");
+        assert_eq!(std::fs::read_to_string(&out).expect("dump"), dump);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A declared dump length past the snapshot cap refuses before a byte
+    /// is read: the node names a length the restore could never replay.
+    #[tokio::test]
+    async fn export_declared_length_past_cap_refuses_upfront() {
+        let (cfg, pool, _fake, mut app) = test_setup().await;
+        // A raw socket stub: headers declare a dump past the cap, then the
+        // connection ends. The client must bail on the length alone.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("addr").port();
+        let declared = cfg.snapshot_max_bytes + 1;
+        let server = tokio::spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).expect("listener");
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut buf = [0u8; 4096];
+            let mut req = Vec::new();
+            // Headers end at the first blank line; the POST body after it
+            // is never consumed, so the marker is searched anywhere.
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).await.expect("read head");
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {declared}\r\nconnection: close\r\n\r\n"
+            );
+            stream.write_all(head.as_bytes()).await.expect("write head");
+        });
+        app.internal_port = Some(port as i64);
+        let dir = std::env::temp_dir().join(format!("noite-d1-cap-{}", crate::models::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("dump.sql");
+        let error = d1_export_dump(&cfg, &pool, test_store(&app), "db", &out)
+            .await
+            .expect_err("oversize export");
+        assert!(format!("{error:#}").contains("snapshot cap"), "{error:#}");
+        assert!(!out.exists(), "nothing is written past the gate");
+        server.abort();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The restore replays the dump file as-is: the wipe reads the empty
+    /// catalog, then the whole file posts in one execute.
+    #[tokio::test]
+    async fn restore_replays_dump_as_is() {
+        let (cfg, pool, fake, app) = test_setup().await;
+        fake.d1_script_exec(
+            "sqlite_master",
+            200,
+            serde_json::json!({"results": [{"columns": ["name", "type"], "rows": []}]}),
+        );
+        let dump =
+            "CREATE TABLE t (x TEXT);\nCREATE TRIGGER trg AFTER INSERT ON t BEGIN SELECT 1; END;\n";
+        fake.d1_script_exec("CREATE TABLE", 200, serde_json::json!({"results": []}));
+        let dir = std::env::temp_dir().join(format!("noite-d1-rst-{}", crate::models::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("restore.sql");
+        std::fs::write(&path, dump).unwrap();
+        d1_restore_dump_file(&cfg, &pool, test_store(&app), "db", &path)
+            .await
+            .expect("restore");
+        let execs = fake.bodies("/_cello/admin/v1/d1/execute");
+        let replay = execs.last().expect("replay posted");
+        let replay: serde_json::Value = serde_json::from_str(replay).expect("replay body");
+        assert_eq!(replay["sql"].as_str(), Some(dump));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A parked fleet has no internal listener to dial: the call fails
+    /// before any HTTP.
+    #[tokio::test]
+    async fn parked_fleet_bails_before_http() {
+        let dir = std::env::temp_dir().join(format!("noite-d1-parked-{}", crate::models::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = crate::config::config_for_tests();
+        cfg.work_dir = dir.to_string_lossy().into_owned();
+        stub_mirror(&cfg, "parked");
+        let pool = crate::db::connect("sqlite::memory:").await.expect("pool");
+        let error = d1_tables(
+            &cfg,
+            &pool,
+            test_store(&crate::models::App {
+                id: "app-parked".into(),
+                slug: "parked".into(),
+                name: "parked".into(),
+                user_id: "local".into(),
+                status: crate::models::AppStatus::Running,
+                subdomain: "parked.localhost".into(),
+                git_prefix: "git/parked".into(),
+                fleet_bucket: "s3://noite/fleets/parked".into(),
+                listen_port: None,
+                internal_port: None,
+                last_deploy_sha: Some("abc123".into()),
+                last_error: None,
+                desired_state: crate::models::DesiredState::Running,
+                created_at: "t".into(),
+                updated_at: "t".into(),
+                asleep_since: None,
+                woke_at: None,
+                deployed_config: None,
+                import_source: None,
+                last_sync_sha: None,
+                imported: false,
+                fleet_hold: None,
+                auto_deploy: crate::models::AutoDeploy::Eligible,
+            }),
+            "db",
+        )
+        .await
+        .expect_err("parked fleet");
+        assert!(
+            format!("{error:#}").contains("no internal listener"),
+            "{error:#}"
+        );
     }
 }

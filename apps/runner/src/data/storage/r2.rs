@@ -4,21 +4,21 @@
 //! reserved `r2/<bucket_name>/` prefix: the body is a plain object, the five
 //! content headers are real headers, and the rest of the record travels in
 //! the `cello-r2` user-metadata entry (`docs/services/r2`). Every read and
-//! write here goes through the `cello r2` CLI, which owns both the stored
-//! key form and the record — the runner never encodes a key or touches the
-//! store directly, so a folder listing is one `list --page` call with the
-//! keys already decoded and the content types in-band.
+//! write here goes through the fleet's `/_cello/admin/v1` HTTP API, which
+//! owns both the stored key form and the record — the runner never encodes
+//! a key or touches the store directly, so a folder listing is one
+//! `POST /r2/list` call with the keys already decoded and the content
+//! types in-band.
 use std::path::Path;
-use std::time::Duration;
 
 use anyhow::Context;
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::admin::{self, Admin};
 use super::TargetStore;
 use crate::config::Config;
 use crate::db::intent;
-use crate::host::{exec, s3};
 use crate::models::App;
 use sqlx::SqlitePool;
 
@@ -37,10 +37,9 @@ const R2_PREVIEW_CAP: usize = 262_144;
 /// Largest object the text preview fetches at all: anything bigger reports
 /// its size with no body rather than loading megabytes to cut a 256 KiB
 /// prefix. (A racing rewrite between the size check and the fetch can still
-/// overshoot; the check closes the stored-object hole, not a live swap.)
+/// overshoot; the fetch cap below closes that hole, the check the
+/// stored-object one.)
 const R2_PREVIEW_FETCH_CAP: u64 = 1_048_576;
-const CELD_TIMEOUT: Duration = Duration::from_secs(120);
-const CELD_UPLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -156,104 +155,27 @@ fn normalize_prefix(prefix: &str) -> String {
     }
 }
 
-/// Run one `cello` subcommand against the fleet's own bucket.
-async fn run_cello(
-    cfg: &Config,
-    pool: &SqlitePool,
-    store: TargetStore<'_>,
-    args: &[&str],
-    timeout: Duration,
-) -> anyhow::Result<String> {
-    let env_owned = s3::cello_cli_env_scoped(pool, cfg, store).await?;
-    run_cello_with_env(cfg, &env_owned, args, timeout).await
-}
-
-/// Run one `cello` subcommand with credentials already resolved: the write
-/// path resolves them *before* arming its durable intent, so a credential
-/// failure is a provable no-send that never reaches the arm.
-async fn run_cello_with_env(
-    cfg: &Config,
-    env_owned: &[(&'static str, String)],
-    args: &[&str],
-    timeout: Duration,
-) -> anyhow::Result<String> {
-    let env: Vec<(&str, &str)> = env_owned
-        .iter()
-        .map(|(key, value)| (*key, value.as_str()))
-        .collect();
-    exec::run_cmd(&cfg.cello_bin, args, None, &env, timeout).await
-}
-
-/// Run one `cello` subcommand and return its output however it exited. An
-/// absent key prints its verdict on stdout with exit 1, so the reads —
-/// not the spawn — decide what the status means. `stdin` feeds the child's
-/// input when present (`r2 get` passes an empty one to close the pipe —
-/// `cello r2 get` never reads stdin, so the closed pipe is never observed);
-/// `None` leaves stdin inherited.
-async fn run_cello_output(
-    cfg: &Config,
-    pool: &SqlitePool,
-    store: TargetStore<'_>,
-    args: &[&str],
-    stdin: Option<&[u8]>,
-    timeout: Duration,
-) -> anyhow::Result<exec::CmdOutput> {
-    let env_owned = s3::cello_cli_env_scoped(pool, cfg, store).await?;
-    let env: Vec<(&str, &str)> = env_owned
-        .iter()
-        .map(|(key, value)| (*key, value.as_str()))
-        .collect();
-    exec::run_cmd_output_stdin(&cfg.cello_bin, args, stdin, None, &env, timeout).await
-}
-
-/// The absent-key object `cello r2 head|get --json` prints on stdout with
-/// exit 1 (`{"error":"not_found","bucket":...,"key":...}`): match the
-/// error field, never the English stderr.
-fn is_not_found(stdout: &[u8]) -> bool {
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(stdout) else {
-        return false;
-    };
-    value
-        .get("error")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|error| error == "not_found")
-}
-
-/// The fleet options every `cello r2` call carries.
-fn fleet_args<'a>(store: TargetStore<'a>, cfg: &'a Config) -> [&'a str; 4] {
-    ["--bucket", store.bucket(), "--endpoint", &cfg.s3_endpoint]
-}
-
-/// One `cello r2 <verb>` argv: the verb, the bucket Cello reads as the arg
-/// right after it, then every fleet/option arg, then the user keys last.
-/// The bucket must stay third — Cello takes it positionally before its
-/// flag loop, so a flag placed ahead of it reads as the bucket going
-/// missing. Cello accepts its flags anywhere and has no `--` terminator,
-/// so keys go last by construction but every one is still validated:
-/// a leading-dash positional parses as an option even in last place.
-fn r2_argv<'a>(
-    verb: &'static str,
-    bucket: &'a str,
-    keys: &[&'a str],
-    options: &[&'a str],
-    fleet: &[&'a str],
-) -> anyhow::Result<Vec<&'a str>> {
-    if !r2_bucket_ok(bucket) {
-        anyhow::bail!("invalid bucket");
+/// One answered `POST /r2/*` call: the operation document, or the backend
+/// error. A 404 is always the absent key (`object not found`, as the CLI
+/// mapped the not-found object), so the service maps it without leaking
+/// the store's wording; anything else stays an anyhow chain the boundary
+/// scrubs.
+async fn r2_post(
+    admin: &Admin,
+    action: &str,
+    body: serde_json::Value,
+) -> anyhow::Result<serde_json::Value> {
+    let (status, bytes) = admin
+        .post_json(&format!("/r2/{action}"), &body, admin::R2_TIMEOUT)
+        .await?;
+    if status == reqwest::StatusCode::OK {
+        return serde_json::from_slice(&bytes)
+            .with_context(|| format!("parse the r2 {action} reply as JSON"));
     }
-    for key in keys {
-        if !r2_key_ok(key) {
-            anyhow::bail!("invalid key");
-        }
+    if status == reqwest::StatusCode::NOT_FOUND {
+        anyhow::bail!("object not found");
     }
-    let mut args = Vec::with_capacity(2 + 1 + fleet.len() + options.len() + keys.len());
-    args.push("r2");
-    args.push(verb);
-    args.push(bucket);
-    args.extend_from_slice(fleet);
-    args.extend_from_slice(options);
-    args.extend_from_slice(keys);
-    Ok(args)
+    Err(super::d1::refused("r2", action, status, &bytes))
 }
 
 /// The `httpMetadata` half of a listed object. Only the content type reaches
@@ -359,24 +281,25 @@ pub async fn r2_list(
     cursor: Option<&str>,
     limit: usize,
 ) -> anyhow::Result<R2Preview> {
+    if !r2_bucket_ok(bucket) {
+        anyhow::bail!("invalid bucket");
+    }
     if !r2_prefix_ok(prefix) {
         anyhow::bail!("invalid prefix");
     }
+    let admin = Admin::resolve(cfg, pool, store).await?;
     let prefix = normalize_prefix(prefix);
-    let fleet = fleet_args(store, cfg);
-    let limit_arg = limit.clamp(1, R2_PAGE_LIMIT).to_string();
-    let mut options: Vec<&str> = vec!["--delimiter", "/", "--page", "--limit", &limit_arg];
-    if !prefix.is_empty() {
-        options.push("--prefix");
-        options.push(&prefix);
-    }
+    let mut body = serde_json::json!({
+        "bucket": bucket,
+        "prefix": prefix,
+        "delimiter": "/",
+        "limit": limit.clamp(1, R2_PAGE_LIMIT),
+    });
     if let Some(token) = cursor {
-        options.push("--cursor");
-        options.push(token);
+        body["cursor"] = serde_json::Value::String(token.to_string());
     }
-    let args = r2_argv("list", bucket, &[], &options, &fleet)?;
-    let out = run_cello(cfg, pool, store, &args, CELD_TIMEOUT).await?;
-    let page: CelloPage = serde_json::from_str(&out).context("parse cello r2 list --page")?;
+    let value = r2_post(&admin, "list", body).await?;
+    let page: CelloPage = serde_json::from_value(value).context("parse the r2 list page")?;
     shape_page(store.app, bucket, &prefix, page)
 }
 
@@ -388,96 +311,102 @@ struct R2Head {
     content_type: Option<String>,
 }
 
+/// One head answer in the binding's shape: the size plus the record's real
+/// `httpMetadata` (the CLI used to print the store's `http` spelling, which
+/// this also accepts, so the content type survives either way).
 #[derive(Debug, Deserialize)]
 struct CelloHead {
     size: u64,
-    #[serde(default)]
-    http: CelloHttp,
+    #[serde(default, rename = "httpMetadata")]
+    http_metadata: Option<CelloHttp>,
+    #[serde(default, rename = "http")]
+    http: Option<CelloHttp>,
 }
 
 /// The record for one key, or the not-found bail the service maps to 404.
-/// A missing key prints the not-found object on stdout with exit 1; the
-/// runner keeps the old `object not found` bail, detected from the
-/// object's error field instead of the English stderr.
-async fn r2_head(
-    cfg: &Config,
-    pool: &SqlitePool,
-    store: TargetStore<'_>,
-    bucket: &str,
-    key: &str,
-) -> anyhow::Result<R2Head> {
-    let fleet = fleet_args(store, cfg);
-    let args = r2_argv("head", bucket, &[key], &["--json"], &fleet)?;
-    let output = run_cello_output(cfg, pool, store, &args, None, CELD_TIMEOUT).await?;
-    if output.status.success() {
-        let out = String::from_utf8_lossy(&output.stdout);
-        let head: CelloHead = serde_json::from_str(&out).context("parse cello r2 head --json")?;
+/// A missing key answers 404 with the not-found object; the runner keeps
+/// the old `object not found` bail.
+async fn r2_head(admin: &Admin, bucket: &str, key: &str) -> anyhow::Result<R2Head> {
+    let (status, bytes) = admin
+        .get_json(
+            "/r2/head",
+            &[("bucket", bucket), ("key", key)],
+            admin::R2_TIMEOUT,
+        )
+        .await?;
+    if status == reqwest::StatusCode::OK {
+        let head: CelloHead =
+            serde_json::from_slice(&bytes).context("parse the r2 head reply as JSON")?;
+        let content_type = head
+            .http_metadata
+            .or(head.http)
+            .and_then(|http| http.content_type);
         return Ok(R2Head {
             size: head.size,
-            content_type: head.http.content_type,
+            content_type,
         });
     }
-    if is_not_found(&output.stdout) {
-        anyhow::bail!("object not found")
+    if status == reqwest::StatusCode::NOT_FOUND {
+        anyhow::bail!("object not found");
     }
-    let err = String::from_utf8_lossy(&output.stderr);
-    let out = String::from_utf8_lossy(&output.stdout);
-    anyhow::bail!(
-        "{} {:?} exit {:?}\n{err}{out}",
-        cfg.cello_bin,
-        args,
-        output.status.code()
-    )
+    Err(super::d1::refused("r2", "head", status, &bytes))
 }
 
-/// One object's bytes, or the not-found bail when a racing delete removed
-/// the key between the head and the read. `--json` leaves a found key's
-/// bytes untouched; a missing key prints the not-found object instead.
-async fn r2_get_bytes(
-    cfg: &Config,
-    pool: &SqlitePool,
-    store: TargetStore<'_>,
-    bucket: &str,
-    key: &str,
-) -> anyhow::Result<Vec<u8>> {
-    let fleet = fleet_args(store, cfg);
-    let args = r2_argv("get", bucket, &[key], &["--json"], &fleet)?;
-    let output = run_cello_output(cfg, pool, store, &args, Some(&[]), CELD_UPLOAD_TIMEOUT).await?;
-    if output.status.success() {
-        return Ok(output.stdout);
+/// One object's bytes (refusing past `cap`), or the not-found bail when a
+/// racing delete removed the key between the head and the read. The cap is
+/// enforced while collecting, so an object that grows past its head cannot
+/// swell the runner.
+async fn r2_get_bytes(admin: &Admin, bucket: &str, key: &str, cap: u64) -> anyhow::Result<Vec<u8>> {
+    use futures::StreamExt as _;
+    let response = admin
+        .get_stream(
+            "/r2/get",
+            &[("bucket", bucket), ("key", key)],
+            admin::R2_TRANSFER_TIMEOUT,
+        )
+        .await?;
+    let status = response.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        anyhow::bail!("object not found");
     }
-    if is_not_found(&output.stdout) {
-        anyhow::bail!("object not found")
+    if status != reqwest::StatusCode::OK {
+        let bytes = response
+            .bytes()
+            .await
+            .with_context(|| "read the fleet r2 refusal")?;
+        return Err(super::d1::refused("r2", "get", status, &bytes));
     }
-    let err = String::from_utf8_lossy(&output.stderr);
-    let out = String::from_utf8_lossy(&output.stdout);
-    anyhow::bail!(
-        "{} {:?} exit {:?}\n{err}{out}",
-        cfg.cello_bin,
-        args,
-        output.status.code()
-    )
+    let mut stream = response.bytes_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.with_context(|| "read the fleet r2 stream")?;
+        bytes.extend_from_slice(&chunk);
+        if bytes.len() as u64 > cap {
+            anyhow::bail!("object too large to download");
+        }
+    }
+    Ok(bytes)
 }
 
 /// One download as a byte stream: the media type plus chunks that never
 /// hold the whole object. A missing key bails `object not found` before
-/// any byte is yielded (the verdict is tiny, so reading up to 1 KiB past
-/// EOF proves absence); larger bodies stream with `cap` enforced across
-/// chunks, killing the child on a cut. Small objects arrive as one chunk.
+/// any byte is yielded (the status is answered eagerly, before the body
+/// streams); larger bodies stream with `cap` enforced across chunks.
+/// Small objects arrive as one chunk.
 pub struct R2Stream {
     pub content_type: Option<String>,
     pub size: u64,
     pub stream: futures::stream::BoxStream<'static, Result<bytes::Bytes, std::io::Error>>,
-    /// The backend child's pid (its process group id): a watchdog can kill
-    /// the group when the stream is never polled again.
+    /// No backend child exists behind an HTTP stream, so this is always
+    /// `None`: the watchdog only frees the transfer slot. Kept so the
+    /// download route's watchdog call stays unchanged.
     pub pid: Option<u32>,
 }
 
 /// Stream one object's bytes (refusing past `cap`): the head decides the
-/// size, one `cello r2 get` child supplies the bytes. Chunks must keep
-/// arriving: past [`STREAM_IDLE_TIMEOUT`] without progress the child is
-/// killed and the stream errors, so a stalled backend cannot hold the
-/// transfer slot forever.
+/// size, one `GET /r2/get` stream supplies the bytes. Chunks must keep
+/// arriving: past [`STREAM_IDLE_TIMEOUT`] without progress the stream
+/// errors, so a stalled backend cannot hold the transfer slot forever.
 pub async fn r2_get_stream(
     cfg: &Config,
     pool: &SqlitePool,
@@ -504,119 +433,71 @@ pub async fn r2_get_stream_with_idle(
     cap: i64,
     idle: std::time::Duration,
 ) -> anyhow::Result<R2Stream> {
+    use futures::StreamExt as _;
+    if !r2_bucket_ok(bucket) {
+        anyhow::bail!("invalid bucket");
+    }
     if !r2_key_ok(key) {
         anyhow::bail!("invalid key");
     }
-    let head = r2_head(cfg, pool, store, bucket, key).await?;
+    let admin = Admin::resolve(cfg, pool, store).await?;
+    // The verdict arrives eagerly: a missing key bails before any byte is
+    // yielded, so no verdict window is needed.
+    let head = r2_head(&admin, bucket, key).await?;
     if head.size > cap.max(0) as u64 {
         anyhow::bail!("object too large to download");
     }
-    let fleet = fleet_args(store, cfg);
-    let args = r2_argv("get", bucket, &[key], &["--json"], &fleet)?;
-    let owned: Vec<String> = args.into_iter().map(str::to_string).collect();
-    let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
-    let env_owned = s3::cello_cli_env_scoped(pool, cfg, store).await?;
-    let env: Vec<(&str, &str)> = env_owned
-        .iter()
-        .map(|(key, value)| (*key, value.as_str()))
-        .collect();
-    let mut child = exec::RawChildStream::spawn(&cfg.cello_bin, &refs, None, &env)?;
-    let mut slot_pid = child.pid();
-    // Verdict window: past 1 KiB without EOF the key exists (absence
-    // prints only the tiny verdict, then EOF), so large bodies stream on
-    // the first chunk while small ones buffer whole. The window has the
-    // same idle deadline as every later chunk.
-    let mut prefix = Vec::new();
-    let mut eof = false;
-    while prefix.len() <= 1024 && !eof {
-        match tokio::time::timeout(idle, child.next_chunk(64 * 1024)).await {
-            Ok(Ok(Some(chunk))) => prefix.extend_from_slice(&chunk),
-            Ok(Ok(None)) => eof = true,
-            Ok(Err(e)) => return Err(e),
-            Err(_) => {
-                child.abort().await;
-                anyhow::bail!("download stalled")
-            }
-        }
+    let response = admin
+        .get_stream(
+            "/r2/get",
+            &[("bucket", bucket), ("key", key)],
+            admin::R2_TRANSFER_TIMEOUT,
+        )
+        .await?;
+    let status = response.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        anyhow::bail!("object not found");
     }
-    let slot = if eof {
-        let (status, err) = match tokio::time::timeout(idle, child.finish()).await {
-            Ok(finished) => finished?,
-            Err(_) => anyhow::bail!("download stalled"),
-        };
-        // Reaped above: there is no pid left for a watchdog to kill.
-        slot_pid = None;
-        if is_not_found(&prefix) {
-            anyhow::bail!("object not found")
-        }
-        if !status.success() {
-            anyhow::bail!(
-                "{} r2 get exit {:?}\n{}",
-                cfg.cello_bin,
-                status.code(),
-                String::from_utf8_lossy(&err)
-            )
-        }
-        None
-    } else {
-        Some(child)
-    };
-    let remaining = cap.max(0) as u64 - prefix.len().min(cap.max(0) as usize) as u64;
-    let first = Some(bytes::Bytes::from(prefix));
-    let rest = futures::stream::unfold((slot, remaining, first), move |state| async move {
-        let (mut slot, mut rem, first) = state;
-        if let Some(bytes) = first {
-            return Some((Ok(bytes), (slot, rem, None)));
-        }
-        let mut child = slot.take()?;
-        if rem == 0 {
-            // Over the cap mid-body (the object grew past the head):
-            // end the body so the content length never matches.
-            child.abort().await;
-            return None;
-        }
-        // Idle deadline per chunk: a stalled backend errors the stream
-        // (killing the child and, upstream, freeing the transfer slot)
-        // instead of holding it open.
-        match tokio::time::timeout(idle, child.next_chunk(rem.min(64 * 1024) as usize)).await {
-            Ok(Ok(Some(bytes))) => {
-                rem -= bytes.len() as u64;
-                Some((Ok(bytes), (Some(child), rem, None)))
+    if status != reqwest::StatusCode::OK {
+        let bytes = response
+            .bytes()
+            .await
+            .with_context(|| "read the fleet r2 refusal")?;
+        return Err(super::d1::refused("r2", "get", status, &bytes));
+    }
+    let remaining = cap.max(0) as u64;
+    // Idle deadline per chunk: a stalled backend errors the stream (and,
+    // upstream, frees the transfer slot) instead of holding it open. Past
+    // the cap mid-body (the object grew past the head) the body ends, so
+    // the content length never matches.
+    let rest = futures::stream::unfold(
+        (response.bytes_stream(), remaining),
+        move |(mut stream, mut rem)| async move {
+            if rem == 0 {
+                return None;
             }
-            Ok(Ok(None)) => {
-                let finished = tokio::time::timeout(idle, child.finish()).await;
-                match finished {
-                    Ok(Ok((status, err))) if !status.success() => {
-                        tracing::warn!(
-                            code = status.code(),
-                            err = %String::from_utf8_lossy(&err),
-                            "cello r2 get failed after streaming started"
-                        );
-                    }
-                    Ok(Err(err)) => tracing::warn!(%err, "cello r2 get reap failed"),
-                    Ok(Ok(_)) => {}
-                    Err(_) => tracing::warn!("cello r2 get reap timed out"),
+            match tokio::time::timeout(idle, stream.next()).await {
+                Ok(Some(Ok(bytes))) => {
+                    rem = rem.saturating_sub(bytes.len() as u64);
+                    Some((Ok(bytes), (stream, rem)))
                 }
-                None
-            }
-            Ok(Err(err)) => Some((Err(std::io::Error::other(err)), (None, 0, None))),
-            Err(_) => {
-                child.abort().await;
-                Some((
+                Ok(Some(Err(error))) => Some((Err(std::io::Error::other(error)), (stream, 0))),
+                Ok(None) => None,
+                Err(_) => Some((
                     Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         "download stalled",
                     )),
-                    (None, 0, None),
-                ))
+                    (stream, 0),
+                )),
             }
-        }
-    });
+        },
+    );
     Ok(R2Stream {
         content_type: head.content_type,
         size: head.size,
         stream: Box::pin(rest),
-        pid: slot_pid,
+        pid: None,
     })
 }
 
@@ -630,14 +511,18 @@ pub async fn r2_raw(
     key: &str,
     cap: i64,
 ) -> anyhow::Result<R2Raw> {
+    if !r2_bucket_ok(bucket) {
+        anyhow::bail!("invalid bucket");
+    }
     if !r2_key_ok(key) {
         anyhow::bail!("invalid key");
     }
-    let head = r2_head(cfg, pool, store, bucket, key).await?;
+    let admin = Admin::resolve(cfg, pool, store).await?;
+    let head = r2_head(&admin, bucket, key).await?;
     if head.size > cap.max(0) as u64 {
         anyhow::bail!("object too large to download");
     }
-    let bytes = r2_get_bytes(cfg, pool, store, bucket, key).await?;
+    let bytes = r2_get_bytes(&admin, bucket, key, cap.max(0) as u64).await?;
     Ok(R2Raw {
         bytes,
         content_type: head.content_type,
@@ -661,10 +546,14 @@ pub async fn r2_get(
     bucket: &str,
     key: &str,
 ) -> anyhow::Result<R2File> {
+    if !r2_bucket_ok(bucket) {
+        anyhow::bail!("invalid bucket");
+    }
     if !r2_key_ok(key) {
         anyhow::bail!("invalid key");
     }
-    let head = r2_head(cfg, pool, store, bucket, key).await?;
+    let admin = Admin::resolve(cfg, pool, store).await?;
+    let head = r2_head(&admin, bucket, key).await?;
     let size = i64::try_from(head.size).unwrap_or(i64::MAX);
     if !preview_fetch(head.size) {
         return Ok(R2File {
@@ -675,7 +564,7 @@ pub async fn r2_get(
             text: None,
         });
     }
-    let bytes = r2_get_bytes(cfg, pool, store, bucket, key).await?;
+    let bytes = r2_get_bytes(&admin, bucket, key, R2_PREVIEW_FETCH_CAP).await?;
     let truncated = bytes.len() > R2_PREVIEW_CAP;
     let preview = &bytes[..bytes.len().min(R2_PREVIEW_CAP)];
     Ok(R2File {
@@ -689,7 +578,9 @@ pub async fn r2_get(
 
 /// Write one object with the full Cello record (the five content headers and
 /// the `cello-r2` metadata), exactly as a Worker's `env.BUCKET.put()` would.
-/// A folder marker is the same call with an empty body and a `/` key.
+/// A folder marker is the same call with an empty body and a `/` key. The
+/// spool streams from disk (never buffered whole) with its length declared,
+/// so an oversize body fails fast on the node's 413 instead of trickling.
 pub async fn r2_put(
     cfg: &Config,
     pool: &SqlitePool,
@@ -699,47 +590,68 @@ pub async fn r2_put(
     content_type: Option<&str>,
     source: &Path,
 ) -> anyhow::Result<()> {
+    if !r2_bucket_ok(bucket) {
+        anyhow::bail!("invalid bucket");
+    }
+    if !r2_key_ok(key) {
+        anyhow::bail!("invalid key");
+    }
     if let Some(value) = content_type {
         if !r2_header_ok(value) {
             anyhow::bail!("invalid content type");
         }
     }
-    let path = source
-        .to_str()
-        .ok_or_else(|| anyhow::anyhow!("upload path is not UTF-8"))?;
-    let fleet = fleet_args(store, cfg);
-    let mut options: Vec<&str> = vec!["--path", path];
-    if let Some(value) = content_type {
-        options.push("--content-type");
-        options.push(value);
-    }
-    let args = r2_argv("put", bucket, &[key], &options, &fleet)?;
-    // Everything local (key, bucket, content type, credentials) is validated
-    // before the durable arm. The arm re-reads the project and the fence under
-    // one immediate transaction, so a hold committed while this request
-    // spooled refuses here without launching the child.
-    let env = s3::cello_cli_env_scoped(pool, cfg, store).await?;
+    // Everything local (key, bucket, content type, admin surface, spool) is
+    // resolved before the durable arm, so a resolution failure is a provable
+    // no-send that never reaches the arm. The arm re-reads the project and
+    // the fence under one immediate transaction, so a hold committed while
+    // this request spooled refuses here without dispatching the upload.
+    let admin = Admin::resolve(cfg, pool, store).await?;
+    let file = tokio::fs::File::open(source)
+        .await
+        .with_context(|| "open the upload spool")?;
+    let len = file
+        .metadata()
+        .await
+        .with_context(|| "stat the upload spool")?
+        .len();
     let armed = intent::arm(pool, &store.app.id, intent::Operation::Put).await?;
-    match run_cello_with_env(cfg, &env, &args, CELD_UPLOAD_TIMEOUT).await {
-        Ok(_) => {
+    let mut headers = vec![("content-length".to_string(), len.to_string())];
+    if let Some(value) = content_type {
+        headers.push((
+            "x-cello-r2-http".to_string(),
+            serde_json::json!({ "contentType": value }).to_string(),
+        ));
+    }
+    let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(file));
+    match admin
+        .put_stream(
+            "/r2/put",
+            &[("bucket", bucket.to_string()), ("key", key.to_string())],
+            headers,
+            body,
+            admin::R2_TRANSFER_TIMEOUT,
+        )
+        .await
+    {
+        Ok((status, _)) if status == reqwest::StatusCode::OK => {
             clear_acked_intent(pool, &armed).await;
             Ok(())
         }
+        // Anything after dispatch is ambiguous (the bytes may have landed),
+        // so the intent stays armed — like every non-spawn failure before.
+        Ok((status, bytes)) => Err(super::d1::refused("r2", "put", status, &bytes)),
         Err(error) => {
-            if provably_not_sent(&error) {
-                clear_acked_intent(pool, &armed).await;
-            } else {
-                tracing::warn!(
-                    app_id = armed.app_id(),
-                    "R2 put result is unsettled; its durable intent stays armed"
-                );
-            }
+            tracing::warn!(
+                app_id = armed.app_id(),
+                "R2 put result is unsettled; its durable intent stays armed"
+            );
             Err(error)
         }
     }
 }
 
-/// Delete 1..=100 objects in one `cello r2 delete` call.
+/// Delete 1..=100 objects in one `POST /r2/delete` call.
 pub async fn r2_delete_many(
     cfg: &Config,
     pool: &SqlitePool,
@@ -750,28 +662,36 @@ pub async fn r2_delete_many(
     if keys.is_empty() || keys.len() > R2_DELETE_LIMIT {
         anyhow::bail!("select 1 to {R2_DELETE_LIMIT} objects");
     }
-    let fleet = fleet_args(store, cfg);
-    let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
-    let args = r2_argv("delete", bucket, &key_refs, &[], &fleet)?;
-    // Same durable arm as the put: local validation and credentials first,
-    // then one immediate transaction re-reading the project and fence, then
-    // the child. A retained row from an earlier call never blocks a new one.
-    let env = s3::cello_cli_env_scoped(pool, cfg, store).await?;
+    if !r2_bucket_ok(bucket) {
+        anyhow::bail!("invalid bucket");
+    }
+    for key in keys {
+        if !r2_key_ok(key) {
+            anyhow::bail!("invalid key");
+        }
+    }
+    // Same durable arm as the put: local validation and the admin surface
+    // first, then one immediate transaction re-reading the project and
+    // fence, then the dispatch. A retained row from an earlier call never
+    // blocks a new one.
+    let admin = Admin::resolve(cfg, pool, store).await?;
     let armed = intent::arm(pool, &store.app.id, intent::Operation::Delete).await?;
-    match run_cello_with_env(cfg, &env, &args, CELD_TIMEOUT).await {
+    match r2_post(
+        &admin,
+        "delete",
+        serde_json::json!({ "bucket": bucket, "keys": keys }),
+    )
+    .await
+    {
         Ok(_) => {
             clear_acked_intent(pool, &armed).await;
             Ok(keys.len())
         }
         Err(error) => {
-            if provably_not_sent(&error) {
-                clear_acked_intent(pool, &armed).await;
-            } else {
-                tracing::warn!(
-                    app_id = armed.app_id(),
-                    "R2 delete result is unsettled; its durable intent stays armed"
-                );
-            }
+            tracing::warn!(
+                app_id = armed.app_id(),
+                "R2 delete result is unsettled; its durable intent stays armed"
+            );
             Err(error)
         }
     }
@@ -791,22 +711,8 @@ async fn clear_acked_intent(pool: &SqlitePool, armed: &intent::Intent) {
     }
 }
 
-/// The one backend failure that proves nothing was sent: [`exec`] wraps
-/// exactly `Command::spawn` with the `spawn {program}` context, and a spawn
-/// error means no child existed to write. A timeout, a signal, a non-zero
-/// exit, a cancellation, a lost response or a restart all stay ambiguous and
-/// keep the intent armed.
-fn provably_not_sent(error: &anyhow::Error) -> bool {
-    error.to_string().starts_with("spawn ")
-        && error
-            .chain()
-            .any(|cause| cause.downcast_ref::<std::io::Error>().is_some())
-}
-
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
     use crate::models::{AppStatus, DesiredState};
 
@@ -869,74 +775,20 @@ mod tests {
         assert!(!preview_fetch(u64::MAX));
     }
 
-    /// A fake `cello`: appends its argv to `invocations.log`, fails once
-    /// when `fail-next` exists (file content to stderr, exit 1), and
-    /// otherwise answers `list`/`head` from `<verb>.json` and `get` from
-    /// `body.bin`. Fixtures live next to the script so no env injection is
-    /// needed — the runner clears the environment it spawns with.
-    struct FakeCello {
-        dir: PathBuf,
-    }
-
-    /// The committed fake script every R2 seam test links to.
-    fn fixture() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-cello-r2.sh")
-    }
-
-    impl FakeCello {
-        fn spawn() -> Self {
-            let dir = std::env::temp_dir()
-                .join(format!("noite-fake-r2-cello-{}", crate::models::new_id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            // A symlink to the committed script, never a fresh file:
-            // exec'ing freshly-written files under parallel load
-            // spuriously fails with ETXTBSY, while the committed inode
-            // stays stable.
-            #[cfg(unix)]
-            {
-                std::os::unix::fs::symlink(fixture(), dir.join("cello")).unwrap();
-            }
-            #[cfg(not(unix))]
-            {
-                std::fs::copy(fixture(), dir.join("cello")).unwrap();
-            }
-            Self { dir }
-        }
-
-        fn cfg(&self) -> Config {
-            let mut cfg = crate::config::config_for_tests();
-            cfg.cello_bin = self.dir.join("cello").to_string_lossy().into_owned();
-            cfg.credentials = crate::credentials::Credentials::Root {
-                reason: "r2 seam tests never touch the store".into(),
-            };
-            cfg
-        }
-
-        fn write(&self, name: &str, bytes: &[u8]) {
-            std::fs::write(self.dir.join(name), bytes).unwrap();
-        }
-
-        fn fail_next(&self, message: &str) {
-            self.write("fail-next", message.as_bytes());
-        }
-
-        fn fail_next_stdout(&self, bytes: &[u8]) {
-            self.write("fail-next-stdout", bytes);
-        }
-
-        fn invocations(&self) -> Vec<String> {
-            std::fs::read_to_string(self.dir.join("invocations.log"))
-                .unwrap_or_default()
-                .lines()
-                .map(str::to_string)
-                .collect()
-        }
-    }
-
-    impl Drop for FakeCello {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
+    /// One pointed test app: the memory pool carries the `test_app` row and
+    /// the fake's port and token, so the admin client dials the fake node.
+    async fn test_setup() -> (
+        Config,
+        sqlx::SqlitePool,
+        crate::data::storage::fake_admin::FakeAdmin,
+        App,
+    ) {
+        let pool = test_pool().await;
+        let fake = crate::data::storage::fake_admin::FakeAdmin::new();
+        let mut app = test_app();
+        app.internal_port = Some(fake.addr.port() as i64);
+        fake.point_app(&pool, &app).await;
+        (crate::config::config_for_tests(), pool, fake, app)
     }
 
     /// The root page a real fork binary answered (shape captured from
@@ -1008,76 +860,50 @@ mod tests {
         assert_eq!(preview.prefix, "a/");
     }
 
-    /// A listing runs exactly the fork's spelling: delimiter, page shape,
-    /// limit and prefix, with the fleet's bucket and endpoint — and the
-    /// answered page shapes into folders, files and no cursor.
+    /// A listing posts the bucket, delimiter, page shape, limit and prefix,
+    /// and the answered page shapes into folders, files and no cursor.
     #[tokio::test]
-    async fn list_shells_out_to_cello_r2_list() {
-        let fake = FakeCello::spawn();
-        fake.write(
-            "list.json",
-            br#"{"delimitedPrefixes":["dir/"],"objects":[{"key":"top.txt","size":6,"etag":null,"uploaded":1767225600000,"httpMetadata":{"contentType":"text/plain"}}],"truncated":false}"#,
-        );
-        let preview = r2_list(
-            &fake.cfg(),
-            &test_pool().await,
-            test_store(&test_app()),
-            "uploads",
-            "",
-            None,
-            100,
-        )
-        .await
-        .unwrap();
+    async fn list_posts_page_params_and_shapes_folders() {
+        let (cfg, pool, fake, app) = test_setup().await;
+        fake.r2_insert("uploads", "top.txt", b"hello!".to_vec(), Some("text/plain"));
+        fake.r2_insert("uploads", "dir/a.txt", b"a".to_vec(), None);
+        let preview = r2_list(&cfg, &pool, test_store(&app), "uploads", "", None, 100)
+            .await
+            .unwrap();
         assert_eq!(preview.objects.len(), 1);
+        assert_eq!(preview.objects[0].key, "top.txt");
         assert_eq!(
             preview.objects[0].content_type.as_deref(),
             Some("text/plain")
         );
         assert_eq!(preview.folders.len(), 1);
+        assert_eq!(preview.folders[0].prefix, "dir/");
         assert_eq!(preview.next_cursor, None);
-        let calls = fake.invocations();
-        assert_eq!(calls.len(), 1, "{calls:?}");
+        let log = fake.log();
+        assert_eq!(log.len(), 1, "{log:?}");
         assert!(
-            calls[0].starts_with(
-                "r2 list uploads --bucket s3://noite/fleets/r2app --endpoint http://rustfs:9000 --delimiter / --page --limit 100"
-            ),
-            "{calls:?}"
+            log[0].starts_with("POST /_cello/admin/v1/r2/list"),
+            "{log:?}"
         );
-        assert!(!calls[0].contains("--prefix"), "{calls:?}");
-        assert!(!calls[0].contains("--cursor"), "{calls:?}");
     }
 
-    /// Prefix navigation and paging ride on `--prefix`/`--cursor`: the
-    /// second page is asked for the cursor the first one answered.
+    /// Prefix navigation and paging ride on `prefix`/`cursor`: the second
+    /// page is asked for the cursor the first one answered.
     #[tokio::test]
     async fn list_pages_with_prefix_and_cursor() {
-        let fake = FakeCello::spawn();
-        fake.write(
-            "list.json",
-            br#"{"delimitedPrefixes":[],"objects":[{"key":"dir/a.txt","size":1,"etag":null,"uploaded":1767225600000,"httpMetadata":{}}],"truncated":true,"cursor":"dir/a.txt"}"#,
-        );
-        let first = r2_list(
-            &fake.cfg(),
-            &test_pool().await,
-            test_store(&test_app()),
-            "uploads",
-            "dir/",
-            None,
-            1,
-        )
-        .await
-        .unwrap();
+        let (cfg, pool, fake, app) = test_setup().await;
+        fake.r2_insert("uploads", "dir/a.txt", b"a".to_vec(), None);
+        fake.r2_insert("uploads", "dir/b.txt", b"bb".to_vec(), None);
+        let first = r2_list(&cfg, &pool, test_store(&app), "uploads", "dir/", None, 1)
+            .await
+            .unwrap();
         assert_eq!(first.prefix, "dir/");
+        assert_eq!(first.objects[0].key, "dir/a.txt");
         assert_eq!(first.next_cursor.as_deref(), Some("dir/a.txt"));
-        fake.write(
-            "list.json",
-            br#"{"delimitedPrefixes":[],"objects":[{"key":"dir/b.txt","size":2,"etag":null,"uploaded":1767225600000,"httpMetadata":{}}],"truncated":false}"#,
-        );
         let second = r2_list(
-            &fake.cfg(),
-            &test_pool().await,
-            test_store(&test_app()),
+            &cfg,
+            &pool,
+            test_store(&app),
             "uploads",
             "dir/",
             first.next_cursor.as_deref(),
@@ -1087,83 +913,57 @@ mod tests {
         .unwrap();
         assert_eq!(second.objects[0].key, "dir/b.txt");
         assert_eq!(second.next_cursor, None);
-        let calls = fake.invocations();
-        assert_eq!(calls.len(), 2, "{calls:?}");
-        assert!(calls[0].contains("--prefix dir/"), "{calls:?}");
-        assert!(calls[0].contains("--limit 1"), "{calls:?}");
-        assert!(calls[1].contains("--cursor dir/a.txt"), "{calls:?}");
+        let log = fake.log();
+        assert_eq!(log.len(), 2, "{log:?}");
     }
 
     #[tokio::test]
-    async fn invalid_prefix_bails_before_spawning() {
-        let fake = FakeCello::spawn();
-        let error = r2_list(
-            &fake.cfg(),
-            &test_pool().await,
-            test_store(&test_app()),
-            "uploads",
-            "../",
-            None,
-            100,
-        )
-        .await
-        .unwrap_err();
+    async fn invalid_prefix_bails_before_http() {
+        let (cfg, pool, fake, app) = test_setup().await;
+        let error = r2_list(&cfg, &pool, test_store(&app), "uploads", "../", None, 100)
+            .await
+            .unwrap_err();
         assert!(format!("{error:#}").contains("invalid prefix"));
-        assert!(fake.invocations().is_empty());
+        let error = r2_list(&cfg, &pool, test_store(&app), "--bucket", "", None, 100)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("invalid bucket"));
+        assert!(fake.log().is_empty());
     }
 
     /// A preview is a head for the record plus a get for the bytes.
     #[tokio::test]
     async fn get_returns_preview_and_content_type() {
-        let fake = FakeCello::spawn();
-        fake.write(
-            "head.json",
-            br#"{"key":"dir/a.txt","size":6,"etag":"\"abc\"","uploaded":1767225600000,"http":{"contentType":"text/plain"},"custom":{}}"#,
-        );
-        fake.write("body.bin", b"hello\n");
-        let file = r2_get(
-            &fake.cfg(),
-            &test_pool().await,
-            test_store(&test_app()),
+        let (cfg, pool, fake, app) = test_setup().await;
+        fake.r2_insert(
             "uploads",
             "dir/a.txt",
-        )
-        .await
-        .unwrap();
+            b"hello\n".to_vec(),
+            Some("text/plain"),
+        );
+        let file = r2_get(&cfg, &pool, test_store(&app), "uploads", "dir/a.txt")
+            .await
+            .unwrap();
         assert_eq!(file.size, 6);
         assert_eq!(file.content_type.as_deref(), Some("text/plain"));
         assert_eq!(file.text.as_deref(), Some("hello\n"));
         assert!(!file.truncated);
-        let calls = fake.invocations();
-        assert_eq!(calls.len(), 2, "{calls:?}");
+        let log = fake.log();
+        assert_eq!(log.len(), 2, "{log:?}");
         assert!(
-            calls[0].starts_with(
-                "r2 head uploads --bucket s3://noite/fleets/r2app --endpoint http://rustfs:9000 --json dir/a.txt"
-            ),
-            "{calls:?}"
+            log[0].starts_with("GET /_cello/admin/v1/r2/head"),
+            "{log:?}"
         );
-        assert!(
-            calls[1].starts_with(
-                "r2 get uploads --bucket s3://noite/fleets/r2app --endpoint http://rustfs:9000 --json dir/a.txt"
-            ),
-            "{calls:?}"
-        );
+        assert!(log[1].starts_with("GET /_cello/admin/v1/r2/get"), "{log:?}");
     }
 
     #[tokio::test]
     async fn get_reports_binary_bodies_as_no_text() {
-        let fake = FakeCello::spawn();
-        fake.write("head.json", br#"{"key":"bin.dat","size":3,"http":{}}"#);
-        fake.write("body.bin", &[0xff, 0xfe, 0x00]);
-        let file = r2_get(
-            &fake.cfg(),
-            &test_pool().await,
-            test_store(&test_app()),
-            "uploads",
-            "bin.dat",
-        )
-        .await
-        .unwrap();
+        let (cfg, pool, fake, app) = test_setup().await;
+        fake.r2_insert("uploads", "bin.dat", vec![0xff, 0xfe, 0x00], None);
+        let file = r2_get(&cfg, &pool, test_store(&app), "uploads", "bin.dat")
+            .await
+            .unwrap();
         assert_eq!(file.size, 3);
         assert_eq!(file.text, None);
         assert_eq!(file.content_type, None);
@@ -1171,16 +971,17 @@ mod tests {
 
     #[tokio::test]
     async fn raw_serves_bytes_and_refuses_over_the_cap() {
-        let fake = FakeCello::spawn();
-        fake.write(
-            "head.json",
-            br#"{"key":"logo.png","size":4,"http":{"contentType":"image/png"}}"#,
+        let (cfg, pool, fake, app) = test_setup().await;
+        fake.r2_insert(
+            "uploads",
+            "logo.png",
+            vec![0x89, b'P', b'N', b'G'],
+            Some("image/png"),
         );
-        fake.write("body.bin", &[0x89, b'P', b'N', b'G']);
         let raw = r2_raw(
-            &fake.cfg(),
-            &test_pool().await,
-            test_store(&test_app()),
+            &cfg,
+            &pool,
+            test_store(&app),
             "uploads",
             "logo.png",
             R2_RAW_CAP,
@@ -1190,55 +991,32 @@ mod tests {
         assert_eq!(raw.bytes, vec![0x89, b'P', b'N', b'G']);
         assert_eq!(raw.content_type.as_deref(), Some("image/png"));
 
-        fake.write(
-            "head.json",
-            format!(
-                r#"{{"key":"huge.bin","size":{},"http":{{}}}}"#,
-                R2_RAW_CAP + 1
-            )
-            .as_bytes(),
-        );
-        let error = r2_raw(
-            &fake.cfg(),
-            &test_pool().await,
-            test_store(&test_app()),
-            "uploads",
-            "huge.bin",
-            R2_RAW_CAP,
-        )
-        .await
-        .unwrap_err();
+        fake.r2_insert("uploads", "huge.bin", vec![b'x'; 8], None);
+        // Lie about the size in the test by fetching with a cap below it.
+        let error = r2_raw(&cfg, &pool, test_store(&app), "uploads", "huge.bin", 7)
+            .await
+            .unwrap_err();
         assert!(format!("{error:#}").contains("object too large"));
         // The refused key never downloads: two heads and one get.
-        assert_eq!(fake.invocations().len(), 3);
+        assert_eq!(fake.log().len(), 3);
     }
 
-    /// A missing key prints the not-found object on stdout with exit 1;
-    /// the runner keeps the old `object not found` the service maps to
-    /// 404, detected from the object's error field — the English stderr
-    /// is gone from the matching entirely.
+    /// A missing key answers 404 with the not-found object; the runner keeps
+    /// the old `object not found` the service maps to 404.
     #[tokio::test]
     async fn missing_keys_read_as_not_found() {
-        let fake = FakeCello::spawn();
-        fake.fail_next_stdout(br#"{"error":"not_found","bucket":"uploads","key":"gone.txt"}"#);
-        let error = r2_get(
-            &fake.cfg(),
-            &test_pool().await,
-            test_store(&test_app()),
-            "uploads",
-            "gone.txt",
-        )
-        .await
-        .unwrap_err();
+        let (cfg, pool, _fake, app) = test_setup().await;
+        let error = r2_get(&cfg, &pool, test_store(&app), "uploads", "gone.txt")
+            .await
+            .unwrap_err();
         assert!(
             format!("{error:#}").contains("object not found"),
             "{error:#}"
         );
-        fake.fail_next_stdout(br#"{"error":"not_found","bucket":"uploads","key":"gone.txt"}"#);
         let error = r2_raw(
-            &fake.cfg(),
-            &test_pool().await,
-            test_store(&test_app()),
+            &cfg,
+            &pool,
+            test_store(&app),
             "uploads",
             "gone.txt",
             R2_RAW_CAP,
@@ -1252,31 +1030,28 @@ mod tests {
     }
 
     /// A backend that stalls mid-body errors the stream with a timeout:
-    /// the first 1500 bytes arrive (past the verdict window), then the
-    /// idle deadline fires, the child is killed, and the stream ends.
+    /// the head answers, then no chunk arrives before the idle deadline
+    /// fires, and the stream ends after the stall.
     #[tokio::test]
-    async fn stalled_stream_errors_and_kills_the_child() {
+    async fn stalled_stream_errors_with_a_timeout() {
         use futures::StreamExt as _;
         use std::io::ErrorKind;
-        let fake = FakeCello::spawn();
-        fake.write("head.json", br#"{"key":"big.bin","size":2000,"http":{}}"#);
-        fake.write("body.bin", &vec![b'x'; 2000]);
-        fake.write("slow-get", b"30");
+        let (cfg, pool, fake, app) = test_setup().await;
+        fake.r2_insert("uploads", "big.bin", vec![b'x'; 2000], None);
+        fake.hang_get();
         let idle = std::time::Duration::from_millis(200);
         let mut streamed = r2_get_stream_with_idle(
-            &fake.cfg(),
-            &test_pool().await,
-            test_store(&test_app()),
+            &cfg,
+            &pool,
+            test_store(&app),
             "uploads",
             "big.bin",
             R2_RAW_CAP,
             idle,
         )
         .await
-        .expect("stream opens on the prompt head");
+        .expect("stream opens on the answered head");
         assert_eq!(streamed.size, 2000);
-        let first = streamed.stream.next().await.expect("item").expect("bytes");
-        assert_eq!(first.len(), 1500, "prompt prefix streams first");
         let err = streamed
             .stream
             .next()
@@ -1290,19 +1065,52 @@ mod tests {
         );
     }
 
-    /// Anything without the not-found error field still fails loudly: a
-    /// stderr-only failure and a foreign error object both propagate
-    /// instead of reading as absent.
+    /// A streamed download carries the head's size and media type and
+    /// yields the whole body within the cap.
+    #[tokio::test]
+    async fn streamed_download_yields_bytes_within_the_cap() {
+        use futures::StreamExt as _;
+        let (cfg, pool, fake, app) = test_setup().await;
+        fake.r2_insert("uploads", "a.bin", b"hello".to_vec(), Some("text/plain"));
+        let mut streamed = r2_get_stream(
+            &cfg,
+            &pool,
+            test_store(&app),
+            "uploads",
+            "a.bin",
+            R2_RAW_CAP,
+        )
+        .await
+        .expect("stream opens");
+        assert_eq!(streamed.size, 5);
+        assert_eq!(streamed.content_type.as_deref(), Some("text/plain"));
+        assert!(streamed.pid.is_none(), "no backend child exists to kill");
+        let mut bytes = Vec::new();
+        while let Some(chunk) = streamed.stream.next().await {
+            bytes.extend_from_slice(&chunk.expect("chunk"));
+        }
+        assert_eq!(bytes, b"hello");
+    }
+
+    /// Anything but the 404 not-found object still fails loudly: a 500
+    /// with the backend's message propagates instead of reading as absent
+    /// (and, on the write path, the intent stays armed).
     #[tokio::test]
     async fn non_not_found_failures_propagate() {
-        let fake = FakeCello::spawn();
-        fake.fail_next("Error: transport blew up");
-        let error = r2_get(
-            &fake.cfg(),
-            &test_pool().await,
-            test_store(&test_app()),
+        let (cfg, pool, fake, app) = test_setup().await;
+        fake.fail_next(500, "transport blew up");
+        let dir = std::env::temp_dir().join(format!("noite-r2-fail-{}", crate::models::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("body.bin");
+        std::fs::write(&source, b"payload").unwrap();
+        let error = r2_put(
+            &cfg,
+            &pool,
+            test_store(&app),
             "uploads",
-            "gone.txt",
+            "doomed.bin",
+            None,
+            &source,
         )
         .await
         .unwrap_err();
@@ -1314,31 +1122,12 @@ mod tests {
             format!("{error:#}").contains("transport blew up"),
             "{error:#}"
         );
-        fake.fail_next_stdout(br#"{"error":"forbidden","bucket":"uploads","key":"gone.txt"}"#);
-        let error = r2_get(
-            &fake.cfg(),
-            &test_pool().await,
-            test_store(&test_app()),
-            "uploads",
-            "gone.txt",
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            !format!("{error:#}").contains("object not found"),
-            "{error:#}"
+        assert_eq!(
+            intent::unsettled(&pool, "app-r2").await.expect("count"),
+            1,
+            "an uncertain write leaves its intent armed"
         );
-    }
-
-    #[test]
-    fn not_found_matches_the_error_field_only() {
-        assert!(is_not_found(
-            br#"{"error":"not_found","bucket":"uploads","key":"gone.txt"}"#
-        ));
-        assert!(!is_not_found(br#"{"error":"forbidden"}"#));
-        assert!(!is_not_found(br#"{"bucket":"uploads"}"#));
-        assert!(!is_not_found(b"Error: no object \"gone.txt\""));
-        assert!(!is_not_found(b""));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1386,11 +1175,11 @@ mod tests {
     }
 
     /// An option-shaped key must fail closed with `invalid key` without
-    /// spawning Cello: `delete` is the variadic verb where a `--bucket`
+    /// dialing the fleet: `delete` is the variadic verb where a `--bucket`
     /// key would otherwise redirect the call onto another fleet bucket.
     #[tokio::test]
-    async fn option_like_delete_keys_never_spawn() {
-        let fake = FakeCello::spawn();
+    async fn option_like_delete_keys_never_dial() {
+        let (cfg, pool, fake, app) = test_setup().await;
         for keys in [
             vec![
                 "--bucket".to_string(),
@@ -1402,49 +1191,61 @@ mod tests {
                 "http://127.0.0.1:9".to_string(),
             ],
         ] {
-            let error = r2_delete_many(
-                &fake.cfg(),
-                &test_pool().await,
-                test_store(&test_app()),
-                "uploads",
-                &keys,
-            )
-            .await
-            .unwrap_err();
+            let error = r2_delete_many(&cfg, &pool, test_store(&app), "uploads", &keys)
+                .await
+                .unwrap_err();
             assert!(format!("{error:#}").contains("invalid key"), "{error:#}");
         }
-        assert!(fake.invocations().is_empty());
+        assert!(fake.log().is_empty());
     }
 
-    /// The bucket rides as Cello's first positional, so a dash-led bucket
-    /// must fail closed with `invalid bucket` without spawning — on the
-    /// verbs that never validated it at all.
+    /// A dash-led bucket must fail closed with `invalid bucket` without
+    /// dialing — on every verb, including the reads that never validated
+    /// it before the HTTP cutover.
     #[tokio::test]
-    async fn option_like_buckets_never_spawn() {
-        let fake = FakeCello::spawn();
-        let error = r2_list(
-            &fake.cfg(),
-            &test_pool().await,
+    async fn option_like_buckets_never_dial() {
+        let (cfg, pool, fake, app) = test_setup().await;
+        let error = r2_list(&cfg, &pool, test_store(&app), "--bucket", "", None, 100)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("invalid bucket"), "{error:#}");
+        let error = r2_get(&cfg, &pool, test_store(&app), "--endpoint", "a.txt")
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("invalid bucket"), "{error:#}");
+        assert!(fake.log().is_empty());
+    }
+
+    /// A parked fleet has no internal listener to dial: the call fails
+    /// before any HTTP without arming an intent — the same fail-closed
+    /// shape the CLI's missing fleet answered with.
+    #[tokio::test]
+    async fn parked_fleet_bails_before_http() {
+        // test_app() carries no internal port: nothing is listening there.
+        let pool = test_pool().await;
+        let cfg = crate::config::config_for_tests();
+        let dir = std::env::temp_dir().join(format!("noite-r2-parked-{}", crate::models::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("body.bin");
+        std::fs::write(&source, b"payload").unwrap();
+        let error = r2_put(
+            &cfg,
+            &pool,
             test_store(&test_app()),
-            "--bucket",
-            "",
+            "uploads",
+            "a.bin",
             None,
-            100,
+            &source,
         )
         .await
         .unwrap_err();
-        assert!(format!("{error:#}").contains("invalid bucket"), "{error:#}");
-        let error = r2_get(
-            &fake.cfg(),
-            &test_pool().await,
-            test_store(&test_app()),
-            "--endpoint",
-            "a.txt",
-        )
-        .await
-        .unwrap_err();
-        assert!(format!("{error:#}").contains("invalid bucket"), "{error:#}");
-        assert!(fake.invocations().is_empty());
+        assert!(
+            format!("{error:#}").contains("no internal listener"),
+            "{error:#}"
+        );
+        assert_eq!(intent::unsettled(&pool, "app-r2").await.expect("count"), 0);
+        std::fs::remove_dir_all(&dir).ok();
+        pool.close().await;
     }
 
     #[test]
@@ -1493,14 +1294,15 @@ mod tests {
     /// an ordinary successful put leaves no success history behind.
     #[tokio::test]
     async fn acknowledged_put_clears_its_durable_intent() {
-        let fake = FakeCello::spawn();
-        let pool = test_pool().await;
-        fake.write("body.bin", b"payload");
-        let source = fake.dir.join("body.bin");
+        let (cfg, pool, fake, app) = test_setup().await;
+        let dir = std::env::temp_dir().join(format!("noite-r2-put-{}", crate::models::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("body.bin");
+        std::fs::write(&source, b"payload").unwrap();
         r2_put(
-            &fake.cfg(),
+            &cfg,
             &pool,
-            test_store(&test_app()),
+            test_store(&app),
             "uploads",
             "a.bin",
             Some("text/plain"),
@@ -1509,12 +1311,14 @@ mod tests {
         .await
         .expect("put");
         assert_eq!(intent::unsettled(&pool, "app-r2").await.expect("count"), 0);
-        let calls = fake.invocations();
-        assert_eq!(calls.len(), 1, "{calls:?}");
-        assert!(calls[0].starts_with("r2 put "), "{calls:?}");
-        let completed =
-            std::fs::read_to_string(fake.dir.join("completed.log")).expect("the fake ran the verb");
-        assert!(completed.contains("put ok"), "{completed}");
+        let log = fake.log();
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert!(log[0].starts_with("PUT /_cello/admin/v1/r2/put"), "{log:?}");
+        assert_eq!(
+            fake.r2_get_bytes("uploads", "a.bin"),
+            Some(b"payload".to_vec())
+        );
+        std::fs::remove_dir_all(&dir).ok();
         pool.close().await;
     }
 
@@ -1522,35 +1326,30 @@ mod tests {
     /// leaves no row behind.
     #[tokio::test]
     async fn acknowledged_delete_clears_its_durable_intent() {
-        let fake = FakeCello::spawn();
-        let pool = test_pool().await;
+        let (cfg, pool, fake, app) = test_setup().await;
+        fake.r2_insert("uploads", "a.bin", b"payload".to_vec(), None);
         let keys = vec!["a.bin".to_string()];
-        let deleted = r2_delete_many(
-            &fake.cfg(),
-            &pool,
-            test_store(&test_app()),
-            "uploads",
-            &keys,
-        )
-        .await
-        .expect("delete");
+        let deleted = r2_delete_many(&cfg, &pool, test_store(&app), "uploads", &keys)
+            .await
+            .expect("delete");
         assert_eq!(deleted, 1);
         assert_eq!(intent::unsettled(&pool, "app-r2").await.expect("count"), 0);
-        let calls = fake.invocations();
-        assert_eq!(calls.len(), 1, "{calls:?}");
-        assert!(calls[0].starts_with("r2 delete "), "{calls:?}");
-        let completed =
-            std::fs::read_to_string(fake.dir.join("completed.log")).expect("the fake ran the verb");
-        assert!(completed.contains("delete ok"), "{completed}");
+        let log = fake.log();
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert!(
+            log[0].starts_with("POST /_cello/admin/v1/r2/delete"),
+            "{log:?}"
+        );
+        assert_eq!(fake.r2_get_bytes("uploads", "a.bin"), None);
         pool.close().await;
     }
 
-    /// A child that did not definitively succeed keeps its row across a
+    /// A write that did not definitively succeed keeps its row across a
     /// process/pool boundary: nothing about returning an error settles what
     /// the store may already have accepted.
     #[tokio::test]
-    async fn uncertain_child_keeps_its_intent_across_pool_reopen() {
-        let fake = FakeCello::spawn();
+    async fn uncertain_write_keeps_its_intent_across_pool_reopen() {
+        let fake = crate::data::storage::fake_admin::FakeAdmin::new();
         let dir = crate::testutil::TempDir::new("noite-intent-reopen");
         let url = format!(
             "sqlite:{}?mode=rwc",
@@ -1558,17 +1357,21 @@ mod tests {
         );
         let pool = crate::db::connect(&url).await.expect("file pool");
         seed_app(&pool, "app-r2", "r2app").await;
-        fake.write("body.bin", b"payload");
-        let source = fake.dir.join("body.bin");
-        fake.fail_next("backend exploded");
+        let mut app = test_app();
+        app.internal_port = Some(fake.addr.port() as i64);
+        fake.point_app(&pool, &app).await;
+        let cfg = crate::config::config_for_tests();
+        let spool = dir.path().join("body.bin");
+        std::fs::write(&spool, b"payload").unwrap();
+        fake.fail_next(500, "backend exploded");
         let error = r2_put(
-            &fake.cfg(),
+            &cfg,
             &pool,
-            test_store(&test_app()),
+            test_store(&app),
             "uploads",
             "a.bin",
             None,
-            &source,
+            &spool,
         )
         .await
         .unwrap_err();
@@ -1579,7 +1382,7 @@ mod tests {
         assert_eq!(
             intent::unsettled(&pool, "app-r2").await.expect("count"),
             1,
-            "an uncertain child leaves its intent armed"
+            "an uncertain write leaves its intent armed"
         );
         pool.close().await;
 
@@ -1595,20 +1398,21 @@ mod tests {
     }
 
     /// A hold committed after admission but before the arm refuses at the
-    /// seam: the child is never spawned and no intent is armed.
+    /// seam: nothing is dispatched and no intent is armed.
     #[tokio::test]
-    async fn late_arm_after_a_committed_hold_refuses_before_spawn() {
-        let fake = FakeCello::spawn();
-        let pool = test_pool().await;
+    async fn late_arm_after_a_committed_hold_refuses_before_dispatch() {
+        let (cfg, pool, fake, app) = test_setup().await;
         crate::db::fence::begin(&pool, "app-r2", "f1", "key", "principal")
             .await
             .expect("fence row");
-        fake.write("body.bin", b"payload");
-        let source = fake.dir.join("body.bin");
+        let dir = std::env::temp_dir().join(format!("noite-r2-hold-{}", crate::models::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("body.bin");
+        std::fs::write(&source, b"payload").unwrap();
         let error = r2_put(
-            &fake.cfg(),
+            &cfg,
             &pool,
-            test_store(&test_app()),
+            test_store(&app),
             "uploads",
             "a.bin",
             None,
@@ -1621,10 +1425,11 @@ mod tests {
             .expect("a typed arm refusal");
         assert!(matches!(refusal, intent::ArmError::Quiesced), "{refusal:?}");
         assert!(
-            fake.invocations().is_empty(),
-            "a fenced arm must not spawn cello"
+            fake.log().is_empty(),
+            "a fenced arm must not dial the fleet"
         );
         assert_eq!(intent::unsettled(&pool, "app-r2").await.expect("count"), 0);
+        std::fs::remove_dir_all(&dir).ok();
         pool.close().await;
     }
 
@@ -1632,18 +1437,19 @@ mod tests {
     /// B, and B's own acknowledgement clears only B's row.
     #[tokio::test]
     async fn retained_intent_for_one_project_does_not_block_another() {
-        let fake = FakeCello::spawn();
-        let pool = test_pool().await;
+        let (cfg, pool, fake, app) = test_setup().await;
         seed_app(&pool, "app-other", "other").await;
         let retained = intent::arm(&pool, "app-other", intent::Operation::Delete)
             .await
             .expect("retain A");
-        fake.write("body.bin", b"payload");
-        let source = fake.dir.join("body.bin");
+        let dir = std::env::temp_dir().join(format!("noite-r2-cross-{}", crate::models::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("body.bin");
+        std::fs::write(&source, b"payload").unwrap();
         r2_put(
-            &fake.cfg(),
+            &cfg,
             &pool,
-            test_store(&test_app()),
+            test_store(&app),
             "uploads",
             "a.bin",
             None,
@@ -1662,81 +1468,9 @@ mod tests {
             1,
             "B's acknowledgement does not clear A's row"
         );
-        assert_eq!(fake.invocations().len(), 1);
+        assert_eq!(fake.log().len(), 1);
         drop(retained);
+        std::fs::remove_dir_all(&dir).ok();
         pool.close().await;
-    }
-
-    /// A spawn failure is a provable no-send: no child existed to write, so
-    /// the intent is cleared rather than left blocking a future cutover.
-    #[tokio::test]
-    async fn unspawnable_child_is_a_provable_no_send_and_clears_its_intent() {
-        let fake = FakeCello::spawn();
-        let pool = test_pool().await;
-        let mut cfg = fake.cfg();
-        cfg.cello_bin = fake
-            .dir
-            .join("missing-cello")
-            .to_string_lossy()
-            .into_owned();
-        fake.write("body.bin", b"payload");
-        let source = fake.dir.join("body.bin");
-        let error = r2_put(
-            &cfg,
-            &pool,
-            test_store(&test_app()),
-            "uploads",
-            "a.bin",
-            None,
-            &source,
-        )
-        .await
-        .unwrap_err();
-        assert!(provably_not_sent(&error), "{error:#}");
-        assert_eq!(
-            intent::unsettled(&pool, "app-r2").await.expect("count"),
-            0,
-            "a child that never spawned cannot have written"
-        );
-        pool.close().await;
-    }
-
-    /// The argv builder keeps the bucket third (Cello reads it as the arg
-    /// right after the verb), fleet/option args next, and user keys last —
-    /// and an option-shaped bucket or key is refused, never placed.
-    #[test]
-    fn argv_orders_bucket_then_options_then_user_keys() {
-        let fleet = [
-            "--bucket",
-            "s3://noite/fleets/a",
-            "--endpoint",
-            "http://s3:9000",
-        ];
-        let args = r2_argv("delete", "uploads", &["a.txt", "b/c.txt"], &[], &fleet).unwrap();
-        assert_eq!(
-            args,
-            vec![
-                "r2",
-                "delete",
-                "uploads",
-                "--bucket",
-                "s3://noite/fleets/a",
-                "--endpoint",
-                "http://s3:9000",
-                "a.txt",
-                "b/c.txt",
-            ]
-        );
-        // The equals-form flag spelling has no meaning to Cello's parser,
-        // but it still starts with a dash, so it must never reach the argv.
-        for keys in [
-            vec!["--endpoint=http://127.0.0.1:9"],
-            vec!["a.txt", "--bucket", "s3://noite/fleets/other"],
-        ] {
-            let error = r2_argv("delete", "uploads", &keys, &[], &fleet).unwrap_err();
-            assert!(format!("{error:#}").contains("invalid key"), "{error:#}");
-        }
-        let error = r2_argv("delete", "--bucket", &["a.txt"], &[], &fleet).unwrap_err();
-        assert!(format!("{error:#}").contains("invalid bucket"), "{error:#}");
     }
 }

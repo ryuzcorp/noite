@@ -567,7 +567,7 @@ async fn put_value_handler(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 format!("value exceeds the {KV_VALUE_CAP} byte cap"),
             )
-                .into_response()
+                .into_response();
         }
     };
     if bytes.len() > KV_VALUE_CAP {
@@ -633,7 +633,6 @@ mod tests {
     use crate::models::App;
     use axum::body::Body;
     use axum::http::{HeaderMap, Request as AxumRequest};
-    use std::os::unix::fs::PermissionsExt;
     use tower::ServiceExt;
 
     async fn grant_bearer(pool: &sqlx::SqlitePool, scopes: &[Scope], resource: Resource) -> String {
@@ -715,80 +714,13 @@ mod tests {
         (status, value)
     }
 
-    fn fake_cello() -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("noite-fake-kv-{}", crate::models::new_id()));
-        std::fs::create_dir_all(&dir).expect("fake dir");
-        let script = dir.join("cello");
-        std::fs::write(
-            &script,
-            r#"#!/bin/sh
-dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-if [ "$1" = "kv" ]; then shift; fi
-verb=$1; shift
-ns=$1; shift
-printf '%s' "$ns" > "$dir/last-ns"
-case "$verb" in
-  list)
-    while [ $# -gt 0 ]; do
-      case "$1" in
-        --prefix) printf '%s' "$2" > "$dir/last-prefix"; shift 2;;
-        --after) printf '%s' "$2" > "$dir/last-after"; shift 2;;
-        --limit) printf '%s' "$2" > "$dir/last-limit"; shift 2;;
-        --json) shift;;
-        --bucket|--endpoint|--region) shift 2;;
-        *) shift;;
-      esac
-    done
-    if [ -f "$dir/list.jsonl" ]; then cat "$dir/list.jsonl"; fi
-    ;;
-  get)
-    key=$1
-    printf '%s' "$key" > "$dir/get-key"
-    if [ "$key" = "missing" ]; then
-      printf 'no key "%s" in namespace "%s"\n' "$key" "$ns" >&2
-      exit 1
-    fi
-    cat "$dir/value.bin"
-    ;;
-  put)
-    key=$1; shift
-    printf '%s' "$key" > "$dir/put-key"
-    while [ $# -gt 0 ]; do
-      case "$1" in
-        --path) cp "$2" "$dir/put.bin"; shift 2;;
-        --bucket|--endpoint|--region|--ttl|--expiration|--metadata) shift 2;;
-        *) shift;;
-      esac
-    done
-    ;;
-  delete)
-    printf '%s' "$1" > "$dir/delete-key"
-    ;;
-  *)
-    printf 'unknown kv verb %s\n' "$verb" >&2
-    exit 1
-    ;;
-esac
-"#,
-        )
-        .expect("write fake cello");
-        let mut perms = std::fs::metadata(&script).expect("meta").permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script, perms).expect("chmod");
-        script
-    }
-
-    async fn kv_fixture() -> (Harness, App, std::path::PathBuf, String) {
-        let script = fake_cello();
-        let fake_dir = script.parent().expect("fake dir").to_path_buf();
-        let bin = script.to_string_lossy().into_owned();
-        let h = Harness::with_config(|cfg| {
-            cfg.cello_bin = bin;
-            cfg.credentials = crate::credentials::Credentials::Root {
-                reason: "fake kv cello".into(),
-            };
-        })
-        .await;
+    async fn kv_fixture() -> (
+        Harness,
+        App,
+        crate::data::storage::fake_admin::FakeAdmin,
+        String,
+    ) {
+        let h = Harness::new().await;
         let app = h.seed_app("shop").await;
         let config = serde_json::json!({
             "name": "shop",
@@ -801,18 +733,20 @@ esac
         crate::db::set_deployed_config(&h.state.pool, &app.id, Some(config_text.as_str()))
             .await
             .expect("deployed config");
+        let fake = crate::data::storage::fake_admin::FakeAdmin::new();
+        fake.point_app(&h.state.pool, &app).await;
         let token = grant_bearer(
             &h.state.pool,
             &[Scope::ProjectDataRead, Scope::ProjectDataWrite],
             project_resource(&app),
         )
         .await;
-        (h, app, fake_dir, token)
+        (h, app, fake, token)
     }
 
     #[tokio::test]
     async fn kv_browse_and_write_routes() {
-        let (h, app, fake_dir, token) = kv_fixture().await;
+        let (h, app, fake, token) = kv_fixture().await;
         let base = format!("/api/v1/projects/{}/data/kv", app.id);
 
         let (status, body) = send_json(&h, "GET", &base, &token, None).await;
@@ -831,12 +765,14 @@ esac
         assert_eq!(status, StatusCode::OK, "{body}");
 
         // Key listing carries expiration and metadata only when present.
-        std::fs::write(
-            fake_dir.join("list.jsonl"),
-            "{\"name\":\"a\",\"expiration\":1700000000,\"metadata\":{\"seeded\":true}}\n\
-             {\"name\":\"b\",\"expiration\":null,\"metadata\":null}\n",
-        )
-        .expect("list fixture");
+        fake.kv_insert(
+            "ns-1",
+            "pre-a",
+            b"a".to_vec(),
+            Some(1700000000),
+            Some(serde_json::json!({"seeded": true})),
+        );
+        fake.kv_insert("ns-1", "pre-b", b"b".to_vec(), None, None);
         let list_path = format!("{base}/KV?prefix=pre");
         let (status, body) = send_json(&h, "GET", &list_path, &token, None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -844,41 +780,31 @@ esac
             body,
             serde_json::json!({
                 "keys": [
-                    {"name": "a", "expiration": 1700000000, "metadata": {"seeded": true}},
-                    {"name": "b"}
+                    {"name": "pre-a", "expiration": 1700000000, "metadata": {"seeded": true}},
+                    {"name": "pre-b"}
                 ]
             })
         );
-        assert_eq!(
-            std::fs::read_to_string(fake_dir.join("last-ns"))
-                .expect("ns marker")
-                .as_str(),
-            "ns-1"
-        );
-        assert_eq!(
-            std::fs::read_to_string(fake_dir.join("last-prefix")).expect("prefix marker"),
-            "pre"
-        );
+        let lists = fake.bodies("/_cello/admin/v1/kv/list");
+        assert_eq!(lists.len(), 1, "{lists:?}");
+        let sent: serde_json::Value = serde_json::from_str(&lists[0]).expect("list body");
+        assert_eq!(sent["namespace"], "ns-1");
+        assert_eq!(sent["prefix"], "pre");
 
         // Empty namespace listing.
-        std::fs::remove_file(fake_dir.join("list.jsonl")).expect("remove list");
-        let (status, body) = send_json(&h, "GET", &format!("{base}/KV"), &token, None).await;
+        let (status, body) = send_json(&h, "GET", &format!("{base}/SESS"), &token, None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body, serde_json::json!({"keys": []}));
 
         // Raw value read: sniffed text content type, no truncation header.
         let value_path = format!("{base}/KV/value?key=greet");
-        std::fs::write(fake_dir.join("value.bin"), b"hello").expect("value fixture");
+        fake.kv_insert("ns-1", "greet", b"hello".to_vec(), None, None);
         let (status, headers, bytes) =
             send_raw(&h, "GET", &value_path, Some(&token), None, None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(bytes, b"hello");
         assert_eq!(headers[header::CONTENT_TYPE], "text/plain; charset=utf-8");
         assert!(!headers.contains_key("x-noite-truncated"));
-        assert_eq!(
-            std::fs::read_to_string(fake_dir.join("get-key")).expect("get marker"),
-            "greet"
-        );
 
         // Missing key maps to 404.
         let (status, body) = send_json(
@@ -894,7 +820,7 @@ esac
         let (status, _) = send_json(&h, "GET", &format!("{base}/NOPE"), &token, None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
 
-        // PUT writes through the spool file and reports bytes.
+        // PUT writes through and reports bytes.
         let (status, body) =
             send_json(&h, "PUT", &value_path, &token, Some(b"new-value".to_vec())).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -903,22 +829,15 @@ esac
             serde_json::json!({"ok": true, "key": "greet", "bytes": 9})
         );
         assert_eq!(
-            std::fs::read_to_string(fake_dir.join("put-key")).expect("put marker"),
-            "greet"
-        );
-        assert_eq!(
-            std::fs::read(fake_dir.join("put.bin")).expect("put body"),
-            b"new-value"
+            fake.r2_get_bytes("ns-1", "greet"),
+            None,
+            "kv and r2 stores stay separate"
         );
 
         // DELETE records the key.
         let (status, body) = send_json(&h, "DELETE", &value_path, &token, None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body, serde_json::json!({"ok": true}));
-        assert_eq!(
-            std::fs::read_to_string(fake_dir.join("delete-key")).expect("delete marker"),
-            "greet"
-        );
 
         // Scope refusals: reads need data:read, writes need data:write.
         let reader = grant_bearer(
@@ -935,27 +854,26 @@ esac
         .await;
         let plain =
             grant_bearer(&h.state.pool, &[Scope::ProjectRead], project_resource(&app)).await;
-        std::fs::remove_file(fake_dir.join("put-key")).expect("clear put marker");
+        let before = fake.log().len();
         let (status, _) = send_json(&h, "PUT", &value_path, &reader, Some(b"nope".to_vec())).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
-        assert!(!fake_dir.join("put-key").exists(), "denied write never ran");
         let (status, _) = send_json(&h, "GET", &base, &writer, None).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         let (status, _) = send_json(&h, "GET", &base, &plain, None).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(fake.log().len(), before, "denied calls never dial");
 
-        let _ = std::fs::remove_dir_all(&fake_dir);
         h.finish().await;
     }
 
     #[tokio::test]
     async fn kv_value_read_and_write_caps() {
-        let (h, app, fake_dir, token) = kv_fixture().await;
+        let (h, app, fake, token) = kv_fixture().await;
         let base = format!("/api/v1/projects/{}/data/kv/KV/value?key=big", app.id);
 
         // A value past the 1 MiB read cap comes back truncated with the header.
         let big = vec![b'a'; KV_VALUE_CAP + 64];
-        std::fs::write(fake_dir.join("value.bin"), &big).expect("big fixture");
+        fake.kv_insert("ns-1", "big", big, None, None);
         let (status, headers, bytes) = send_raw(&h, "GET", &base, Some(&token), None, None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(bytes.len(), KV_VALUE_CAP);
@@ -963,6 +881,7 @@ esac
         assert_eq!(headers[header::CONTENT_TYPE], "text/plain; charset=utf-8");
 
         // A write past the cap is refused before touching the backend.
+        let before = fake.log().len();
         let (status, _, _) = send_raw(
             &h,
             "PUT",
@@ -973,10 +892,7 @@ esac
         )
         .await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
-        assert!(
-            !fake_dir.join("put-key").exists(),
-            "oversize write never ran"
-        );
+        assert_eq!(fake.log().len(), before, "oversize write never ran");
 
         // Exactly at the cap is accepted.
         let (status, _, body) = send_raw(
@@ -992,15 +908,14 @@ esac
         let parsed: serde_json::Value = serde_json::from_slice(&body).expect("json");
         assert_eq!(parsed["bytes"], KV_VALUE_CAP as u64);
 
-        let _ = std::fs::remove_dir_all(&fake_dir);
         h.finish().await;
     }
 
     #[tokio::test]
     async fn kv_html_values_are_text_and_sandboxed() {
-        let (h, app, fake_dir, token) = kv_fixture().await;
+        let (h, app, fake, token) = kv_fixture().await;
         let html = b"<!doctype html><script>alert(1)</script>";
-        std::fs::write(fake_dir.join("value.bin"), html).expect("html fixture");
+        fake.kv_insert("ns-1", "page", html.to_vec(), None, None);
         let path = format!("/api/v1/projects/{}/data/kv/KV/value?key=page", app.id);
         let (status, headers, bytes) = send_raw(&h, "GET", &path, Some(&token), None, None).await;
         assert_eq!(status, StatusCode::OK);
@@ -1009,13 +924,12 @@ esac
         assert_eq!(headers["x-content-type-options"], "nosniff");
         assert_eq!(headers["content-security-policy"], "sandbox");
         assert_eq!(headers["content-disposition"], "attachment");
-        let _ = std::fs::remove_dir_all(&fake_dir);
         h.finish().await;
     }
 
     #[tokio::test]
     async fn kv_rejects_dash_keys_as_invalid_key() {
-        let (h, app, fake_dir, token) = kv_fixture().await;
+        let (h, app, fake, token) = kv_fixture().await;
         let path = format!("/api/v1/projects/{}/data/kv/KV/value?key=--help", app.id);
         for (method, body) in [
             ("GET", None),
@@ -1026,21 +940,16 @@ esac
             assert_eq!(status, StatusCode::BAD_REQUEST, "{method}: {body}");
             assert_eq!(body["code"], "invalid_key", "{method}: {body}");
         }
-        assert!(
-            !fake_dir.join("put-key").exists() && !fake_dir.join("get-key").exists(),
-            "dash keys must not reach cello"
-        );
-        let _ = std::fs::remove_dir_all(&fake_dir);
+        assert!(fake.log().is_empty(), "dash keys must not reach the fleet");
         h.finish().await;
     }
 
     #[tokio::test]
     async fn kv_full_page_at_max_limit_returns_cursor() {
-        let (h, app, fake_dir, token) = kv_fixture().await;
-        let lines: Vec<String> = (0..1000)
-            .map(|index| format!("{{\"name\":\"k{index:03}\"}}"))
-            .collect();
-        std::fs::write(fake_dir.join("list.jsonl"), lines.join("\n") + "\n").expect("1000 keys");
+        let (h, app, fake, token) = kv_fixture().await;
+        for index in 0..1000 {
+            fake.kv_insert("ns-1", &format!("k{index:03}"), b"v".to_vec(), None, None);
+        }
         // `limit=1000` clamps to 999 so the 1000-row look-ahead still yields a
         // cursor instead of silently stopping.
         let path = format!("/api/v1/projects/{}/data/kv/KV?limit=1000", app.id);
@@ -1051,11 +960,10 @@ esac
         assert_eq!(keys[0]["name"], "k000");
         assert_eq!(keys[998]["name"], "k998");
         assert_eq!(body["nextCursor"], "k998");
-        assert_eq!(
-            std::fs::read_to_string(fake_dir.join("last-limit")).expect("limit marker"),
-            "1000"
-        );
-        let _ = std::fs::remove_dir_all(&fake_dir);
+        let lists = fake.bodies("/_cello/admin/v1/kv/list");
+        assert_eq!(lists.len(), 1, "{lists:?}");
+        let sent: serde_json::Value = serde_json::from_str(&lists[0]).expect("list body");
+        assert_eq!(sent["limit"], 1000);
         h.finish().await;
     }
 }

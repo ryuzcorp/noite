@@ -973,6 +973,7 @@ pub(crate) async fn delete_many_handler(
 mod tests {
     use super::super::test_support::*;
     use super::*;
+    use crate::api::tests::Harness;
     use crate::authority;
     use crate::authority::Scope;
     use crate::host::exec;
@@ -1039,10 +1040,11 @@ mod tests {
     #[tokio::test]
     async fn admitted_upload_keeps_certification_pending_until_it_drains() {
         let _serial = LANE_SERIAL.lock().await;
-        let fake = FakeBackend::new();
+        let fake = crate::data::storage::fake_admin::FakeAdmin::new();
         fake.hold();
-        let h = harness_with_fake(&fake).await;
+        let h = Harness::new().await;
         let app = seed_owned_app(&h.state.pool, "drain-upload", "drain-upload-owner", 31100).await;
+        fake.point_app(&h.state.pool, &app).await;
         crate::fleet::supervisor::test_insert_child(
             &h.state.procs,
             &app.slug,
@@ -1086,7 +1088,7 @@ mod tests {
             )
             .await
         });
-        // The real child is blocked inside `cello r2 put`; dropping the
+        // The backend call is blocked inside `PUT /r2/put`; dropping the
         // caller's wait must not release the guard that spans it.
         fake.wait_held().await;
         uploader.abort();
@@ -1106,13 +1108,15 @@ mod tests {
             .expect("fence row");
         assert_eq!(row.state, "quiescing", "nothing was certified early");
 
-        fake.release().await;
+        fake.release();
         watch.finished.notified().await;
-        let calls = fake.invocations();
-        assert_eq!(calls.len(), 1, "{calls:?}");
-        assert!(calls[0].starts_with("r2 put "), "{calls:?}");
-        let completed = fake.completed();
-        assert!(completed.contains("put ok"), "{completed}");
+        let log = fake.log();
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert!(log[0].starts_with("PUT /_cello/admin/v1/r2/put"), "{log:?}");
+        assert_eq!(
+            fake.r2_get_bytes("files", "object.bin"),
+            Some(b"payload".to_vec())
+        );
 
         match quiesce_or_panic(&h, &admin, &app.id, "drain-upload").await {
             crate::service::fence::QuiesceOutcome::Quiesced(receipt) => {
@@ -1128,10 +1132,11 @@ mod tests {
     #[tokio::test]
     async fn admitted_dashboard_upload_drains_after_caller_cancel() {
         let _serial = LANE_SERIAL.lock().await;
-        let fake = FakeBackend::new();
+        let fake = crate::data::storage::fake_admin::FakeAdmin::new();
         fake.hold();
-        let h = harness_with_fake(&fake).await;
+        let h = Harness::new().await;
         let app = seed_owned_app(&h.state.pool, "drain-legacy", "drain-legacy-owner", 31140).await;
+        fake.point_app(&h.state.pool, &app).await;
         crate::fleet::supervisor::test_insert_child(
             &h.state.procs,
             &app.slug,
@@ -1182,13 +1187,15 @@ mod tests {
             .expect("fence row");
         assert_eq!(row.state, "quiescing");
 
-        fake.release().await;
+        fake.release();
         watch.finished.notified().await;
-        let calls = fake.invocations();
-        assert_eq!(calls.len(), 1, "{calls:?}");
-        assert!(calls[0].starts_with("r2 put "), "{calls:?}");
-        let completed = fake.completed();
-        assert!(completed.contains("put ok"), "{completed}");
+        let log = fake.log();
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert!(log[0].starts_with("PUT /_cello/admin/v1/r2/put"), "{log:?}");
+        assert_eq!(
+            fake.r2_get_bytes("assets", "object.bin"),
+            Some(b"payload".to_vec())
+        );
         match quiesce_or_panic(&h, &admin, &app.id, "drain-legacy").await {
             crate::service::fence::QuiesceOutcome::Quiesced(receipt) => {
                 assert_eq!(receipt.durability, "certified");
@@ -1202,10 +1209,11 @@ mod tests {
     #[tokio::test]
     async fn admitted_delete_keeps_certification_pending_until_it_drains() {
         let _serial = LANE_SERIAL.lock().await;
-        let fake = FakeBackend::new();
+        let fake = crate::data::storage::fake_admin::FakeAdmin::new();
         fake.hold();
-        let h = harness_with_fake(&fake).await;
+        let h = Harness::new().await;
         let app = seed_owned_app(&h.state.pool, "drain-delete", "drain-delete-owner", 31110).await;
+        fake.point_app(&h.state.pool, &app).await;
         crate::fleet::supervisor::test_insert_child(
             &h.state.procs,
             &app.slug,
@@ -1252,13 +1260,19 @@ mod tests {
             .expect("fence row");
         assert_eq!(row.state, "quiescing");
 
-        fake.release().await;
+        fake.release();
         watch.finished.notified().await;
-        let calls = fake.invocations();
-        assert_eq!(calls.len(), 1, "{calls:?}");
-        assert!(calls[0].starts_with("r2 delete "), "{calls:?}");
-        let completed = fake.completed();
-        assert!(completed.contains("delete ok"), "{completed}");
+        let log = fake.log();
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert!(
+            log[0].starts_with("POST /_cello/admin/v1/r2/delete"),
+            "{log:?}"
+        );
+        let deletes = fake.bodies("/_cello/admin/v1/r2/delete");
+        assert_eq!(deletes.len(), 1);
+        let sent: serde_json::Value = serde_json::from_str(&deletes[0]).expect("delete body");
+        assert_eq!(sent["bucket"], "files");
+        assert_eq!(sent["keys"], serde_json::json!(["object.bin"]));
 
         match quiesce_or_panic(&h, &admin, &app.id, "drain-delete").await {
             crate::service::fence::QuiesceOutcome::Quiesced(receipt) => {
@@ -1273,9 +1287,10 @@ mod tests {
     #[tokio::test]
     async fn spooled_request_is_refused_at_the_post_fence_boundary() {
         let _serial = LANE_SERIAL.lock().await;
-        let fake = FakeBackend::new();
-        let h = harness_with_fake(&fake).await;
+        let fake = crate::data::storage::fake_admin::FakeAdmin::new();
+        let h = Harness::new().await;
         let app = seed_owned_app(&h.state.pool, "post-fence", "post-fence-owner", 31120).await;
+        fake.point_app(&h.state.pool, &app).await;
         let other =
             seed_owned_app(&h.state.pool, "post-fence-other", "post-fence-other", 31130).await;
         crate::fleet::supervisor::test_insert_child(
@@ -1355,10 +1370,10 @@ mod tests {
             outcomes,
             vec!["attempted".to_string(), "failed".to_string()]
         );
-        let calls = fake.invocations();
         assert!(
-            calls.is_empty(),
-            "a post-fence request must not reach cello: {calls:?}"
+            fake.log().is_empty(),
+            "a post-fence request must not reach the fleet: {:?}",
+            fake.log()
         );
 
         test_gate::clear(&app.id).await;
@@ -1376,8 +1391,8 @@ mod tests {
     #[tokio::test]
     async fn acknowledged_upload_clears_its_intent_and_allows_certification() {
         let _serial = LANE_SERIAL.lock().await;
-        let fake = FakeBackend::new();
-        let h = harness_with_fake(&fake).await;
+        let fake = crate::data::storage::fake_admin::FakeAdmin::new();
+        let h = Harness::new().await;
         let app = seed_owned_app(
             &h.state.pool,
             "intent-success",
@@ -1385,6 +1400,7 @@ mod tests {
             31220,
         )
         .await;
+        fake.point_app(&h.state.pool, &app).await;
         crate::fleet::supervisor::test_insert_child(
             &h.state.procs,
             &app.slug,
@@ -1436,9 +1452,9 @@ mod tests {
             0,
             "a positive acknowledgement clears its intent"
         );
-        let calls = fake.invocations();
-        assert_eq!(calls.len(), 1, "{calls:?}");
-        assert!(calls[0].starts_with("r2 put "), "{calls:?}");
+        let log = fake.log();
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert!(log[0].starts_with("PUT /_cello/admin/v1/r2/put"), "{log:?}");
 
         match quiesce_or_panic(&h, &admin, &app.id, "intent-success").await {
             crate::service::fence::QuiesceOutcome::Quiesced(receipt) => {
@@ -1456,8 +1472,8 @@ mod tests {
     #[tokio::test]
     async fn unsettled_intent_keeps_certification_pending_and_resume_preserves_it() {
         let _serial = LANE_SERIAL.lock().await;
-        let fake = FakeBackend::new();
-        let h = harness_with_fake(&fake).await;
+        let fake = crate::data::storage::fake_admin::FakeAdmin::new();
+        let h = Harness::new().await;
         let app = seed_owned_app(
             &h.state.pool,
             "intent-pending",
@@ -1465,6 +1481,7 @@ mod tests {
             31240,
         )
         .await;
+        fake.point_app(&h.state.pool, &app).await;
         let access = grant_access(
             &h.state.pool,
             &[Scope::ProjectDataWrite],
@@ -1479,9 +1496,9 @@ mod tests {
             authority::Resource::Instance,
         )
         .await;
-        // A real child boundary whose result is not a definitive success:
-        // the fake reports a backend failure, so the row must remain armed.
-        fake.fail_next("backend exploded");
+        // A backend boundary whose result is not a definitive success: the
+        // fake reports a backend failure, so the row must remain armed.
+        fake.fail_next(500, "backend exploded");
         let slot = take_transfer_slot("intent-pending-owner").expect("transfer slot");
         let response = upload_inner(
             &h.state,
@@ -1816,10 +1833,15 @@ mod tests {
         // A backend child that would sleep out the whole test, behind a
         // body that is dropped without ever being polled: the slot frees
         // at once, and the later watchdog finds `None` and never kills.
-        let child =
-            exec::RawChildStream::spawn("sleep", &["30"], None, &[]).expect("spawn sleeper");
-        let pid = child.pid().expect("child pid");
-        let waiter = tokio::spawn(async move { child.finish().await });
+        let mut child = tokio::process::Command::new("sleep");
+        child.arg("30").kill_on_drop(true);
+        {
+            use std::os::unix::process::CommandExt as _;
+            child.as_std_mut().process_group(0);
+        }
+        let mut child = child.spawn().expect("spawn sleeper");
+        let pid = child.id().expect("child pid");
+        let waiter = tokio::spawn(async move { child.wait().await });
         let guard = take_transfer_slot("owner-drop").expect("slot");
         let shared = Arc::new(std::sync::Mutex::new(Some(guard)));
         let inner = futures::stream::pending::<Result<bytes::Bytes, std::io::Error>>().boxed();
@@ -1839,7 +1861,7 @@ mod tests {
             "no killpg after the drop"
         );
         crate::host::exec::kill_group(pid);
-        let (status, _) = waiter.await.expect("joined").expect("finish");
+        let status = waiter.await.expect("joined").expect("wait");
         assert!(!status.success(), "cleanup killed the sleeper");
     }
 
@@ -1848,20 +1870,25 @@ mod tests {
         let _serial = LANE_SERIAL.lock().await;
         // A backend child that would sleep out the whole test: nothing ever
         // polls it, mirroring a client that stops reading mid-download.
-        let child =
-            exec::RawChildStream::spawn("sleep", &["30"], None, &[]).expect("spawn sleeper");
-        let pid = child.pid().expect("child pid");
-        let waiter = tokio::spawn(async move { child.finish().await });
+        let mut child = tokio::process::Command::new("sleep");
+        child.arg("30").kill_on_drop(true);
+        {
+            use std::os::unix::process::CommandExt as _;
+            child.as_std_mut().process_group(0);
+        }
+        let mut child = child.spawn().expect("spawn sleeper");
+        let pid = child.id().expect("child pid");
+        let waiter = tokio::spawn(async move { child.wait().await });
         let guard = take_transfer_slot("owner-wd").expect("slot");
         let shared = Arc::new(std::sync::Mutex::new(Some(guard)));
         spawn_transfer_watchdog(shared.clone(), Some(pid), Duration::from_millis(100));
         // The stream is never polled; still, after the deadline the child
         // is dead (reaped here) and the slot is free again.
-        let (status, _) = tokio::time::timeout(Duration::from_secs(10), waiter)
+        let status = tokio::time::timeout(Duration::from_secs(10), waiter)
             .await
             .expect("reaped after kill")
             .expect("waiter joined")
-            .expect("finish");
+            .expect("wait");
         assert!(!status.success(), "watchdog killed the sleeper");
         assert!(
             take_transfer_slot("owner-wd").is_ok(),
