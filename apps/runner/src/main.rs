@@ -556,38 +556,44 @@ async fn main() -> anyhow::Result<()> {
                 ai_base_url: config.void_proxy.ai_base_url.clone(),
             }
         });
-    let nft_installed = match (config.tenancy.enforces_isolation(), build_uids, app_uids) {
-        (true, build, app) if build.is_some() || app.is_some() => {
-            let storage = host::netisolation::storage_target(&config.s3_endpoint).await;
-            let policy = host::netisolation::current_policy(
-                &pool,
-                build,
-                app,
+    // A platform-only table still installs when the tenant ranges are off:
+    // `multi` with `RUNNER_BUILD_UID_BASE=none` fences the platform uid
+    // alone rather than leaving it unfenced.
+    let nft_installed = if host::netisolation::install_needed(
+        config.tenancy.enforces_isolation(),
+        build_uids.is_some(),
+        app_uids.is_some(),
+        platform_spec.is_some(),
+    ) {
+        let storage = host::netisolation::storage_target(&config.s3_endpoint).await;
+        let policy = host::netisolation::current_policy(
+            &pool,
+            build_uids,
+            app_uids,
+            ingress.clone(),
+            platform_spec.clone(),
+        )
+        .await;
+        let ok = host::netisolation::ensure(&policy, &storage).await;
+        if ok {
+            host::netisolation::spawn_policy_refresh(
+                pool.clone(),
+                build_uids,
+                app_uids,
                 ingress.clone(),
+                config.s3_endpoint.clone(),
                 platform_spec.clone(),
-            )
-            .await;
-            let ok = host::netisolation::ensure(&policy, &storage).await;
-            if ok {
-                host::netisolation::spawn_policy_refresh(
-                    pool.clone(),
-                    build,
-                    app,
-                    ingress.clone(),
-                    config.s3_endpoint.clone(),
-                    platform_spec.clone(),
-                );
-            }
-            ok
+            );
         }
-        (true, None, None) => {
-            host::netisolation::skip("uid drops disabled: no range to police");
-            false
-        }
-        _ => {
-            host::netisolation::skip("single tenancy: egress policy not installed");
-            false
-        }
+        ok
+    } else if config.tenancy.enforces_isolation() {
+        host::netisolation::skip(
+            "uid drops disabled: no tenant range and no platform fence to police",
+        );
+        false
+    } else {
+        host::netisolation::skip("single tenancy: egress policy not installed");
+        false
     };
     // The sandbox plane (both tenancies: single has no egress policy but the
     // same relay/gateway path): Cello bridges, relay container, gateway

@@ -42,7 +42,7 @@
 //! capabilities exist, installs run `single` tenancy (Step C bwrap fallback
 //! is documented but not implemented until Railway lacks NET_ADMIN).
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -211,6 +211,15 @@ pub fn without_platform_ports(
         .collect()
 }
 
+/// Whether this boot installs an nft table: enforcing tenancy plus anything
+/// to police — a tenant range or the platform node's own fence. `multi` with
+/// `RUNNER_BUILD_UID_BASE=none` (and no app range) still installs a
+/// platform-only table whenever the platform node runs as its dedicated uid;
+/// `single` never installs.
+pub fn install_needed(enforcing: bool, build: bool, app: bool, platform: bool) -> bool {
+    enforcing && (build || app || platform)
+}
+
 /// Keep the storage allowance current: the bundled store's container address
 /// can change when it restarts, and a stale table would cut release
 /// commands off from their bucket. Re-resolves every 30 s and re-applies on
@@ -247,26 +256,122 @@ pub fn spawn_policy_refresh(
 }
 
 /// Resolve the AI upstream (`NOITE_AI_BASE_URL`) to the addresses and port
-/// the platform fence allows. Empty when unconfigured or unresolvable: the
-/// platform node then has no public egress at all.
+/// the platform fence allows. Empty when unconfigured, unresolvable, or
+/// resolving only to refused addresses: the platform node then has no
+/// public egress at all.
 pub async fn ai_target(base_url: &str) -> (Vec<IpAddr>, u16) {
     let Ok(url) = reqwest::Url::parse(base_url.trim()) else {
         return (Vec::new(), 0);
     };
-    if url.host_str().is_none_or(|host| host.is_empty()) {
+    let Some(host) = url.host_str().filter(|host| !host.is_empty()) else {
         return (Vec::new(), 0);
-    }
+    };
     let port = url.port_or_known_default().unwrap_or(443);
-    let mut addrs = tokio::net::lookup_host((url.host_str().expect("host checked"), port))
-        .await
-        .map(|it| it.map(|sa| sa.ip()).collect::<Vec<_>>())
-        .unwrap_or_default();
+    // A literal IP host never touches DNS (and a poisoned record for it
+    // cannot exist); hostnames resolve here and again on the refresh tick.
+    let literal = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+        .ok();
+    let mut addrs = match literal {
+        Some(ip) => vec![ip],
+        None => tokio::net::lookup_host((host, port))
+            .await
+            .map(|it| it.map(|sa| sa.ip()).collect::<Vec<_>>())
+            .unwrap_or_default(),
+    };
     addrs.sort();
     addrs.dedup();
-    if addrs.is_empty() {
+    let kept = filter_ai_addrs(&addrs, literal);
+    if kept.is_empty() {
         return (Vec::new(), 0);
     }
-    (addrs, port)
+    (kept, port)
+}
+
+/// Drop resolved AI upstream addresses that must never open for the
+/// platform uid. A poisoned DNS answer (re-resolved every 30 s) naming
+/// loopback, the metadata address, a private range or other non-public
+/// space would otherwise punch the platform fence, so those answers are
+/// refused here and logged instead of silently closing the proxy's AI path.
+/// Loopback, link-local, unspecified, multicast and
+/// documentation/benchmark/reserved ranges always drop; RFC1918, CGNAT and
+/// ULA drop too unless the operator configured that exact literal IP as
+/// the AI host (operator intent for an in-cluster upstream). The store
+/// allowance beside it is intentionally unfiltered: the bundled store
+/// legitimately lives on a private address.
+fn filter_ai_addrs(addrs: &[IpAddr], literal: Option<IpAddr>) -> Vec<IpAddr> {
+    let mut kept = Vec::new();
+    let mut dropped = Vec::new();
+    for ip in addrs {
+        if ai_addr_refused(ip, literal) {
+            dropped.push(*ip);
+        } else {
+            kept.push(*ip);
+        }
+    }
+    if !dropped.is_empty() {
+        tracing::warn!(dropped = ?dropped, "AI upstream resolved to refused addresses; dropping them from the platform fence");
+    }
+    kept
+}
+
+fn ai_addr_refused(ip: &IpAddr, literal: Option<IpAddr>) -> bool {
+    // Operator intent: the configured host is exactly this private-use IP.
+    if Some(*ip) == literal && is_private_use(ip) {
+        return false;
+    }
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || is_link_local(ip)
+        || is_documentation_or_reserved(ip)
+        || is_private_use(ip)
+}
+
+/// RFC1918, CGNAT (`100.64.0.0/10`) and ULA (`fc00::/7`): the ranges a
+/// literal AI host may name on purpose, and a hostname answer may not.
+fn is_private_use(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_private() || v4_in(v4, [100, 64, 0, 0], 10),
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
+/// Link-local on either family (`169.254.0.0/16`, `fe80::/10`): the cloud
+/// metadata address lives here, so even a literal link-local AI host drops.
+fn is_link_local(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4_in(v4, [169, 254, 0, 0], 16),
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+    }
+}
+
+/// Documentation, benchmarking and reserved ranges: never a real AI
+/// upstream (`192.0.2/24`, `198.51.100/24`, `203.0.113/24`, `198.18/15`,
+/// `192.0.0/24`, `240/4`, `2001:db8::/32`).
+fn is_documentation_or_reserved(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4_in(v4, [192, 0, 2, 0], 24)
+                || v4_in(v4, [198, 51, 100, 0], 24)
+                || v4_in(v4, [203, 0, 113, 0], 24)
+                || v4_in(v4, [198, 18, 0, 0], 15)
+                || v4_in(v4, [192, 0, 0, 0], 24)
+                || v4.octets()[0] >= 240
+        }
+        IpAddr::V6(v6) => v6.segments()[0] == 0x2001 && v6.segments()[1] == 0x0db8,
+    }
+}
+
+fn v4_in(ip: &Ipv4Addr, net: [u8; 4], prefix: u32) -> bool {
+    let mask = if prefix >= 32 {
+        u32::MAX
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    (u32::from_be_bytes(ip.octets()) & mask) == (u32::from_be_bytes(net) & mask)
 }
 
 /// The policy this boot enforces: the configured ranges plus today's fleet
@@ -856,6 +961,7 @@ fn accept_covers_port(line: &str, port: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{applied_policy, applied_storage, record_applied, ruleset, Policy, Storage};
+    use std::net::IpAddr;
 
     const BUILD: Option<(u32, u32)> = Some((10030, 1024));
     const APP: Option<(u32, u32)> = Some((200_000, 1024));
@@ -903,7 +1009,7 @@ mod tests {
             platform: Some(super::PlatformEgress {
                 uid: crate::config::PLATFORM_UID,
                 runner_port: 8080,
-                ai_addrs: vec!["203.0.113.7".parse().unwrap()],
+                ai_addrs: vec!["9.9.9.9".parse().unwrap()],
                 ai_port: 443,
             }),
         }
@@ -1190,6 +1296,53 @@ mod tests {
         );
     }
 
+    /// The install decision: enforcing tenancy plus anything to police. A
+    /// platform-only install (no tenant ranges, e.g. `multi` with
+    /// `RUNNER_BUILD_UID_BASE=none`) still installs the fence; single never
+    /// does, and enforcing with nothing to police stays off.
+    #[test]
+    fn install_needed_covers_the_platform_only_shape() {
+        assert!(super::install_needed(true, true, false, false));
+        assert!(super::install_needed(true, false, true, false));
+        assert!(super::install_needed(true, false, false, true));
+        assert!(!super::install_needed(true, false, false, false));
+        assert!(!super::install_needed(false, true, true, true));
+        assert!(!super::install_needed(false, false, false, false));
+        // And the platform-only table it installs carries the fence with no
+        // tenant identity on it.
+        let uid = crate::config::PLATFORM_UID.to_string();
+        let rules = ruleset(
+            &Policy {
+                platform: Some(super::PlatformEgress {
+                    uid: crate::config::PLATFORM_UID,
+                    runner_port: 8080,
+                    ai_addrs: Vec::new(),
+                    ai_port: 0,
+                }),
+                ..Default::default()
+            },
+            &Storage::default(),
+        );
+        assert!(
+            rules.contains(&format!(
+                "meta skuid {uid} ip daddr 127.0.0.1 tcp dport 8080 accept"
+            )),
+            "platform-only table keeps the runner-port allow: {rules}"
+        );
+        assert!(
+            rules.contains(&format!("meta skuid {uid} reject")),
+            "platform-only table keeps default-deny: {rules}"
+        );
+        assert!(
+            !rules.contains("skuid 10030"),
+            "no tenant identity: {rules}"
+        );
+        assert!(
+            !rules.contains("skuid 200000"),
+            "no tenant identity: {rules}"
+        );
+    }
+
     /// A one-uid range degrades to a single match (and no `lo-hi`).
     #[test]
     fn single_uid_range_emits_a_plain_match() {
@@ -1413,7 +1566,7 @@ mod tests {
         for open in [
             format!("meta skuid {uid} meta l4proto {{ tcp, udp }} ct original proto-dst 53 accept"),
             format!("meta skuid {uid} ip daddr {{ 10.89.0.7 }} tcp dport 9000 accept"),
-            format!("meta skuid {uid} ip daddr {{ 203.0.113.7 }} tcp dport 443 accept"),
+            format!("meta skuid {uid} ip daddr {{ 9.9.9.9 }} tcp dport 443 accept"),
             format!("meta skuid {uid} ip daddr 127.0.0.1 tcp dport 8080 accept"),
         ] {
             assert!(rules.contains(&open), "missing: {open}");
@@ -1518,7 +1671,7 @@ mod tests {
         let rules = ruleset(&policy, &storage);
         let uid = crate::config::PLATFORM_UID.to_string();
         assert!(
-            !rules.contains("203.0.113.7"),
+            !rules.contains("9.9.9.9"),
             "no AI host may render without a base URL: {rules}"
         );
         let accepts: Vec<&str> = rules
@@ -1576,5 +1729,99 @@ mod tests {
         assert_eq!(super::ai_target("   ").await, (Vec::new(), 0));
         assert_eq!(super::ai_target("not a url").await, (Vec::new(), 0));
         assert_eq!(super::ai_target("https://").await, (Vec::new(), 0));
+    }
+
+    /// The full resolve path, offline: literals never touch DNS, so a
+    /// loopback literal closes AI egress while a private literal opens
+    /// exactly itself with the URL's port.
+    #[tokio::test]
+    async fn ai_target_honours_literals_without_dns() {
+        assert_eq!(
+            super::ai_target("http://127.0.0.1:9/").await,
+            (Vec::new(), 0)
+        );
+        assert_eq!(
+            super::ai_target("https://10.1.2.3:8443/v1").await,
+            (vec!["10.1.2.3".parse().unwrap()], 8443)
+        );
+    }
+
+    /// A poisoned DNS answer must not punch the platform fence: loopback,
+    /// link-local (including the metadata address), unspecified, multicast,
+    /// documentation/benchmark/reserved and private ranges all drop for a
+    /// hostname upstream, while a public address survives beside them.
+    #[test]
+    fn ai_filter_drops_poisoned_answers() {
+        let poisoned = [
+            "127.0.0.1",
+            "127.0.0.2",
+            "::1",
+            "0.0.0.0",
+            "::",
+            "169.254.169.254",
+            "169.254.0.1",
+            "fe80::1",
+            "224.0.0.1",
+            "ff02::1",
+            "192.0.2.1",
+            "198.51.100.7",
+            "203.0.113.7",
+            "198.18.0.1",
+            "192.0.0.1",
+            "240.0.0.1",
+            "2001:db8::1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "100.64.0.1",
+            "100.127.255.255",
+            "fd00::1",
+            "fc00::1",
+        ];
+        let ips: Vec<IpAddr> = poisoned
+            .iter()
+            .map(|s| s.parse().expect("fixture"))
+            .collect();
+        assert!(
+            super::filter_ai_addrs(&ips, None).is_empty(),
+            "every poisoned answer must drop"
+        );
+        let public: IpAddr = "9.9.9.9".parse().unwrap();
+        let mut mixed = ips.clone();
+        mixed.push(public);
+        assert_eq!(super::filter_ai_addrs(&mixed, None), vec![public]);
+    }
+
+    /// A literal private IP as the configured host is operator intent:
+    /// exactly that address stays, while any other private answer and every
+    /// always-refused range still drop — and a link-local literal (the
+    /// metadata address) drops too.
+    #[test]
+    fn ai_filter_keeps_a_literal_private_upstream() {
+        let intent: IpAddr = "10.1.2.3".parse().unwrap();
+        assert_eq!(
+            super::filter_ai_addrs(&[intent], Some(intent)),
+            vec![intent]
+        );
+        // Another private answer under the same literal still drops: intent
+        // covers exactly the configured address.
+        let other: IpAddr = "10.9.9.9".parse().unwrap();
+        assert_eq!(
+            super::filter_ai_addrs(&[intent, other], Some(intent)),
+            vec![intent]
+        );
+        // Hostname answers to private space always drop, literal or not.
+        assert!(super::filter_ai_addrs(&[intent], None).is_empty());
+        // Link-local and loopback literals are never intent: the metadata
+        // address must not open even when configured literally.
+        let meta: IpAddr = "169.254.169.254".parse().unwrap();
+        assert!(super::filter_ai_addrs(&[meta], Some(meta)).is_empty());
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        assert!(super::filter_ai_addrs(&[lo], Some(lo)).is_empty());
+        // ULA and CGNAT literals are intent too.
+        let ula: IpAddr = "fd00::1".parse().unwrap();
+        assert_eq!(super::filter_ai_addrs(&[ula], Some(ula)), vec![ula]);
+        let cgnat: IpAddr = "100.64.0.1".parse().unwrap();
+        assert_eq!(super::filter_ai_addrs(&[cgnat], Some(cgnat)), vec![cgnat]);
     }
 }
