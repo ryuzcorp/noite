@@ -372,16 +372,12 @@ async fn main() -> anyhow::Result<()> {
     // ownership of its state just because a Farol runner attempted to boot.
     host::state::restore_if_missing(&config).await?;
     let pool = db::connect(&config.database_url).await?;
-    // Farol tables (stack spec §3.1, §6.1), FK order: `schema.sql` (above, in
-    // `db::connect`) owns `app`; targets reference it, the delivery log is
-    // standalone. Idempotent CREATEs on every boot, like the metrics schema.
-    crate::deployment_target::store::apply_schema(&pool).await?;
-    crate::api::github_webhook::ensure_schema(&pool).await?;
-    crate::fleet::reconcile::ensure_schema(&pool).await?;
-    // Farol project sandboxes (stack spec §8.2): the two tables `sandbox_mgr`
-    // owns. Idempotent CREATEs, like the schemas above; entry points also
-    // re-apply it so no request depends on boot order.
-    crate::sandbox::sandbox_mgr::ensure_schema(&pool).await?;
+    // Every table `schema.sql` (above, in `db::connect`) does not create
+    // (stack spec §3.1, §6.1, §8.2, void-platform, replay, source planes):
+    // one idempotent call, before any listener, supervisor or background
+    // task starts. A failure fails the boot; nothing later creates tables
+    // lazily. FK order: `schema.sql` owns `app`, the rest reference it.
+    crate::db::ensure_boot_schema(&pool).await?;
     // One-time durable `log_bytes` aggregates from the surviving log rings
     // (rows captured before the aggregate table existed). Runs before any
     // fleet log reader or metrics tick spawns, so no writer can interleave
@@ -791,13 +787,13 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     // Project source plane (one always-on Cello node, loopback only): secrets
-    // first (sealed rows, so restarts reuse them), then the delivery schema,
-    // then supervision — in that order, so the router below never serves the
-    // webhook route with no secret and the git routes never forward to a node
-    // that was never started. A failed secret, schema, credential, or spawn
+    // first (sealed rows, so restarts reuse them), then supervision — in
+    // that order, so the router below never serves the webhook route with no
+    // secret and the git routes never forward to a node that was never
+    // started. The delivery schema is already applied at boot
+    // (`db::ensure_boot_schema`); a failed secret, credential, or spawn
     // fails the boot rather than serving half a source plane.
     let _platform_child = {
-        crate::source::receiver::ensure_schema(&pool).await?;
         let operator_token =
             crate::source::platform::platform_operator_token(&pool, &config).await?;
         let webhook_secret =

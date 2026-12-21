@@ -987,7 +987,7 @@ async fn rebuild_identity_session_308_to_309(conn: &mut SqliteConnection) -> any
 /// `void_cas_pin` lacked the per-deploy `owner` column/composite primary key
 /// and whose `void_cas_usage` lacked the staged inventory columns. Probes the
 /// live shape so fresh databases and already-healed ones are no-ops; runs on
-/// every boot apply and per-request `apply_schema`.
+/// every boot apply.
 pub(crate) async fn heal_void_cas_gc_schema(conn: &mut SqliteConnection) -> sqlx::Result<()> {
     let usage_present: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM main.sqlite_master WHERE type = 'table' AND name = 'void_cas_usage'",

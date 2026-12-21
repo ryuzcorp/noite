@@ -18,7 +18,7 @@ use crate::{
     service, AppState,
 };
 
-use super::{err, schema::apply_schema};
+use super::err;
 
 /// Resolve the addressed project with the scope check first: the grant is
 /// tested against the resolved row id before any row is named, so a grant
@@ -261,14 +261,6 @@ pub async fn create_handler(
             "slug must be 1-63 lowercase letters, digits, or dashes".into(),
         );
     }
-    if let Err(e) = apply_schema(&state.pool).await {
-        tracing::error!(error = %e, "void schema failed");
-        return err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "temporarily_unavailable",
-            "authority unavailable".into(),
-        );
-    }
     // Idempotent: re-creating an existing slug returns it (the CLI's
     // createProjectFromSlug races a concurrent first deploy).
     if let Ok(Some(app)) = db::get_app_by_slug(&state.pool, &slug).await {
@@ -299,9 +291,7 @@ pub async fn create_handler(
             // contract and owns no git remote. Only marked projects accept
             // Void uploads; a pre-existing (git-sourced) slug keeps no
             // marker and is refused at deploy time.
-            if let Err(e) = apply_schema(&state.pool).await {
-                tracing::error!(error = %e, "void schema failed");
-            } else if let Err(e) =
+            if let Err(e) =
                 sqlx::query("INSERT OR IGNORE INTO void_project (app_id, created_at) VALUES (?, ?)")
                     .bind(&app.id)
                     .bind(crate::models::now_iso())

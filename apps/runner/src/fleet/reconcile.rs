@@ -31,8 +31,9 @@
 //!   setup (manifest, PEM, webhook secret) stays an explicit owner step.
 //!
 //! Parent integration contract:
-//! - Boot applies [`ensure_schema`] next to `schema.sql`, then spawns
-//!   [`run_forever`] with the webhook waker's receiver (see `main.rs`).
+//! - Boot applies [`ensure_schema`] once via `db::ensure_boot_schema`,
+//!   then spawns [`run_forever`] with the webhook waker's receiver
+//!   (see `main.rs`).
 //! - [`sync_status`] / [`sync_status_all`] are the CLI/MCP/status read path
 //!   for `last_observed_at`, `mirror_lag_s`, and blocking errors; mounting
 //!   them on a route is parent-owned.
@@ -1270,8 +1271,8 @@ async fn preview_targets(pool: &SqlitePool, app_id: &str) -> sqlx::Result<Vec<Pr
 // work while setup is pending.
 //
 // The PR-metadata table lives in `schema.reconcile.sql` next to
-// `SCHEMA_RECONCILE` (single DDL source; boot applies it once, the entry
-// points below re-apply it idempotently through `ensure_schema`).
+// `SCHEMA_RECONCILE` (single DDL source; boot applies it once via
+// `db::ensure_boot_schema`, entry points never re-apply it).
 
 /// The `(installation_id, repository_id)` binding for one project, when the
 /// project is attached to a GitHub repository.
@@ -1310,12 +1311,6 @@ pub async fn ensure_branch_target(
     let Some(source_ref) = branch_source_ref(branch) else {
         anyhow::bail!("refusing unusable branch name {branch:?}");
     };
-    crate::deployment_target::store::apply_schema(pool)
-        .await
-        .map_err(|e| anyhow::anyhow!("targets schema unavailable: {e:#}"))?;
-    ensure_schema(pool)
-        .await
-        .map_err(|e| anyhow::anyhow!("pr schema unavailable: {e:#}"))?;
     ensure_preview_target(pool, app_id, &source_ref)
         .await
         .map_err(|e| anyhow::anyhow!("preview target for branch {branch:?} unavailable: {e:#}"))
@@ -1330,7 +1325,6 @@ pub async fn record_pr_open(
     pr_number: i64,
     head_sha: &str,
 ) -> sqlx::Result<()> {
-    ensure_schema(pool).await?;
     let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     sqlx::query(
         "INSERT INTO github_pr (app_id, branch, pr_number, head_sha, updated_at) \
@@ -1356,7 +1350,6 @@ pub async fn detach_pr_on_close(
     app_id: &str,
     branch: &str,
 ) -> sqlx::Result<bool> {
-    ensure_schema(pool).await?;
     let done = sqlx::query("DELETE FROM github_pr WHERE app_id = ? AND branch = ?")
         .bind(app_id)
         .bind(branch)
@@ -1371,7 +1364,6 @@ pub async fn pr_for_branch(
     app_id: &str,
     branch: &str,
 ) -> sqlx::Result<Option<PrMeta>> {
-    ensure_schema(pool).await?;
     sqlx::query_as(
         "SELECT app_id, branch, pr_number, head_sha, comment_id FROM github_pr \
          WHERE app_id = ? AND branch = ?",

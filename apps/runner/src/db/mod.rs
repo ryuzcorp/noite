@@ -206,6 +206,27 @@ pub async fn connect(database_url: &str) -> anyhow::Result<SqlitePool> {
     Ok(pool)
 }
 
+/// Every table the runner owns that `schema.sql` does not create, applied
+/// once at boot (and only there): request paths, the admin socket and
+/// background workers all run after this returns, so none of them creates
+/// tables lazily. Idempotent (`CREATE ... IF NOT EXISTS` plus the
+/// shape-healing probes), so re-running it on an existing database with rows
+/// is a no-op. Test harnesses call this instead of the individual schema
+/// functions, so a test cannot pass on a schema the boot does not create.
+pub async fn ensure_boot_schema(pool: &SqlitePool) -> sqlx::Result<()> {
+    crate::deployment_target::store::apply_schema(pool).await?;
+    crate::api::github_webhook::ensure_schema(pool).await?;
+    crate::fleet::reconcile::ensure_schema(pool).await?;
+    crate::sandbox::sandbox_mgr::ensure_schema(pool).await?;
+    crate::api::void_platform::schema::apply_schema(pool).await?;
+    crate::replay::store::ReplayStore::new(pool.clone())
+        .ensure_schema()
+        .await?;
+    crate::source::receiver::ensure_schema(pool).await?;
+    crate::source::import::ensure_schema(pool).await?;
+    Ok(())
+}
+
 /// Sibling file holding the high-churn telemetry tables (`metrics.sqlite`
 /// next to the live database). `:memory:` for in-memory URLs (tests), where
 /// each connection attaches its own scratch database.

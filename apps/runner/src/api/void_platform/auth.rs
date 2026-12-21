@@ -40,7 +40,7 @@ use crate::{
     AppState,
 };
 
-use super::{err, projects::app_or_404, schema::apply_schema};
+use super::{err, projects::app_or_404};
 
 /// Label of the grant a successful `POST /auth/cli/token` mints. Login
 /// grants are instance-wide by design — which is why they must never
@@ -496,14 +496,6 @@ pub async fn login_page_handler(
         return crate::api::v1::auth::start_operator_handoff(&state, &return_to, "cli_login", None)
             .await;
     }
-    if let Err(e) = apply_schema(&state.pool).await {
-        tracing::error!(error = %e, "void schema failed");
-        return err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "temporarily_unavailable",
-            "authority unavailable".into(),
-        );
-    }
     // Expired and consumed rows never accumulate: every insert prunes them,
     // so unauthenticated callers cannot grow this table without bound.
     let now = now_iso();
@@ -768,14 +760,6 @@ pub async fn login_approve_handler(
             "request_id is required".into(),
         );
     };
-    if let Err(e) = apply_schema(&state.pool).await {
-        tracing::error!(error = %e, "void schema failed");
-        return err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "temporarily_unavailable",
-            "authority unavailable".into(),
-        );
-    }
     let row: Option<(String, String)> = sqlx::query_as(
         "SELECT code_challenge, expires_at FROM void_login WHERE request_id = ? AND consumed = 0 AND approved = 0",
     )
@@ -1101,14 +1085,6 @@ pub async fn login_decision_handler(
             );
         }
     };
-    if let Err(e) = apply_schema(&state.pool).await {
-        tracing::error!(error = %e, "void schema failed");
-        return err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "temporarily_unavailable",
-            "authority unavailable".into(),
-        );
-    }
     let row: Option<(String, String, String)> = sqlx::query_as(
         "SELECT code_challenge, expires_at, created_at FROM void_login WHERE request_id = ? AND consumed = 0 AND approved = 0",
     )
@@ -2057,7 +2033,9 @@ mod tests {
             .execute(&pool)
             .await
             .expect("base schema");
-        apply_schema(&pool).await.expect("void schema");
+        crate::db::ensure_boot_schema(&pool)
+            .await
+            .expect("boot schema");
         let mut cfg = crate::config::config_for_tests();
         cfg.work_dir = std::env::temp_dir()
             .join(format!("void-auth-test-{}", crate::models::new_id()))

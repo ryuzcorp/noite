@@ -177,14 +177,6 @@ pub async fn project_status_handler(
         Ok(app) => app,
         Err(response) => return response,
     };
-    if let Err(error) = protection::apply_schema(&state.pool).await {
-        tracing::error!(%error, "zero trust schema ensure failed");
-        return err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "temporarily_unavailable",
-            "authority unavailable".into(),
-        );
-    }
     match protection::get(&state.pool, &app.id).await {
         Ok(settings) => (StatusCode::OK, Json(status_value(&app, &settings))).into_response(),
         Err(error) => {
@@ -213,14 +205,6 @@ pub async fn project_put_handler(
         Ok(parsed) => parsed,
         Err(response) => return response,
     };
-    if let Err(error) = protection::apply_schema(&state.pool).await {
-        tracing::error!(%error, "zero trust schema ensure failed");
-        return err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "temporarily_unavailable",
-            "authority unavailable".into(),
-        );
-    }
     let previous = match protection::get(&state.pool, &app.id).await {
         Ok(settings) => settings,
         Err(error) => {
@@ -279,14 +263,6 @@ pub async fn project_reconcile_handler(
         Ok(app) => app,
         Err(response) => return response,
     };
-    if let Err(error) = protection::apply_schema(&state.pool).await {
-        tracing::error!(%error, "zero trust schema ensure failed");
-        return err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "temporarily_unavailable",
-            "authority unavailable".into(),
-        );
-    }
     let settings = match protection::get(&state.pool, &app.id).await {
         Ok(settings) => settings,
         Err(error) => {
@@ -369,14 +345,6 @@ async fn operator_counts(state: &AppState) -> sqlx::Result<Value> {
 
 /// `GET /operator/v1/zero-trust`
 pub(crate) async fn operator_status(State(state): State<AppState>) -> Response {
-    if let Err(error) = protection::apply_schema(&state.pool).await {
-        tracing::error!(%error, "zero trust schema ensure failed");
-        return err_json(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal_error",
-            "The operator request failed. Inspect platform events before retrying a mutation.",
-        );
-    }
     match operator_counts(&state).await {
         Ok(counts) => ok_json(json!({
             "available": true,
@@ -518,14 +486,7 @@ pub(crate) async fn operator_project_status(
             );
         }
     };
-    if let Err(error) = protection::apply_schema(&state.pool).await {
-        tracing::error!(%error, "zero trust schema ensure failed");
-        return err_json(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal_error",
-            "The operator request failed. Inspect platform events before retrying a mutation.",
-        );
-    }
+
     match protection::get(&state.pool, &app.id).await {
         Ok(settings) => ok_json(status_value(&app, &settings)),
         Err(error) => {
@@ -584,14 +545,7 @@ pub(crate) async fn operator_project_set(
             );
         }
     };
-    if let Err(error) = protection::apply_schema(&state.pool).await {
-        tracing::error!(%error, "zero trust schema ensure failed");
-        return err_json(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal_error",
-            "The operator request failed. Inspect platform events before retrying a mutation.",
-        );
-    }
+
     let previous = match protection::get(&state.pool, &app.id).await {
         Ok(settings) => settings,
         Err(error) => {
@@ -679,14 +633,7 @@ pub(crate) async fn operator_project_reconcile(
             );
         }
     };
-    if let Err(error) = protection::apply_schema(&state.pool).await {
-        tracing::error!(%error, "zero trust schema ensure failed");
-        return err_json(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal_error",
-            "The operator request failed. Inspect platform events before retrying a mutation.",
-        );
-    }
+
     let settings = match protection::get(&state.pool, &app.id).await {
         Ok(settings) => settings,
         Err(error) => {

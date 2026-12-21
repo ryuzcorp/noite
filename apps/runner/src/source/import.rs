@@ -154,7 +154,9 @@ pub struct ProjectMigration {
     pub updated_at: String,
 }
 
-/// Apply [`IMPORT_SCHEMA`] on a pool. Idempotent; safe on every boot.
+/// Apply [`IMPORT_SCHEMA`] on a pool. Idempotent; safe on every boot. Runs
+/// once at boot via `db::ensure_boot_schema`; [`sweep`] and [`purge_legacy`]
+/// never re-apply it.
 pub async fn ensure_schema(pool: &sqlx::SqlitePool) -> Result<(), sqlx::Error> {
     let mut conn = pool.acquire().await?;
     sqlx::Executor::execute(&mut *conn, sqlx::raw_sql(IMPORT_SCHEMA)).await?;
@@ -363,7 +365,6 @@ pub async fn sweep(
     cfg: &Config,
     wal: &GitWal,
 ) -> anyhow::Result<SweepReport> {
-    ensure_schema(pool).await?;
     wait_ready(cfg, pool).await?;
     let apps = crate::db::list_all_apps(pool).await?;
     let mut report = SweepReport {
@@ -857,7 +858,6 @@ pub async fn purge_legacy(
     pool: &sqlx::SqlitePool,
     cfg: &Config,
 ) -> anyhow::Result<Vec<PurgedProject>> {
-    ensure_schema(pool).await?;
     let rows = list_rows(pool).await?;
     let unverified: Vec<&ProjectMigration> = rows
         .iter()
