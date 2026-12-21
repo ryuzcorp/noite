@@ -1090,6 +1090,19 @@ mod tests {
     use crate::credentials::Credentials;
     use crate::testutil::spawn_stateful_s3_stub;
 
+    /// Create the destination's repo on the fake platform node, standing in
+    /// for the "initialized git" of the old world (which wrote a legacy
+    /// bucket manifest no code writes anymore).
+    async fn init_node_repo(h: &Harness, app: &crate::models::App) {
+        let host = crate::source::platform::host_client(&h.state.pool, &h.state.config)
+            .await
+            .expect("platform client");
+        let name = crate::source::identity::repo_name(&app.id);
+        host.create_repo(crate::source::identity::NAMESPACE, &name, "main")
+            .await
+            .expect("node repo");
+    }
+
     #[tokio::test]
     async fn a_stale_running_claim_cannot_clear_unproven_destination_state() {
         let (h, endpoint, artifacts, _node) = artifact_harness().await;
@@ -1109,13 +1122,16 @@ mod tests {
         .unwrap();
         stage_embargo(&h, &dest, "import-1", "2000-01-01T00:00:00.000Z").await;
         // A previous run wrote one object and initialized git before dying.
+        // Dirtiness still comes from the S3 fleet object; the node repo
+        // stands in for the initialized git of the old world (no legacy
+        // bucket manifest is ever written anymore).
         seed(
             &h.s3_objects,
             "fleets/shop/cells/cell-a/state/99999999.sst",
             "partial",
             &[("content-type", "application/octet-stream")],
         );
-        h.state.wal.init_repo("shop").await.unwrap();
+        init_node_repo(&h, &dest).await;
 
         let (status, error) = call_import(&h, &token, &dest, body.clone()).await;
         assert_eq!(status, StatusCode::CONFLICT, "{error}");
@@ -1524,7 +1540,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_operator_can_abandon_a_stuck_claim_before_the_stale_lease() {
-        let (h, endpoint, artifacts, _node) = artifact_harness().await;
+        let (h, endpoint, artifacts, node) = artifact_harness().await;
         let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
         let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
         let body = import_body(&endpoint, &receipt);
@@ -1540,14 +1556,17 @@ mod tests {
         .await
         .unwrap();
         stage_embargo(&h, &dest, "stuck", "2026-01-01T00:00:00.000Z").await;
-        // The dead run left one object and initialized the mirror.
+        // The dead run left one object and initialized the mirror (local
+        // bare plus node repo — never a legacy bucket manifest).
         seed(
             &h.s3_objects,
             "fleets/shop/cells/cell-a/state/dead.sst",
             "partial",
             &[("content-type", "application/octet-stream")],
         );
-        h.state.wal.init_repo("shop").await.unwrap();
+        let bare = crate::git::git_http::http_bare(&h.state.config, &dest.slug);
+        std::fs::create_dir_all(&bare).unwrap();
+        init_node_repo(&h, &dest).await;
 
         let path = format!("/api/v1/projects/{}/transfer/import/abandon", dest.id);
         let (status, abandoned) =
@@ -1566,6 +1585,14 @@ mod tests {
         assert!(
             !crate::git::git_http::http_bare(&h.state.config, "shop").exists(),
             "partial mirror cleared"
+        );
+        assert!(
+            node.refs(
+                "noite",
+                &crate::source::identity::repo_name(&dest.id)
+            )
+            .is_empty(),
+            "the orphan node repo is deleted"
         );
 
         // The abort committed; repeating it is a truthful replay, not an
