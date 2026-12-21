@@ -10,6 +10,30 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 <!-- Pending release notes live in ## [Unreleased] directly; new notes go in changelog.d/<topic>.md and the release PR assembles both with `bun docker/changelog-release.ts`. -->
 
+## [0.3.0-beta.24] - 2026-12-21
+
+### Operator action required
+
+- Upgrading re-owns `<work>/source-platform` from the old fleet uid to `10025` at boot. Boots now refuse operator uid/port ranges that cover the platform identity (`RUNNER_FLEET_UID=10025`, a build range covering `10025`, authority pins on it, or source ports inside `NOITE_FLEET_PORTS`) — move those ranges before upgrading.
+
+### Added
+
+- `POST /api/v1/projects/{id}/commits` takes Outer's edit ops server-side: `edits` (exact-match replacements, `old` exactly once unless `replaceAll`), `lineEdits` (inclusive 1-based ranges), `inserts` (after-line anchors), and one unified-diff or Codex `*** Begin Patch` `patch`, each with per-file `expectBlob` pins. Ops apply against the base tree inside the same CAS/collaborator guards as puts (pins first, then exact edits, line ops, patch; a rejected op fails the whole commit), with the same caps and refusals Outer's mirror engine produced. Failures are coded JSON the transport edge passes through: `invalid_argument` (400, full retry detail), `not_found` (404, missing base file), `tip_moved` / `blob_conflict` (409). The zero-match hint quotes file text, so deploy-only grants get counts without the closest-lines window.
+
+### Changed
+
+- The commit/archive mutation budget and the build-admission budget are keyed per principal _and_ project (60/min each): one service principal fronting many projects gets a full budget per project, while one principal still cannot flood a single project. Grant minting stays per principal.
+
+### Fixed
+
+- Conflicting `expectBlob` pins for one file across different op kinds (`puts`, `edits`, `lineEdits`, `inserts`) are a 400 through one shared check instead of the first pin silently winning; oversized `old` texts skip the zero-match hint (counts still report) under a per-request hint work budget; and out-of-range or overflowing numbered-hunk starts refuse with a typed 400 instead of panicking.
+
+### Security
+
+- The platform source node (every project's Artifacts repos, the operator token, the push webhook secret) now runs as its own dedicated uid `10025` (image user `platform`) instead of the shared fleet uid: a sandbox escape to a tenant uid can no longer read its state dir (`0700`, re-owned on upgrade), signal its processes, or use its scoped `platform/` bucket credentials. It gets its own cgroup leaf and, in `multi`/`cloud`, a default-deny egress fence (only DNS, the object store, the runner loopback port, and the `NOITE_AI_BASE_URL` host when set).
+- The platform proxy now calls back into the runner over the runner's loopback listener instead of the hairpinned public API origin (same handler and token auth); no behavior change for per-fleet proxies.
+- The platform nft fence filters the AI upstream's resolved addresses (a poisoned DNS answer naming loopback, metadata, or private space never opens for the platform uid; a literal private AI host IP is honored as operator intent) and installs even when the tenant uid ranges are off.
+
 ## [0.3.0-beta.23] - 2026-12-21
 
 ### Operator action required
