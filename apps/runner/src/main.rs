@@ -747,6 +747,23 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
+    // Credential rows whose app row is gone (a delete that died before the
+    // atomic mark, or a database from an older build) are marked/dropped
+    // before the platform plane mints its sealed rows below: the sweep must
+    // never drop-and-remint a secret under the node this boot spawns (or the
+    // router it builds later). Local-only and non-fatal: the loop's first
+    // `sweep` does the store side.
+    match crate::credentials::reconcile_orphans(&pool).await {
+        Ok(rows) if !rows.nothing() => tracing::info!(
+            keys_marked = rows.keys_marked,
+            tokens_dropped = rows.tokens_dropped,
+            "reconciled orphaned credential rows"
+        ),
+        Ok(_) => {}
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "orphan credential row reconcile failed")
+        }
+    }
     // Project source plane (one always-on Cello node, loopback only): secrets
     // first (sealed rows, so restarts reuse them), then the delivery schema,
     // then supervision — in that order, so the router below never serves the
@@ -765,8 +782,10 @@ async fn main() -> anyhow::Result<()> {
             &crate::source::platform::platform_scope(),
         )
         .await?;
-        let state_dir = crate::source::platform::state_dir(&config);
-        tokio::fs::create_dir_all(&state_dir).await?;
+        // Created and handed to the fleet uid the node runs as (plus its
+        // private `tmp/`): a root-owned state dir crash-loops the
+        // fleet-uid node before it can listen.
+        let state_dir = crate::source::platform::ensure_state_dir(&config).await?;
         let Some(state_arg) = state_dir.to_str() else {
             anyhow::bail!(
                 "platform state dir is not valid UTF-8: {}",
@@ -960,22 +979,6 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
-    // Credential rows whose app row is gone (a delete that died before the
-    // atomic mark, or a database from an older build) are marked/dropped
-    // before anything can be minted on a re-created slug's prefix. Local-only
-    // and non-fatal: the loop's first `sweep` does the store side.
-    match crate::credentials::reconcile_orphans(&state.pool).await {
-        Ok(rows) if !rows.nothing() => tracing::info!(
-            keys_marked = rows.keys_marked,
-            tokens_dropped = rows.tokens_dropped,
-            "reconciled orphaned credential rows"
-        ),
-        Ok(_) => {}
-        Err(e) => {
-            tracing::warn!(error = %format!("{e:#}"), "orphan credential row reconcile failed")
-        }
-    }
-
     let cfg_loop = (*config).clone();
     let shutdown_loop = shutdown.clone();
     tokio::spawn(crate::fleet::loop_::run_forever(

@@ -42,7 +42,17 @@ const DEPLOY_TIMEOUT: Duration = Duration::from_secs(120);
 /// restarts).
 pub async fn platform_proxy_token(pool: &sqlx::SqlitePool, cfg: &Config) -> anyhow::Result<String> {
     let master = cfg.require_master_key()?;
-    crate::credentials::operator_token(pool, master, PROXY_TOKEN_SCOPE, PROXY_TOKEN_SCOPE).await
+    // Owned by the platform, like every platform row: the boot orphan pass
+    // keeps `app_id = 'platform'` rows, so a mid-boot drop can never re-mint
+    // this token under the deployed proxy Worker (runner-originated /ai/*
+    // and mail would 401 against the bundle's rendered token).
+    crate::credentials::operator_token(
+        pool,
+        master,
+        PROXY_TOKEN_SCOPE,
+        crate::source::platform::OPERATOR_SCOPE,
+    )
+    .await
 }
 
 /// Directory the proxy bundle deploys from: transient build input under

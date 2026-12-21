@@ -2842,6 +2842,53 @@ async fn boot_reconcile_marks_an_environment_key_whose_environment_row_is_gone()
     pool.close().await;
 }
 
+/// The platform plane's sealed operator rows are owned by the always-on
+/// platform node, not by an app row: the boot orphan pass must keep them
+/// byte-identical, or the node the boot spawns and the router it builds
+/// disagree — every push webhook 401s (and the proxy token with it) while
+/// deploys degrade to the tip sweep.
+#[tokio::test]
+async fn boot_reconcile_keeps_platform_owned_operator_rows() {
+    let pool = memory_db().await;
+    let (cfg, _) = test_config(FakeProvider::new());
+    let master = test_master(&cfg);
+    // Exactly as the platform ensure functions own them: scope-keyed,
+    // `app_id = 'platform'`.
+    for scope in ["platform", "platform-webhook", "platform-proxy"] {
+        super::ensure_operator_token_row(&pool, master, scope, "platform")
+            .await
+            .expect("platform row");
+    }
+    async fn platform_row(pool: &sqlx::SqlitePool, scope: &str) -> (Vec<u8>, Vec<u8>) {
+        db::get_operator_token(pool, scope)
+            .await
+            .expect("read")
+            .expect("platform row present")
+    }
+    let before = (
+        platform_row(&pool, "platform").await,
+        platform_row(&pool, "platform-webhook").await,
+        platform_row(&pool, "platform-proxy").await,
+    );
+
+    let report = super::reconcile_orphans(&pool).await.expect("reconcile");
+
+    assert_eq!(
+        report.tokens_dropped, 0,
+        "platform rows are owned, never orphaned"
+    );
+    let after = (
+        platform_row(&pool, "platform").await,
+        platform_row(&pool, "platform-webhook").await,
+        platform_row(&pool, "platform-proxy").await,
+    );
+    assert_eq!(
+        after, before,
+        "the sweep must not re-mint platform secrets mid-boot"
+    );
+    pool.close().await;
+}
+
 /// A mint that finishes after the app row was deleted must not leave a live
 /// key behind (the sweep reads only `revoking` rows, so nothing would ever
 /// revoke it): the fenced delete and the post-mint owner check close that.

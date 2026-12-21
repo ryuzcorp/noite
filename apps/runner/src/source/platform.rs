@@ -83,7 +83,10 @@ pub async fn platform_webhook_secret(
     cfg: &Config,
 ) -> anyhow::Result<String> {
     let master = cfg.require_master_key()?;
-    credentials::operator_token(pool, master, WEBHOOK_SCOPE, WEBHOOK_SCOPE).await
+    // Owned by the platform, like every platform row: the boot orphan pass
+    // keeps `app_id = 'platform'` rows, so a mid-boot drop can never re-mint
+    // this secret under the running node (every push webhook would 401).
+    credentials::operator_token(pool, master, WEBHOOK_SCOPE, OPERATOR_SCOPE).await
 }
 
 /// Host client for the platform node, from config + the sealed token.
@@ -162,6 +165,28 @@ pub fn bucket_uri(cfg: &Config) -> String {
 /// like every fleet's state dir.
 pub fn state_dir(cfg: &Config) -> std::path::PathBuf {
     crate::host::exec::work_root(cfg).join("source-platform")
+}
+
+/// Ensure the platform node's state dir exists and belongs to the uid the
+/// node runs as. The runner boots as root, so a bare `create_dir_all` leaves
+/// a root-owned dir the fleet-uid node cannot even stat (`read NAME_MAX for
+/// <dir>`, unreadable `node-id`, crash-looping supervision). Mirrors
+/// `fleet::supervisor::spawn_fleet_inner`: hand the whole tree to the fleet
+/// uid/gid, then carve the private `tmp/` scratch dir the node's `TMPDIR`
+/// points at.
+pub async fn ensure_state_dir(cfg: &Config) -> anyhow::Result<std::path::PathBuf> {
+    let dir = state_dir(cfg);
+    tokio::fs::create_dir_all(&dir).await?;
+    #[cfg(unix)]
+    if let Some(uid) = cfg.fleet_uid {
+        if !crate::host::exec::lchown_tree(&dir, uid, cfg.fleet_gid.unwrap_or(uid)) {
+            tracing::warn!("could not hand the platform state dir to the fleet user");
+        }
+    }
+    crate::deploy::fleet_env::prepare_tmp_dir(&dir, cfg.fleet_uid, cfg.fleet_gid.or(cfg.fleet_uid))
+        .await
+        .map_err(|e| anyhow::anyhow!("platform state tmp dir: {e:#}"))?;
+    Ok(dir)
 }
 
 /// The Cello argv for one platform spawn: bucket, stores, two loopback
@@ -355,6 +380,42 @@ mod tests {
             !args.contains(&"--no-deployment".to_string()),
             "the node serves the platform proxy Worker AND Artifacts from one boot"
         );
+    }
+
+    #[tokio::test]
+    async fn state_dir_is_fleet_owned_with_private_tmp() {
+        let work =
+            std::env::temp_dir().join(format!("noite-platform-statedir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        let mut cfg = crate::config::config_for_tests();
+        cfg.work_dir = work.to_string_lossy().into_owned();
+        #[cfg(unix)]
+        {
+            // Chown to another uid needs privilege, so the node claims our
+            // own: the contract is the dir ends up owned by the node's uid.
+            cfg.fleet_uid = Some(unsafe { libc::getuid() });
+            cfg.fleet_gid = Some(unsafe { libc::getgid() });
+        }
+        let dir = ensure_state_dir(&cfg).await.expect("ensure state dir");
+        assert_eq!(dir, state_dir(&cfg));
+        assert!(dir.is_dir());
+        let tmp = dir.join(crate::deploy::fleet_env::FLEET_TMP_SUBDIR);
+        assert!(tmp.is_dir(), "the node TMPDIR exists before spawn");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                std::fs::metadata(&dir).expect("stat state dir").uid(),
+                unsafe { libc::getuid() },
+                "a root-created state dir must be handed to the node uid"
+            );
+            assert_eq!(
+                std::fs::metadata(&tmp).expect("stat tmp").mode() & 0o777,
+                0o700,
+                "tmp stays private to the node uid"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&work);
     }
 
     #[test]

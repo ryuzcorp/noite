@@ -493,6 +493,108 @@ async fn boot_node_inner(bin: &Path, opts: NodeOpts<'_>, no_deployment: bool) ->
     }
 }
 
+// Batches a header-recording sink saw, each with the node's own signature.
+type WebhookDeliveries = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
+/// The platform node's push deliveries carry a signature the receiver
+/// accepts: boots a real node, pushes, and checks the node's own
+/// `X-Artifacts-Signature` header against [`receiver::verify_signature`]
+/// (a self-signed oracle would pass even if Cello changed its scheme).
+/// Uses a mint-shaped secret so the production secret shape is covered.
+#[tokio::test]
+async fn platform_webhook_arrives_with_a_receivable_signature() {
+    let Some(bin) = real_node_bin() else {
+        eprintln!(
+            "SKIP platform_webhook signature: set CELLO_BIN to a 0.8 artifacts-host cello binary"
+        );
+        return;
+    };
+    let (s3_endpoint, _s3) = spawn_stub_s3().await;
+    let received: WebhookDeliveries = Arc::new(Mutex::new(Vec::new()));
+    let recv2 = received.clone();
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let notify2 = notify.clone();
+    let app = Router::new().route(
+        "/hook",
+        post(move |headers: axum::http::HeaderMap, body: Bytes| {
+            let recv2 = recv2.clone();
+            let notify2 = notify2.clone();
+            async move {
+                let sig = headers
+                    .get("x-artifacts-signature")
+                    .map(|v| v.to_str().unwrap_or("?").to_string())
+                    .unwrap_or("<missing>".to_string());
+                eprintln!("node signature header: {sig}");
+                eprintln!(
+                    "node delivery header names: {:?}",
+                    headers.keys().map(|k| k.to_string()).collect::<Vec<_>>()
+                );
+                recv2.lock().expect("sink").push((sig, body.to_vec()));
+                notify2.notify_one();
+                StatusCode::OK.into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind sink");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve sink");
+    });
+    let webhook_url = format!("http://{addr}/hook");
+    let work = std::env::temp_dir().join(format!("noite-source-websig-{}", std::process::id()));
+    // A mint-shaped secret (43-char unpadded base64url, like
+    // `credentials::mint_operator_token` seals): the test must cover the
+    // production secret shape, not just a short ASCII word.
+    let probe_secret = "sZqxwv7fbg7boglspuO9tgS4zDOUvImEdOsFNrpgbRQ";
+    let node = boot_node(
+        &bin,
+        NodeOpts {
+            s3_endpoint: &s3_endpoint,
+            webhook_url: &webhook_url,
+            work: &work,
+            token: "it-operator-token",
+            secret: probe_secret,
+            ports: None,
+        },
+    )
+    .await;
+    let app_id = "11111111-2222-3333-4444-555555555555";
+    let name = identity::repo_name(app_id);
+    node.client
+        .create_repo(NAMESPACE, &name, "main")
+        .await
+        .expect("create repo");
+    let local = work.join("local");
+    std::fs::create_dir_all(&local).expect("local");
+    git(&work, &["init", local.to_str().expect("utf8")]).await;
+    std::fs::write(local.join("f.txt"), "v1\n").expect("write");
+    git(&local, &["add", "."]).await;
+    git(&local, &["commit", "-m", "one", "--quiet"]).await;
+    git(&local, &["branch", "-M", "main"]).await;
+    let remote = format!(
+        "http://127.0.0.1:{}/git/{NAMESPACE}/{name}.git",
+        node.listen
+    );
+    git(&local, &["remote", "add", "origin", &remote]).await;
+    let bearer = format!("Authorization: Bearer {}", node.token.as_str());
+    let push = git_push(&local, &remote, &bearer, None, "main").await;
+    assert!(push.status.success());
+    tokio::time::timeout(Duration::from_secs(30), notify.notified())
+        .await
+        .expect("webhook delivery");
+    let (sig, batch) = received.lock().expect("sink").pop().expect("batch");
+    let expected = receiver::sign_body(probe_secret.as_bytes(), &batch);
+    eprintln!("node signature:   {sig}");
+    eprintln!("receiver expects: {expected}");
+    eprintln!("delivery body: {}", String::from_utf8_lossy(&batch));
+    assert_eq!(
+        sig, expected,
+        "node signature must verify under the receiver scheme"
+    );
+}
+
 #[tokio::test]
 async fn platform_round_trip_push_webhook_fetch() {
     let Some(bin) = real_node_bin() else {
