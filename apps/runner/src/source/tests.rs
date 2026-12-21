@@ -294,8 +294,8 @@ async fn spawn_sink() -> (String, Sink) {
 /// S3 and webhook sink servers live on this test's runtime, and a blocked
 /// worker stalls the node's bucket reads mid-push (rewrite lookup times
 /// out, the push 401s). Every subprocess goes through the blocking pool.
-async fn git_output(dir: &Path, args: &[&str]) -> std::process::Output {
-    let dir = dir.to_path_buf();
+async fn git_output(dir: impl AsRef<Path>, args: &[&str]) -> std::process::Output {
+    let dir = dir.as_ref().to_path_buf();
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     tokio::task::spawn_blocking(move || {
         std::process::Command::new("git")
@@ -315,7 +315,7 @@ async fn git_output(dir: &Path, args: &[&str]) -> std::process::Output {
     .expect("git task")
 }
 
-async fn git(dir: &Path, args: &[&str]) -> Vec<u8> {
+async fn git(dir: impl AsRef<Path>, args: &[&str]) -> Vec<u8> {
     let out = git_output(dir, args).await;
     assert!(
         out.status.success(),
@@ -346,25 +346,36 @@ impl Drop for Kill {
     }
 }
 
-async fn boot_node(
-    bin: &Path,
-    s3_endpoint: &str,
-    webhook_url: &str,
-    work: &Path,
-    listen: u16,
-    internal: u16,
-    token: &str,
-    secret: &str,
-) -> LiveNode {
-    let _ = std::fs::remove_dir_all(work);
+/// Options for [`boot_node`]: the single helper every real-node test uses
+/// to spawn a platform node. Ports are claimed inside so callers never
+/// juggle raw port pairs; `work` is a per-test scratch dir (never shared,
+/// never wiped — parallel tests must not clobber each other).
+struct NodeOpts<'a> {
+    s3_endpoint: &'a str,
+    webhook_url: &'a str,
+    work: &'a Path,
+    token: &'a str,
+    secret: &'a str,
+}
+
+async fn boot_node(bin: &Path, opts: NodeOpts<'_>) -> LiveNode {
+    let NodeOpts {
+        s3_endpoint,
+        webhook_url,
+        work,
+        token,
+        secret,
+    } = opts;
     std::fs::create_dir_all(work).expect("work");
+    let listen = free_port();
+    let internal = free_port();
     // The node spills bundles under TMPDIR and never creates it itself.
     std::fs::create_dir_all(work.join("tmp")).expect("tmp");
     let child = std::process::Command::new(bin)
         .arg("--bucket")
         .arg("s3://it/platform")
         .arg("--endpoint")
-        .arg(&s3_endpoint)
+        .arg(s3_endpoint)
         .arg("--region")
         .arg("us-east-1")
         .arg("--listen")
@@ -384,12 +395,12 @@ async fn boot_node(
         .env("AWS_ACCESS_KEY_ID", "it")
         .env("AWS_SECRET_ACCESS_KEY", "it")
         .env("AWS_REGION", "us-east-1")
-        .env("S3_ENDPOINT", &s3_endpoint)
+        .env("S3_ENDPOINT", s3_endpoint)
         .env("CELLO_WATCH", work.join("data"))
         .env("CELLO_DURABILITY", "bucket")
         .env("CELLO_OPERATOR_TOKEN", token)
         .env("CELLO_ARTIFACTS_URL", format!("http://127.0.0.1:{listen}"))
-        .env("CELLO_ARTIFACTS_WEBHOOK_URL", &webhook_url)
+        .env("CELLO_ARTIFACTS_WEBHOOK_URL", webhook_url)
         .env("CELLO_ARTIFACTS_WEBHOOK_SECRET", secret)
         .env("CELLO_ARTIFACTS_MAX_PUSH_BYTES", "33554432")
         // Generous lease TTL: a single test node never contends, and this
@@ -438,13 +449,13 @@ async fn platform_round_trip_push_webhook_fetch() {
     let work = std::env::temp_dir().join(format!("noite-source-it-{}", std::process::id()));
     let node = boot_node(
         &bin,
-        &s3_endpoint,
-        &webhook_url,
-        &work,
-        free_port(),
-        free_port(),
-        "it-operator-token",
-        "it-webhook-secret",
+        NodeOpts {
+            s3_endpoint: &s3_endpoint,
+            webhook_url: &webhook_url,
+            work: &work,
+            token: "it-operator-token",
+            secret: "it-webhook-secret",
+        },
     )
     .await;
     let client = &node.client;
@@ -637,7 +648,7 @@ async fn platform_round_trip_push_webhook_fetch() {
         tip.starts_with(&diverged),
         "admin push moved main to {diverged}: {tip}"
     );
-    let _ = std::fs::remove_dir_all(&work);
+    let _ = std::fs::remove_dir_all(work);
 }
 
 /// A browser web commit lands on the node through the server-side write
@@ -653,10 +664,7 @@ async fn web_commit_lands_on_node_and_fires_the_webhook() {
     };
     let (s3_endpoint, _s3) = spawn_stub_s3().await;
     let (webhook_url, sink) = spawn_sink().await;
-    let work = std::env::temp_dir().join(format!(
-        "noite-source-webcommit-{}",
-        std::process::id()
-    ));
+    let work = std::env::temp_dir().join(format!("noite-source-webcommit-{}", std::process::id()));
     // Minimal runner state: the write path needs the pool (app row, fence,
     // sealed operator token), the config (work root, node ports) and the
     // per-slug guard — the same pieces production wires.
@@ -665,31 +673,29 @@ async fn web_commit_lands_on_node_and_fires_the_webhook() {
     let mut cfg = crate::config::config_for_tests();
     cfg.database_url = format!("sqlite:{}?mode=rwc", dir.join("noite.sqlite").display());
     cfg.work_dir = dir.join("work").to_string_lossy().into_owned();
-    // Loopback ports are claimed first (like any boot), then the node is
-    // spawned on them with the runner's own sealed operator token — the
-    // same token the write path authenticates with.
-    let listen = free_port();
-    let internal = free_port();
-    cfg.source_listen_port = listen;
-    cfg.source_internal_port = internal;
-    let config = std::sync::Arc::new(cfg);
-    let pool = crate::db::connect(&config.database_url)
+    // The node boots on the runner's own sealed operator token — the same
+    // token the write path authenticates with. Ports land on the config
+    // once the node claims them.
+    let pool = crate::db::connect(&cfg.database_url)
         .await
         .expect("connect db");
-    let operator_token = crate::source::platform::platform_operator_token(&pool, &config)
+    let operator_token = crate::source::platform::platform_operator_token(&pool, &cfg)
         .await
         .expect("sealed operator token");
     let node = boot_node(
         &bin,
-        &s3_endpoint,
-        &webhook_url,
-        &work,
-        listen,
-        internal,
-        &operator_token,
-        "it-webhook-secret",
+        NodeOpts {
+            s3_endpoint: &s3_endpoint,
+            webhook_url: &webhook_url,
+            work: &work,
+            token: &operator_token,
+            secret: "it-webhook-secret",
+        },
     )
     .await;
+    cfg.source_listen_port = node.listen;
+    cfg.source_internal_port = node.internal;
+    let config = std::sync::Arc::new(cfg);
     let secret = node.secret.as_str();
     let (tip_tx, _tip_rx) = crate::git::tips::channel();
     let (log_notify, _log_rx) = tokio::sync::watch::channel(0u64);
@@ -737,11 +743,9 @@ async fn web_commit_lands_on_node_and_fires_the_webhook() {
         .await
         .expect("delivery schema");
     let actor = crate::git::git_identity::noreply(&config, "user_1", "Ada");
-    let file = |path: &str, content: &str| {
-        crate::deploy::web_commit::WebFile {
-            path: path.to_string(),
-            content: crate::deploy::web_commit::WebContent::Text(content.to_string()),
-        }
+    let file = |path: &str, content: &str| crate::deploy::web_commit::WebFile {
+        path: path.to_string(),
+        content: crate::deploy::web_commit::WebContent::Text(content.to_string()),
     };
     // Root commit on a fresh repo: no `main` on the node yet, so the create
     // CAS (expected tip `None`) must hold and the push creates the branch.
@@ -833,16 +837,272 @@ async fn web_commit_lands_on_node_and_fires_the_webhook() {
     .await
     .expect("append web commit");
     assert_ne!(second, first);
-    let tip = mirror::node_tip(
-        &config,
-        &node.token,
-        &app.id,
-        "refs/heads/main",
+    let tip = mirror::node_tip(&config, &node.token, &app.id, "refs/heads/main")
+        .await
+        .expect("node tip")
+        .expect("main on the node");
+    assert_eq!(tip, second, "append moved main on the node");
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// Seed one legacy WAL repo in the stub bucket: two branches plus an
+/// annotated tag, one tip bundle per ref, and the `MANIFEST.json` the boot
+/// sweep reads. Returns the ref→sha map the test verifies against.
+async fn seed_legacy_repo(
+    objects: &std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>,
+    slug: &str,
+    work: &Path,
+) -> Vec<(String, String)> {
+    let seed = work.join(format!("seed-{slug}"));
+    let _ = std::fs::remove_dir_all(&seed);
+    git(&work, &["init", seed.to_str().expect("utf8")]).await;
+    std::fs::write(seed.join("f.txt"), "v1\n").expect("write");
+    git(&seed, &["add", "."]).await;
+    git(&seed, &["commit", "-m", "one", "--quiet"]).await;
+    git(&seed, &["branch", "-M", "main"]).await;
+    git(&seed, &["checkout", "-qb", "feat"]).await;
+    std::fs::write(seed.join("f.txt"), "v2\n").expect("write");
+    git(&seed, &["commit", "-am", "two", "--quiet"]).await;
+    git(&seed, &["tag", "-a", "v1", "-m", "one"]).await;
+    git(&seed, &["checkout", "-q", "main"]).await;
+    let mut refs = Vec::new();
+    for git_ref in ["refs/heads/main", "refs/heads/feat", "refs/tags/v1"] {
+        let sha = String::from_utf8(git(&seed, &["rev-parse", git_ref]).await)
+            .expect("utf8")
+            .trim()
+            .to_string();
+        let bundle = work.join(format!("tip-{}-{}.bundle", slug, refs.len()));
+        git(
+            &seed,
+            &["bundle", "create", bundle.to_str().expect("utf8"), git_ref],
+        )
+        .await;
+        let bytes = tokio::fs::read(&bundle).await.expect("tip bundle");
+        let key = format!("git/{slug}/{git_ref}/{sha}.bundle");
+        crate::testutil::seed_s3_object_bytes_with_headers(objects, &key, &bytes, &[]);
+        refs.push((git_ref.to_string(), sha));
+    }
+    let manifest = serde_json::json!({
+        "version": 2,
+        "seq": 1,
+        "refs": refs.iter().map(|(git_ref, sha)| {
+            (git_ref.clone(), serde_json::json!({
+                "sha": sha,
+                "bundle": format!("git/{slug}/{git_ref}/{sha}.bundle"),
+            }))
+        }).collect::<serde_json::Map<String, serde_json::Value>>(),
+    });
+    crate::testutil::seed_s3_object(
+        objects,
+        &format!("git/{slug}/MANIFEST.json"),
+        &serde_json::to_string(&manifest).expect("manifest"),
+        None,
+        &[],
+    );
+    refs
+}
+
+#[tokio::test]
+async fn legacy_import_verifies_refs_then_purges() {
+    let Some(bin) = real_node_bin() else {
+        eprintln!("SKIP legacy_import: set CELLO_BIN to a 0.8 artifacts-host cello binary");
+        return;
+    };
+    let (node_s3, node_objects) = spawn_stub_s3().await;
+    let work = std::env::temp_dir().join(format!("noite-source-import-it-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).expect("work");
+    // The runner's legacy S3: the stateful stub, keyed by bare object key.
+    let (legacy_s3, legacy_objects) = crate::testutil::spawn_stateful_s3_stub().await;
+    let dir = work.join("runner");
+    std::fs::create_dir_all(&dir).expect("dir");
+    let mut cfg = crate::config::config_for_tests();
+    cfg.database_url = format!("sqlite:{}?mode=rwc", dir.join("noite.sqlite").display());
+    cfg.s3_endpoint = legacy_s3.clone();
+    cfg.s3_public_endpoint = legacy_s3;
+    cfg.s3_bucket = "noite".to_string();
+    cfg.work_dir = dir.join("work").to_string_lossy().into_owned();
+    cfg.source_enabled = true;
+    cfg.master_key = Some(crate::credentials::master_key::test_key());
+    let pool = crate::db::connect(&cfg.database_url)
+        .await
+        .expect("connect db");
+    // The node trusts the runner's sealed platform token, like a real boot
+    // (the sweep and the purge both authenticate through it).
+    let token = super::platform::platform_operator_token(&pool, &cfg)
+        .await
+        .expect("sealed token");
+    // The import path never delivers webhooks, so the node points at a sink
+    // that answers 2xx and is otherwise ignored.
+    let (webhook_url, _sink) = spawn_sink().await;
+    let node = boot_node(
+        &bin,
+        NodeOpts {
+            s3_endpoint: &node_s3,
+            webhook_url: &webhook_url,
+            work: &work,
+            token: &token,
+            secret: "it-secret",
+        },
+    )
+    .await;
+    cfg.source_listen_port = node.listen;
+    cfg.source_internal_port = node.internal;
+    let operator = ArtifactsHost::new(&format!("http://127.0.0.1:{}", node.internal), &token);
+    let _node = node;
+    let wal = crate::git::git_store::build_wal(&cfg);
+    let app = crate::db::create_app(
+        &pool,
+        &cfg,
+        crate::db::NewApp {
+            name: "demo",
+            slug: "demo",
+            user_id: "local",
+            subdomain: "demo.localhost",
+            listen: 30000,
+            internal: 30001,
+        },
     )
     .await
-    .expect("node tip")
-    .expect("main on the node");
-    assert_eq!(tip, second, "append moved main on the node");
+    .expect("seed app");
+    let legacy = seed_legacy_repo(&legacy_objects, "demo", &work).await;
+    // A Void drive-upload artifact next to the legacy repo, plus a
+    // build-check input bundle: the purge must keep the former and take
+    // the latter.
+    crate::testutil::seed_s3_object_bytes_with_headers(
+        &legacy_objects,
+        &format!("git/demo/noite-uploads/{}/u.bundle", app.id),
+        b"upload-bytes",
+        &[],
+    );
+    crate::testutil::seed_s3_object_bytes_with_headers(
+        &legacy_objects,
+        "build-checks/demo/b1.bundle",
+        b"check-bytes",
+        &[],
+    );
+    super::import::ensure_schema(&pool).await.expect("schema");
+    // Purge refuses while any row is unverified — here a planted pending row.
+    sqlx::query(
+        "INSERT INTO source_import (app_id, slug, state, detail, updated_at) VALUES ('ghost', 'stuck', 'pending', '', 't')",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed ghost row");
+    let refused = super::import::purge_legacy(&pool, &cfg)
+        .await
+        .expect_err("purge refuses before verify");
+    assert!(
+        format!("{refused:#}").contains("not verified") && format!("{refused:#}").contains("stuck"),
+        "refusal names the stuck project: {refused:#}"
+    );
+    sqlx::query("DELETE FROM source_import WHERE app_id = 'ghost'")
+        .execute(&pool)
+        .await
+        .expect("drop ghost row");
+    // First boot: the empty node repo fills from the tip bundles, every
+    // legacy ref verifies, and the gate passes.
+    let report = super::import::sweep(&pool, &cfg, &wal)
+        .await
+        .expect("sweep");
+    assert_eq!(
+        report,
+        super::import::SweepReport {
+            attempted: 1,
+            migrated: 1,
+            skipped: 0,
+            failed: 0,
+        }
+    );
+    let name = super::identity::repo_name(&app.id);
+    let node_refs = operator
+        .list_refs(NAMESPACE, &name, None)
+        .await
+        .expect("node refs");
+    assert_eq!(node_refs.refs.len(), legacy.len());
+    for (git_ref, sha) in &legacy {
+        let found = node_refs.refs.iter().find(|r| &r.name == git_ref);
+        assert_eq!(found.map(|r| &r.hash), Some(sha), "ref {git_ref}");
+    }
+    super::import::require_imported(&cfg, &pool, &app.id)
+        .await
+        .expect("gate passes after verify");
+    // Second boot is a no-op: the row is verified, the node keeps its
+    // incarnation, and no bundle is posted (the node's bucket is untouched).
+    let node_keys_before = node_objects.objects.lock().expect("node stub").len();
+    let again = super::import::sweep(&pool, &cfg, &wal)
+        .await
+        .expect("re-sweep");
+    assert_eq!(again.migrated, 0);
+    assert_eq!(again.skipped, 1);
+    assert_eq!(again.failed, 0);
+    assert_eq!(
+        node_objects.objects.lock().expect("node stub").len(),
+        node_keys_before,
+        "second boot posts nothing"
+    );
+    // A failed row refuses the git routes with a 409 (a verified row is
+    // terminal, so this plants the row directly instead of transitioning).
+    sqlx::query(
+        "INSERT INTO source_import (app_id, slug, state, detail, updated_at) VALUES ('fail1', 'old', 'failed', 'boom', 't')",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed failed row");
+    let (status, _) = super::import::require_imported(&cfg, &pool, "fail1")
+        .await
+        .expect_err("failed row refuses");
+    assert_eq!(status, axum::http::StatusCode::CONFLICT);
+    sqlx::query("DELETE FROM source_import WHERE app_id = 'fail1'")
+        .execute(&pool)
+        .await
+        .expect("drop failed row");
+    // Purge after verify: both projects' legacy prefixes disappear, and a
+    // second purge is a no-op success.
+    crate::db::create_app(
+        &pool,
+        &cfg,
+        crate::db::NewApp {
+            name: "other",
+            slug: "other",
+            user_id: "local",
+            subdomain: "other.localhost",
+            listen: 30002,
+            internal: 30003,
+        },
+    )
+    .await
+    .expect("seed app2");
+    let _ = seed_legacy_repo(&legacy_objects, "other", &work).await;
+    let second = super::import::sweep(&pool, &cfg, &wal)
+        .await
+        .expect("sweep app2");
+    assert_eq!(second.migrated, 1, "app2 migrates: {second:?}");
+    let purged = super::import::purge_legacy(&pool, &cfg)
+        .await
+        .expect("purge");
+    assert_eq!(purged.len(), 2);
+    {
+        let map = legacy_objects.lock().expect("legacy stub");
+        assert!(
+            !map.keys()
+                .any(|k| k.starts_with("git/") && !k.contains("noite-uploads/")),
+            "legacy WAL objects are gone"
+        );
+        assert!(
+            map.keys()
+                .any(|k| k == &format!("git/demo/noite-uploads/{}/u.bundle", app.id)),
+            "drive uploads survive the purge"
+        );
+        assert!(
+            !map.keys().any(|k| k.starts_with("build-checks/")),
+            "build-check bundles are gone"
+        );
+    }
+    let repurge = super::import::purge_legacy(&pool, &cfg)
+        .await
+        .expect("re-purge");
+    assert_eq!(repurge.len(), 2, "purge is idempotent");
     let _ = std::fs::remove_dir_all(&work);
 }
 

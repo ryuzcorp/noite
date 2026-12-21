@@ -848,6 +848,15 @@ async fn main() -> anyhow::Result<()> {
         source_maps: crate::telemetry::sourcemaps::SourceMapCache::new(),
     };
 
+    // One-shot legacy source migration (import → verify → cutover): for
+    // every live project whose repo is missing on the platform node while a
+    // legacy `git/` manifest exists, import and verify now — before the
+    // first request can push. Per-project failures log loudly and leave
+    // that project's git routes refusing; they never fail the boot.
+    if config.source_enabled {
+        crate::source::import::run_boot_migration(&state).await;
+    }
+
     // Retired workspace previews (`source.preview`, removed): an upgraded
     // install still holds their rows, fleets and bucket prefixes, and the
     // environment model no longer decodes one. Tear them down before the

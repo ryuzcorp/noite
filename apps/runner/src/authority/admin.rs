@@ -55,7 +55,9 @@ const USAGE: &str = "usage:
   admin oidc-trust list
   admin oidc-trust remove <policy-id>
   admin reissue
-  admin approve create --principal <id> --scope <scope> [--scope …] (--instance | --project <id> [--target <id>]) [--ttl-secs <n>] --challenge <pkce-s256>";
+  admin approve create --principal <id> --scope <scope> [--scope …] (--instance | --project <id> [--target <id>]) [--ttl-secs <n>] --challenge <pkce-s256>
+  admin source status
+  admin source purge-legacy";
 
 /// `<work_dir>/admin.sock` (stack spec §4.2 names `/data/run/admin.sock`,
 /// which is `work_dir = /data/run` on a standard install).
@@ -335,6 +337,8 @@ enum Op {
     },
     ApproveCreate(Box<NewApprovalOp>),
     Reissue,
+    SourceStatus,
+    SourcePurgeLegacy,
 }
 
 struct NewGrantOp {
@@ -639,6 +643,26 @@ fn parse_op(args: &[String]) -> anyhow::Result<Op> {
             }
             Ok(Op::Reissue)
         }
+        "source" => {
+            let (sub, rest) = rest.split_first().context(USAGE)?;
+            match sub.as_str() {
+                "status" => {
+                    let parsed = split_args(rest, &[], &[], &[], false)?;
+                    if !parsed.positional.is_empty() {
+                        bail!("{USAGE}");
+                    }
+                    Ok(Op::SourceStatus)
+                }
+                "purge-legacy" => {
+                    let parsed = split_args(rest, &[], &[], &[], false)?;
+                    if !parsed.positional.is_empty() {
+                        bail!("{USAGE}");
+                    }
+                    Ok(Op::SourcePurgeLegacy)
+                }
+                _ => bail!("{USAGE}"),
+            }
+        }
         "approve" => {
             let (sub, rest) = rest.split_first().context(USAGE)?;
             match sub.as_str() {
@@ -796,6 +820,8 @@ impl Op {
             Self::OidcTrustRemove { .. } => "oidc-trust-remove",
             Self::ApproveCreate(_) => "approve-create",
             Self::Reissue => "reissue",
+            Self::SourceStatus => "source-status",
+            Self::SourcePurgeLegacy => "source-purge-legacy",
         }
     }
 
@@ -850,6 +876,8 @@ impl Op {
                 "challenge": a.challenge,
             }),
             Self::Reissue => serde_json::json!({ "op": self.name() }),
+            Self::SourceStatus => serde_json::json!({ "op": self.name() }),
+            Self::SourcePurgeLegacy => serde_json::json!({ "op": self.name() }),
             Self::OidcTrustAdd(t) => serde_json::json!({
                 "op": self.name(),
                 "repository": t.repository,
@@ -953,6 +981,8 @@ impl Op {
                 id: str_field("id")?,
             }),
             "reissue" => Ok(Self::Reissue),
+            "source-status" => Ok(Self::SourceStatus),
+            "source-purge-legacy" => Ok(Self::SourcePurgeLegacy),
             _ => bail!("{USAGE}"),
         }
     }
@@ -1032,6 +1062,33 @@ async fn exec_op(
     if let Op::Reissue = op {
         return Ok((exec_reissue(pool, master).await?, true));
     }
+    // The legacy migration read: per-project import state. Read-only, like
+    // the grant list above.
+    if let Op::SourceStatus = op {
+        let rows = crate::source::import::list_rows(pool).await?;
+        return Ok((
+            serde_json::json!({
+                "projects": rows
+                    .iter()
+                    .map(|row| serde_json::json!({
+                        "app_id": row.app_id,
+                        "slug": row.slug,
+                        "state": row.state.as_str(),
+                        "detail": row.detail,
+                        "updated_at": row.updated_at,
+                    }))
+                    .collect::<Vec<_>>(),
+            }),
+            false,
+        ));
+    }
+    // The legacy prefix purge mutates the bucket, not the database, so it
+    // runs outside the transaction — but under the mutate fence, so two
+    // operators cannot wipe the same prefix concurrently.
+    if let Op::SourcePurgeLegacy = op {
+        let _guard = ADMIN_MUTATE.lock().await;
+        return Ok((exec_source_purge(pool).await?, true));
+    }
     let _guard = ADMIN_MUTATE.lock().await;
     let mut tx = begin_immediate(pool).await.context("admin db")?;
     // The guard drops on every path below: success commits explicitly,
@@ -1058,6 +1115,43 @@ async fn exec_reissue(
     Ok(serde_json::json!({
         "scoped_marked_revoking": report.scoped_marked_revoking,
         "operator_tokens_dropped": report.operator_tokens_dropped,
+    }))
+}
+
+/// Delete the legacy `git/<slug>/` prefixes after a verified migration.
+/// Builds the daemon process config the way the boot does (environment plus
+/// the instance master key): the purge needs sealed platform credentials
+/// (operator token, bucket keys), and the socket daemon holds no `Config`.
+async fn exec_source_purge(pool: &SqlitePool) -> anyhow::Result<serde_json::Value> {
+    use crate::credentials::master_key::{load_or_init, PriorState};
+    let mut cfg = crate::config::Config::from_env().context("process config")?;
+    let db_file = cfg
+        .database_url
+        .strip_prefix("sqlite:")
+        .and_then(|s| s.split('?').next())
+        .unwrap_or("");
+    let db_path = Path::new(db_file);
+    let data_dir = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from(&cfg.work_dir));
+    let fresh = std::fs::metadata(db_path)
+        .map(|m| m.len() == 0)
+        .unwrap_or(true);
+    let prior = if fresh {
+        PriorState::Fresh
+    } else {
+        PriorState::HasEncryptedData
+    };
+    cfg.master_key = Some(load_or_init(&data_dir, prior)?.key);
+    let purged = crate::source::import::purge_legacy(pool, &cfg).await?;
+    Ok(serde_json::json!({
+        "purged": purged
+            .iter()
+            .map(|p| serde_json::json!({ "app_id": p.app_id, "slug": p.slug }))
+            .collect::<Vec<_>>(),
+        "count": purged.len(),
     }))
 }
 
@@ -1117,6 +1211,9 @@ async fn mutate_in(
         // the [`ADMIN_MUTATE`] fence, next to its own `db::mutate_fence`.
         Op::Reissue => bail!("reissue runs outside the admin transaction"),
         Op::OidcTrustList => bail!("oidc-trust list is not a mutation"),
+        Op::SourceStatus | Op::SourcePurgeLegacy => {
+            bail!("source status/purge-legacy run outside the admin transaction")
+        }
         Op::Init { display } => {
             // Bootstrap is operator-only by construction: other kinds are
             // created after bootstrap with `principal create`.
@@ -2464,6 +2561,63 @@ mod tests {
             .expect("grant");
         assert!(access.allows(Scope::ProjectRead, Some("proj-a"), Some("t1")));
         assert!(fired.load(Ordering::SeqCst), "mutation callback fired");
+    }
+
+    #[tokio::test]
+    async fn source_status_parses_and_reports_rows() {
+        for words in [vec!["source", "status"], vec!["source", "purge-legacy"]] {
+            let op = parse_op(&args(&words)).expect("parse");
+            let wire = op.to_json();
+            let back = Op::from_json(&wire).expect("round trip");
+            assert_eq!(wire, back.to_json());
+        }
+        assert!(parse_op(&args(&["source"])).is_err());
+        assert!(parse_op(&args(&["source", "wipe"])).is_err());
+        assert!(parse_op(&args(&["source", "status", "extra"])).is_err());
+        assert!(parse_op(&args(&["source", "status", "--force"])).is_err());
+        let (pool, _guard) = pool().await;
+        crate::source::import::ensure_schema(&pool)
+            .await
+            .expect("schema");
+        // Empty table: no projects, nothing to purge.
+        let op = parse_op(&args(&["source", "status"])).expect("parse");
+        let (result, mutated) = exec_op(&pool, &op, "t", None, None).await.expect("status");
+        assert!(!mutated, "status is a read");
+        assert_eq!(
+            result
+                .get("projects")
+                .and_then(|v| v.as_array())
+                .map(Vec::len),
+            Some(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn source_status_lists_pending_and_failed_rows() {
+        let (pool, _guard) = pool().await;
+        crate::source::import::ensure_schema(&pool)
+            .await
+            .expect("schema");
+        sqlx::query(
+            "INSERT INTO source_import (app_id, slug, state, detail, updated_at) VALUES \
+             ('a1', 'demo', 'failed', 'boom', 't'), ('a2', 'other', 'pending', '', 't')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed rows");
+        let op = parse_op(&args(&["source", "status"])).expect("parse");
+        let (result, _) = exec_op(&pool, &op, "t", None, None).await.expect("status");
+        let projects = result
+            .get("projects")
+            .and_then(|v| v.as_array())
+            .expect("projects");
+        assert_eq!(projects.len(), 2);
+        let failed = projects
+            .iter()
+            .find(|p| p.get("app_id").and_then(|v| v.as_str()) == Some("a1"))
+            .expect("a1");
+        assert_eq!(failed.get("state").and_then(|v| v.as_str()), Some("failed"));
+        assert_eq!(failed.get("detail").and_then(|v| v.as_str()), Some("boom"));
     }
 
     #[tokio::test]

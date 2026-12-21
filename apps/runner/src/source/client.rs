@@ -182,10 +182,31 @@ impl ArtifactsHost {
         name: &str,
         prefix: Option<&str>,
     ) -> Result<RefList, ArtifactsError> {
+        self.list_refs_cursor(ns, name, prefix, None).await
+    }
+
+    /// One refs page, following `cursor` for projects with more refs than
+    /// one page holds (the importer walks every page; single-page callers
+    /// keep using [`list_refs`]).
+    pub async fn list_refs_cursor(
+        &self,
+        ns: &str,
+        name: &str,
+        prefix: Option<&str>,
+        cursor: Option<&str>,
+    ) -> Result<RefList, ArtifactsError> {
         let mut url = self.url(&format!("{}/refs", Self::repos_path(ns, name)));
+        let mut separator = "?";
         if let Some(prefix) = prefix {
-            url.push_str("?prefix=");
+            url.push_str(separator);
+            url.push_str("prefix=");
             url.push_str(&encode_query(prefix));
+            separator = "&";
+        }
+        if let Some(cursor) = cursor {
+            url.push_str(separator);
+            url.push_str("cursor=");
+            url.push_str(&encode_query(cursor));
         }
         self.read(self.client.get(url)).await
     }

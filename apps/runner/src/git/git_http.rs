@@ -393,6 +393,13 @@ pub async fn info_refs(
         Ok(t) => t,
         Err(r) => return r,
     };
+    // One-shot legacy migration: a project whose import has not verified
+    // refuses here, before any read or write reaches the node.
+    if let Err((status, message)) =
+        crate::source::import::require_imported(&state.config, &state.pool, &app.id).await
+    {
+        return (status, message).into_response();
+    }
     // The guard stays held across the proxy call below: a rename or purge
     // cannot repoint the slug at another app's repo mid-read. The repo is
     // keyed by project id, so the guard only protects the slug-to-app mapping
@@ -437,6 +444,13 @@ pub async fn upload_pack(
         Ok(t) => t,
         Err(r) => return r,
     };
+    // Same migration gate as the advertisement: an unverified project
+    // refuses the fetch instead of serving a half-migrated repo.
+    if let Err((status, message)) =
+        crate::source::import::require_imported(&state.config, &state.pool, &app.id).await
+    {
+        return (status, message).into_response();
+    }
     // Same guard as the advertisement: the fetch reads only the repo the
     // bearer was authorized for, even across a concurrent rename or purge.
     let _guard = state.wal.lock(&slug).await;
@@ -846,6 +860,13 @@ pub async fn receive_pack(
         Ok(t) => t,
         Err(r) => return r,
     };
+    // Same migration gate, before the body spools: an unverified project
+    // refuses the push instead of writing history the import would clobber.
+    if let Err((status, message)) =
+        crate::source::import::require_imported(&state.config, &state.pool, &app.id).await
+    {
+        return (status, message).into_response();
+    }
     // Phase two runs only after auth, still under the cap; the finished
     // spool drops its file after git runs below.
     if let Err((status, message)) = pump.pump_rest(body).await {

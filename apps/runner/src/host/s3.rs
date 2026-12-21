@@ -1758,6 +1758,60 @@ pub async fn s3_rm_prefix(cfg: &Config, bucket: &str, prefix: &str) -> anyhow::R
     Ok(())
 }
 
+/// [`s3_rm_prefix_verified`] that keeps a subtree: every key (and version)
+/// under one of `keep` (relative to `prefix`, e.g. `noite-uploads/`) is
+/// never deleted, and the final proof passes when only kept keys/versions
+/// remain. The source-migration purge uses it so Void drive-upload artifacts
+/// (`git/<slug>/noite-uploads/`, owned by the transfer slice) survive the
+/// legacy WAL deletion.
+pub async fn s3_rm_prefix_except_verified(
+    cfg: &Config,
+    bucket: &str,
+    prefix: &str,
+    keep: &[&str],
+) -> anyhow::Result<()> {
+    let keeps: Vec<String> = keep.iter().map(|k| format!("{prefix}{k}")).collect();
+    let kept = |key: &str| keeps.iter().any(|k| key.starts_with(k.as_str()));
+    for _ in 0..4 {
+        let (objects, _, _) = with_s3_retry("list", prefix, || {
+            list_page(cfg, bucket, prefix, None, None)
+        })
+        .await?;
+        let mut warned = false;
+        let versions = list_versions_lenient(cfg, bucket, prefix, &mut warned, true).await?;
+        let victims: Vec<String> = objects
+            .into_iter()
+            .map(|o| o.key)
+            .filter(|k| !kept(k))
+            .collect();
+        let victim_versions: Vec<S3Version> =
+            versions.into_iter().filter(|v| !kept(&v.key)).collect();
+        if victims.is_empty() && victim_versions.is_empty() {
+            // Prove nothing unkept survived: re-list once so a write that
+            // landed mid-wipe is seen instead of trusted away.
+            let (residue, _, _) = with_s3_retry("list", prefix, || {
+                list_page(cfg, bucket, prefix, None, None)
+            })
+            .await?;
+            if residue.into_iter().map(|o| o.key).all(|k| kept(&k)) {
+                return Ok(());
+            }
+            continue;
+        }
+        for chunk in victims.chunks(1000) {
+            s3_delete_keys(cfg, bucket, chunk).await?;
+        }
+        for chunk in victim_versions.chunks(1000) {
+            s3_delete_versioned(cfg, bucket, chunk).await?;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    anyhow::bail!(
+        "s3 clear prefix {prefix} except {} incomplete after retries",
+        keep.join(", ")
+    )
+}
+
 /// Empty `prefix`, then prove it: re-list keys **and versions** and retry
 /// while either remains, so a write that lands mid-wipe (a dying fleet
 /// flushing on its way out) is caught by the next pass instead of surviving
