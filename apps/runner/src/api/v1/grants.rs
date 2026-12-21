@@ -50,8 +50,11 @@ pub const MAX_GRANT_LABEL_LEN: usize = 64;
 /// project. Attempts that never reach a validated project (no minting
 /// privilege, malformed body, unknown project, unmintable scope) share one
 /// per-principal fallback bucket at the same budget instead: inventing
-/// project ids mints no new buckets, and legitimate multi-project minting
-/// never spends the fallback.
+/// project ids mints no new buckets, and successful multi-project minting
+/// never spends the fallback. Once the fallback is spent, a non-spending
+/// pre-check at the top of [`mint_grant`] answers 429 before validation,
+/// the project lookup, and audit — a valid and an invented project answer
+/// alike, and a flooding caller writes no further audit rows.
 static GRANT_MINT_LIMITER: LazyLock<KeyRateLimiter> =
     LazyLock::new(|| KeyRateLimiter::with_budget(60, Duration::from_secs(60)));
 
@@ -160,11 +163,12 @@ fn grantable(access: &Access, scope: Scope, project: &str) -> bool {
     minter && Scope::MINTABLE_PROJECT_SCOPES.contains(&scope)
 }
 
-/// Denied mint: audit it, then spend the caller's per-principal fallback
-/// budget. Past that budget the answer is 429 with `Retry-After`, exactly
-/// like the mint budget — a caller spraying invented project ids,
-/// unmintable scopes, or attempts it may never make learns nothing new
-/// past this point, valid request or not.
+/// Denied mint: audit it (like the commit-mutation and build-admission
+/// limiters audit their 429s), then spend the caller's per-principal
+/// fallback budget. Past that budget the answer is 429 with `Retry-After`,
+/// exactly like the mint budget. The boundary 429 is the last audit row a
+/// flooding caller writes: past it the top-of-function pre-check refuses
+/// before audit, so the audit log stays bounded per window.
 async fn deny(
     state: &AppState,
     access: &Access,
@@ -188,6 +192,15 @@ pub async fn mint_grant(
     access: &Access,
     body: MintGrantBody,
 ) -> Result<MintedGrant, ApiError> {
+    // Spent-fallback fast path: a non-spending read, before validation, the
+    // project lookup, and audit. A caller past its per-principal budget
+    // costs no SELECT and no INSERT here, and a valid project answers
+    // exactly like an invented one.
+    if let Some(retry_after) =
+        GRANT_MINT_LIMITER.exceeded(&mint_fallback_key(&access.principal_id), Instant::now())
+    {
+        return Err(ApiError::rate_limited(retry_after.as_secs().max(1)));
+    }
     if !matches!(access.resource, Resource::Instance)
         || !access.allows(Scope::InstanceGrants, None, None)
     {
@@ -303,19 +316,10 @@ pub async fn mint_grant(
             .await);
         }
     };
-    // Per-project budget on the validated project: its row was just read
-    // and the caller may mint here, so this key can neither be invented
-    // into existence nor shared across projects. 429 carries `Retry-After`,
-    // as before.
-    if let Err(retry_after) = GRANT_MINT_LIMITER.decision(
-        &mint_limit_key(&access.principal_id, &project),
-        Instant::now(),
-    ) {
-        audit_mint(&state.pool, access, Some(&project), &scopes, "denied").await;
-        return Err(ApiError::rate_limited(retry_after.as_secs().max(1)));
-    }
     // Never outlive the caller's own grant: a minted bearer that survives
-    // its minter's revocation window would escape containment.
+    // its minter's revocation window would escape containment. Computed
+    // before the project budget is spent, so a caller with no remaining
+    // lifetime is refused instead of minting a dead-on-arrival grant.
     let ttl = match access
         .expires_at
         .as_deref()
@@ -323,10 +327,32 @@ pub async fn mint_grant(
     {
         Some(caller_expires) => {
             let remaining = (caller_expires - chrono::Utc::now()).num_seconds();
-            ttl.min(remaining.max(0))
+            if remaining <= 0 {
+                return Err(deny(
+                    state,
+                    access,
+                    Some(&project),
+                    &scopes,
+                    ApiError::forbidden("the calling grant has expired"),
+                )
+                .await);
+            }
+            ttl.min(remaining)
         }
         None => ttl,
     };
+    // Per-project budget on the validated project: its row was just read
+    // and the caller may mint here, so this key can neither be invented
+    // into existence nor shared across projects. 429 carries `Retry-After`,
+    // as before — and, like the commit-mutation and build-admission
+    // limiters, the refusal is audited.
+    if let Err(retry_after) = GRANT_MINT_LIMITER.decision(
+        &mint_limit_key(&access.principal_id, &project),
+        Instant::now(),
+    ) {
+        audit_mint(&state.pool, access, Some(&project), &scopes, "denied").await;
+        return Err(ApiError::rate_limited(retry_after.as_secs().max(1)));
+    }
     let expires_at = (chrono::Utc::now() + chrono::Duration::seconds(ttl))
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let mut tx = authority::begin_immediate(&state.pool).await.map_err(|e| {
@@ -666,6 +692,47 @@ mod tests {
             (expires - chrono::Utc::now()).num_seconds() <= 60,
             "minted grant capped by the caller's remaining lifetime"
         );
+        harness.finish().await;
+    }
+
+    /// A caller with no remaining lifetime mints nothing: the clamp is
+    /// computed before the project budget is spent, so the refusal is 403
+    /// instead of a dead-on-arrival grant — and the spent project budget
+    /// stays untouched.
+    #[tokio::test]
+    async fn mint_refuses_an_expired_caller() {
+        let harness = Harness::new().await;
+        let app = harness.seed_app("mint-expired").await;
+        let principal = new_id();
+        authority::create_principal(&harness.state.pool, &principal, "service", "test")
+            .await
+            .expect("seed principal");
+        let past = (chrono::Utc::now() - chrono::Duration::seconds(5))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let stale = Access {
+            grant_id: "test".to_string(),
+            principal_id: principal,
+            scopes: Scope::SERVICE_INSTANCE_SCOPES.to_vec(),
+            resource: Resource::Instance,
+            expires_at: Some(past),
+        };
+        let body = MintGrantBody {
+            project_id: app.id.clone(),
+            scopes: vec!["project:read".to_string()],
+            ttl_secs: None,
+            label: "mcp:commit".to_string(),
+        };
+        let denied = mint_grant(&harness.state, &stale, body).await;
+        assert!(
+            matches!(denied, Err(ApiError::Forbidden(_))),
+            "expired caller is refused: {denied:?}",
+        );
+        let grants: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM `grant` WHERE principal_id = ?")
+            .bind(&stale.principal_id)
+            .fetch_one(&harness.state.pool)
+            .await
+            .expect("grant rows");
+        assert_eq!(grants, 0, "no dead-on-arrival grant is minted");
         harness.finish().await;
     }
 
@@ -1020,8 +1087,10 @@ mod tests {
     /// Attempts that never reach a validated project share one
     /// per-principal fallback bucket instead of minting per-id buckets:
     /// invented project ids, attempts the caller may never make, and
-    /// unmintable (instance) scopes all stay bounded per principal — while
-    /// legitimate multi-project minting never spends that bucket.
+    /// unmintable (instance) scopes all stay bounded per principal.
+    /// Successful multi-project minting never spends that bucket.
+    /// Once it is spent, the pre-check answers 429 for a valid and an
+    /// invented project alike, writing no further audit rows.
     #[tokio::test]
     async fn grant_mint_failures_share_a_per_principal_fallback() {
         let harness = Harness::new().await;
@@ -1053,20 +1122,41 @@ mod tests {
             limited >= 1,
             "invented project ids stay bounded per principal"
         );
-        // The fallback spend leaves legitimate minting alone: a validated
-        // project still mints on its own per-project budget.
-        mint_grant(
-            &harness.state,
-            &service,
-            MintGrantBody {
-                project_id: app.id.clone(),
-                scopes: vec!["project:read".to_string()],
-                ttl_secs: None,
-                label: "mcp:commit".to_string(),
-            },
+        // Past the fallback budget the pre-check refuses before the project
+        // lookup and audit: a valid project answers exactly like an
+        // invented one, and neither writes an audit row.
+        let audits: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'grant.mint' AND actor_id = ?",
         )
+        .bind(&service.principal_id)
+        .fetch_one(&harness.state.pool)
         .await
-        .expect("validated mint survives a spent fallback");
+        .expect("audit rows");
+        for project_id in [app.id.clone(), "no-such-project-precheck".to_string()] {
+            let limited = mint_grant(
+                &harness.state,
+                &service,
+                MintGrantBody {
+                    project_id,
+                    scopes: vec!["project:read".to_string()],
+                    ttl_secs: None,
+                    label: "mcp:commit".to_string(),
+                },
+            )
+            .await;
+            assert!(
+                matches!(limited, Err(ApiError::RateLimited { .. })),
+                "spent fallback refuses valid and invented projects alike: {limited:?}",
+            );
+        }
+        let after: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'grant.mint' AND actor_id = ?",
+        )
+        .bind(&service.principal_id)
+        .fetch_one(&harness.state.pool)
+        .await
+        .expect("audit rows");
+        assert_eq!(audits, after, "pre-check 429s write no audit row");
         // Attempts the caller may never make spend the same bucket: a
         // project reader without the minting scope reads 403, then 429.
         let reader = grant_access(
