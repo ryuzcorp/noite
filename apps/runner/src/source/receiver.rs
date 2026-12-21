@@ -253,6 +253,33 @@ pub async fn accept(
             message: "webhook body is not valid JSON",
         };
     };
+    // Malformed ref events are refused before anything records: an empty
+    // dedup key would collapse every retry into one delivery row (the
+    // cursor advances and the trigger is lost), and a non-hex new sha
+    // names no commit. Deletions carry no new sha; lifecycle and foreign
+    // events are ignored, never validated.
+    for event in &batch.events {
+        let is_ref_event = !event.ref_name.is_empty()
+            && event.namespace == identity::NAMESPACE
+            && identity::parse_repo_name(&event.repo).is_some();
+        if !is_ref_event {
+            continue;
+        }
+        if event.dedup_key.is_empty() {
+            return Accept::Rejected {
+                status: StatusCode::BAD_REQUEST,
+                message: "webhook event is missing its dedup key",
+            };
+        }
+        if let Some(sha) = &event.new_sha {
+            if !is_hex_sha(sha) {
+                return Accept::Rejected {
+                    status: StatusCode::BAD_REQUEST,
+                    message: "webhook event carries a non-hex new sha",
+                };
+            }
+        }
+    }
     let mut tips = Vec::new();
     let mut any_duplicate = false;
     for event in &batch.events {
@@ -494,6 +521,54 @@ mod tests {
         };
         assert!(deduplicated);
         assert!(tips.is_empty());
+    }
+
+    #[tokio::test]
+    async fn empty_dedup_key_and_non_hex_sha_refuse() {
+        let pool = pool().await;
+        // Empty dedup key: recording it would collapse every retry into one
+        // delivery row while the cursor advances past the trigger.
+        let body = batch(serde_json::json!([ref_event(
+            "p-app-1",
+            "refs/heads/main",
+            Some("ab12cd34ef56"),
+            ""
+        )]));
+        let sig = sign_body(b"s", &body);
+        assert!(matches!(
+            accept(&pool, b"s", Some(&sig), &body).await,
+            Accept::Rejected {
+                status: StatusCode::BAD_REQUEST,
+                ..
+            }
+        ));
+        // Non-hex new sha: no commit by that name exists to tip to.
+        let body = batch(serde_json::json!([ref_event(
+            "p-app-1",
+            "refs/heads/main",
+            Some("not-a-sha!!"),
+            "key-2"
+        )]));
+        let sig = sign_body(b"s", &body);
+        assert!(matches!(
+            accept(&pool, b"s", Some(&sig), &body).await,
+            Accept::Rejected {
+                status: StatusCode::BAD_REQUEST,
+                ..
+            }
+        ));
+        // Neither refusal recorded a delivery: a fixed retry still tips.
+        let body = batch(serde_json::json!([ref_event(
+            "p-app-1",
+            "refs/heads/main",
+            Some("ab12cd34ef56"),
+            "key-3"
+        )]));
+        let sig = sign_body(b"s", &body);
+        let Accept::Accepted { tips, .. } = accept(&pool, b"s", Some(&sig), &body).await else {
+            panic!("fixed retry must tip");
+        };
+        assert_eq!(tips.len(), 1);
     }
 
     #[tokio::test]
