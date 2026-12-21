@@ -5,7 +5,8 @@
 //! Writes need `project:deploy` on the project, reads `project:read`
 //! (archives are read-scoped too):
 //!
-//! - `POST /api/v1/projects/{id}/commits` — file changes (put, delete, rename),
+//! - `POST /api/v1/projects/{id}/commits` — file changes (put, exact-match
+//!   edit, line edit, insert, one unified-diff/Codex patch, delete, rename),
 //!   a message, an author, the expected parent (compare-and-swap) and a target
 //!   ref. `mode: "draft"` writes `refs/drafts/<id>` instead of a branch; a
 //!   draft move publishes exactly like a push but never deploys production
@@ -27,7 +28,7 @@
 //! per call and archives refuse trees over 64 MiB. Search takes at most 20
 //! `paths` patterns with at most 4 `**` segments each (consecutive `**`
 //! collapse to one) under a 5 s filter budget. Commits and archives share a
-//! per-principal budget (60/min, 429 past it). Paths are validated before
+//! per-principal-per-project budget (60/min each, 429 past it). Paths are validated before
 //! they touch git (no `..`, no absolute paths, no `.git` segments, no
 //! control characters); a PUT writes 100644 unless the entry it retargets
 //! is 100755 (never 120000/160000), and deleting the app purges its archive
@@ -141,6 +142,30 @@ fn forge_error(e: anyhow::Error) -> ApiError {
     ApiError::bad(msg)
 }
 
+/// The commits API's error vocabulary, as machine-stable codes the caller
+/// (Outer, now without its own mirror engine) matches on: a lost
+/// compare-and-swap is a coded 409 (`tip_moved`, so Outer retries against
+/// the fresh tip instead of re-reading), a stale blob pin a coded 409
+/// (`blob_conflict`, naming the expected and current blob), a missing base
+/// file a coded 404 (`not_found`, naming the path), and every other refusal
+/// — caps, shapes, edit mismatches, out-of-range lines, patch rejects — a
+/// coded 400 (`invalid_argument`) carrying the full refusal text the agent
+/// retries from. The codes render as `{code, message}` JSON so the
+/// transport edge passes them through untouched.
+fn commit_error(e: anyhow::Error) -> ApiError {
+    let msg = format!("{e:#}");
+    if msg.contains("tip moved") {
+        return ApiError::conflict_code("tip_moved", msg);
+    }
+    if msg.contains("blob conflict") {
+        return ApiError::conflict_code("blob_conflict", msg);
+    }
+    if msg.contains("not found") {
+        return ApiError::not_found_code("not_found", msg);
+    }
+    ApiError::bad_code("invalid_argument", msg)
+}
+
 /// One file write: exactly one of `content` (UTF-8) or `contentBase64` (raw
 /// bytes).
 #[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
@@ -171,6 +196,62 @@ pub struct CommitRename {
     pub from: String,
     /// New path.
     pub to: String,
+}
+
+/// One exact-match edit: `old` must occur exactly once in the file at the
+/// base commit (at least once with `replaceAll`), and the replacement
+/// applies server-side in request order.
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitEdit {
+    /// Repo-relative path.
+    pub path: String,
+    /// Text to replace (must not be empty).
+    pub old: String,
+    /// Replacement text.
+    pub new: String,
+    /// Replace every occurrence instead of requiring exactly one.
+    #[serde(default)]
+    pub replace_all: bool,
+    /// Per-file compare-and-swap: the blob id the file read reported. A
+    /// stale blob fails the whole commit with 409 `blob_conflict`. Edits
+    /// to one file must name the same blob.
+    #[serde(default)]
+    pub expect_blob: Option<String>,
+}
+
+/// One line-range replacement: lines are 1-based and match `read_files`
+/// numbering; the range is inclusive, and an empty `new` deletes the lines.
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitLineEdit {
+    /// Repo-relative path.
+    pub path: String,
+    /// First line to replace (1-based).
+    pub start_line: u64,
+    /// Last line to replace (inclusive, at least `startLine`).
+    pub end_line: u64,
+    /// Replacement text (its lines swap in for the range).
+    pub new: String,
+    /// Per-file compare-and-swap: the blob id the file read reported.
+    #[serde(default)]
+    pub expect_blob: Option<String>,
+}
+
+/// One insertion after a line: `afterLine` 0 is the top of the file,
+/// `afterLine` N (the file's line count) appends.
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitInsert {
+    /// Repo-relative path.
+    pub path: String,
+    /// Line to insert after (0-based anchor, 0 = top of file).
+    pub after_line: u64,
+    /// Text to insert (its lines).
+    pub text: String,
+    /// Per-file compare-and-swap: the blob id the file read reported.
+    #[serde(default)]
+    pub expect_blob: Option<String>,
 }
 
 /// The commit's author: Outer passes the agent identity through.
@@ -216,6 +297,24 @@ pub struct CreateCommitBody {
     /// Full-file writes (new files or replacements).
     #[serde(default)]
     pub puts: Vec<CommitPut>,
+    /// Exact-match edits, applied server-side against the base commit in
+    /// request order. Counts toward the 100-file op cap with puts,
+    /// line edits and inserts.
+    #[serde(default)]
+    pub edits: Vec<CommitEdit>,
+    /// Line-range replacements, applied server-side after exact edits.
+    /// A file may not mix exact edits with line edits/inserts in one
+    /// commit.
+    #[serde(default)]
+    pub line_edits: Vec<CommitLineEdit>,
+    /// After-line insertions, applied server-side with the line edits.
+    #[serde(default)]
+    pub inserts: Vec<CommitInsert>,
+    /// One unified diff (or Codex `*** Begin Patch` block), applied
+    /// server-side with exact context. A commit carrying a patch carries
+    /// nothing else.
+    #[serde(default)]
+    pub patch: Option<String>,
     /// Paths to delete.
     #[serde(default)]
     pub deletes: Vec<String>,
@@ -503,6 +602,9 @@ pub fn commit_router(state: &AppState) -> Router<AppState> {
     components(schemas(
         CommitPut,
         CommitRename,
+        CommitEdit,
+        CommitLineEdit,
+        CommitInsert,
         CommitAuthor,
         CreateCommitBody,
         CommitCreated,
@@ -637,6 +739,46 @@ fn commit_body_hash(body: &CreateCommitBody, target: &str) -> String {
         }
         hasher.update([2]);
     }
+    for edit in &body.edits {
+        hasher.update(edit.path.as_bytes());
+        hasher.update([0]);
+        hasher.update(edit.old.as_bytes());
+        hasher.update([5]);
+        hasher.update(edit.new.as_bytes());
+        hasher.update([5]);
+        hasher.update([u8::from(edit.replace_all)]);
+        if let Some(blob) = edit.expect_blob.as_deref() {
+            hasher.update(blob.as_bytes());
+        }
+        hasher.update([6]);
+    }
+    for edit in &body.line_edits {
+        hasher.update(edit.path.as_bytes());
+        hasher.update([0]);
+        hasher.update(edit.start_line.to_le_bytes());
+        hasher.update(edit.end_line.to_le_bytes());
+        hasher.update(edit.new.as_bytes());
+        hasher.update([5]);
+        if let Some(blob) = edit.expect_blob.as_deref() {
+            hasher.update(blob.as_bytes());
+        }
+        hasher.update([7]);
+    }
+    for insert in &body.inserts {
+        hasher.update(insert.path.as_bytes());
+        hasher.update([0]);
+        hasher.update(insert.after_line.to_le_bytes());
+        hasher.update(insert.text.as_bytes());
+        hasher.update([5]);
+        if let Some(blob) = insert.expect_blob.as_deref() {
+            hasher.update(blob.as_bytes());
+        }
+        hasher.update([8]);
+    }
+    if let Some(patch) = body.patch.as_deref() {
+        hasher.update(patch.as_bytes());
+        hasher.update([9]);
+    }
     for delete in &body.deletes {
         hasher.update(delete.as_bytes());
         hasher.update([3]);
@@ -707,6 +849,30 @@ fn validate_blob_pin(pin: Option<&str>, path: &str) -> Result<Option<String>, Ap
     Ok(Some(pin.to_lowercase()))
 }
 
+/// Record one op's `expect_blob` pin for the request's per-file
+/// compare-and-swap. Every op kind edits one base blob per file, so pins
+/// naming the same file must agree no matter which op kind carries them —
+/// puts, edits, line edits and inserts alike. A second pin for the same
+/// path is a 400, so a stale read on one op kind cannot hide behind a fresh
+/// pin on another.
+fn push_blob_pin(
+    expect_blobs: &mut Vec<(String, String)>,
+    path: &str,
+    op: &str,
+    pin: String,
+) -> Result<(), ApiError> {
+    match expect_blobs.iter().find(|(p, _)| p == path) {
+        Some((_, seen)) if *seen != pin => Err(ApiError::bad(format!(
+            "invalid {op} in {path}: ops on one file must name the same expect_blob"
+        ))),
+        Some(_) => Ok(()),
+        None => {
+            expect_blobs.push((path.to_string(), pin));
+            Ok(())
+        }
+    }
+}
+
 /// MCP/HTTP shared mutation: commit file changes to a branch or a draft
 /// ref. Needs `project:deploy` on the project. A lost compare-and-swap is a
 /// coded 409; a repeated idempotency key returns the first call's sha.
@@ -717,7 +883,7 @@ pub async fn create_commit(
     body: CreateCommitBody,
 ) -> Result<(CommitCreated, bool), ApiError> {
     let project = project.trim();
-    if let Err(limited) = crate::service::git::mutation_rate_limit(access) {
+    if let Err(limited) = crate::service::git::mutation_rate_limit(access, project) {
         audit_mutation(
             &state.pool,
             access,
@@ -787,11 +953,49 @@ pub async fn create_commit(
     for put in &body.puts {
         let content = decode_put(put)?;
         if let Some(pin) = validate_blob_pin(put.expect_blob.as_deref(), &put.path)? {
-            expect_blobs.push((put.path.clone(), pin));
+            push_blob_pin(&mut expect_blobs, &put.path, "put", pin)?;
         }
         files.push(web_commit::WebFile {
             path: put.path.clone(),
             content,
+        });
+    }
+    // Edit ops: same-file pins must agree across every op kind (they all
+    // edit one base blob), and every pin joins the per-file compare-and-swap
+    // the commit checks before anything lands.
+    let mut edits = Vec::with_capacity(body.edits.len());
+    for edit in &body.edits {
+        if let Some(pin) = validate_blob_pin(edit.expect_blob.as_deref(), &edit.path)? {
+            push_blob_pin(&mut expect_blobs, &edit.path, "edit", pin)?;
+        }
+        edits.push(crate::deploy::commit_ops::EditOp {
+            path: edit.path.clone(),
+            old: edit.old.clone(),
+            new: edit.new.clone(),
+            replace_all: edit.replace_all,
+        });
+    }
+    let mut line_edits = Vec::with_capacity(body.line_edits.len());
+    for edit in &body.line_edits {
+        if let Some(pin) = validate_blob_pin(edit.expect_blob.as_deref(), &edit.path)? {
+            push_blob_pin(&mut expect_blobs, &edit.path, "line edit", pin)?;
+        }
+        line_edits.push(crate::deploy::commit_ops::LineEditOp {
+            path: edit.path.clone(),
+            start_line: edit.start_line,
+            end_line: edit.end_line,
+            new: edit.new.clone(),
+        });
+    }
+    let mut inserts = Vec::with_capacity(body.inserts.len());
+    for insert in &body.inserts {
+        if let Some(pin) = validate_blob_pin(insert.expect_blob.as_deref(), &insert.path)? {
+            push_blob_pin(&mut expect_blobs, &insert.path, "insert", pin)?;
+        }
+        inserts.push(crate::deploy::commit_ops::InsertOp {
+            path: insert.path.clone(),
+            after_line: insert.after_line,
+            text: insert.text.clone(),
         });
     }
     let moves: Vec<web_commit::WebMove> = body
@@ -808,6 +1012,11 @@ pub async fn create_commit(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    // The zero-match hint quotes file text: only callers who could read the
+    // file get it (a deploy-only grant must not gain a read oracle through
+    // crafted edits). Counts still report, since applying the edit itself
+    // already answers whether `old` occurs.
+    let include_closest = access.allows(Scope::ProjectRead, Some(&app.id), None);
     let key = idem_key(body.idempotency_key.as_deref())?;
     let body_hash = commit_body_hash(&body, &target);
     if let Some(key) = key.as_deref() {
@@ -855,7 +1064,12 @@ pub async fn create_commit(
             files: &files,
             moves: &moves,
             deletes: &body.deletes,
+            edits: &edits,
+            line_edits: &line_edits,
+            inserts: &inserts,
+            patch: body.patch.as_deref(),
         },
+        include_closest,
         &target,
         body.parent
             .as_deref()
@@ -874,7 +1088,7 @@ pub async fn create_commit(
     {
         Ok(sha) => sha,
         Err(e) => {
-            let api = forge_error(e);
+            let api = commit_error(e);
             // A concurrent retry with the same key may have won while this
             // call lost the CAS: converge to the winner instead of a bare
             // conflict — unless the key belongs to another request.
@@ -1787,7 +2001,10 @@ pub async fn read_diff(
     responses(
         (status = 201, description = "The created commit", body = CommitCreated),
         (status = 200, description = "The commit the idempotency key already created", body = CommitCreated),
-        (status = 429, description = "Per-principal mutation budget spent; retry after `Retry-After`")
+        (status = 400, description = "Coded `invalid_argument` with the refusal detail the caller retries from"),
+        (status = 404, description = "Coded `not_found` naming the missing base file"),
+        (status = 409, description = "Coded `tip_moved`, `blob_conflict` or `idempotency_key_mismatch`"),
+        (status = 429, description = "Per-principal-per-project mutation budget spent; retry after `Retry-After`")
     ),
     security(("grant" = []))
 )]
@@ -2025,7 +2242,7 @@ async fn diff_handler(
     request_body = ArchiveBody,
     responses(
         (status = 200, description = "One-hour presigned zip download", body = Archive),
-        (status = 429, description = "Per-principal mutation budget spent; retry after `Retry-After`")
+        (status = 429, description = "Per-principal-per-project mutation budget spent; retry after `Retry-After`")
     ),
     security(("grant" = []))
 )]
@@ -2525,6 +2742,233 @@ mod tests {
         pinned["puts"][0]["expectBlob"] = json!(fresh.clone());
         let (status, _) = req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(pinned)).await;
         assert_eq!(status, StatusCode::CREATED);
+        h.finish().await;
+    }
+
+    fn commit_edit(path: &str, old: &str, new: &str) -> Value {
+        json!({
+            "message": format!("edit {path}"),
+            "author": {"name": "Agent", "email": "agent@example.com"},
+            "edits": [{"path": path, "old": old, "new": new}],
+        })
+    }
+
+    /// Exact-match edits apply server-side: the replacement lands verbatim,
+    /// and a zero-match is a 400 naming the closest window.
+    #[tokio::test]
+    async fn commit_exact_edit_roundtrip_and_mismatches() {
+        let h = Harness::new().await;
+        let app = h.seed_app("edit-app").await;
+        seed_main(&h, &app.slug).await;
+        let rw = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
+        let (status, created) = req(
+            &h,
+            "POST",
+            &commits_url(&app.id),
+            Some(&rw),
+            Some(commit_edit("src/index.ts", "a = 1", "a = 2")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let s1 = created["sha"].as_str().expect("sha").to_string();
+        let (status, file) = req(
+            &h,
+            "GET",
+            &format!("/api/v1/projects/{}/files/src/index.ts?ref={s1}", app.id),
+            Some(&rw),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(file["text"], "export const a = 2;\n");
+        // Zero matches: 400 with the closest-lines hint.
+        let (status, body) = req(
+            &h,
+            "POST",
+            &commits_url(&app.id),
+            Some(&rw),
+            Some(commit_edit("src/index.ts", "nope", "x")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "invalid_argument");
+        assert!(body["message"].to_string().contains("matched 0 times"));
+        assert!(body["message"].to_string().contains("closest lines"));
+        h.finish().await;
+    }
+
+    /// A deploy-only grant gets counts but no file text: the zero-match
+    /// hint is withheld without the read scope.
+    #[tokio::test]
+    async fn commit_edit_mismatch_hides_hint_without_read() {
+        let h = Harness::new().await;
+        let app = h.seed_app("edit-scope-app").await;
+        seed_main(&h, &app.slug).await;
+        let deploy = grant_token(&h, r#"["project:deploy"]"#, &app.id).await;
+        let (status, body) = req(
+            &h,
+            "POST",
+            &commits_url(&app.id),
+            Some(&deploy),
+            Some(commit_edit("src/index.ts", "nope", "x")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "invalid_argument");
+        assert!(body["message"].to_string().contains("matched 0 times"));
+        assert!(!body["message"].to_string().contains("closest lines"));
+        h.finish().await;
+    }
+
+    /// A stale per-file pin on an edit is a coded 409; the fresh pin edits.
+    #[tokio::test]
+    async fn commit_edit_blob_conflict() {
+        let h = Harness::new().await;
+        let app = h.seed_app("edit-pin-app").await;
+        seed_main(&h, &app.slug).await;
+        let rw = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
+        let (_, file) = req(
+            &h,
+            "GET",
+            &format!("/api/v1/projects/{}/files/src/index.ts", app.id),
+            Some(&rw),
+            None,
+        )
+        .await;
+        let stale = file["blob"].as_str().expect("blob").to_string();
+        let mut first = commit_put("src/index.ts", "export const a = 9;\n");
+        first["parent"] = json!(file["sha"].clone());
+        let (status, _) = req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(first)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let mut conflict = commit_edit("src/index.ts", "a = 9", "a = 10");
+        conflict["edits"][0]["expectBlob"] = json!(stale.clone());
+        let (status, body) =
+            req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(conflict)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], "blob_conflict");
+        h.finish().await;
+    }
+
+    /// Line edits and inserts share request numbering: replaces run at
+    /// their range, inserts after the line they follow, and an out-of-range
+    /// line is a 400.
+    #[tokio::test]
+    async fn commit_line_edit_and_insert() {
+        let h = Harness::new().await;
+        let app = h.seed_app("line-app").await;
+        seed_main(&h, &app.slug).await;
+        let rw = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
+        let body = json!({
+            "message": "lines",
+            "author": {"name": "Agent", "email": "agent@example.com"},
+            "lineEdits": [{"path": "src/index.ts", "startLine": 1, "endLine": 1, "new": "export const b = 3;"}],
+            "inserts": [{"path": "src/index.ts", "afterLine": 1, "text": "// inserted"}],
+        });
+        let (status, created) = req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let s1 = created["sha"].as_str().expect("sha").to_string();
+        let (status, file) = req(
+            &h,
+            "GET",
+            &format!("/api/v1/projects/{}/files/src/index.ts?ref={s1}", app.id),
+            Some(&rw),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(file["text"], "export const b = 3;\n// inserted\n");
+        // Past-the-end lines are out of range, not silently clamped.
+        let body = json!({
+            "message": "oob",
+            "author": {"name": "Agent", "email": "agent@example.com"},
+            "lineEdits": [{"path": "src/index.ts", "startLine": 9, "endLine": 9, "new": "x"}],
+        });
+        let (status, body) = req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "invalid_argument");
+        assert!(body["message"].to_string().contains("out of range"));
+        // Overlapping ranges in one commit are refused.
+        let body = json!({
+            "message": "overlap",
+            "author": {"name": "Agent", "email": "agent@example.com"},
+            "lineEdits": [
+                {"path": "src/index.ts", "startLine": 1, "endLine": 1, "new": "x"},
+                {"path": "src/index.ts", "startLine": 1, "endLine": 1, "new": "y"}
+            ],
+        });
+        let (status, _) = req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        h.finish().await;
+    }
+
+    /// A unified-diff patch applies with exact context; a stale hunk fails
+    /// the whole commit, and a patch mixed with other changes is refused.
+    #[tokio::test]
+    async fn commit_patch_roundtrip_and_reject() {
+        let h = Harness::new().await;
+        let app = h.seed_app("patch-app").await;
+        seed_main(&h, &app.slug).await;
+        let rw = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
+        let patch = "--- a/src/index.ts\n+++ b/src/index.ts\n@@ -1 +1 @@\n-export const a = 1;\n+export const a = 7;\n";
+        let body = json!({
+            "message": "patch it",
+            "author": {"name": "Agent", "email": "agent@example.com"},
+            "patch": patch,
+        });
+        let (status, created) = req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let s1 = created["sha"].as_str().expect("sha").to_string();
+        let (status, file) = req(
+            &h,
+            "GET",
+            &format!("/api/v1/projects/{}/files/src/index.ts?ref={s1}", app.id),
+            Some(&rw),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(file["text"], "export const a = 7;\n");
+        // The same patch is now stale: exact context no longer matches.
+        let body = json!({
+            "message": "patch again",
+            "author": {"name": "Agent", "email": "agent@example.com"},
+            "patch": patch,
+        });
+        let (status, body) = req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "invalid_argument");
+        assert!(body["message"].to_string().contains("does not apply"));
+        // A patch carrying a write is refused, not half-applied.
+        let body = json!({
+            "message": "mixed",
+            "author": {"name": "Agent", "email": "agent@example.com"},
+            "patch": patch,
+            "puts": [{"path": "src/other.ts", "content": "x\n"}],
+        });
+        let (status, body) = req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "invalid_argument");
+        h.finish().await;
+    }
+
+    /// Exact edits and line ops on one file need separate commits: line
+    /// numbers would otherwise read against the already-edited text.
+    #[tokio::test]
+    async fn commit_mixed_exact_and_line_is_400() {
+        let h = Harness::new().await;
+        let app = h.seed_app("mixed-app").await;
+        seed_main(&h, &app.slug).await;
+        let rw = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
+        let body = json!({
+            "message": "mixed ops",
+            "author": {"name": "Agent", "email": "agent@example.com"},
+            "edits": [{"path": "src/index.ts", "old": "a = 1", "new": "a = 2"}],
+            "lineEdits": [{"path": "src/index.ts", "startLine": 1, "endLine": 1, "new": "x"}],
+        });
+        let (status, body) = req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "invalid_argument");
+        assert!(body["message"].to_string().contains("separate commits"));
         h.finish().await;
     }
 
@@ -3378,8 +3822,40 @@ mod tests {
         h.finish().await;
     }
 
-    /// Minor (fail-before): commit + archive share one per-principal budget
-    /// (grants parity); past it both answer 429 with `Retry-After`.
+    /// Pins for one file must agree across every op kind: a `lineEdits` pin
+    /// conflicting with a `put`/`edits` pin is the same 400 `edits`
+    /// already answered, and a repeated pin dedupes instead of doubling.
+    #[test]
+    fn blob_pins_must_agree_across_op_kinds() {
+        use axum::response::IntoResponse;
+        let (pin_a, pin_b) = ("a".repeat(40), "b".repeat(40));
+        let mut pins = Vec::new();
+        push_blob_pin(&mut pins, "f.txt", "put", pin_a.clone()).unwrap();
+        push_blob_pin(&mut pins, "f.txt", "line edit", pin_a.clone()).unwrap();
+        assert_eq!(pins, vec![("f.txt".to_string(), pin_a.clone())]);
+        let err = push_blob_pin(&mut pins, "f.txt", "insert", pin_b).unwrap_err();
+        assert_eq!(err.into_response().status(), StatusCode::BAD_REQUEST);
+        // Other files are unaffected.
+        push_blob_pin(&mut pins, "g.txt", "insert", "c".repeat(40)).unwrap();
+        assert_eq!(pins.len(), 2);
+        // Limiter keys split by project, not by endpoint: commit and
+        // archive share one budget per principal+project.
+        assert_eq!(
+            crate::service::git::mutation_limit_key("p", "a"),
+            crate::service::git::mutation_limit_key("p", "a")
+        );
+        assert_ne!(
+            crate::service::git::mutation_limit_key("p", "a"),
+            crate::service::git::mutation_limit_key("p", "b")
+        );
+        assert_ne!(
+            crate::service::builds::admission_limit_key("p", "a"),
+            crate::service::builds::admission_limit_key("p", "b")
+        );
+    }
+
+    /// Commit + archive share one per-principal-per-project budget (grants
+    /// parity); past it both answer 429 with `Retry-After`.
     #[tokio::test]
     async fn commit_and_archive_rate_limited_per_principal() {
         let h = Harness::new().await;
@@ -3420,6 +3896,105 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        h.finish().await;
+    }
+
+    /// The mutation budget is per principal *and* project: one principal
+    /// spending the full 60/min on one project still gets a full budget on
+    /// another (Outer's single service principal fronts every project).
+    #[tokio::test]
+    async fn commit_budget_is_per_project() {
+        let h = Harness::new().await;
+        let a = h.seed_app("budget-a").await;
+        let b = h.seed_app("budget-b").await;
+        seed_main(&h, &a.slug).await;
+        seed_main(&h, &b.slug).await;
+        // One principal holding a deploy+read grant on each project.
+        let pid: String = {
+            let id = crate::models::new_id();
+            let now = crate::models::now_iso();
+            sqlx::query("INSERT INTO principal (id, kind, created_at) VALUES (?, 'agent', ?)")
+                .bind(&id)
+                .bind(&now)
+                .execute(&h.state.pool)
+                .await
+                .unwrap();
+            id
+        };
+        let mut tokens = Vec::new();
+        for app in [&a, &b] {
+            let token = crate::authority::mint_bearer();
+            sqlx::query(
+                "INSERT INTO grant (id, principal_id, token_digest, scopes, resource_type, project_id, created_at) \
+                 VALUES (?, ?, ?, ?, 'project', ?, ?)",
+            )
+            .bind(crate::models::new_id())
+            .bind(&pid)
+            .bind(crate::authority::bearer_digest(&token))
+            .bind(r#"["project:deploy","project:read"]"#)
+            .bind(&app.id)
+            .bind(crate::models::now_iso())
+            .execute(&h.state.pool)
+            .await
+            .unwrap();
+            tokens.push(token);
+        }
+        let bad_archive = json!({"ref": "refs/heads/no-such-branch"});
+        for _ in 0..60 {
+            assert_eq!(
+                req(
+                    &h,
+                    "POST",
+                    &format!("/api/v1/projects/{}/archives", a.id),
+                    Some(&tokens[0]),
+                    Some(bad_archive.clone()),
+                )
+                .await
+                .0,
+                StatusCode::NOT_FOUND
+            );
+        }
+        assert_eq!(
+            req(
+                &h,
+                "POST",
+                &format!("/api/v1/projects/{}/archives", a.id),
+                Some(&tokens[0]),
+                Some(bad_archive.clone()),
+            )
+            .await
+            .0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        // The sibling project under the same principal is untouched: a
+        // full 60 requests still answer (here 404 on the bad ref), and
+        // the 61st is the first 429.
+        for _ in 0..60 {
+            assert_eq!(
+                req(
+                    &h,
+                    "POST",
+                    &format!("/api/v1/projects/{}/archives", b.id),
+                    Some(&tokens[1]),
+                    Some(bad_archive.clone()),
+                )
+                .await
+                .0,
+                StatusCode::NOT_FOUND
+            );
+        }
+        assert_eq!(
+            req(
+                &h,
+                "POST",
+                &format!("/api/v1/projects/{}/archives", b.id),
+                Some(&tokens[1]),
+                Some(bad_archive),
+            )
+            .await
+            .0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
         h.finish().await;
     }
 

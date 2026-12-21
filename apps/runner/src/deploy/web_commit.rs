@@ -13,6 +13,7 @@ use std::time::Duration;
 use anyhow::bail;
 use base64::Engine;
 
+use super::commit_ops;
 use crate::git::forge::{self, DEFAULT_BRANCH};
 use crate::git::git_http::list_refs;
 use crate::git::git_identity::Identity;
@@ -57,6 +58,7 @@ impl WebEncoding {
 }
 
 /// One browser-edited file's decoded content.
+#[derive(Debug, Clone)]
 pub enum WebContent {
     /// A `utf8` text file.
     Text(String),
@@ -65,6 +67,7 @@ pub enum WebContent {
 }
 
 /// One browser-edited file: validated path + decoded content.
+#[derive(Debug, Clone)]
 pub struct WebFile {
     pub path: String,
     pub content: WebContent,
@@ -72,6 +75,7 @@ pub struct WebFile {
 
 /// One browser file move: the blob at `from` is re-pointed at `to`, so a move
 /// never reads the content (untouched, binary and oversized files all move).
+#[derive(Debug, Clone)]
 pub struct WebMove {
     pub from: String,
     pub to: String,
@@ -79,10 +83,18 @@ pub struct WebMove {
 
 /// A browser commit's changes: `files` are written (added or modified),
 /// `moves` are re-pointed within the tree, and `deletes` are removed.
+/// The edit ops (`edits`, `line_edits`, `inserts`, `patch`) apply
+/// server-side against the base tree and land as full-file writes, patch
+/// deletes and patch renames; a commit carrying `patch` carries nothing
+/// else.
 pub struct WebChanges<'a> {
     pub files: &'a [WebFile],
     pub moves: &'a [WebMove],
     pub deletes: &'a [String],
+    pub edits: &'a [commit_ops::EditOp],
+    pub line_edits: &'a [commit_ops::LineEditOp],
+    pub inserts: &'a [commit_ops::InsertOp],
+    pub patch: Option<&'a str>,
 }
 
 /// Reject worktree escapes, git internals and control characters (a newline
@@ -173,6 +185,7 @@ async fn commit_into(
         actor,
         message,
         changes,
+        true,
         &format!("refs/heads/{branch}"),
         from_sha,
         expected_tip,
@@ -201,6 +214,7 @@ pub async fn commit_api_ref(
     actor: &Identity,
     message: &str,
     changes: WebChanges<'_>,
+    include_closest: bool,
     refname: &str,
     from_sha: Option<&str>,
     expected_tip: Option<&str>,
@@ -216,6 +230,7 @@ pub async fn commit_api_ref(
         actor,
         message,
         changes,
+        include_closest,
         refname,
         from_sha,
         expected_tip,
@@ -275,6 +290,7 @@ async fn commit_inner(
     actor: &Identity,
     message: &str,
     changes: WebChanges<'_>,
+    include_closest: bool,
     refname: &str,
     from_sha: Option<&str>,
     expected_tip: Option<&str>,
@@ -286,18 +302,26 @@ async fn commit_inner(
         files,
         moves,
         deletes,
+        edits,
+        line_edits,
+        inserts,
+        patch,
     } = changes;
+    let ops_empty =
+        edits.is_empty() && line_edits.is_empty() && inserts.is_empty() && patch.is_none();
     let copying = copy_tree_from.is_some();
-    if copying && (!files.is_empty() || !moves.is_empty() || !deletes.is_empty()) {
-        bail!("a commit copying a tree carries no writes, moves or deletes");
+    if copying && (!files.is_empty() || !moves.is_empty() || !deletes.is_empty() || !ops_empty) {
+        bail!("a commit copying a tree carries no writes, moves, deletes or edit ops");
     }
     if copying && !expect_blobs.is_empty() {
         bail!("a commit copying a tree carries no blob pins");
     }
-    if !copying && files.is_empty() && moves.is_empty() && deletes.is_empty() {
-        bail!("commit needs at least one write, move or delete");
+    if !copying && files.is_empty() && moves.is_empty() && deletes.is_empty() && ops_empty {
+        bail!("commit needs at least one write, edit, line edit, insert, patch, move or delete");
     }
-    let message = validate_inputs(actor, message, files, moves, deletes)?;
+    let message = validate_inputs(
+        actor, message, files, moves, deletes, edits, line_edits, inserts, patch,
+    )?;
     let bare = forge::read_mirror(state, &app.slug).await?;
     let refs = list_refs(&bare).await?;
     // The ref this commit moves, and the parent it grows from: an existing
@@ -380,6 +404,73 @@ async fn commit_inner(
             }
         }
     }
+    // Edit ops, applied server-side against the parent tree inside the same
+    // CAS/collaborator guards as writes: exact edits, then line replaces
+    // and inserts, then the patch. Op results land as full-file writes (and
+    // patch deletes/renames); a rejected op fails the whole commit before
+    // any object lands.
+    let mut op_files: Vec<WebFile> = Vec::new();
+    let mut op_moves: Vec<WebMove> = Vec::new();
+    let mut op_deletes: Vec<String> = Vec::new();
+    if !ops_empty {
+        let git_dir = format!("--git-dir={}", bare.display());
+        // The patch parses (and vets its paths) before any blob is read,
+        // so a malformed patch fails before it can touch git.
+        let planned = match patch {
+            Some(patch) => Some(commit_ops::patch_plan(patch)?),
+            None => None,
+        };
+        let content = commit_ops::content_paths(edits, line_edits, inserts, patch)?;
+        for path in &content {
+            validate_web_path(path)?;
+        }
+        if let Some((_, plan)) = &planned {
+            for path in plan.need_blob.iter().chain(plan.need_absent.iter()) {
+                validate_web_path(path)?;
+            }
+        }
+        let mut base_texts = std::collections::HashMap::new();
+        for path in &content {
+            base_texts.insert(
+                path.clone(),
+                read_op_blob(&git_dir, parent.as_deref(), path).await?,
+            );
+        }
+        let mut total: usize = files
+            .iter()
+            .map(|f| match &f.content {
+                WebContent::Text(text) => text.len(),
+                WebContent::Bytes(bytes) => bytes.len(),
+            })
+            .sum();
+        let mut produced: Vec<(String, Vec<u8>)> = Vec::new();
+        for (path, text) in commit_ops::apply_edits(&base_texts, edits, include_closest)? {
+            commit_ops::push_text_result(&path, text, &mut produced, &mut total)?;
+        }
+        commit_ops::apply_line_ops(&base_texts, line_edits, inserts, &mut produced, &mut total)?;
+        for (path, bytes) in produced {
+            let text = String::from_utf8(bytes)
+                .map_err(|_| anyhow::anyhow!("edit result for {path} is not UTF-8"))?;
+            op_files.push(WebFile {
+                path,
+                content: WebContent::Text(text),
+            });
+        }
+        if let Some((planned, plan)) = planned {
+            apply_patch_ops(
+                &git_dir,
+                parent.as_deref(),
+                &planned,
+                &plan,
+                &base_texts,
+                &mut op_files,
+                &mut op_deletes,
+                &mut op_moves,
+                &mut total,
+            )
+            .await?;
+        }
+    }
     let sha = match copy_tree_from {
         Some(src) => {
             let src_sha = resolve_for(&bare, scope, src).await?;
@@ -388,14 +479,20 @@ async fn commit_inner(
             commit_tree(&bare, parent.as_deref(), actor, message, tree.trim()).await?
         }
         None => {
+            let mut all_files: Vec<WebFile> = files.to_vec();
+            all_files.extend(op_files);
+            let mut all_moves: Vec<WebMove> = moves.to_vec();
+            all_moves.extend(op_moves);
+            let mut all_deletes: Vec<String> = deletes.to_vec();
+            all_deletes.extend(op_deletes);
             build_commit(
                 &bare,
                 parent.as_deref(),
                 actor,
                 message,
-                files,
-                moves,
-                deletes,
+                &all_files,
+                &all_moves,
+                &all_deletes,
             )
             .await?
         }
@@ -404,14 +501,146 @@ async fn commit_inner(
     Ok(sha)
 }
 
+/// Load one base blob as UTF-8 text for the edit ops. The blob must fit in
+/// the text cap (checked with `cat-file -s` before reading, so a huge blob
+/// never lands in memory); a missing path, a non-blob entry and a root
+/// commit all read as not-found, and a non-UTF-8 blob is refused — the same
+/// errors the mirror engine reported client-side.
+async fn read_op_blob(git_dir: &str, parent: Option<&str>, path: &str) -> anyhow::Result<String> {
+    let Some(parent) = parent else {
+        bail!("{path} not found");
+    };
+    let entry = tree_entry(git_dir, parent, path)
+        .await?
+        .filter(|entry| entry.kind == "blob");
+    let Some(entry) = entry else {
+        bail!("{path} not found");
+    };
+    let size_out = exec::run_cmd(
+        "git",
+        &[git_dir, "cat-file", "-s", &entry.sha],
+        None,
+        &[],
+        Duration::from_secs(15),
+    )
+    .await?;
+    let size: usize = size_out
+        .trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("bad blob size for {path}"))?;
+    if size > commit_ops::MAX_TEXT_BYTES {
+        bail!("{path} exceeds {} bytes", commit_ops::MAX_TEXT_BYTES);
+    }
+    let raw = exec::run_cmd_output(
+        "git",
+        &[git_dir, "cat-file", "-p", &entry.sha],
+        None,
+        &[],
+        Duration::from_secs(30),
+    )
+    .await?;
+    if !raw.status.success() {
+        bail!("{path} not found");
+    }
+    String::from_utf8(raw.stdout)
+        .map_err(|_| anyhow::anyhow!("invalid edit in {path}: file is not UTF-8 text"))
+}
+
+/// Apply one parsed patch against the preloaded base texts, checking
+/// existence against the parent tree first: adds and rename targets must
+/// be absent, deletes and rename sources must be blobs, modifies read
+/// their base text. Results accumulate locally and land atomically, so a
+/// rejected hunk fails the whole commit and appends nothing.
+#[allow(clippy::too_many_arguments)]
+async fn apply_patch_ops(
+    git_dir: &str,
+    parent: Option<&str>,
+    planned: &[commit_ops::PlannedFile],
+    plan: &commit_ops::PatchPlan,
+    base: &std::collections::HashMap<String, String>,
+    files: &mut Vec<WebFile>,
+    deletes: &mut Vec<String>,
+    moves: &mut Vec<WebMove>,
+    total: &mut usize,
+) -> anyhow::Result<()> {
+    use commit_ops::PatchKind;
+    if parent.is_none() {
+        let path = match &planned[0].kind {
+            PatchKind::Add(p) | PatchKind::Delete(p) | PatchKind::Modify(p) => p.clone(),
+            PatchKind::Rename { from, .. } => from.clone(),
+        };
+        bail!("{path} not found");
+    }
+    let parent = parent.unwrap_or_default();
+    let mut is_blob = std::collections::HashMap::new();
+    for path in plan.need_blob.iter().chain(plan.need_absent.iter()) {
+        // Only blobs count: a tree or a missing path reads as absent, so a
+        // patch add onto a directory collides and a patch delete of one
+        // reports not-found, exactly like the mirror engine.
+        let blob = tree_entry(git_dir, parent, path)
+            .await?
+            .is_some_and(|entry| entry.kind == "blob");
+        is_blob.insert(path.clone(), blob);
+    }
+    for path in &plan.need_blob {
+        if !is_blob.get(path).copied().unwrap_or(false) {
+            bail!("{path} not found");
+        }
+    }
+    for path in &plan.need_absent {
+        if is_blob.get(path).copied().unwrap_or(false) {
+            if planned
+                .iter()
+                .any(|p| matches!(&p.kind, PatchKind::Add(target) if target == path))
+            {
+                bail!("{path} already exists; a patch can only add new files");
+            }
+            bail!("{path} already exists");
+        }
+    }
+    let mut new_files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut new_deletes: Vec<String> = Vec::new();
+    let mut new_moves: Vec<commit_ops::MoveOp> = Vec::new();
+    commit_ops::apply_patch_files(
+        planned,
+        base,
+        &is_blob,
+        &mut new_files,
+        &mut new_deletes,
+        &mut new_moves,
+        total,
+    )?;
+    for (path, bytes) in new_files {
+        let text = String::from_utf8(bytes)
+            .map_err(|_| anyhow::anyhow!("edit result for {path} is not UTF-8"))?;
+        files.push(WebFile {
+            path,
+            content: WebContent::Text(text),
+        });
+    }
+    deletes.extend(new_deletes);
+    for m in new_moves {
+        moves.push(WebMove {
+            from: m.from,
+            to: m.to,
+        });
+    }
+    Ok(())
+}
+
 /// Input validation both commit surfaces share: sizes, the message, the
 /// actor, every path, and the move shape. Returns the trimmed message.
+#[allow(clippy::too_many_arguments)]
 fn validate_inputs<'m>(
     actor: &Identity,
     message: &'m str,
     files: &[WebFile],
     moves: &[WebMove],
     deletes: &[String],
+    edits: &[commit_ops::EditOp],
+    line_edits: &[commit_ops::LineEditOp],
+    inserts: &[commit_ops::InsertOp],
+    patch: Option<&str>,
 ) -> anyhow::Result<&'m str> {
     if files.len() > MAX_COMMIT_WRITES {
         bail!("commit exceeds {MAX_COMMIT_WRITES} writes");
@@ -459,6 +688,62 @@ fn validate_inputs<'m>(
             bail!("{} is both written and deleted", path);
         }
     }
+    // One path carries one write: a duplicate silently keeps the last
+    // write, and the agent never learns the first was dropped.
+    let mut seen_writes = HashSet::new();
+    for f in files {
+        if !seen_writes.insert(f.path.as_str()) {
+            bail!(
+                "{} is written more than once in one commit — a draft ships as one commit, so the rule spans every stage call: put the final content in one write, or ship/discard the draft and start over",
+                f.path
+            );
+        }
+    }
+    // An op path is read from the base tree, so it is vetted before it
+    // reaches git (the patch's own paths are vetted when the patch runs,
+    // before any blob is read).
+    for path in edits
+        .iter()
+        .map(|e| e.path.as_str())
+        .chain(line_edits.iter().map(|e| e.path.as_str()))
+        .chain(inserts.iter().map(|i| i.path.as_str()))
+    {
+        validate_web_path(path)?;
+    }
+    // A deleted path must not also be edited: the op applies against a
+    // blob the commit then removes, and the delete would silently win.
+    for path in deletes {
+        if edits.iter().any(|e| e.path == *path)
+            || line_edits.iter().any(|e| e.path == *path)
+            || inserts.iter().any(|i| i.path == *path)
+        {
+            bail!(
+                "{} is both written and deleted in one commit — a draft ships as one commit, so the rule spans every stage call: keep the write or the delete, not both; ship/discard the draft and start over",
+                path
+            );
+        }
+    }
+    // Op shape (caps, single-file rules, patch mixing, move shape): the
+    // same refusals the mirror engine produced client-side, in the same
+    // order.
+    let write_paths: HashSet<String> = files.iter().map(|f| f.path.clone()).collect();
+    let op_moves: Vec<commit_ops::MoveOp> = moves
+        .iter()
+        .map(|m| commit_ops::MoveOp {
+            from: m.from.clone(),
+            to: m.to.clone(),
+        })
+        .collect();
+    commit_ops::validate_op_shape(
+        files.len(),
+        edits,
+        line_edits,
+        inserts,
+        patch,
+        &write_paths,
+        deletes,
+        &op_moves,
+    )?;
     validate_moves(moves, files, deletes)?;
     Ok(message)
 }

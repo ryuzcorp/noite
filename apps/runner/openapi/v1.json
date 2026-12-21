@@ -729,6 +729,111 @@
         ],
         "type": "object"
       },
+      "CommitEdit": {
+        "description": "One exact-match edit: `old` must occur exactly once in the file at the\nbase commit (at least once with `replaceAll`), and the replacement\napplies server-side in request order.",
+        "properties": {
+          "expectBlob": {
+            "description": "Per-file compare-and-swap: the blob id the file read reported. A\nstale blob fails the whole commit with 409 `blob_conflict`. Edits\nto one file must name the same blob.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "new": {
+            "description": "Replacement text.",
+            "type": "string"
+          },
+          "old": {
+            "description": "Text to replace (must not be empty).",
+            "type": "string"
+          },
+          "path": {
+            "description": "Repo-relative path.",
+            "type": "string"
+          },
+          "replaceAll": {
+            "description": "Replace every occurrence instead of requiring exactly one.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "path",
+          "old",
+          "new"
+        ],
+        "type": "object"
+      },
+      "CommitInsert": {
+        "description": "One insertion after a line: `afterLine` 0 is the top of the file,\n`afterLine` N (the file's line count) appends.",
+        "properties": {
+          "afterLine": {
+            "description": "Line to insert after (0-based anchor, 0 = top of file).",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "expectBlob": {
+            "description": "Per-file compare-and-swap: the blob id the file read reported.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "description": "Repo-relative path.",
+            "type": "string"
+          },
+          "text": {
+            "description": "Text to insert (its lines).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "afterLine",
+          "text"
+        ],
+        "type": "object"
+      },
+      "CommitLineEdit": {
+        "description": "One line-range replacement: lines are 1-based and match `read_files`\nnumbering; the range is inclusive, and an empty `new` deletes the lines.",
+        "properties": {
+          "endLine": {
+            "description": "Last line to replace (inclusive, at least `startLine`).",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "expectBlob": {
+            "description": "Per-file compare-and-swap: the blob id the file read reported.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "new": {
+            "description": "Replacement text (its lines swap in for the range).",
+            "type": "string"
+          },
+          "path": {
+            "description": "Repo-relative path.",
+            "type": "string"
+          },
+          "startLine": {
+            "description": "First line to replace (1-based).",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "startLine",
+          "endLine",
+          "new"
+        ],
+        "type": "object"
+      },
       "CommitPut": {
         "description": "One file write: exactly one of `content` (UTF-8) or `contentBase64` (raw\nbytes).",
         "properties": {
@@ -876,12 +981,33 @@
               "null"
             ]
           },
+          "edits": {
+            "description": "Exact-match edits, applied server-side against the base commit in\nrequest order. Counts toward the 100-file op cap with puts,\nline edits and inserts.",
+            "items": {
+              "$ref": "#/components/schemas/CommitEdit"
+            },
+            "type": "array"
+          },
           "idempotencyKey": {
             "description": "Idempotency key (at most 128 bytes): the same key + principal + body\nreplays the first call's sha (`200`); the same key with a different\nbody is a 409.",
             "type": [
               "string",
               "null"
             ]
+          },
+          "inserts": {
+            "description": "After-line insertions, applied server-side with the line edits.",
+            "items": {
+              "$ref": "#/components/schemas/CommitInsert"
+            },
+            "type": "array"
+          },
+          "lineEdits": {
+            "description": "Line-range replacements, applied server-side after exact edits.\nA file may not mix exact edits with line edits/inserts in one\ncommit.",
+            "items": {
+              "$ref": "#/components/schemas/CommitLineEdit"
+            },
+            "type": "array"
           },
           "message": {
             "description": "Commit message, 1–500 bytes.",
@@ -896,6 +1022,13 @@
           },
           "parent": {
             "description": "Expected parent (compare-and-swap): the sha the target ref must still\nbe at. A moved ref is refused with 409 `tip_moved`. Absent keeps\nread-then-write (the ref's current tip, or `main`'s tip for a new\nref, or a root commit).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "patch": {
+            "description": "One unified diff (or Codex `*** Begin Patch` block), applied\nserver-side with exact context. A commit carrying a patch carries\nnothing else.",
             "type": [
               "string",
               "null"
@@ -9600,7 +9733,7 @@
             "description": "One-hour presigned zip download"
           },
           "429": {
-            "description": "Per-principal mutation budget spent; retry after `Retry-After`"
+            "description": "Per-principal-per-project mutation budget spent; retry after `Retry-After`"
           }
         },
         "security": [
@@ -9997,8 +10130,17 @@
             },
             "description": "The created commit"
           },
+          "400": {
+            "description": "Coded `invalid_argument` with the refusal detail the caller retries from"
+          },
+          "404": {
+            "description": "Coded `not_found` naming the missing base file"
+          },
+          "409": {
+            "description": "Coded `tip_moved`, `blob_conflict` or `idempotency_key_mismatch`"
+          },
           "429": {
-            "description": "Per-principal mutation budget spent; retry after `Retry-After`"
+            "description": "Per-principal-per-project mutation budget spent; retry after `Retry-After`"
           }
         },
         "security": [

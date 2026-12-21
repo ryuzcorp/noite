@@ -250,8 +250,10 @@ fn call_result<T: serde::Serialize>(result: Result<T, ApiError>) -> Result<Value
 fn call_error(error: ApiError) -> Value {
     let message = match error {
         ApiError::BadRequest(_) => "Invalid tool arguments",
+        ApiError::BadCode { .. } => "Invalid tool arguments",
         ApiError::Forbidden(_) => "Grant does not allow this operation",
         ApiError::NotFound(_) => "Resource not found",
+        ApiError::NotFoundCode { .. } => "Resource not found",
         ApiError::Conflict(_) => "Operation conflicts with current state",
         ApiError::ConflictCode { .. } => "Operation conflicts with current state",
         ApiError::GoneCode { .. } => "Resource receipt expired",
