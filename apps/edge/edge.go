@@ -15,6 +15,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -567,10 +568,45 @@ func isPreviewHandback(path string, m Mode) bool {
 // either, since Cello answers first on its own paths.
 const oidcPrefix = "/_cello/oidc/"
 
-// isCelloOIDCPath reports whether path is a Cello workload-identity
-// document path. Exact-prefix only: no normalization, no case folding.
+// oidcAcctSegment is Cello's account id grammar (mirrors
+// `validate_account_id` on the fleet): 1–64 ASCII letters, digits,
+// underscores, dots or hyphens. `.` and `..` match the grammar but are
+// never accounts, so they stay gated below.
+var oidcAcctSegment = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+
+// isCelloOIDCPath reports whether path is one of the four Cello
+// workload-identity documents (see `is_public_path` on the fleet):
+//
+//	/_cello/oidc/accounts/<acct>/.well-known/{openid-configuration|jwks.json|jwks}
+//	/_cello/oidc/accounts/<acct>/federated/.well-known/openid-configuration
+//
+// Exact shapes only: every other subpath falls through to the tenant
+// Worker (which is what Cello serves there), so it must stay behind the
+// Void access gate. No normalization, no case folding; the caller passes
+// the escaped path, so encoded separators and dot-segments never decode
+// into a match.
 func isCelloOIDCPath(path string) bool {
-	return strings.HasPrefix(path, oidcPrefix)
+	rest, ok := strings.CutPrefix(path, oidcPrefix)
+	if !ok {
+		return false
+	}
+	segs := strings.Split(rest, "/")
+	if len(segs) < 3 || segs[0] != "accounts" {
+		return false
+	}
+	acct := segs[1]
+	if acct == "" || acct == "." || acct == ".." || !oidcAcctSegment.MatchString(acct) {
+		return false
+	}
+	switch tail := segs[2:]; {
+	case len(tail) == 2 && tail[0] == ".well-known" &&
+		(tail[1] == "openid-configuration" || tail[1] == "jwks.json" || tail[1] == "jwks"):
+		return true
+	case len(tail) == 3 && tail[0] == "federated" &&
+		tail[1] == ".well-known" && tail[2] == "openid-configuration":
+		return true
+	}
+	return false
 }
 
 // publishRouteVarsExceptVoidAccess publishes the route vars for a fleet
