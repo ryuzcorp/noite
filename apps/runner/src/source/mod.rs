@@ -10,6 +10,8 @@
 //!   import-bundle/tokens/refs/log/commits/tree/blobs/file);
 //! - [`platform`] — the always-on platform node: supervision, config knobs,
 //!   sealed secrets, spawn, readiness probe;
+//! - [`platform_proxy`] — the node's cohosted void-proxy Worker: render,
+//!   content-hash deploy skip, boot deploy (the boot is the upgrade);
 //! - [`receiver`] — the push webhook receiver (HMAC, dedupe, TipNotify);
 //! - [`mirror`] — the runner's local bare mirrors, synced by `git fetch`
 //!   from the platform node (including fetch-by-sha for rollbacks), plus the
@@ -34,6 +36,7 @@ pub mod identity;
 pub mod import;
 pub mod mirror;
 pub mod platform;
+pub mod platform_proxy;
 pub mod proxy;
 pub mod receiver;
 #[cfg(test)]

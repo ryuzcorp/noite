@@ -782,6 +782,22 @@ async fn main() -> anyhow::Result<()> {
             &operator_token,
             &webhook_secret,
         );
+        // The platform proxy Worker (runner-originated `/ai/*` and project
+        // mail): deploy the bundle before the node boots so the deployment
+        // pointer exists when the serving boot loads it. Content-hashed, so
+        // steady-state boots skip `cello` entirely and an operator-config
+        // change redeploys onto the pointer the node below adopts.
+        let proxy_deploy_env = crate::source::platform_proxy::proxy_deploy_env(
+            &config,
+            &creds.access_key,
+            &creds.secret_key,
+            creds.session_token.as_deref(),
+        );
+        if crate::source::platform_proxy::ensure_platform_proxy(&pool, &config, &proxy_deploy_env)
+            .await?
+        {
+            tracing::info!("deployed the platform proxy Worker");
+        }
         tracing::info!(
             listen = config.source_listen_port,
             internal = config.source_internal_port,

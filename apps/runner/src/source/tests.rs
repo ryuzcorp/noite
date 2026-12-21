@@ -315,7 +315,43 @@ pub(crate) async fn git_output(dir: &Path, args: &[&str]) -> std::process::Outpu
     .expect("git task")
 }
 
-pub(crate) async fn git(dir: &Path, args: &[&str]) -> Vec<u8> {
+// Push policy lives on the node now: the default (fast-forward) policy
+// takes a genuine child but refuses a divergent rewrite, and the same
+// divergent bytes land under the `any` policy. `http.extraHeader`
+// carries the per-request header through real git, exactly like the
+// runner's proxy does.
+pub(crate) async fn git_push(
+    local: &Path,
+    url: &str,
+    bearer: &str,
+    policy: Option<&str>,
+    branch: &str,
+) -> std::process::Output {
+    let local = local.to_path_buf();
+    let url = url.to_string();
+    let bearer = bearer.to_string();
+    let policy = policy.map(str::to_string);
+    let branch = branch.to_string();
+    tokio::task::spawn_blocking(move || {
+        let mut cmd = std::process::Command::new("git");
+        cmd.arg("-C").arg(&local);
+        cmd.arg("-c").arg(format!("http.extraHeader={bearer}"));
+        if let Some(header) = &policy {
+            cmd.arg("-c").arg(format!("http.extraHeader={header}"));
+        }
+        cmd.arg("push")
+            .arg(&url)
+            .arg(&branch)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .expect("push")
+    })
+    .await
+    .expect("push task")
+}
+
+async fn git(dir: &Path, args: &[&str]) -> Vec<u8> {
     let out = git_output(dir, args).await;
     assert!(
         out.status.success(),
@@ -362,6 +398,19 @@ pub(crate) struct NodeOpts<'a> {
 }
 
 pub(crate) async fn boot_node(bin: &Path, opts: NodeOpts<'_>) -> LiveNode {
+    boot_node_inner(bin, opts, true).await
+}
+
+/// Boot a platform node that loads a Worker deployment from its bucket
+/// prefix (no `--no-deployment`): the serving boot installs Artifacts too,
+/// so one node answers the host API and the deployed Worker. The
+/// deployment pointer must already exist (deploy first); the boot waits
+/// for it like production.
+pub(crate) async fn boot_node_serving(bin: &Path, opts: NodeOpts<'_>) -> LiveNode {
+    boot_node_inner(bin, opts, false).await
+}
+
+async fn boot_node_inner(bin: &Path, opts: NodeOpts<'_>, no_deployment: bool) -> LiveNode {
     let NodeOpts {
         s3_endpoint,
         webhook_url,
@@ -374,8 +423,8 @@ pub(crate) async fn boot_node(bin: &Path, opts: NodeOpts<'_>) -> LiveNode {
     let (listen, internal) = ports.unwrap_or_else(|| (free_port(), free_port()));
     // The node spills bundles under TMPDIR and never creates it itself.
     std::fs::create_dir_all(work.join("tmp")).expect("tmp");
-    let child = std::process::Command::new(bin)
-        .arg("--bucket")
+    let mut cmd = std::process::Command::new(bin);
+    cmd.arg("--bucket")
         .arg("s3://it/platform")
         .arg("--endpoint")
         .arg(s3_endpoint)
@@ -387,10 +436,13 @@ pub(crate) async fn boot_node(bin: &Path, opts: NodeOpts<'_>) -> LiveNode {
         .arg(format!("127.0.0.1:{internal}"))
         .arg("--advertise")
         .arg(format!("127.0.0.1:{internal}"))
-        .arg("--require-drain-proof")
+        .arg("--require-drain-proof");
+    if no_deployment {
         // A storage node serves the host API with no Worker deployment;
         // without this the boot idles on the deployment pointer.
-        .arg("--no-deployment")
+        cmd.arg("--no-deployment");
+    }
+    let child = cmd
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("HOME", work.join("home"))
@@ -551,41 +603,6 @@ async fn platform_round_trip_push_webhook_fetch() {
         .expect("sync mirror");
     let has = git_output(&mirror_dir, &["cat-file", "-e", &sha]).await;
     assert!(has.status.success(), "mirror fetch must hold {sha}");
-    // Push policy lives on the node now: the default (fast-forward) policy
-    // takes a genuine child but refuses a divergent rewrite, and the same
-    // divergent bytes land under the `any` policy. `http.extraHeader`
-    // carries the per-request header through real git, exactly like the
-    // runner's proxy does.
-    async fn git_push(
-        local: &Path,
-        url: &str,
-        bearer: &str,
-        policy: Option<&str>,
-        branch: &str,
-    ) -> std::process::Output {
-        let local = local.to_path_buf();
-        let url = url.to_string();
-        let bearer = bearer.to_string();
-        let policy = policy.map(str::to_string);
-        let branch = branch.to_string();
-        tokio::task::spawn_blocking(move || {
-            let mut cmd = std::process::Command::new("git");
-            cmd.arg("-C").arg(&local);
-            cmd.arg("-c").arg(format!("http.extraHeader={bearer}"));
-            if let Some(header) = &policy {
-                cmd.arg("-c").arg(format!("http.extraHeader={header}"));
-            }
-            cmd.arg("push")
-                .arg(&url)
-                .arg(&branch)
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .output()
-                .expect("push")
-        })
-        .await
-        .expect("push task")
-    }
     std::fs::write(local.join("f.txt"), "v2-child\n").expect("write");
     git(&local, &["commit", "-am", "two", "--quiet"]).await;
     let child = String::from_utf8(git(&local, &["rev-parse", "HEAD"]).await)
@@ -652,6 +669,197 @@ async fn platform_round_trip_push_webhook_fetch() {
         tip.starts_with(&diverged),
         "admin push moved main to {diverged}: {tip}"
     );
+    let _ = std::fs::remove_dir_all(work);
+}
+
+/// The platform node boots as a serving node: the same boot that loads the
+/// cohosted void-proxy Worker from the platform prefix still serves
+/// Artifacts (create repo + push through smart-HTTP), the proxy answers
+/// `/ai/*` with its own capability shape when the operator configured no
+/// AI backend, and a redeploy + `/reload` adopts the new render live.
+#[tokio::test]
+async fn platform_node_serves_proxy_deployment_and_artifacts() {
+    use crate::void::void_proxy::{render_platform_proxy, PlatformProxyRenderCtx};
+
+    let Some(bin) = real_node_bin() else {
+        eprintln!("SKIP serving platform node: set CELLO_BIN to a 0.8 artifacts-host cello binary");
+        return;
+    };
+    let (s3_endpoint, _s3) = spawn_stub_s3().await;
+    let (webhook_url, _sink) = spawn_sink().await;
+    let work = std::env::temp_dir().join(format!("noite-source-serving-{}", std::process::id()));
+    // Like the node itself, `cello deploy` spills under TMPDIR without
+    // creating it.
+    std::fs::create_dir_all(work.join("tmp")).expect("tmp");
+    std::fs::create_dir_all(work.join("home")).expect("home");
+
+    // Deploy the platform proxy into the platform prefix first: the
+    // serving boot below waits for this pointer.
+    async fn deploy_proxy(
+        bin: &std::path::Path,
+        s3_endpoint: &str,
+        work: &std::path::Path,
+        ai_base_url: &str,
+    ) {
+        let operator = crate::config::VoidProxyConfig {
+            ai_base_url: ai_base_url.to_string(),
+            ..crate::config::VoidProxyConfig::default()
+        };
+        let render = render_platform_proxy(&PlatformProxyRenderCtx {
+            proxy_token: "it-proxy-token",
+            api_origin: "http://127.0.0.1:9/",
+            operator: &operator,
+        });
+        let dir = work.join("proxy-dist");
+        let _ = std::fs::remove_dir_all(&dir);
+        render.write_project(&dir).expect("write proxy project");
+        let mut deploy = tokio::process::Command::new(bin);
+        deploy
+            .arg("deploy")
+            .arg(&dir)
+            .arg("--bucket")
+            .arg("s3://it/platform")
+            .arg("--endpoint")
+            .arg(s3_endpoint)
+            .arg("--region")
+            .arg("us-east-1");
+        deploy
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("HOME", work.join("home"))
+            .env("TMPDIR", work.join("tmp"))
+            .env("AWS_ACCESS_KEY_ID", "it")
+            .env("AWS_SECRET_ACCESS_KEY", "it")
+            .env("AWS_REGION", "us-east-1")
+            .env("S3_ENDPOINT", s3_endpoint);
+        // A wrapper-script esbuild (mise/npm shims) cannot run under the
+        // deploy's Landlock confinement; point CELLO_ESBUILD at the
+        // self-contained release binary in such environments.
+        if let Some(esbuild) = std::env::var("CELLO_ESBUILD")
+            .ok()
+            .filter(|v| !v.is_empty())
+        {
+            deploy.env("CELLO_ESBUILD", esbuild);
+        }
+        let status = deploy
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn cello deploy")
+            .wait_with_output()
+            .await
+            .expect("cello deploy");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            status.status.success(),
+            "proxy deploy failed: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+    }
+
+    deploy_proxy(&bin, &s3_endpoint, &work, "").await;
+    let node = boot_node_serving(
+        &bin,
+        NodeOpts {
+            s3_endpoint: &s3_endpoint,
+            webhook_url: &webhook_url,
+            work: &work,
+            token: "it-operator-token",
+            secret: "it-webhook-secret",
+            ports: None,
+        },
+    )
+    .await;
+    let http = reqwest::Client::new();
+
+    // Artifacts still serves on the serving boot: create + push.
+    let app_id = "33333333-4444-4444-4444-444444444444";
+    let name = identity::repo_name(app_id);
+    node.client
+        .create_repo(NAMESPACE, &name, "main")
+        .await
+        .expect("create repo on serving node");
+    let local = work.join("local");
+    std::fs::create_dir_all(&local).expect("local");
+    git(&work, &["init", local.to_str().expect("utf8")]).await;
+    std::fs::write(local.join("f.txt"), "v1\n").expect("write");
+    git(&local, &["add", "."]).await;
+    git(&local, &["commit", "-m", "one", "--quiet"]).await;
+    git(&local, &["branch", "-M", "main"]).await;
+    let remote = format!(
+        "http://127.0.0.1:{}/git/{NAMESPACE}/{name}.git",
+        node.listen
+    );
+    git(&local, &["remote", "add", "origin", &remote]).await;
+    let push = git_push(
+        &local,
+        &remote,
+        "Authorization: Bearer it-operator-token",
+        None,
+        "main",
+    )
+    .await;
+    assert!(
+        push.status.success(),
+        "push to serving node failed: {}",
+        String::from_utf8_lossy(&push.stderr)
+    );
+
+    // The proxy answers `/ai/*` in platform mode (any project with the
+    // platform token). No AI backend is configured, so the proxy's own
+    // capability refusal proves the request reached the Worker — no
+    // upstream network involved.
+    let ai = http
+        .post(format!("http://127.0.0.1:{}/ai/run", node.listen))
+        .header("content-type", "application/json")
+        .json(&serde_json::json!({
+            "projectId": "any-project",
+            "aiToken": "it-proxy-token",
+            "model": "@cf/meta/llama",
+            "inputs": {},
+        }))
+        .send()
+        .await
+        .expect("ai request to serving node");
+    assert_eq!(ai.status(), reqwest::StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(
+        ai.json::<serde_json::Value>().await.expect("ai body"),
+        serde_json::json!({
+            "error": "platform capability unavailable",
+            "capability": "ai",
+            "message": "This Void platform does not enable Workers AI.",
+        })
+    );
+
+    // A runner upgrade redeploys the bundle and reloads the live node
+    // (`POST /reload`, forced): the new render (AI backend configured)
+    // takes effect without a restart.
+    deploy_proxy(&bin, &s3_endpoint, &work, "https://ai.example.test/v1").await;
+    let reloaded: serde_json::Value = http
+        .post(format!("http://127.0.0.1:{}/reload", node.internal))
+        .header("authorization", "Bearer it-operator-token")
+        .send()
+        .await
+        .expect("reload request")
+        .json()
+        .await
+        .expect("reload body");
+    assert_eq!(reloaded["ok"], true, "{reloaded}");
+    assert!(
+        reloaded["outcome"] == "adopted" || reloaded["outcome"] == "unchanged",
+        "unexpected reload outcome: {reloaded}"
+    );
+    let health: serde_json::Value = http
+        .get(format!("http://127.0.0.1:{}/health", node.listen))
+        .send()
+        .await
+        .expect("health request")
+        .json()
+        .await
+        .expect("health body");
+    assert_eq!(health["ok"], true);
+    assert_eq!(health["bindings"]["ai"], true, "{health}");
+
     let _ = std::fs::remove_dir_all(work);
 }
 

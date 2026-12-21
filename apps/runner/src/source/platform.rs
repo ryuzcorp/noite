@@ -8,7 +8,9 @@
 //! credentials (like fleets in multi/cloud tenancy), serves smart-HTTP on
 //! its loopback public listener (which the runner reverse-proxies as
 //! `git.<base>/<slug>`), and answers the host control API on its loopback
-//! internal listener.
+//! internal listener. The same boot also serves the platform void-proxy
+//! Worker from the platform prefix ([`super::platform_proxy`]): one node
+//! for source and proxy, since Artifacts installs on a serving node too.
 //!
 //! Secrets (operator token + webhook secret) are runner-generated and sealed
 //! like other runner secrets: stable rows in `fleet_operator_token` under
@@ -163,12 +165,14 @@ pub fn state_dir(cfg: &Config) -> std::path::PathBuf {
 }
 
 /// The Cello argv for one platform spawn: bucket, stores, two loopback
-/// listeners, loopback advertise (single node: the runner already reaches it
-/// at 127.0.0.1, and a hostname advertise would not resolve in-container),
-/// and `--no-deployment` — the node serves the Artifacts host API with no
-/// Worker deployment ever landing on it, instead of idling on the
-/// deployment pointer. Mirrors `fleet::supervisor::fleet_cello_args` so
-/// the flags cannot drift from the listeners under probe.
+/// listeners and loopback advertise (single node: the runner already reaches
+/// it at 127.0.0.1, and a hostname advertise would not resolve
+/// in-container). No `--no-deployment`: the node serves the platform
+/// void-proxy Worker from the platform prefix *and* the Artifacts host API
+/// from the same boot — a serving Cello node installs Artifacts regardless
+/// of the deployment pointer, so source and proxy share one node. Mirrors
+/// `fleet::supervisor::fleet_cello_args` so the flags cannot drift from the
+/// listeners under probe.
 pub fn platform_cello_args(cfg: &Config) -> Vec<String> {
     vec![
         "--bucket".into(),
@@ -184,7 +188,6 @@ pub fn platform_cello_args(cfg: &Config) -> Vec<String> {
         "--advertise".into(),
         format!("127.0.0.1:{}", cfg.source_internal_port),
         "--require-drain-proof".into(),
-        "--no-deployment".into(),
     ]
 }
 
@@ -349,8 +352,8 @@ mod tests {
         assert_eq!(flag("--listen"), "127.0.0.1:18901");
         assert_eq!(flag("--internal-listen"), "127.0.0.1:18902");
         assert!(
-            args.contains(&"--no-deployment".to_string()),
-            "the storage node never waits for a Worker deployment"
+            !args.contains(&"--no-deployment".to_string()),
+            "the node serves the platform proxy Worker AND Artifacts from one boot"
         );
     }
 

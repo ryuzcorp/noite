@@ -8,6 +8,7 @@
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use axum::response::IntoResponse;
 use tower::ServiceExt;
 
 use crate::authority::{Access, Resource, Scope};
@@ -1671,47 +1672,65 @@ async fn logs_deployment_from_another_project_is_empty() {
     assert_eq!(body.get("deployment"), None);
 }
 
-async fn mock_ai_bridge(
-    headers: axum::http::HeaderMap,
-    body: axum::body::Bytes,
-) -> impl axum::response::IntoResponse {
-    let bridge = headers
-        .get("x-noite-ai-bridge")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let received: serde_json::Value =
-        serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
-    (
-        StatusCode::OK,
-        axum::Json(serde_json::json!({ "bridge": bridge, "received": received })),
-    )
-}
-
-#[tokio::test]
-async fn ai_http_path_uses_project_bearer_and_forwards_to_bridge() {
-    let mut state = void_test_state().await;
-    insert_app(&state, "app_1", "void-test").await;
-    std::sync::Arc::get_mut(&mut state.config)
-        .expect("unique test config")
-        .void_proxy
-        .ai_base_url = "https://ai.example.com/v1".to_string();
+/// Stand-in for the platform node's cohosted proxy: checks the runner's
+/// platform token, then answers `/ai/run` with the canned status, headers
+/// and body (other actions get a trivial 200). Internal-only headers stay
+/// behind; the payload headers the runner forwards are pinned per test.
+async fn fake_platform_node(
+    status: StatusCode,
+    headers: Vec<(&'static str, &'static str)>,
+    body: bytes::Bytes,
+) -> (u16, tokio::task::JoinHandle<()>) {
+    let app = axum::Router::new().route(
+        "/ai/{action}",
+        axum::routing::post(
+            move |axum::extract::Path(action): axum::extract::Path<String>,
+                  body_in: axum::body::Bytes| async move {
+                let received: serde_json::Value =
+                    serde_json::from_slice(&body_in).unwrap_or(serde_json::Value::Null);
+                let good = received.get("aiToken").and_then(serde_json::Value::as_str)
+                    == Some("test-platform-token")
+                    && received
+                        .get("projectId")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("app_1");
+                if !good {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        axum::Json(serde_json::json!({ "error": "invalid project token" })),
+                    )
+                        .into_response();
+                }
+                if action != "run" {
+                    return (
+                        StatusCode::OK,
+                        axum::Json(serde_json::json!({ "action": action })),
+                    )
+                        .into_response();
+                }
+                let mut builder = axum::response::Response::builder().status(status);
+                for (name, value) in &headers {
+                    builder = builder.header(*name, *value);
+                }
+                builder
+                    .body(axum::body::Body::from(body.clone()))
+                    .expect("fake body")
+            },
+        ),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("bind mock bridge");
-    let addr = listener.local_addr().expect("mock bridge addr");
-    let bridge_app = axum::Router::new()
-        .route("/ai/run", axum::routing::post(mock_ai_bridge))
-        .route("/ai/models", axum::routing::post(mock_ai_bridge))
-        .route("/ai/toMarkdown", axum::routing::post(mock_ai_bridge))
-        .route("/ai/provider", axum::routing::post(mock_ai_bridge));
+        .expect("bind fake platform");
+    let port = listener.local_addr().expect("fake platform addr").port();
     let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, bridge_app).await;
+        let _ = axum::serve(listener, app).await;
     });
-    super::ai::set_test_bridge_url(Some(format!("http://{addr}")));
+    (port, server)
+}
 
-    let (_, reader) = mint(
-        &state,
+async fn ai_reader(state: &AppState) -> String {
+    let (_, bearer) = mint(
+        state,
         "reader",
         vec![Scope::ProjectRead],
         Resource::Project {
@@ -1719,6 +1738,35 @@ async fn ai_http_path_uses_project_bearer_and_forwards_to_bridge() {
         },
     )
     .await;
+    bearer
+}
+
+/// Point the runner at the fake platform node: the loopback public base
+/// plus the AI operator section (the capability gate) and the sealed
+/// platform token row the forward authenticates with.
+fn ai_platform_config(state: &mut AppState, port: u16) {
+    crate::credentials::cache_operator_token_for_test("platform-proxy", "test-platform-token");
+    let config = std::sync::Arc::get_mut(&mut state.config).expect("unique test config");
+    config.source_listen_port = port;
+    config.void_proxy.ai_base_url = "https://ai.example.com/v1".to_string();
+}
+
+#[tokio::test]
+async fn ai_http_path_forwards_project_attribution_with_platform_token() {
+    let mut state = void_test_state().await;
+    insert_app(&state, "app_1", "void-test").await;
+    let (port, server) = fake_platform_node(
+        StatusCode::OK,
+        vec![
+            ("content-type", "application/json"),
+            ("x-proxy-internal", "dropped"),
+        ],
+        bytes::Bytes::from_static(b"{\"ok\":true}"),
+    )
+    .await;
+    ai_platform_config(&mut state, port);
+    let reader = ai_reader(&state).await;
+
     let payload = serde_json::json!({
         "inputs": { "prompt": "hi" },
         "model": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
@@ -1726,17 +1774,15 @@ async fn ai_http_path_uses_project_bearer_and_forwards_to_bridge() {
     });
     let (status, body) = roundtrip(
         router_app(&state),
-        post("/ai/run".to_string(), Some(&reader), payload.clone()),
+        post("/ai/run".to_string(), Some(&reader), payload),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["bridge"], super::ai::TEST_BRIDGE_TOKEN);
-    assert_eq!(body["received"], payload);
-    assert!(body["received"].get("aiToken").is_none());
+    assert_eq!(body, serde_json::json!({ "ok": true }));
 
     for path in ["/ai/models", "/ai/toMarkdown", "/ai/provider"] {
         // oxlint-disable-next-line no-await-in-loop -- sequential route checks
-        let (status, _) = roundtrip(
+        let (status, body) = roundtrip(
             router_app(&state),
             post(
                 path.to_string(),
@@ -1745,18 +1791,110 @@ async fn ai_http_path_uses_project_bearer_and_forwards_to_bridge() {
             ),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "{path}");
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
     }
 
     let (status, _) = roundtrip(
         router_app(&state),
-        post("/ai/run".to_string(), None, payload),
+        post(
+            "/ai/run".to_string(),
+            None,
+            serde_json::json!({ "inputs": {}, "projectId": "app_1" }),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-
-    super::ai::set_test_bridge_url(None);
     server.abort();
+}
+
+#[tokio::test]
+async fn ai_http_path_streams_sse_frames_untouched() {
+    let mut state = void_test_state().await;
+    insert_app(&state, "app_1", "void-test").await;
+    let frames = "data: {\"response\": \"he\"}\n\ndata: {\"response\": \"llo\"}\n\n";
+    let (port, server) = fake_platform_node(
+        StatusCode::OK,
+        vec![("content-type", "text/event-stream")],
+        bytes::Bytes::from_static(frames.as_bytes()),
+    )
+    .await;
+    ai_platform_config(&mut state, port);
+    let reader = ai_reader(&state).await;
+
+    let req = post(
+        "/ai/run".to_string(),
+        Some(&reader),
+        serde_json::json!({
+            "inputs": { "prompt": "hi", "stream": true },
+            "model": "@cf/meta/llama",
+            "projectId": "app_1",
+        }),
+    );
+    let res = router_app(&state).oneshot(req).await.expect("oneshot");
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers().get("content-type").expect("sse type"),
+        "text/event-stream"
+    );
+    let collected = axum::body::to_bytes(res.into_body(), 1024 * 1024)
+        .await
+        .expect("sse body");
+    assert_eq!(collected, bytes::Bytes::from_static(frames.as_bytes()));
+    server.abort();
+}
+
+#[tokio::test]
+async fn ai_http_path_maps_proxy_refusals_verbatim() {
+    let mut state = void_test_state().await;
+    insert_app(&state, "app_1", "void-test").await;
+    let (port, server) = fake_platform_node(
+        StatusCode::TOO_MANY_REQUESTS,
+        vec![("content-type", "application/json"), ("retry-after", "7")],
+        bytes::Bytes::from_static(b"{\"error\":{\"code\":\"usage_limit\",\"resource\":\"ai\"}}"),
+    )
+    .await;
+    ai_platform_config(&mut state, port);
+    let reader = ai_reader(&state).await;
+
+    let req = post(
+        "/ai/run".to_string(),
+        Some(&reader),
+        serde_json::json!({ "inputs": {}, "projectId": "app_1" }),
+    );
+    let res = router_app(&state).oneshot(req).await.expect("oneshot");
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(res.headers().get("retry-after").expect("retry"), "7");
+    let collected = axum::body::to_bytes(res.into_body(), 1024 * 1024)
+        .await
+        .expect("refusal body");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&collected).expect("refusal json"),
+        serde_json::json!({ "error": { "code": "usage_limit", "resource": "ai" } }),
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn ai_http_path_rejects_bad_bodies_before_dialing() {
+    let mut state = void_test_state().await;
+    insert_app(&state, "app_1", "void-test").await;
+    // No fake node: validation fires before any proxy request.
+    std::sync::Arc::get_mut(&mut state.config)
+        .expect("unique test config")
+        .void_proxy
+        .ai_base_url = "https://ai.example.com/v1".to_string();
+    let reader = ai_reader(&state).await;
+
+    let (status, _) = roundtrip(
+        router_app(&state),
+        post(
+            "/ai/run".to_string(),
+            Some(&reader),
+            serde_json::json!({ "inputs": {} }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

@@ -95,10 +95,6 @@ const PROXY_SOURCES: &[CohostSource] = &[
         contents: include_str!("../../../void-proxy/src/ai-markdown.ts"),
     },
     CohostSource {
-        path: "src/bridge.ts",
-        contents: include_str!("../../../void-proxy/src/bridge.ts"),
-    },
-    CohostSource {
         path: "src/email/send.ts",
         contents: include_str!("../../../void-proxy/src/email/send.ts"),
     },
@@ -159,31 +155,28 @@ fn put(vars: &mut serde_json::Map<String, Value>, name: &str, value: &str) {
     }
 }
 
-pub fn render_proxy(ctx: &ProxyRenderCtx<'_>) -> RenderedCohost {
-    let mut vars = serde_json::Map::new();
-    put(&mut vars, void_deploy::PROJECT_ID_VAR, ctx.app_id);
-    put(&mut vars, void_deploy::PROJECT_SLUG_VAR, ctx.app_slug);
-    // The token is minted non-empty; `put` still guards the render.
-    put(&mut vars, void_deploy::PROXY_TOKEN_VAR, ctx.proxy_token);
-    let operator = ctx.operator;
-    put(&mut vars, "__VOID_API_ORIGIN", ctx.api_origin);
-    if let Some(environment_id) = ctx.environment_id {
-        put(&mut vars, "__VOID_ENVIRONMENT_ID", environment_id);
-    }
-    put(
-        &mut vars,
-        void_deploy::EMAIL_DOMAIN_VAR,
-        &operator.email_domain,
-    );
+/// The operator section both renders share: the runner's public API origin
+/// (the `/email/send` forward target) plus the email/AI operator config.
+/// SMTP credentials never enter proxy vars — the runner owns them.
+fn put_operator_section(
+    vars: &mut serde_json::Map<String, Value>,
+    api_origin: &str,
+    operator: &VoidProxyConfig,
+) {
+    put(vars, "__VOID_API_ORIGIN", api_origin);
+    put(vars, void_deploy::EMAIL_DOMAIN_VAR, &operator.email_domain);
     if operator.email_enabled() {
         vars.insert(
             "__VOID_EMAIL_ENABLED".to_string(),
             Value::String("1".to_string()),
         );
     }
-    put(&mut vars, "NOITE_AI_BASE_URL", &operator.ai_base_url);
-    put(&mut vars, "NOITE_AI_API_KEY", &operator.ai_api_key);
-    put(&mut vars, "NOITE_AI_MODELS", &operator.ai_models);
+    put(vars, "NOITE_AI_BASE_URL", &operator.ai_base_url);
+    put(vars, "NOITE_AI_API_KEY", &operator.ai_api_key);
+    put(vars, "NOITE_AI_MODELS", &operator.ai_models);
+}
+
+fn cohost_config(vars: serde_json::Map<String, Value>) -> RenderedCohost {
     RenderedCohost {
         script: &PROXY_SCRIPT,
         secret_vars: SECRET_VARS,
@@ -203,6 +196,40 @@ pub fn render_proxy(ctx: &ProxyRenderCtx<'_>) -> RenderedCohost {
         declares_containers: false,
         read_root: None,
     }
+}
+
+pub fn render_proxy(ctx: &ProxyRenderCtx<'_>) -> RenderedCohost {
+    let mut vars = serde_json::Map::new();
+    put(&mut vars, void_deploy::PROJECT_ID_VAR, ctx.app_id);
+    put(&mut vars, void_deploy::PROJECT_SLUG_VAR, ctx.app_slug);
+    // The token is minted non-empty; `put` still guards the render.
+    put(&mut vars, void_deploy::PROXY_TOKEN_VAR, ctx.proxy_token);
+    if let Some(environment_id) = ctx.environment_id {
+        put(&mut vars, "__VOID_ENVIRONMENT_ID", environment_id);
+    }
+    put_operator_section(&mut vars, ctx.api_origin, ctx.operator);
+    cohost_config(vars)
+}
+
+/// What the platform proxy renders from: the runner API origin, the
+/// platform proxy token and the operator section. No project pin, no slug,
+/// no environment — the platform worker authenticates the runner's forward
+/// (token equality) and trusts its project attribution, so one deployment
+/// serves every project.
+pub struct PlatformProxyRenderCtx<'a> {
+    pub proxy_token: &'a str,
+    pub api_origin: &'a str,
+    pub operator: &'a VoidProxyConfig,
+}
+
+/// Render the platform node's proxy project: the same script and operator
+/// section as a fleet render, but with no `__PROJECT_ID` (which is what
+/// switches the worker into platform mode) and no per-project vars.
+pub fn render_platform_proxy(ctx: &PlatformProxyRenderCtx<'_>) -> RenderedCohost {
+    let mut vars = serde_json::Map::new();
+    put(&mut vars, void_deploy::PROXY_TOKEN_VAR, ctx.proxy_token);
+    put_operator_section(&mut vars, ctx.api_origin, ctx.operator);
+    cohost_config(vars)
 }
 
 #[cfg(test)]
@@ -249,7 +276,6 @@ mod tests {
                 "src/ai.ts",
                 "src/ai-models.ts",
                 "src/ai-markdown.ts",
-                "src/bridge.ts",
                 "src/email/send.ts",
                 "src/config.ts",
                 "src/routes.ts",
@@ -354,6 +380,43 @@ mod tests {
                 },
             })
         );
+    }
+
+    /// The platform golden: no project pin (its absence is what switches
+    /// the worker into platform mode), no slug, no environment — the
+    /// platform token plus the same operator section as a fleet render.
+    #[test]
+    fn golden_platform_render_has_no_project_pin() {
+        let rendered = render_platform_proxy(&PlatformProxyRenderCtx {
+            proxy_token: "platform-token",
+            api_origin: "https://api.noite.example",
+            operator: &operator(),
+        });
+        assert_eq!(rendered.script.name, "noite-void-proxy");
+        assert_eq!(
+            rendered.config,
+            json!({
+                "name": "noite-void-proxy",
+                "main": "worker.ts",
+                "compatibility_date": "2026-09-01",
+                "kv_namespaces": [
+                    {"binding": "ISR_CACHE", "id": "noite-isr-cache"},
+                ],
+                "vars": {
+                    "__VOID_PROXY_TOKEN": "platform-token",
+                    "__VOID_API_ORIGIN": "https://api.noite.example",
+                    "__VOID_EMAIL_DOMAIN": "mail.example.com",
+                    "__VOID_EMAIL_ENABLED": "1",
+                    "NOITE_AI_BASE_URL": "https://ai.example.com/v1",
+                    "NOITE_AI_API_KEY": "operator-ai-key",
+                    "NOITE_AI_MODELS": r#"{"@cf/m":"gpt-4o-mini"}"#,
+                },
+            })
+        );
+        for secret in ["smtp.example.com", "shared-smtp-secret", "ops"] {
+            let text = serde_json::to_string(&rendered.config).unwrap();
+            assert!(!text.contains(secret), "proxy vars must not carry {secret}");
+        }
     }
 
     /// Isolation, render-level: two fleets' renders never carry each
