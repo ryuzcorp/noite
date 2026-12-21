@@ -10,6 +10,47 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 <!-- Pending release notes live in ## [Unreleased] directly; new notes go in changelog.d/<topic>.md and the release PR assembles both with `bun docker/changelog-release.ts`. -->
 
+## [0.3.0-beta.23] - 2026-12-21
+
+### Operator action required
+
+- New supervised child: the platform source node (one always-on Cello on loopback). New knobs `NOITE_SOURCE_LISTEN_PORT` (default `18901`), `NOITE_SOURCE_INTERNAL_PORT` (default `18902`) and `NOITE_SOURCE_MAX_PUSH_BYTES` (default 32 MiB, valid 1 MiB–1 GiB); no action needed unless the ports collide.
+- `/ready` now fails while the platform node is unreachable, and the git smart-HTTP surface answers 502 until it is back.
+- Legacy `git/` bucket data migrates automatically at boot (import → verify → cutover, per project; the importer is deleted in a later release). After upgrading, run `noite admin source status` and confirm every project reads `verified`, then delete the old prefixes with `noite admin source purge-legacy` (refuses unless every project verified). A project stuck in `failed` refuses its git routes with the recorded detail until it resolves.
+- Workload exchange refuses until a workload policy is registered per project (Instance trust page or `POST /api/v1/workload-trust`); preview-environment tokens never match by design.
+
+### Added
+
+- Opt-in OTLP trace export: `RUNNER_OTEL_COLLECTOR` points every fleet's Cello traces at the operator's collector (HTTP/protobuf), with optional `RUNNER_OTEL_HEADERS` exporter auth headers. Traces go to the collector; `CELLO_OTEL_LOGS=bucket` keeps logs in the bucket Parquet stream the Errors/Logs tabs read. Unset keeps the bucket sink only. A bad URL (or headers without a collector) refuses boot with a clear error.
+- Cello workload identity: successful OIDC deploys record the issuer pair and worker subject the fleet serves (runner-assigned account id, issuers read back from the fleet loopback, status-gated stamp). The project Overview tab shows the identity with copy-ready AWS/GCP/Anthropic/OpenAI trust snippets, and the Instance trust page manages per-project workload policies.
+- Token exchange accepts Cello worker JWTs (ES256/RS256): exact recorded issuer and subject, runner API origin audience, single-use `jti`, grant capped at `min(token remaining, 1 hour)` on the project's policy. New operator routes `POST/GET /api/v1/workload-trust` and `DELETE /api/v1/workload-trust/{id}`.
+
+### Changed
+
+- The bundled Cello runtime is now **0.8.0** (`ghcr.io/ryuzcorp/cello:0.8.0@sha256:9ae206b4dae43fb2290d88ccb8b50bf333afefe321b47470ffa9d113a75ff061`), the image published by `publish.yml` for tag `v0.8.0`.
+- Console labels now follow the project/instance vocabulary: the Noite ID **Apps** page is **OIDC clients**, **CI Trust & Tokens** is **Instance trust**, the project **Access** section is **Project sign-in**, and the settings anchor is **Project tokens**. Sidebar entries read **Instance settings** and **Project settings**, and the Groups entry has its own icon.
+- The orphan top-level console **Settings** page is gone; appearance and install controls live under **Account**.
+- The instance overview loads each project's request sparkline as its card scrolls into view instead of waiting for every project's metrics up front, so the project list and activity feed render sooner.
+- Data workbenches (D1, KV, R2, Durable Objects) talk to each fleet over its HTTP admin API (`/_cello/admin/v1/...`, operator-bearer auth) instead of spawning a `cello` subprocess per call. Same wake semantics (parked or listener-less fleets bail before dialling), batching, deadlines, streaming and caps as before. Requires the bundled Cello 0.8 fleet image (the admin surface it dials does not exist on older fleets); fleets upgrade with the runner, so no operator action.
+- The platform node now also hosts the void-proxy Worker: at boot the runner deploys the proxy bundle into the platform bucket prefix and starts the node as a serving node (no more `--no-deployment`), so one node serves project source (Artifacts) and runner-originated traffic. A content hash skips the deploy when the render matches; an operator-config change redeploys onto the pointer the fresh boot adopts (a restart reboots the node; there is no live-reload path).
+- `POST /ai/*` for `void dev` forwards to the platform proxy with the runner-minted platform token instead of spawning a per-request Bun bridge. The public contract is unchanged (bearer auth, `projectId` body, streamed SSE, status/header passthrough); the deleted bridge sources no longer ship in the proxy bundle.
+- Runner-originated project mail (destination verification) sends through the platform proxy into the same send engine runtime mail uses, with the same Void outcome shapes. Quotas, idempotency, destination verification and the verification reserve stay in the runner; the operator SMTP relay remains the transport the proxy calls back into. Identity login codes and error alerts still send direct as documented platform mail.
+- Project source lives on the platform node (Cello Artifacts) instead of the runner's S3 tip-bundle prefix: pushes proxy through `git.<base>` with per-request push policy (plain pushes stay fast-forward-only, instance admins may force-push and delete), push notifications travel over the node's webhook, and deploys fetch the SHA by hash into the deploy mirror — rollbacks of any reachable SHA work.
+- The reconcile fallback sweep reads the platform node's refs and heals a missing repo for live projects.
+- Branch environments need no separate migration: they track refs in the same project repo, so migrating every ref of every project repo carries them along.
+
+### Removed
+
+- The console top-level `/settings` route; use **Account** for theme and install controls.
+
+### Fixed
+
+- The platform source node state dir is handed to the fleet uid it runs as (with its private `tmp/` scratch dir) instead of staying root-owned: a fresh install's node no longer crash-loops on `read NAME_MAX for <work>/source-platform` with `/ready` failing and every API call answering 503.
+- The platform webhook and proxy token rows are owned by the platform (`app_id = 'platform'`), so the boot orphan pass no longer drops and re-mints them under the just-spawned node: push webhooks verify (deploys start at once instead of waiting for the tip sweep) and the deployed platform proxy token matches the runner's.
+- The boot orphan pass now runs before the platform plane mints its sealed rows, so an upgrade from a build with app-owned platform rows converges on one shared secret in a single boot.
+- The platform fetch leaves the deploy worktree 0700 again: the `materialize_sha` 0755 opened every live worktree to every other app's build uid (hostile `read:sibling-build-cache` leaked a neighbour's build cache).
+- Environment creation deploys the branch head off the platform path (`artifacts/<repo>/<sha>`, warm mirror or node by hash): the legacy `git/<slug>/<ref>/<sha>.bundle` key fell back to an S3 download of a bundle nothing writes (`object not found`), leaving the environment undeployed until the tip sweep healed it — a private preview answered 404 instead of the sign-in challenge meanwhile.
+
 ## [0.3.0-beta.22] - 2026-12-20
 
 ### Operator action required
