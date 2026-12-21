@@ -38,7 +38,7 @@ pub use tenancy::DEFAULT_ACCEPTED_CONFIG_KEYS;
 pub(crate) use common::normalize_host;
 #[cfg(test)]
 pub(crate) use common::ENV_LOCK;
-pub(crate) use fleet::MAX_SLEEP_AFTER_S;
+pub(crate) use fleet::{MAX_SLEEP_AFTER_S, PLATFORM_UID};
 pub(crate) use storage::{
     canonical_transfer_endpoint, endpoint_host_port, transfer_source_host_allowed,
     transfer_source_is_configured,

@@ -114,6 +114,7 @@ Void apps receive `BETTER_AUTH_SECRET` and `BETTER_AUTH_URL` as per-app Worker e
 | `RUNNER_BUILD_UID_BASE` / `RUNNER_BUILD_UID_RANGE` | `10030` / `1024` | Reserved per-app build uid range `[base, base + range)`; each app's builds and release commands run as their own uid from it | runner-owned |
 | `RUNNER_APP_UID_BASE` / `RUNNER_APP_UID_RANGE` | `200000` / `1024` | Reserved per-project uid range for `cloud` tenancy (fleets and builds share one uid per project; must stay below 600000 and not overlap build/fleet uids); accepts `none` for base in non-cloud modes | runner-owned |
 | `RUNNER_FLEET_UID` / `RUNNER_FLEET_GID` | `10020` | Tenant fleet user | runner-owned |
+| platform uid (`PLATFORM_UID`, no env knob) | `10025` | The platform source node's dedicated uid/gid (image user `platform`), outside the fleet uid and every build/app range — a sandbox escape to a tenant uid cannot read its state dir. Operator ranges covering it, or source ports inside `NOITE_FLEET_PORTS`, refuse the boot | runner-owned |
 | `RUNNER_CGROUP_ROOT` | `/sys/fs/cgroup` | cgroup v2 mount root used for fleet/build limits (test seam) | runner-owned |
 | `NOITE_FLEET_PORTS` | `20000-29999` | Fleet port range, two ports per app | runner-owned |
 | `NOITE_STOP_BUDGET_MS` | `25000` | Graceful-stop budget (min `5000`); fleets stop inside budget − 3 s | runner-owned |

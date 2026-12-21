@@ -153,6 +153,62 @@ pub struct Policy {
     pub own_ports: Vec<(u32, Vec<u16>)>,
     /// The external-ingress loopback allowlist (None outside external mode).
     pub ingress: Option<IngressEdge>,
+    /// The platform source node's own fence (None outside enforcing
+    /// tenancies, where uid drops are off and the node runs as the runner
+    /// user). The node holds every project's source plus the operator
+    /// token, so unlike tenants it gets a default-deny posture: DNS, the
+    /// object store, the runner's loopback port (push webhooks and the
+    /// platform proxy's API origin) and — only when configured — the AI
+    /// upstream; everything else, including private ranges, tenant fleet
+    /// ports and mail submission, is rejected.
+    pub platform: Option<PlatformEgress>,
+}
+
+/// The platform source node's egress fence: its dedicated uid, the one
+/// runner loopback port it may dial, and the AI upstream's resolved
+/// addresses (empty = no AI base URL configured = no public egress at
+/// all). Re-resolved on the refresh tick, so CDN rotations are picked up
+/// without a restart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlatformEgress {
+    pub uid: u32,
+    pub runner_port: u16,
+    pub ai_addrs: Vec<IpAddr>,
+    pub ai_port: u16,
+}
+
+/// What [`current_policy`] needs to fence the platform node: its dedicated
+/// uid, the runner's loopback port, the node's own listener ports (never
+/// allowlisted for tenants), and the AI upstream base URL (blank = no AI
+/// egress). The addresses resolve inside [`current_policy`] and on every
+/// refresh tick.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlatformSpec {
+    pub uid: u32,
+    pub runner_port: u16,
+    pub listen_port: u16,
+    pub internal_port: u16,
+    pub ai_base_url: String,
+}
+
+/// Strip the platform listeners from tenant loopback allowances: a tenant
+/// fleet's own-ports entry must never aim at the operator API, even when a
+/// row (or a misconfiguration the boot validation missed) names a platform
+/// port. Entries left empty are dropped, so no uid keeps an empty allow.
+pub fn without_platform_ports(
+    own_ports: Vec<(u32, Vec<u16>)>,
+    platform_ports: &[u16],
+) -> Vec<(u32, Vec<u16>)> {
+    own_ports
+        .into_iter()
+        .filter_map(|(uid, ports)| {
+            let kept: Vec<u16> = ports
+                .into_iter()
+                .filter(|port| !platform_ports.contains(port))
+                .collect();
+            (!kept.is_empty()).then_some((uid, kept))
+        })
+        .collect()
 }
 
 /// Keep the storage allowance current: the bundled store's container address
@@ -167,6 +223,7 @@ pub fn spawn_policy_refresh(
     app: Option<(u32, u32)>,
     ingress: Option<IngressEdge>,
     endpoint: String,
+    platform: Option<PlatformSpec>,
 ) {
     tokio::spawn(async move {
         loop {
@@ -175,7 +232,7 @@ pub fn spawn_policy_refresh(
             if storage.addrs.is_empty() {
                 continue;
             }
-            let policy = current_policy(&pool, build, app, ingress.clone()).await;
+            let policy = current_policy(&pool, build, app, ingress.clone(), platform.clone()).await;
             if applied_storage() == storage && applied_policy() == policy {
                 continue;
             }
@@ -189,25 +246,63 @@ pub fn spawn_policy_refresh(
     });
 }
 
+/// Resolve the AI upstream (`NOITE_AI_BASE_URL`) to the addresses and port
+/// the platform fence allows. Empty when unconfigured or unresolvable: the
+/// platform node then has no public egress at all.
+pub async fn ai_target(base_url: &str) -> (Vec<IpAddr>, u16) {
+    let Ok(url) = reqwest::Url::parse(base_url.trim()) else {
+        return (Vec::new(), 0);
+    };
+    if url.host_str().is_none_or(|host| host.is_empty()) {
+        return (Vec::new(), 0);
+    }
+    let port = url.port_or_known_default().unwrap_or(443);
+    let mut addrs = tokio::net::lookup_host((url.host_str().expect("host checked"), port))
+        .await
+        .map(|it| it.map(|sa| sa.ip()).collect::<Vec<_>>())
+        .unwrap_or_default();
+    addrs.sort();
+    addrs.dedup();
+    if addrs.is_empty() {
+        return (Vec::new(), 0);
+    }
+    (addrs, port)
+}
+
 /// The policy this boot enforces: the configured ranges plus today's fleet
 /// ports from the database, so a new app's ports enter the table on the
-/// next refresh without a restart.
+/// next refresh without a restart. The platform fence resolves its AI
+/// upstream here too, so a CDN rotation lands on the next refresh tick.
 pub async fn current_policy(
     pool: &sqlx::SqlitePool,
     build: Option<(u32, u32)>,
     app: Option<(u32, u32)>,
     ingress: Option<IngressEdge>,
+    platform: Option<PlatformSpec>,
 ) -> Policy {
     let own_ports = if app.is_some() {
         cloud_own_ports(pool).await
     } else {
         Vec::new()
     };
+    let mut platform_egress = None;
+    let mut own_ports = own_ports;
+    if let Some(spec) = platform {
+        own_ports = without_platform_ports(own_ports, &[spec.listen_port, spec.internal_port]);
+        let (ai_addrs, ai_port) = ai_target(&spec.ai_base_url).await;
+        platform_egress = Some(PlatformEgress {
+            uid: spec.uid,
+            runner_port: spec.runner_port,
+            ai_addrs,
+            ai_port,
+        });
+    }
     Policy {
         build,
         app,
         own_ports,
         ingress,
+        platform: platform_egress,
     }
 }
 
@@ -266,6 +361,7 @@ static APPLIED_POLICY: std::sync::Mutex<Policy> = std::sync::Mutex::new(Policy {
     app: None,
     own_ports: Vec::new(),
     ingress: None,
+    platform: None,
 });
 
 fn applied_policy() -> Policy {
@@ -399,6 +495,67 @@ fn ruleset(policy: &Policy, storage: &Storage) -> String {
                 storage.port
             ));
         }
+    }
+    // The platform source node's own fence: default-deny for the one uid
+    // that holds every project's source plus the operator token. DNS (same
+    // resolver position as tenants), the object store (bucket durability),
+    // the AI upstream when configured (re-resolved on the refresh tick;
+    // absent entirely when no AI base URL is set), and the runner's
+    // loopback port (push webhooks, the platform proxy's API origin) — then
+    // loopback, private ranges, mail submission, and a catch-all that
+    // rejects everything else for this uid. Tenant fleet ports stay closed
+    // here by construction: only the runner port is allowlisted.
+    if let Some(p) = &policy.platform {
+        let id = p.uid.to_string();
+        rules.push(format!(
+            "    meta skuid {id} meta l4proto {{ tcp, udp }} ct original proto-dst 53 accept"
+        ));
+        if !v4.is_empty() {
+            rules.push(format!(
+                "    meta skuid {id} ip daddr {{ {} }} tcp dport {} accept",
+                join(&v4),
+                storage.port
+            ));
+        }
+        if !v6.is_empty() {
+            rules.push(format!(
+                "    meta skuid {id} ip6 daddr {{ {} }} tcp dport {} accept",
+                join(&v6),
+                storage.port
+            ));
+        }
+        let (ai_v4, ai_v6): (Vec<IpAddr>, Vec<IpAddr>) =
+            p.ai_addrs.iter().copied().partition(IpAddr::is_ipv4);
+        if !ai_v4.is_empty() {
+            rules.push(format!(
+                "    meta skuid {id} ip daddr {{ {} }} tcp dport {} accept",
+                join(&ai_v4),
+                p.ai_port
+            ));
+        }
+        if !ai_v6.is_empty() {
+            rules.push(format!(
+                "    meta skuid {id} ip6 daddr {{ {} }} tcp dport {} accept",
+                join(&ai_v6),
+                p.ai_port
+            ));
+        }
+        rules.push(format!(
+            "    meta skuid {id} ip daddr 127.0.0.1 tcp dport {} accept",
+            p.runner_port
+        ));
+        rules.push(format!("    meta skuid {id} ip daddr 127.0.0.0/8 reject"));
+        rules.push(format!("    meta skuid {id} ip6 daddr ::1 reject"));
+        rules.push(format!(
+            "    meta skuid {id} ip daddr {{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10 }} reject"
+        ));
+        rules.push(format!(
+            "    meta skuid {id} ip6 daddr {{ fc00::/7, fe80::/10 }} reject"
+        ));
+        rules.push(format!(
+            "    meta skuid {id} tcp dport {{ 25, 465, 587 }} reject"
+        ));
+        rules.push(format!("    meta skuid {id} reject"));
     }
     // A cloud fleet's own cello dials its own node on loopback (migrations
     // at deploy, the token-guarded internal API), so exactly its own ports
@@ -709,6 +866,7 @@ mod tests {
             app: None,
             own_ports: Vec::new(),
             ingress: None,
+            platform: None,
         }
     }
 
@@ -718,6 +876,7 @@ mod tests {
             app: APP,
             own_ports: vec![(200_000, vec![30001, 31001])],
             ingress: None,
+            platform: None,
         }
     }
 
@@ -730,6 +889,22 @@ mod tests {
                 uids: vec![20_000],
                 host: "127.0.0.1".parse().unwrap(),
                 port: 8091,
+            }),
+            platform: None,
+        }
+    }
+
+    fn platform_policy() -> Policy {
+        Policy {
+            build: BUILD,
+            app: APP,
+            own_ports: vec![(200_000, vec![30001, 31001])],
+            ingress: None,
+            platform: Some(super::PlatformEgress {
+                uid: crate::config::PLATFORM_UID,
+                runner_port: 8080,
+                ai_addrs: vec!["203.0.113.7".parse().unwrap()],
+                ai_port: 443,
             }),
         }
     }
@@ -1154,6 +1329,7 @@ mod tests {
             app: APP,
             own_ports: Vec::new(),
             ingress: None,
+            platform: None,
         };
         let rules = ruleset(&policy, &Storage::default());
         let allow =
@@ -1219,5 +1395,186 @@ mod tests {
         assert_eq!(applied_policy(), multi_policy());
         record_applied(&Policy::default(), &Storage::default());
         assert!(applied_storage().addrs.is_empty());
+    }
+
+    /// The platform node's fence is default-deny: DNS, the object store,
+    /// the AI upstream and the one runner loopback port stay open, and the
+    /// allow for the runner port sorts ahead of the loopback reject. Tenant
+    /// fleet ports stay closed: no other loopback accept exists for the
+    /// platform uid.
+    #[test]
+    fn platform_fence_allows_only_dns_store_ai_and_runner_port() {
+        let storage = Storage {
+            addrs: vec!["10.89.0.7".parse().unwrap()],
+            port: 9000,
+        };
+        let rules = ruleset(&platform_policy(), &storage);
+        let uid = crate::config::PLATFORM_UID.to_string();
+        for open in [
+            format!("meta skuid {uid} meta l4proto {{ tcp, udp }} ct original proto-dst 53 accept"),
+            format!("meta skuid {uid} ip daddr {{ 10.89.0.7 }} tcp dport 9000 accept"),
+            format!("meta skuid {uid} ip daddr {{ 203.0.113.7 }} tcp dport 443 accept"),
+            format!("meta skuid {uid} ip daddr 127.0.0.1 tcp dport 8080 accept"),
+        ] {
+            assert!(rules.contains(&open), "missing: {open}");
+        }
+        let runner_allow = rules
+            .find("tcp dport 8080 accept")
+            .expect("runner-port allow");
+        let loopback = rules
+            .find(&format!("meta skuid {uid} ip daddr 127.0.0.0/8 reject"))
+            .expect("platform loopback reject");
+        assert!(
+            runner_allow < loopback,
+            "runner port sorts before the reject"
+        );
+        // Exactly one loopback accept for the platform uid: the runner port
+        // on IPv4. No tenant fleet port, no IPv6 loopback, nothing else.
+        let loopback_accepts: Vec<&str> = rules
+            .lines()
+            .filter(|line| {
+                line.contains(&format!("meta skuid {uid}"))
+                    && line.contains("127.0.0.1")
+                    && line.trim_end().ends_with(" accept")
+            })
+            .map(str::trim)
+            .collect();
+        assert_eq!(
+            loopback_accepts,
+            vec![format!("meta skuid {uid} ip daddr 127.0.0.1 tcp dport 8080 accept").as_str()],
+            "{rules}"
+        );
+        assert!(
+            !rules.contains(&format!("meta skuid {uid} ip6 daddr ::1 tcp dport")),
+            "no IPv6 loopback accept for the platform uid: {rules}"
+        );
+    }
+
+    /// The platform fence closes everything else for its uid: private
+    /// ranges, mail submission, and a catch-all default-deny after the last
+    /// allow. A tenant fleet's ports (30001 here) match no allow.
+    #[test]
+    fn platform_fence_rejects_private_mail_and_everything_else() {
+        let rules = ruleset(&platform_policy(), &Storage::default());
+        let uid = crate::config::PLATFORM_UID.to_string();
+        for blocked in [
+            format!("meta skuid {uid} ip daddr 127.0.0.0/8 reject"),
+            format!("meta skuid {uid} ip6 daddr ::1 reject"),
+            format!(
+                "meta skuid {uid} ip daddr {{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10 }} reject"
+            ),
+            format!("meta skuid {uid} ip6 daddr {{ fc00::/7, fe80::/10 }} reject"),
+            format!("meta skuid {uid} tcp dport {{ 25, 465, 587 }} reject"),
+            format!("meta skuid {uid} reject"),
+        ] {
+            assert!(rules.contains(&blocked), "missing: {blocked}");
+        }
+        let catch_all = rules
+            .find(&format!("meta skuid {uid} reject"))
+            .expect("catch-all");
+        let platform_allows: Vec<usize> = rules
+            .match_indices(&format!("meta skuid {uid} "))
+            .filter_map(|(at, _)| {
+                rules[at..]
+                    .find('\n')
+                    .map(|end| (at, rules[at..at + end].trim_end()))
+            })
+            .filter(|(_, line)| line.ends_with(" accept"))
+            .map(|(at, _)| at)
+            .collect();
+        assert!(
+            !platform_allows.is_empty() && platform_allows.iter().all(|at| *at < catch_all),
+            "default-deny sorts after every platform allow"
+        );
+        // The tenant's own port still renders for the tenant uid, but no
+        // platform-uid line may name it.
+        let platform_lines: Vec<&str> = rules
+            .lines()
+            .filter(|line| line.contains(&format!("meta skuid {uid}")))
+            .collect();
+        assert!(
+            !platform_lines.iter().any(|line| line.contains("30001")),
+            "no tenant fleet port opens for the platform uid: {platform_lines:?}"
+        );
+    }
+
+    /// No AI base URL means no public egress for the platform uid: only
+    /// DNS, the store and the runner loopback port render as accepts.
+    #[test]
+    fn platform_fence_without_ai_has_no_public_allow() {
+        let policy = Policy {
+            platform: Some(super::PlatformEgress {
+                uid: crate::config::PLATFORM_UID,
+                runner_port: 8080,
+                ai_addrs: Vec::new(),
+                ai_port: 0,
+            }),
+            ..platform_policy()
+        };
+        let storage = Storage {
+            addrs: vec!["10.89.0.7".parse().unwrap()],
+            port: 9000,
+        };
+        let rules = ruleset(&policy, &storage);
+        let uid = crate::config::PLATFORM_UID.to_string();
+        assert!(
+            !rules.contains("203.0.113.7"),
+            "no AI host may render without a base URL: {rules}"
+        );
+        let accepts: Vec<&str> = rules
+            .lines()
+            .filter(|line| {
+                line.contains(&format!("meta skuid {uid}")) && line.trim_end().ends_with(" accept")
+            })
+            .map(str::trim)
+            .collect();
+        assert_eq!(
+            accepts.len(),
+            3,
+            "only DNS, the store and the runner port stay open: {accepts:?}"
+        );
+    }
+
+    /// Tenant own-ports allowances never cover the platform listeners: a
+    /// tenant fleet's loopback dials cannot aim at the operator API, even
+    /// when the database names a platform port. The filter drops emptied
+    /// entries, so no uid keeps a vacuous allow.
+    #[test]
+    fn tenant_own_ports_never_cover_the_platform_listeners() {
+        let filtered = super::without_platform_ports(
+            vec![(200_000, vec![30001, 18901, 18902]), (200_001, vec![18902])],
+            &[18901, 18902],
+        );
+        assert_eq!(filtered, vec![(200_000, vec![30001])]);
+        let policy = Policy {
+            own_ports: filtered,
+            ..cloud_policy()
+        };
+        let rules = ruleset(&policy, &Storage::default());
+        for port in [18901u16, 18902] {
+            assert!(
+                !rules.contains(&port.to_string()),
+                "platform port {port} must not render in a tenant allowance: {rules}"
+            );
+        }
+        assert!(
+            rules.contains("meta skuid 200000 ip daddr 127.0.0.1 tcp dport { 30001 } accept"),
+            "the tenant's own port survives the filter: {rules}"
+        );
+        assert!(
+            !rules.contains("skuid 200001 "),
+            "an entry left with only platform ports is dropped: {rules}"
+        );
+    }
+
+    /// No usable AI base URL means no AI allowance: blank and malformed
+    /// values resolve to nothing without touching the network, so the
+    /// platform fence renders with no public egress for them.
+    #[tokio::test]
+    async fn ai_target_is_empty_without_a_usable_url() {
+        assert_eq!(super::ai_target("").await, (Vec::new(), 0));
+        assert_eq!(super::ai_target("   ").await, (Vec::new(), 0));
+        assert_eq!(super::ai_target("not a url").await, (Vec::new(), 0));
+        assert_eq!(super::ai_target("https://").await, (Vec::new(), 0));
     }
 }

@@ -543,11 +543,30 @@ async fn main() -> anyhow::Result<()> {
     } else {
         None
     };
+    // The platform node runs as its own dedicated uid in enforcing
+    // tenancies, so it gets its own default-deny fence: the runner loopback
+    // port plus the object store, and the AI upstream only when configured.
+    let platform_spec =
+        (config.tenancy.enforces_isolation() && config.fleet_uid.is_some()).then(|| {
+            host::netisolation::PlatformSpec {
+                uid: crate::config::PLATFORM_UID,
+                runner_port: crate::source::platform::runner_port(&config),
+                listen_port: config.source_listen_port,
+                internal_port: config.source_internal_port,
+                ai_base_url: config.void_proxy.ai_base_url.clone(),
+            }
+        });
     let nft_installed = match (config.tenancy.enforces_isolation(), build_uids, app_uids) {
         (true, build, app) if build.is_some() || app.is_some() => {
             let storage = host::netisolation::storage_target(&config.s3_endpoint).await;
-            let policy =
-                host::netisolation::current_policy(&pool, build, app, ingress.clone()).await;
+            let policy = host::netisolation::current_policy(
+                &pool,
+                build,
+                app,
+                ingress.clone(),
+                platform_spec.clone(),
+            )
+            .await;
             let ok = host::netisolation::ensure(&policy, &storage).await;
             if ok {
                 host::netisolation::spawn_policy_refresh(
@@ -556,6 +575,7 @@ async fn main() -> anyhow::Result<()> {
                     app,
                     ingress.clone(),
                     config.s3_endpoint.clone(),
+                    platform_spec.clone(),
                 );
             }
             ok
@@ -782,10 +802,46 @@ async fn main() -> anyhow::Result<()> {
             &crate::source::platform::platform_scope(),
         )
         .await?;
-        // Created and handed to the fleet uid the node runs as (plus its
-        // private `tmp/`): a root-owned state dir crash-loops the
-        // fleet-uid node before it can listen.
+        // Created and handed to the dedicated platform uid the node runs as
+        // (plus its private `tmp/`): a root-owned state dir crash-loops the
+        // platform-uid node before it can listen.
         let state_dir = crate::source::platform::ensure_state_dir(&config).await?;
+        // The node's own cgroup leaf with the install's fleet memory/cpu
+        // caps, like every tenant fleet gets: an overgrowing node is
+        // OOM-killed inside its leaf instead of starving its neighbours.
+        // Fail-closed in enforcing tenancies (a node without its leaf would
+        // run uncapped); single-tenant installs without a cgroup anchor run
+        // in the shared group as before.
+        let platform_cgroup = match crate::fleet::cgroups::anchor() {
+            None => {
+                if config.tenancy.enforces_isolation() {
+                    anyhow::bail!(
+                        "enforcing tenancy requires a cgroup anchor for the platform node (see /ready isolation); refusing to run it uncapped"
+                    );
+                }
+                None
+            }
+            Some(anchor) => {
+                match crate::fleet::cgroups::ensure_fleet_cgroup(
+                    &anchor,
+                    "source-platform",
+                    u64::from(config.fleet_memory_mb),
+                    &config.fleet_cpu_max,
+                    crate::fleet::cgroups::FLEET_PIDS_MAX,
+                ) {
+                    Ok(dir) => Some(dir),
+                    Err(e) => {
+                        if config.tenancy.enforces_isolation() {
+                            anyhow::bail!(
+                                "platform node could not get its cgroup leaf in enforcing tenancy: {e:#}"
+                            );
+                        }
+                        tracing::warn!(error = %format!("{e:#}"), "platform cgroup unavailable; shared cgroup");
+                        None
+                    }
+                }
+            }
+        };
         let Some(state_arg) = state_dir.to_str() else {
             anyhow::bail!(
                 "platform state dir is not valid UTF-8: {}",
@@ -822,7 +878,7 @@ async fn main() -> anyhow::Result<()> {
             internal = config.source_internal_port,
             "supervising the platform source node"
         );
-        crate::source::platform::supervise(&config, &env)
+        crate::source::platform::supervise(&config, &env, platform_cgroup)
     };
 
     let procs = crate::fleet::supervisor::new_procs();

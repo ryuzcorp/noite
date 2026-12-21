@@ -254,12 +254,17 @@ RUN set -eu; \
 # Sandbox users (SPEC, Tenant isolation): tenant fleets run as `fleet`; each
 # app's builds and release commands run as their own uid from the reserved
 # per-app range (RUNNER_BUILD_UID_BASE=10030, RUNNER_BUILD_UID_RANGE=1024 in
-# apps/runner/src/config.rs), which the nft policy closes off as one range.
+# apps/runner/src/config.rs), which the nft policy closes off as one range;
+# the platform source node runs as its own dedicated uid (PLATFORM_UID=10025
+# in apps/runner/src/config.rs), outside every tenant range, so a sandbox
+# escape to a tenant uid can never read its state dir.
 # The runner assigns those uids numerically — setuid/setgid needs no passwd
 # entry — but the range is pre-created here because Node's os.userInfo()
 # throws for a uid with no /etc/passwd entry, which would break npm/pnpm/Yarn
 # and any Node-based tenant step. Keep the range in step with config.rs.
 RUN useradd -u 10020 -m -s /bin/sh fleet \
+  && echo "platform:x:10025:10025::/data/runner:/bin/sh" >> /etc/passwd \
+  && echo "platform:x:10025:" >> /etc/group \
   && for uid in $(seq 10030 11053); do \
        echo "noite-build-${uid}:x:${uid}:${uid}::/data/runner:/bin/sh" >> /etc/passwd; \
        echo "noite-build-${uid}:x:${uid}:" >> /etc/group; \

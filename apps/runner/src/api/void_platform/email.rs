@@ -2,7 +2,10 @@
 //!
 //! `void email` (void 1.17.1) talks to `/projects/{id}/email/*`; the tenant
 //! app's `sendEmail()` reaches the platform proxy, which forwards
-//! `/email/send` to [`proxy_send_handler`] on the public API origin. State
+//! `/email/send` to [`proxy_send_handler`] — on the public API origin from
+//! per-fleet proxies, over the runner's loopback listener from the platform
+//! proxy (same handler and token auth, so the platform uid needs no public
+//! egress for it). State
 //! lives in the runner SQLite tables declared in `schema.sql`:
 //! destinations, alias, custom domains, operations, quotas, 30-day metadata
 //! logs and 30-day idempotency records. SMTP is the operator's single relay

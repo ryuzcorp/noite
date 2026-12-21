@@ -562,6 +562,55 @@ async fn root_mode_keeps_root_keys_for_fleets_only_in_single() {
     pool.close().await;
 }
 
+/// The platform scope is fenced in both directions: it mints keys over
+/// `platform/` only, no tenant scope can name that prefix, and cloud hands
+/// the platform node a scoped key through the same refusing path as fleets
+/// (root keys never reach it either).
+#[tokio::test]
+async fn platform_scope_is_fenced_from_tenant_prefixes() {
+    // Prefixes: platform owns `platform/`, tenants live under `fleets/` and
+    // `envs/`. The trailing `/` keeps `fleets/a/` off `fleets/ab/`, and no
+    // tenant prefix can name `platform/` (it is not under their roots).
+    assert_eq!(Scope::Platform.prefix(), "platform/");
+    assert_eq!(app_scope().prefix(), "fleets/shop/");
+    assert_eq!(env_scope().prefix(), "envs/shop/preview/");
+    for tenant in [app_scope().prefix(), env_scope().prefix()] {
+        assert!(
+            !Scope::Platform.prefix().starts_with(&tenant),
+            "platform/ must not sit under a tenant prefix"
+        );
+        assert!(
+            !tenant.starts_with(Scope::Platform.prefix().as_str()),
+            "a tenant prefix must not sit under platform/"
+        );
+    }
+    // The minted IAM policies are disjoint: the platform policy's object
+    // ARN and listing condition name `platform/` only, the tenant policy's
+    // name the tenant prefix only.
+    let platform = prefix_policy("noite", &Scope::Platform.prefix());
+    let tenant = prefix_policy("noite", &app_scope().prefix());
+    assert!(platform.contains("noite/platform/*"), "{platform}");
+    assert!(!platform.contains("fleets/"), "{platform}");
+    assert!(tenant.contains("noite/fleets/shop/*"), "{tenant}");
+    assert!(!tenant.contains("platform/"), "{tenant}");
+    // The platform node goes through the same path as a fleet: root keys
+    // in cloud are refused for it too.
+    let pool = memory_db().await;
+    let mut cfg = config_for_tests();
+    cfg.credentials = Credentials::Root {
+        reason: "test".into(),
+    };
+    cfg.tenancy = Tenancy::Cloud;
+    let error = fleet_credentials(&pool, &cfg, &Scope::Platform)
+        .await
+        .expect_err("cloud never hands the platform node the root keys");
+    assert!(
+        format!("{error:#}").contains("NOITE_TENANCY=cloud"),
+        "the refusal names cloud: {error:#}"
+    );
+    pool.close().await;
+}
+
 /// An orphan — at the store but in no `scoped_credential` row — is revoked.
 #[tokio::test]
 async fn orphan_without_a_row_is_revoked() {

@@ -29,6 +29,7 @@ Noite (`v0.3`) is a single-container, self-hostable Workers-compatible PaaS and 
 - **Clean break from `0.2.x`:** `apps/noite` (fleet #0 control UI) and native forge PRs are retired; the runner refuses pre-v2 database schemas at boot (`schema_version.rs`).
 - **Generation-fenced activation:** `target.desired_sha` and `target.serving_sha` are distinct; stale async completions cannot overwrite a newer generation.
 - **No silent credential or spool leaks:** Secrets are sealed with the instance KEK; orphaned transfer export spools are swept on boot and before each export.
+- **Platform node isolation:** The runner-supervised platform source node (every project's Artifacts repos, the operator token, the push webhook secret, the `platform/` bucket credentials) runs as its own dedicated uid outside every tenant fleet/build range, with a `0700` state dir, its own cgroup leaf, and — in `multi`/`cloud` — a default-deny egress fence (DNS, object store, the runner loopback port, and the AI upstream only when configured). Tenant loopback allowances never cover its listeners.
 - **Pinned supply chain:** Base images, Cello version/digest, Go/Node/Bun/RustFS versions, and engine manifest are checked in CI (`scripts/check-versions.ts`, `scripts/vendor-cello-manifest.ts`).
 
 ## Void ISR edge cache

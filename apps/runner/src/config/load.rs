@@ -778,6 +778,42 @@ impl super::Config {
         if self.fleet_port_min >= self.fleet_port_max {
             problems.push("NOITE_FLEET_PORTS min must be below max".into());
         }
+        // The platform source node owns every project's repos plus the
+        // operator token, so its dedicated uid must belong to no tenant and
+        // its loopback ports must belong to no fleet: otherwise a tenant's
+        // own-ports nft allowance (or a fleet uid collision) would aim at
+        // the platform listeners or identity.
+        {
+            use crate::config::PLATFORM_UID;
+            if self.fleet_uid == Some(PLATFORM_UID) {
+                problems.push(format!(
+                    "RUNNER_FLEET_UID {PLATFORM_UID} is the platform source node's dedicated uid"
+                ));
+            }
+            if let Some(base) = self.build_uid_base {
+                let end = base.saturating_add(self.build_uid_range);
+                if PLATFORM_UID >= base && PLATFORM_UID < end {
+                    problems.push(format!(
+                        "RUNNER_BUILD_UID_BASE range {base}..{end} covers the platform uid {PLATFORM_UID}"
+                    ));
+                }
+            }
+            // No app-range check: cloud project uids must stay >= 100000
+            // (`APP_UID_MIN`), far above the platform uid, and anything
+            // lower is refused by that floor — so no app range can cover it.
+            for (key, port) in [
+                ("NOITE_SOURCE_LISTEN_PORT", self.source_listen_port),
+                ("NOITE_SOURCE_INTERNAL_PORT", self.source_internal_port),
+            ] {
+                if port >= self.fleet_port_min && port <= self.fleet_port_max {
+                    problems.push(format!(
+                        "{key}={port} is inside the fleet port range {}..{}: a tenant fleet \
+                         would share the platform listener's port",
+                        self.fleet_port_min, self.fleet_port_max
+                    ));
+                }
+            }
+        }
         if self.stop_budget_ms < 5000 {
             problems.push("NOITE_STOP_BUDGET_MS must be >= 5000".into());
         }
@@ -1076,6 +1112,11 @@ impl super::Config {
                     "NOITE_EDGE_AUTH_OWNER {owner} is the shared fleet uid"
                 ));
             }
+            if owner == crate::config::PLATFORM_UID {
+                problems.push(format!(
+                    "NOITE_EDGE_AUTH_OWNER {owner} is the platform source node's dedicated uid"
+                ));
+            }
         }
         // External ingress trusts forwarding headers from the loopback edge:
         // only the co-located authority may dial that edge, and the nft
@@ -1129,6 +1170,11 @@ impl super::Config {
                 if self.fleet_uid == Some(uid) {
                     problems.push(format!(
                         "NOITE_EXTERNAL_INGRESS_UID {uid} is the shared fleet uid"
+                    ));
+                }
+                if uid == crate::config::PLATFORM_UID {
+                    problems.push(format!(
+                        "NOITE_EXTERNAL_INGRESS_UID {uid} is the platform source node's dedicated uid"
                     ));
                 }
             }

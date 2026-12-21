@@ -193,6 +193,17 @@ pub const APP_UID_MIN: u32 = 100_000;
 pub const APP_UID_MAX_END: u32 = 600_000;
 /// Apps covered by the build uid range (one uid per app).
 pub const BUILD_UID_RANGE: u32 = 1024;
+/// Dedicated uid/gid of the platform source node (SPEC, Tenant isolation).
+/// The node hosts every project's source repo, the operator token, the push
+/// webhook secret and the platform bucket credentials, so it must never
+/// share an identity with a tenant: a sandbox escape to the fleet uid
+/// (10020) or any build/app uid must not be able to read its state dir.
+/// The value sits between the fleet uid and the build range — outside every
+/// tenant fleet/build/cloud range — and is baked into the image's
+/// `/etc/passwd`/`/etc/group` (docker/Dockerfile) like the fleet user.
+/// Operator-configured ranges that would cover it refuse the boot in
+/// `Config::validate`.
+pub const PLATFORM_UID: u32 = 10025;
 
 /// The runner's own API, as Caddy reaches it for `api.` and `git.`.
 pub const API_UPSTREAM: &str = "127.0.0.1:8080";
@@ -760,5 +771,54 @@ mod tests {
             assert!(cfg.env_problems.is_empty());
             assert_eq!(cfg.build_uid_base, None);
         });
+    }
+
+    #[test]
+    fn platform_uid_and_ports_belong_to_no_tenant() {
+        // The dedicated uid sits between the fleet uid and the build range:
+        // defaults boot, and any tenant identity or fleet port aimed at the
+        // platform plane refuses the boot naming the knob.
+        with_env(&[], || {
+            let cfg = Config::from_env().expect("defaults must boot");
+            assert_eq!(PLATFORM_UID, 10025);
+            assert!(cfg.build_uid_base.is_none_or(|base| {
+                PLATFORM_UID < base || PLATFORM_UID >= base + cfg.build_uid_range
+            }));
+        });
+        for (var, value) in [
+            ("RUNNER_FLEET_UID", "10025"),
+            ("RUNNER_BUILD_UID_BASE", "10000"),
+            ("NOITE_SOURCE_LISTEN_PORT", "20001"),
+            ("NOITE_SOURCE_INTERNAL_PORT", "29999"),
+            ("NOITE_EDGE_AUTH_OWNER", "10025"),
+            ("NOITE_EXTERNAL_INGRESS_UID", "10025"),
+        ] {
+            let extra = if var == "NOITE_EXTERNAL_INGRESS_UID" {
+                vec![
+                    ("NOITE_INGRESS", "external"),
+                    ("NOITE_TUNNEL_EDGE_UPSTREAM", "127.0.0.1:8091"),
+                ]
+            } else if var == "NOITE_EDGE_AUTH_OWNER" {
+                // The hook is inert (and the owner pin unchecked) without
+                // its endpoint: configure both so the pin is validated.
+                vec![
+                    ("NOITE_EDGE_AUTH_SOCKET", "/tmp/noite-test-edge-auth.sock"),
+                    ("NOITE_EDGE_AUTH_SECRET", "test-secret"),
+                ]
+            } else {
+                Vec::new()
+            };
+            let mut vars = vec![(var, value)];
+            vars.extend(extra);
+            with_env(&vars, || {
+                let err = Config::from_env()
+                    .expect_err("a tenant identity on the platform plane must fail boot");
+                let msg = format!("{err:#}");
+                assert!(
+                    msg.contains("platform"),
+                    "{var}={value} must name the platform plane: {msg}"
+                );
+            });
+        }
     }
 }

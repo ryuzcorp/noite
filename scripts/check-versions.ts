@@ -430,6 +430,42 @@ if (import.meta.main) {
     );
   }
 
+  // The platform source node's dedicated uid lives in config.rs and is
+  // pre-created in the image's /etc/passwd+group (a sandbox escape to a
+  // tenant uid must never read its state dir). If the two drift, the node
+  // either shares a tenant identity or has no passwd entry. It must also
+  // sit outside the build range above.
+  const platformUid = /pub const PLATFORM_UID: u32 = (?<n>\d+)/u.exec(config)
+    ?.groups?.n;
+
+  const platformPasswd = new RegExp(
+    `platform:x:${platformUid ?? "MISSING"}:${platformUid ?? "MISSING"}:`,
+    "u"
+  ).exec(dockerfile);
+  const platformGroup = new RegExp(
+    `platform:x:${platformUid ?? "MISSING"}:`,
+    "u"
+  ).exec(dockerfile);
+
+  if (platformUid && platformPasswd && platformGroup) {
+    const uid = Number(platformUid);
+    const base = Number(uidBase);
+    const range = Number(uidRange);
+    if (uid >= base && uid < base + range) {
+      fail(
+        `platform uid: ${uid} is inside the build uid range ${base}..${base + range - 1}`
+      );
+    } else if (uid === 10020) {
+      fail(`platform uid: ${uid} is the shared fleet uid`);
+    } else {
+      console.log(`platform uid: ${uid}`);
+    }
+  } else {
+    fail(
+      "platform uid: could not read PLATFORM_UID from config.rs or the platform passwd/group entry from the Dockerfile"
+    );
+  }
+
   // Floating image lines: bun must agree across stages (ui-build on full
   // debian, the runtime on slim), and the rust line must stay a single pin —
   // neither may silently split into two versions.

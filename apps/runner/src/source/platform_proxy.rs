@@ -100,10 +100,15 @@ pub async fn ensure_platform_proxy(
     deploy_env: &[(String, String)],
 ) -> anyhow::Result<bool> {
     let token = platform_proxy_token(pool, cfg).await?;
+    // The platform proxy calls back into the runner over the runner's own
+    // loopback listener, not the hairpinned public API origin: same router,
+    // same token-in-body auth, and no public egress for the platform uid.
+    // (Per-fleet proxies keep the public origin — tenant uids cannot dial
+    // the runner's loopback in enforcing tenancies.)
     let render = crate::void::void_proxy::render_platform_proxy(
         &crate::void::void_proxy::PlatformProxyRenderCtx {
             proxy_token: &token,
-            api_origin: &cfg.public_api_origin(),
+            api_origin: &crate::source::platform::loopback_api_origin(cfg),
             operator: &cfg.void_proxy,
         },
     );
