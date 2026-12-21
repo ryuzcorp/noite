@@ -56,19 +56,19 @@ impl FakeNode {
         };
         let app = Router::new()
             .route(
-                "/_cello/artifacts/v1/namespaces/:ns/repos",
+                "/_cello/artifacts/v1/namespaces/{ns}/repos",
                 post(create_repo),
             )
             .route(
-                "/_cello/artifacts/v1/namespaces/:ns/repos/:name",
+                "/_cello/artifacts/v1/namespaces/{ns}/repos/{name}",
                 get(repo_info).delete(delete_repo),
             )
             .route(
-                "/_cello/artifacts/v1/namespaces/:ns/repos/:name/refs",
+                "/_cello/artifacts/v1/namespaces/{ns}/repos/{name}/refs",
                 get(list_refs),
             )
             .route(
-                "/_cello/artifacts/v1/namespaces/:ns/repos/:name/import-bundle",
+                "/_cello/artifacts/v1/namespaces/{ns}/repos/{name}/import-bundle",
                 post(import_bundle),
             )
             .route("/git/{*path}", get(smart_http).post(smart_http))
@@ -92,6 +92,11 @@ impl FakeNode {
         self.port
     }
 
+    /// Base URL for both listeners.
+    pub fn base(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
     /// Bare repo dir for one project repo (created by create/import/seed).
     pub fn repo_dir(&self, ns: &str, name: &str) -> PathBuf {
         self.dir.join(ns).join(format!("{name}.git"))
@@ -105,9 +110,9 @@ impl FakeNode {
             return BTreeMap::new();
         }
         let out = std::process::Command::new("git")
-            .args(["for-each-ref", "--format=%(refname)%00%(objectname)", "refs/"])
             .arg("--git-dir")
             .arg(&bare)
+            .args(["for-each-ref", "--format=%(refname)%00%(objectname)", "refs/"])
             .output()
             .expect("for-each-ref");
         if !out.status.success() {
@@ -289,9 +294,9 @@ async fn list_refs(
         return contract_error(StatusCode::NOT_FOUND, "NOT_FOUND", "unknown repo");
     }
     let out = std::process::Command::new("git")
-        .args(["for-each-ref", "--format=%(refname)%00%(objectname)%00%(objecttype)", "refs/"])
         .arg("--git-dir")
         .arg(&bare)
+        .args(["for-each-ref", "--format=%(refname)%00%(objectname)%00%(objecttype)", "refs/"])
         .output()
         .expect("for-each-ref");
     if !out.status.success() {

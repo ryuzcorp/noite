@@ -764,15 +764,9 @@ pub(crate) async fn fetch_pinned(
     )
     .await?;
     let dir = format!("--git-dir={}", bare.display());
-    let known = exec::run_cmd(
-        "git",
-        &[&dir, "rev-parse", "-q", "--verify", &row.sha],
-        Some(work),
-        &[],
-        Duration::from_secs(10),
-    )
-    .await
-    .is_ok();
+    // `^{commit}` forces object resolution: a bare `--verify <sha>` echoes
+    // any well-formed sha without touching the object store.
+    let known = crate::deploy::fetch::rev_parse_commit(&dir, &row.sha).await;
     if !known {
         let token = platform::platform_operator_token(pool, cfg)
             .await
@@ -899,9 +893,25 @@ pub(crate) async fn delete_pin(
     cwd: &Path,
     build_id: &str,
 ) -> anyhow::Result<()> {
+    // A delete-only push carries no objects, but git still needs a repo
+    // context for discovery: seed a scratch bare repo under `cwd` so the
+    // push never depends on the ambient working directory being a checkout.
+    let scratch = cwd.join(format!("pin-del-{build_id}"));
+    let _ = std::fs::remove_dir_all(&scratch);
     exec::run_cmd(
         "git",
+        &["init", "--bare", "-q", &scratch.to_string_lossy()],
+        Some(cwd),
+        &[],
+        Duration::from_secs(60),
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("pin delete scratch failed: {e:#}"))?;
+    let out = exec::run_cmd(
+        "git",
         &[
+            "-C",
+            &scratch.to_string_lossy(),
             "-c",
             &format!("http.extraHeader={}", mirror::auth_header(token)),
             "-c",
@@ -919,7 +929,9 @@ pub(crate) async fn delete_pin(
         Duration::from_secs(60),
     )
     .await
-    .map_err(|e| anyhow::anyhow!("pin delete failed: {e:#}"))?;
+    .map_err(|e| anyhow::anyhow!("pin delete failed: {e:#}"));
+    let _ = std::fs::remove_dir_all(&scratch);
+    out?;
     Ok(())
 }
 
@@ -957,6 +969,214 @@ impl BuildLog for RowLog<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::tests::Harness;
+    use crate::transfer::fakenode::FakeNode;
+
+    /// Pin, fetch and unpin through the hermetic fake node: the admission
+    /// push lands a hidden ref carrying the exact sha (with the admin
+    /// policy), the worker fetches that sha into a private mirror, and the
+    /// terminal cleanup deletes the ref again.
+    #[tokio::test]
+    async fn pin_fetch_and_unpin_round_trip_through_fake_node() {
+        let node = FakeNode::spawn().await;
+        let port = node.port();
+        let h = Harness::with_config(move |cfg| {
+            cfg.source_enabled = true;
+            cfg.source_listen_port = port;
+            cfg.source_internal_port = port;
+        })
+        .await;
+        let app = h.seed_app("builds-pin-rt").await;
+        // A local bare repo holding one commit, standing in for the draft
+        // mirror the admission resolved.
+        let work = h.dir.join("pin-rt");
+        std::fs::create_dir_all(&work).unwrap();
+        let seed = work.join("seed");
+        std::fs::create_dir_all(&seed).unwrap();
+        std::fs::write(seed.join("main.ts"), "export const a = 1;\n").unwrap();
+        blocking_git(&seed, &["init", "-q", "--initial-branch=main", "."]);
+        blocking_git(&seed, &["add", "-A"]);
+        blocking_git(&seed, &["commit", "-qm", "seed"]);
+        let sha = blocking_git(&seed, &["rev-parse", "HEAD"]);
+        let bare = work.join("mirror.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        blocking_git(&seed, &["init", "--bare", "-q", bare.to_str().unwrap()]);
+        blocking_git(
+            &bare,
+            &[
+                "fetch",
+                "--quiet",
+                seed.to_str().unwrap(),
+                "+refs/heads/main:refs/heads/main",
+            ],
+        );
+
+        let build_id = crate::models::new_id();
+        pin_input(&h.state.pool, &h.state.config, &app.id, &bare, &build_id, &sha)
+            .await
+            .expect("pin pushes the sha to a hidden ref");
+        let repo = identity::repo_name(&app.id);
+        assert_eq!(
+            node.refs("noite", &repo).get(&pin_ref(&build_id)).map(String::as_str),
+            Some(sha.as_str()),
+            "the pin carries the exact sha"
+        );
+        assert!(
+            node.seen_policies().iter().any(|(_, policy)| policy == "any"),
+            "the pin push carries the admin policy"
+        );
+
+        // The worker fetches exactly the pinned sha into a private mirror.
+        let row = BuildRow {
+            id: build_id.clone(),
+            project_id: app.id.clone(),
+            source_ref: "refs/drafts/d1".to_string(),
+            sha: sha.clone(),
+            input_key: pin_ref(&build_id),
+            status: "running".to_string(),
+            error: None,
+            log: String::new(),
+            log_truncated: 0,
+            log_seq_base: 0,
+            created_at: now_iso(),
+            updated_at: now_iso(),
+            started_at: None,
+            finished_at: None,
+        };
+        let fetch_work = work.join("fetch");
+        std::fs::create_dir_all(&fetch_work).unwrap();
+        let src = fetch_pinned(&h.state.pool, &h.state.config, &row, &fetch_work)
+            .await
+            .expect("the pinned sha fetches from the node");
+        assert_eq!(
+            std::fs::read_to_string(src.join("main.ts")).unwrap(),
+            "export const a = 1;\n"
+        );
+
+        // Terminal cleanup deletes the pin; a second delete converges.
+        unpin_input(&h.state.pool, &h.state.config, &app.id, &build_id)
+            .await
+            .expect("unpin deletes the ref");
+        assert!(
+            !node.refs("noite", &repo).contains_key(&pin_ref(&build_id)),
+            "the pin ref is gone"
+        );
+        unpin_input(&h.state.pool, &h.state.config, &app.id, &build_id)
+            .await
+            .expect("a second unpin converges");
+    }
+
+    /// Real-node pin round trip (`CELLO_BIN`): pin a sha, fetch it by hash
+    /// while the pin is live, check out exactly the pinned tree, then
+    /// delete the pin (twice: the delete converges). Skips without a binary.
+    #[tokio::test]
+    async fn pin_fetch_and_unpin_round_trip_on_the_real_node() {
+        let Some(bin) = crate::source::tests::real_node_bin() else {
+            eprintln!("SKIP pin round trip: set CELLO_BIN to a 0.8 artifacts-host cello binary");
+            return;
+        };
+        let _ = bin;
+        let listen = crate::source::tests::free_port();
+        let internal = crate::source::tests::free_port();
+        let h = Harness::with_config(move |cfg| {
+            cfg.source_enabled = true;
+            cfg.source_listen_port = listen;
+            cfg.source_internal_port = internal;
+        })
+        .await;
+        // The runner's sealed token must equal the node's operator token.
+        let token = crate::source::platform::platform_operator_token(&h.state.pool, &h.state.config)
+            .await
+            .expect("harness token");
+        let Some(_node) =
+            crate::source::tests::boot_real_node_with_token(listen, internal, &token).await
+        else {
+            eprintln!("SKIP pin round trip: node never became ready");
+            return;
+        };
+        let app = h.seed_app("builds-real-pin").await;
+        let work = h.dir.join("pin-real");
+        std::fs::create_dir_all(&work).unwrap();
+        let seed = work.join("seed");
+        std::fs::create_dir_all(&seed).unwrap();
+        std::fs::write(seed.join("main.ts"), "export const a = 1;\n").unwrap();
+        blocking_git(&seed, &["init", "-q", "--initial-branch=main", "."]);
+        blocking_git(&seed, &["add", "-A"]);
+        blocking_git(&seed, &["commit", "-qm", "seed"]);
+        let sha = blocking_git(&seed, &["rev-parse", "HEAD"]);
+        let bare = work.join("mirror.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        blocking_git(&seed, &["init", "--bare", "-q", bare.to_str().unwrap()]);
+        blocking_git(
+            &bare,
+            &[
+                "fetch",
+                "--quiet",
+                seed.to_str().unwrap(),
+                "+refs/heads/main:refs/heads/main",
+            ],
+        );
+
+        let build_id = crate::models::new_id();
+        pin_input(&h.state.pool, &h.state.config, &app.id, &bare, &build_id, &sha)
+            .await
+            .expect("pin pushes the sha to a hidden ref");
+        let row = BuildRow {
+            id: build_id.clone(),
+            project_id: app.id.clone(),
+            source_ref: "refs/drafts/d1".to_string(),
+            sha: sha.clone(),
+            input_key: pin_ref(&build_id),
+            status: "running".to_string(),
+            error: None,
+            log: String::new(),
+            log_truncated: 0,
+            log_seq_base: 0,
+            created_at: now_iso(),
+            updated_at: now_iso(),
+            started_at: None,
+            finished_at: None,
+        };
+        let fetch_work = work.join("fetch");
+        std::fs::create_dir_all(&fetch_work).unwrap();
+        // The worker fetches while the pin is live (pins are deleted only
+        // after the row turns terminal), exactly like the deploy fetch path.
+        let src = fetch_pinned(&h.state.pool, &h.state.config, &row, &fetch_work)
+            .await
+            .expect("the pinned sha fetches from the node");
+        assert_eq!(
+            std::fs::read_to_string(src.join("main.ts")).unwrap(),
+            "export const a = 1;\n"
+        );
+        // Terminal cleanup deletes the pin; a second delete converges.
+        unpin_input(&h.state.pool, &h.state.config, &app.id, &build_id)
+            .await
+            .expect("unpin deletes the ref");
+        unpin_input(&h.state.pool, &h.state.config, &app.id, &build_id)
+            .await
+            .expect("a second unpin converges");
+    }
+
+    /// Blocking git for tests: the runner's `run_cmd` is async (it reaps
+    /// process groups), so shell out directly with a fixed identity.
+    fn blocking_git(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .unwrap_or_else(|e| panic!("git {args:?}: {e}"));
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
 
     #[test]
     fn bounded_log_advances_seq_base_by_dropped_lines() {

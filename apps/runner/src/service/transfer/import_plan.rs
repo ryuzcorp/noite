@@ -649,7 +649,8 @@ pub(crate) struct Spooled {
 /// Map every artifact object to its destination key. Cell/owner, R2 and both
 /// KV blob families are the verifier's classified view of the manifest; each
 /// entry keeps its fleet-relative source key. The project document becomes
-/// database rows and the git bundle goes through the WAL, so neither is an S3
+/// database rows and the git bundle installs into the destination's node
+/// repo, so neither is an S3
 /// install key.
 pub(crate) fn plan_objects(
     verified: &VerifiedTransfer,

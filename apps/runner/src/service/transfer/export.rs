@@ -434,7 +434,7 @@ pub(crate) struct Manifest {
 /// Typed failure inside the export body. Transport problems are `Internal`;
 /// every data mismatch is a stable 409 code.
 #[derive(Debug)]
-enum Failure {
+pub(crate) enum Failure {
     Transfer(transfer::TransferError),
     OwnerMissing {
         cell: String,
@@ -1664,7 +1664,7 @@ async fn run_inner(
     })
 }
 
-async fn export_git(
+pub(crate) async fn export_git(
     state: &AppState,
     app: &App,
     dest_store: &transfer::Store,

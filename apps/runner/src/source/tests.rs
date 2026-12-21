@@ -31,7 +31,7 @@ use super::{identity, mirror, receiver};
 
 /// `Some(path)` when a real node can boot: `CELLO_BIN` names an executable
 /// cello binary and `git` answers `--version`. `None` = skip the test.
-fn real_node_bin() -> Option<PathBuf> {
+pub(crate) fn real_node_bin() -> Option<PathBuf> {
     let raw = std::env::var("CELLO_BIN").ok()?;
     if raw.trim().is_empty() {
         return None;
@@ -50,7 +50,7 @@ fn real_node_bin() -> Option<PathBuf> {
     Some(path)
 }
 
-fn free_port() -> u16 {
+pub(crate) fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .expect("loopback bind")
         .local_addr()
@@ -63,7 +63,7 @@ fn free_port() -> u16 {
 /// `GET` (+ `Range`), `DELETE`, ListObjectsV2 (`prefix`, `delimiter=/`),
 /// and batch `?delete`. Auth is ignored (loopback test double).
 #[derive(Clone, Default)]
-struct StubS3 {
+pub(crate) struct StubS3 {
     objects: Arc<Mutex<HashMap<String, Vec<u8>>>>,
 }
 
@@ -238,7 +238,7 @@ async fn s3_handler(
     }
 }
 
-async fn spawn_stub_s3() -> (String, StubS3) {
+pub(crate) async fn spawn_stub_s3() -> (String, StubS3) {
     let stub = StubS3::default();
     let app = Router::new()
         .route(
@@ -294,7 +294,7 @@ async fn spawn_sink() -> (String, Sink) {
 /// S3 and webhook sink servers live on this test's runtime, and a blocked
 /// worker stalls the node's bucket reads mid-push (rewrite lookup times
 /// out, the push 401s). Every subprocess goes through the blocking pool.
-async fn git_output(dir: &Path, args: &[&str]) -> std::process::Output {
+pub(crate) async fn git_output(dir: &Path, args: &[&str]) -> std::process::Output {
     let dir = dir.to_path_buf();
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     tokio::task::spawn_blocking(move || {
@@ -315,7 +315,7 @@ async fn git_output(dir: &Path, args: &[&str]) -> std::process::Output {
     .expect("git task")
 }
 
-async fn git(dir: &Path, args: &[&str]) -> Vec<u8> {
+pub(crate) async fn git(dir: &Path, args: &[&str]) -> Vec<u8> {
     let out = git_output(dir, args).await;
     assert!(
         out.status.success(),
@@ -592,6 +592,108 @@ async fn platform_round_trip_push_webhook_fetch() {
         "admin push moved main to {diverged}: {tip}"
     );
     let _ = std::fs::remove_dir_all(&work);
+}
+
+/// A booted real platform node, shared by other slices' `CELLO_BIN`
+/// integration tests. The node serves the host control API with no Worker
+/// deployment; holding the value keeps the child (and its temp work dir)
+/// alive. No webhook sink: without webhook env the node simply emits
+/// nothing, which pin/fetch/export/import flows never need.
+pub(crate) struct BootedNode {
+    pub listen: u16,
+    pub internal: u16,
+    pub work: PathBuf,
+    _s3: StubS3,
+    _child: ChildProc,
+}
+
+struct ChildProc(std::process::Child);
+impl Drop for ChildProc {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Drop for BootedNode {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.work);
+    }
+}
+
+/// Boot the node on chosen ports with the caller's operator token: the
+/// runner's sealed token must equal the node's, so tests that drive the
+/// runner's own platform calls boot with the harness token.
+/// `None` = skip the test (no binary), so unit runs stay hermetic.
+pub(crate) async fn boot_real_node_with_token(
+    listen: u16,
+    internal: u16,
+    token: &str,
+) -> Option<BootedNode> {
+    let bin = real_node_bin()?;
+    let token = token.to_string();
+    let (s3_endpoint, s3) = spawn_stub_s3().await;
+    let work = std::env::temp_dir().join(format!("noite-node-it-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).expect("work");
+    // The node spills bundles under TMPDIR and never creates it itself.
+    std::fs::create_dir_all(work.join("tmp")).expect("tmp");
+    let child = std::process::Command::new(&bin)
+        .arg("--bucket")
+        .arg("s3://it/platform")
+        .arg("--endpoint")
+        .arg(&s3_endpoint)
+        .arg("--region")
+        .arg("us-east-1")
+        .arg("--listen")
+        .arg(format!("127.0.0.1:{listen}"))
+        .arg("--internal-listen")
+        .arg(format!("127.0.0.1:{internal}"))
+        .arg("--advertise")
+        .arg(format!("127.0.0.1:{internal}"))
+        .arg("--require-drain-proof")
+        // A storage node serves the host API with no Worker deployment;
+        // without this the boot idles on the deployment pointer.
+        .arg("--no-deployment")
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", work.join("home"))
+        .env("TMPDIR", work.join("tmp"))
+        .env("AWS_ACCESS_KEY_ID", "it")
+        .env("AWS_SECRET_ACCESS_KEY", "it")
+        .env("AWS_REGION", "us-east-1")
+        .env("S3_ENDPOINT", &s3_endpoint)
+        .env("CELLO_WATCH", work.join("data"))
+        .env("CELLO_DURABILITY", "bucket")
+        .env("CELLO_OPERATOR_TOKEN", &token)
+        .env("CELLO_ARTIFACTS_URL", format!("http://127.0.0.1:{listen}"))
+        .env("CELLO_ARTIFACTS_MAX_PUSH_BYTES", "33554432")
+        .env("CELLO_TTL_MS", "600000")
+        .env("RUST_LOG", "error")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn cello");
+    let client = ArtifactsHost::new(&format!("http://127.0.0.1:{internal}"), &token);
+    // Readiness: the control API answers once the node is up and authed.
+    // No sleep pacing (a paused clock would break this real subprocess).
+    let ready = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if client.list_repos(NAMESPACE, 1, None).await.is_ok() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(ready.is_ok(), "platform node never became ready");
+    Some(BootedNode {
+        listen,
+        internal,
+        work,
+        _s3: s3,
+        _child: ChildProc(child),
+    })
 }
 
 #[test]

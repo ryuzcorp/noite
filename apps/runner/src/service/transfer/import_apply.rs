@@ -1051,26 +1051,9 @@ async fn git_refs(bare: &Path) -> Result<BTreeMap<String, String>, Failure> {
     Ok(refs)
 }
 
-async fn head_sha(bare: &Path) -> Result<Option<String>, Failure> {
-    let output = exec::run_cmd_output(
-        "git",
-        &["rev-parse", "--verify", "--quiet", "HEAD"],
-        Some(bare),
-        &[],
-        Duration::from_secs(30),
-    )
-    .await
-    .map_err(git_internal)?;
-    if !output.status.success() {
-        return Ok(None);
-    }
-    let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    Ok((!sha.is_empty()).then_some(sha))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::api::tests::Harness;
     use crate::service::transfer::import::test_support::*;
 
     use axum::body::Body;
@@ -1083,7 +1066,7 @@ mod tests {
 
     #[tokio::test]
     async fn import_installs_the_verified_artifact_and_leaves_the_project_held() {
-        let (h, endpoint, artifacts, _node) = artifact_harness().await;
+        let (h, endpoint, artifacts, node) = artifact_harness().await;
         let (receipt, dest, source_sha) = export_fixture(&h, &endpoint, &artifacts).await;
         let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
         let body = import_body(&endpoint, &receipt);
@@ -1155,14 +1138,13 @@ mod tests {
             "{error}"
         );
 
-        // Git: the manifest refs and HEAD are installed.
-        let mirror = h.state.wal.ensure_synced("shop").await.unwrap();
-        let refs = git_refs(&mirror).await.unwrap();
-        assert_eq!(refs["refs/heads/main"], source_sha);
-        assert_eq!(
-            head_sha(&mirror).await.unwrap().as_deref(),
-            Some(source_sha.as_str())
-        );
+        // Git: the manifest refs are installed on the destination's node
+        // repo (the node has no HEAD file; the manifest HEAD is verified
+        // against the installed refs at install time).
+        let repo = crate::source::identity::repo_name(&dest.id);
+        let refs = node.refs("noite", &repo);
+        assert_eq!(refs.get("refs/heads/main").map(String::as_str), Some(source_sha.as_str()));
+        assert_eq!(refs.len(), 1, "only the manifest ref is installed: {refs:?}");
 
         // Still held, never activated, and no serving/route state was added:
         // no deploy row and no fleet. The tip watcher must not start one.
@@ -1437,7 +1419,7 @@ mod tests {
 
     #[tokio::test]
     async fn imports_a_refs_only_export_without_a_declared_head() {
-        let (h, endpoint, artifacts, _node) = artifact_harness().await;
+        let (h, endpoint, artifacts, node) = artifact_harness().await;
         let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
         let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
         let bundle_key = artifact_manifest(&artifacts)["git"]["key"]
@@ -1481,23 +1463,153 @@ mod tests {
         let (status, imported) = call_import(&h, &token, &dest, body).await;
         assert_eq!(status, StatusCode::OK, "{imported}");
         assert!(imported["git"]["head"].is_null(), "{imported}");
-        let mirror = h.state.wal.ensure_synced("shop").await.unwrap();
-        let refs = git_refs(&mirror).await.unwrap();
+        let repo = crate::source::identity::repo_name(&dest.id);
+        let refs = node.refs("noite", &repo);
         assert!(refs.contains_key("refs/heads/main"), "{refs:?}");
+    }
+
+    /// Real-node export→import (`CELLO_BIN`): a project with branched
+    /// history exports to a bundle through the prod path and imports into a
+    /// fresh repo with identical refs. Skips without a binary.
+    #[tokio::test]
+    async fn export_import_round_trip_on_the_real_node() {
+        let Some(bin) = crate::source::tests::real_node_bin() else {
+            eprintln!("SKIP export/import round trip: set CELLO_BIN to a 0.8 artifacts-host cello binary");
+            return;
+        };
+        let _ = bin;
+        let listen = crate::source::tests::free_port();
+        let internal = crate::source::tests::free_port();
+        let h = Harness::with_config(move |cfg| {
+            cfg.source_enabled = true;
+            cfg.source_listen_port = listen;
+            cfg.source_internal_port = internal;
+        })
+        .await;
+        // The runner's sealed token must equal the node's operator token.
+        let token = crate::source::platform::platform_operator_token(&h.state.pool, &h.state.config)
+            .await
+            .expect("harness token");
+        let Some(_node) =
+            crate::source::tests::boot_real_node_with_token(listen, internal, &token).await
+        else {
+            eprintln!("SKIP export/import round trip: node never became ready");
+            return;
+        };
+        let app = h.seed_app("shop-real").await;
+        let host = crate::source::client::ArtifactsHost::new(
+            &format!("http://127.0.0.1:{internal}"),
+            &token,
+        );
+        let name = crate::source::identity::repo_name(&app.id);
+        host.create_repo("noite", &name, "main").await.unwrap();
+        // Branched history: two commits on main, one on a feature branch.
+        let work = h.dir.join("real-work");
+        std::fs::create_dir_all(&work).unwrap();
+        git(&h, &work, &["init", "-q", "--initial-branch=main", "."]);
+        std::fs::write(work.join("a.txt"), "a\n").unwrap();
+        git(&h, &work, &["add", "-A"]);
+        git(&h, &work, &["commit", "-qm", "one"]);
+        std::fs::write(work.join("b.txt"), "b\n").unwrap();
+        git(&h, &work, &["add", "-A"]);
+        git(&h, &work, &["commit", "-qm", "two"]);
+        git(&h, &work, &["checkout", "-qb", "feature"]);
+        std::fs::write(work.join("c.txt"), "c\n").unwrap();
+        git(&h, &work, &["add", "-A"]);
+        git(&h, &work, &["commit", "-qm", "three"]);
+        let remote = crate::source::client::ArtifactsHost::git_remote(
+            &format!("http://127.0.0.1:{listen}"),
+            "noite",
+            &name,
+        );
+        let push = std::process::Command::new("git")
+            .args([
+                "-c",
+                &format!("http.extraHeader=Authorization: Bearer {token}"),
+                "-c",
+                "http.extraHeader=X-Artifacts-Push-Policy: any",
+                "push",
+                "--quiet",
+                &remote,
+                "+refs/heads/main:refs/heads/main",
+                "+refs/heads/feature:refs/heads/feature",
+            ])
+            .current_dir(&work)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .expect("seed push");
+        assert!(
+            push.status.success(),
+            "seed push: {}",
+            String::from_utf8_lossy(&push.stderr)
+        );
+        // Export through the prod path: node fetch, bundle, stub-S3 upload.
+        let spool = h.dir.join("real-spool");
+        std::fs::create_dir_all(&spool).unwrap();
+        let dest_store = crate::transfer::transfer::Store::new(
+            h.state.config.s3_endpoint.clone(),
+            "artifact".to_string(),
+            "us-east-1".to_string(),
+        );
+        let dest_keys = crate::transfer::transfer::Keys::runner(&h.state.config);
+        let (view, _) = crate::service::transfer::export::export_git(
+            &h.state,
+            &app,
+            &dest_store,
+            &dest_keys,
+            "git/shop-real.bundle".to_string(),
+            &spool,
+        )
+        .await
+        .expect("export from the node");
+        assert_eq!(view.state, "exported");
+        assert_eq!(view.refs.len(), 2, "both branches travel: {:?}", view.refs);
+        // Import into a fresh project repo through the real import-bundle
+        // API, then prove the node serves exactly the manifest refs.
+        let dest = h.seed_app("shop-real-dest").await;
+        let dname = crate::source::identity::repo_name(&dest.id);
+        host.create_repo("noite", &dname, "main").await.unwrap();
+        let bundle_path = spool.join("round-trip.bundle");
+        crate::transfer::transfer::fetch_to_file(
+            &dest_store,
+            &dest_keys,
+            "git/shop-real.bundle",
+            &bundle_path,
+        )
+        .await
+        .expect("bundle download");
+        let bytes = std::fs::read(&bundle_path).unwrap();
+        host.import_bundle("noite", &dname, bytes)
+            .await
+            .expect("import bundle");
+        let installed: std::collections::BTreeMap<String, String> = host
+            .list_refs("noite", &dname, None)
+            .await
+            .expect("list refs")
+            .refs
+            .into_iter()
+            .map(|r| (r.name, r.hash))
+            .collect();
+        assert_eq!(installed, view.refs, "refs are equal after import");
+        let head = view.head.expect("default branch tip is recorded");
+        assert!(
+            installed.values().any(|sha| sha == &head),
+            "the manifest HEAD is a tip of the installed refs"
+        );
     }
 
     #[tokio::test]
     async fn an_empty_git_artifact_clears_a_pre_existing_mirror() {
-        let (h, endpoint, artifacts, _node) = artifact_harness().await;
+        let (h, endpoint, artifacts, node) = artifact_harness().await;
         let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
         let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
-        // A local mirror from a deleted/abandoned project with the same slug.
-        // The fixture's work dirs are reused per harness; start clean.
-        let _ = std::fs::remove_dir_all(h.dir.join("git-work"));
-        let _ = std::fs::remove_dir_all(h.dir.join("git-empty"));
+        // A source repo orphan from a deleted project with the same id, plus
+        // a legacy local mirror dir.
         seed_git(&h, &dest).await;
+        let repo = crate::source::identity::repo_name(&dest.id);
+        assert!(node.refs("noite", &repo).contains_key("refs/heads/main"));
         let bare = crate::git::git_http::http_bare(&h.state.config, &dest.slug);
-        assert!(bare.exists());
+        std::fs::create_dir_all(&bare).unwrap();
 
         let mut no_git = receipt.clone();
         let manifest = rewrite_manifest(&artifacts, &mut no_git, |manifest| {
@@ -1524,6 +1636,10 @@ mod tests {
         body["operationKey"] = json!("import-no-git");
         let (status, imported) = call_import(&h, &token, &dest, body).await;
         assert_eq!(status, StatusCode::OK, "{imported}");
+        assert!(
+            node.refs("noite", &repo).is_empty(),
+            "an empty artifact must not leave the orphan source repo"
+        );
         assert!(
             !bare.exists(),
             "an empty artifact must not leave a pre-existing git mirror"

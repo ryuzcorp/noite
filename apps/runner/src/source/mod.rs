@@ -27,4 +27,4 @@ pub mod platform;
 pub mod proxy;
 pub mod receiver;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
