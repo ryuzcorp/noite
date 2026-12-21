@@ -693,6 +693,38 @@
         },
         "type": "object"
       },
+      "ClosestWindowBody": {
+        "description": "The file window a zero-match edit most resembles: 1-based inclusive\nline numbers with the window rendered as numbered text.",
+        "properties": {
+          "endLine": {
+            "description": "Last line shown (1-based, inclusive).",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "startLine": {
+            "description": "First line of the window (1-based).",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "text": {
+            "description": "The window as `N│ line` text.",
+            "type": "string"
+          },
+          "whitespaceOnly": {
+            "description": "The window matches `old` once whitespace is ignored: the fix is\n`line_edits`, not a retried exact edit.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "startLine",
+          "endLine",
+          "text",
+          "whitespaceOnly"
+        ],
+        "type": "object"
+      },
       "CommitAuthor": {
         "description": "The commit's author: Outer passes the agent identity through.",
         "properties": {
@@ -762,6 +794,282 @@
           "new"
         ],
         "type": "object"
+      },
+      "CommitErrorBody": {
+        "description": "The `{code, message}` shape a commit refusal renders (which the\ntransport edge passes through untouched), plus the optional\nmachine-readable `details` object for typed commit-op refusals.",
+        "properties": {
+          "code": {
+            "description": "The machine-stable code the caller matches on.",
+            "type": "string"
+          },
+          "details": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CommitErrorDetails",
+                "description": "Machine-readable refusal facts, for typed commit-op refusals only."
+              }
+            ]
+          },
+          "message": {
+            "description": "The human refusal text, rendered from the same typed value.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "type": "object"
+      },
+      "CommitErrorDetails": {
+        "description": "Machine-readable facts for a commit-op refusal: the same typed value\nthe message renders, so the client retries from `details` instead of\nparsing prose. `kind` distinguishes refusals that share the generic\n`invalid_argument` code; fields are camelCase like the rest of v1.",
+        "oneOf": [
+          {
+            "description": "The ref moved since the caller read it: retry against `current`.",
+            "properties": {
+              "current": {
+                "description": "The ref's current tip (`None` when the ref still does not exist).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "expected": {
+                "description": "The tip the caller expected.",
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "tip_moved"
+                ],
+                "type": "string"
+              },
+              "ref": {
+                "description": "The ref the caller tried to move.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "ref",
+              "expected",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A per-file blob pin went stale: re-read and retry with `current`\n(`None` means the file is now absent).",
+            "properties": {
+              "current": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "expected": {
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "blob_conflict"
+                ],
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "expected",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Exact-match edits that failed, in request order, with the match\ncount (and the closest window for zero matches) per edit.",
+            "properties": {
+              "failures": {
+                "items": {
+                  "$ref": "#/components/schemas/EditFailureBody"
+                },
+                "type": "array"
+              },
+              "kind": {
+                "enum": [
+                  "edit_mismatches"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "failures",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A line-range replacement past the end of the file.",
+            "properties": {
+              "endLine": {
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "enum": [
+                  "line_range_out_of_range"
+                ],
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              },
+              "startLine": {
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "total": {
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "path",
+              "startLine",
+              "endLine",
+              "total",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "An insertion past the end of the file.",
+            "properties": {
+              "afterLine": {
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "enum": [
+                  "insert_out_of_range"
+                ],
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              },
+              "total": {
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "path",
+              "afterLine",
+              "total",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Two line edits on one file overlap (or an insert lands inside a\nreplaced range).",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "overlapping_lines"
+                ],
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "One patch hunk did not apply.",
+            "properties": {
+              "file": {
+                "type": "string"
+              },
+              "hunk": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "enum": [
+                  "patch_reject"
+                ],
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "file",
+              "hunk",
+              "reason",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "An op read a base file that is not there.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "file_not_found"
+                ],
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A caller-supplied base (`parent`, `fromSha` or `copyTreeFrom`) does\nnot resolve. `current` is the ref's tip (`None` when the ref\nstarts empty) — the message names it too, so `details` reveals\nnothing the message withholds.",
+            "properties": {
+              "base": {
+                "type": "string"
+              },
+              "current": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "enum": [
+                  "unknown_base"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "base",
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "CommitInsert": {
         "description": "One insertion after a line: `afterLine` 0 is the top of the file,\n`afterLine` N (the file's line count) appends.",
@@ -1969,6 +2277,42 @@
         "required": [
           "name",
           "className"
+        ],
+        "type": "object"
+      },
+      "EditFailureBody": {
+        "description": "One exact-match edit that failed, in request order: the index into the\nrequest's `edits`, the match count, and — for zero matches the caller\ncould read — the closest file window.",
+        "properties": {
+          "closest": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ClosestWindowBody",
+                "description": "The best-matching window, for zero matches only. Absent without\n`project:read`: the message withholds it there too, so `details`\nnever reveals more than the message does for the same caller."
+              }
+            ]
+          },
+          "index": {
+            "description": "Index into the request's `edits` array (0-based).",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "matches": {
+            "description": "How many times `old` occurred in the base file.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "description": "Repo-relative path of the file the edit targeted.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "index",
+          "path",
+          "matches"
         ],
         "type": "object"
       },
@@ -10314,13 +10658,34 @@
             "description": "The created commit"
           },
           "400": {
-            "description": "Coded `invalid_argument` with the refusal detail the caller retries from"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommitErrorBody"
+                }
+              }
+            },
+            "description": "Coded `invalid_argument` with the refusal detail the caller retries from, plus a machine-readable `details` object (`kind` plus the refusal facts)"
           },
           "404": {
-            "description": "Coded `not_found` naming the missing base file"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommitErrorBody"
+                }
+              }
+            },
+            "description": "Coded `not_found` naming the missing base file, plus a machine-readable `details` object"
           },
           "409": {
-            "description": "Coded `tip_moved`, `blob_conflict` or `idempotency_key_mismatch`"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommitErrorBody"
+                }
+              }
+            },
+            "description": "Coded `tip_moved`, `blob_conflict` or `idempotency_key_mismatch` (`details` on the first two)"
           },
           "429": {
             "description": "Per-principal-per-project mutation budget spent; retry after `Retry-After`"

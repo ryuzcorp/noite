@@ -56,7 +56,7 @@ use crate::models::{now_iso, App};
 use crate::service::git::{Archive, ArchiveBody};
 use crate::AppState;
 use crate::{
-    deploy::{source, web_commit},
+    deploy::{commit_ops::CommitRefusal, source, web_commit},
     git::{forge, git_http, git_identity},
     host::exec,
 };
@@ -150,20 +150,300 @@ fn forge_error(e: anyhow::Error) -> ApiError {
 /// file a coded 404 (`not_found`, naming the path), and every other refusal
 /// — caps, shapes, edit mismatches, out-of-range lines, patch rejects — a
 /// coded 400 (`invalid_argument`) carrying the full refusal text the agent
-/// retries from. The codes render as `{code, message}` JSON so the
-/// transport edge passes them through untouched.
-fn commit_error(e: anyhow::Error) -> ApiError {
+/// retries from. Refusals the engine reports as a typed
+/// [`CommitRefusal`] also render a machine-readable `details` object built
+/// from the same typed value (never parsed from the message), so the
+/// client never matches on prose. Codes without `details` keep rendering
+/// exactly as before.
+fn commit_error(e: anyhow::Error, can_read: bool) -> CommitFailure {
+    if let Some(refusal) = e.downcast_ref::<CommitRefusal>() {
+        let message = refusal.to_string();
+        let (api, details) = match refusal {
+            CommitRefusal::TipMoved {
+                refname,
+                current,
+                expected,
+            } => (
+                ApiError::conflict_code("tip_moved", message),
+                CommitErrorDetails::TipMoved {
+                    r#ref: refname.clone(),
+                    current: current.clone(),
+                    expected: expected.clone(),
+                },
+            ),
+            CommitRefusal::BlobConflict {
+                path,
+                expected,
+                current,
+            } => (
+                ApiError::conflict_code("blob_conflict", message),
+                CommitErrorDetails::BlobConflict {
+                    path: path.clone(),
+                    expected: expected.clone(),
+                    current: current.clone(),
+                },
+            ),
+            CommitRefusal::EditMismatches { failures } => (
+                ApiError::bad_code("invalid_argument", message),
+                CommitErrorDetails::EditMismatches {
+                    failures: failures
+                        .iter()
+                        .map(|f| EditFailureBody {
+                            index: f.index,
+                            path: f.path.clone(),
+                            matches: f.matches,
+                            closest: (can_read).then(|| f.closest.clone()).flatten().map(|c| {
+                                ClosestWindowBody {
+                                    start_line: c.start_line,
+                                    end_line: c.end_line,
+                                    text: c.text.clone(),
+                                    whitespace_only: c.whitespace_only,
+                                }
+                            }),
+                        })
+                        .collect(),
+                },
+            ),
+            CommitRefusal::LineRangeOutOfRange {
+                path,
+                start_line,
+                end_line,
+                total,
+            } => (
+                ApiError::bad_code("invalid_argument", message),
+                CommitErrorDetails::LineRangeOutOfRange {
+                    path: path.clone(),
+                    start_line: *start_line,
+                    end_line: *end_line,
+                    total: *total,
+                },
+            ),
+            CommitRefusal::InsertOutOfRange {
+                path,
+                after_line,
+                total,
+            } => (
+                ApiError::bad_code("invalid_argument", message),
+                CommitErrorDetails::InsertOutOfRange {
+                    path: path.clone(),
+                    after_line: *after_line,
+                    total: *total,
+                },
+            ),
+            CommitRefusal::OverlappingLines { path } => (
+                ApiError::bad_code("invalid_argument", message),
+                CommitErrorDetails::OverlappingLines { path: path.clone() },
+            ),
+            CommitRefusal::PatchReject { file, hunk, reason } => (
+                ApiError::bad_code("invalid_argument", message),
+                CommitErrorDetails::PatchReject {
+                    file: file.clone(),
+                    hunk: *hunk,
+                    reason: reason.clone(),
+                },
+            ),
+            CommitRefusal::FileNotFound { path } => (
+                ApiError::not_found_code("not_found", message),
+                CommitErrorDetails::FileNotFound { path: path.clone() },
+            ),
+            CommitRefusal::UnknownBase { base, current } => (
+                ApiError::bad_code("invalid_argument", message),
+                CommitErrorDetails::UnknownBase {
+                    base: base.clone(),
+                    current: current.clone(),
+                },
+            ),
+        };
+        return CommitFailure {
+            api,
+            details: Some(Box::new(details)),
+        };
+    }
+    // Refusals the engine still reports as plain text (a publish CAS lost
+    // after the checks, caps and shapes): the historical substring
+    // vocabulary, unchanged and without `details`.
     let msg = format!("{e:#}");
     if msg.contains("tip moved") {
-        return ApiError::conflict_code("tip_moved", msg);
+        return ApiError::conflict_code("tip_moved", msg).into();
     }
     if msg.contains("blob conflict") {
-        return ApiError::conflict_code("blob_conflict", msg);
+        return ApiError::conflict_code("blob_conflict", msg).into();
     }
     if msg.contains("not found") {
-        return ApiError::not_found_code("not_found", msg);
+        return ApiError::not_found_code("not_found", msg).into();
     }
-    ApiError::bad_code("invalid_argument", msg)
+    ApiError::bad_code("invalid_argument", msg).into()
+}
+
+/// One exact-match edit that failed, in request order: the index into the
+/// request's `edits`, the match count, and — for zero matches the caller
+/// could read — the closest file window.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EditFailureBody {
+    /// Index into the request's `edits` array (0-based).
+    pub index: usize,
+    /// Repo-relative path of the file the edit targeted.
+    pub path: String,
+    /// How many times `old` occurred in the base file.
+    pub matches: usize,
+    /// The best-matching window, for zero matches only. Absent without
+    /// `project:read`: the message withholds it there too, so `details`
+    /// never reveals more than the message does for the same caller.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closest: Option<ClosestWindowBody>,
+}
+
+/// The file window a zero-match edit most resembles: 1-based inclusive
+/// line numbers with the window rendered as numbered text.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ClosestWindowBody {
+    /// First line of the window (1-based).
+    pub start_line: u64,
+    /// Last line shown (1-based, inclusive).
+    pub end_line: u64,
+    /// The window as `N│ line` text.
+    pub text: String,
+    /// The window matches `old` once whitespace is ignored: the fix is
+    /// `line_edits`, not a retried exact edit.
+    pub whitespace_only: bool,
+}
+
+/// Machine-readable facts for a commit-op refusal: the same typed value
+/// the message renders, so the client retries from `details` instead of
+/// parsing prose. `kind` distinguishes refusals that share the generic
+/// `invalid_argument` code; fields are camelCase like the rest of v1.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CommitErrorDetails {
+    /// The ref moved since the caller read it: retry against `current`.
+    #[serde(rename_all = "camelCase")]
+    TipMoved {
+        /// The ref the caller tried to move.
+        r#ref: String,
+        /// The ref's current tip (`None` when the ref still does not exist).
+        current: Option<String>,
+        /// The tip the caller expected.
+        expected: String,
+    },
+    /// A per-file blob pin went stale: re-read and retry with `current`
+    /// (`None` means the file is now absent).
+    #[serde(rename_all = "camelCase")]
+    BlobConflict {
+        path: String,
+        expected: String,
+        current: Option<String>,
+    },
+    /// Exact-match edits that failed, in request order, with the match
+    /// count (and the closest window for zero matches) per edit.
+    #[serde(rename_all = "camelCase")]
+    EditMismatches { failures: Vec<EditFailureBody> },
+    /// A line-range replacement past the end of the file.
+    #[serde(rename_all = "camelCase")]
+    LineRangeOutOfRange {
+        path: String,
+        start_line: u64,
+        end_line: u64,
+        total: u64,
+    },
+    /// An insertion past the end of the file.
+    #[serde(rename_all = "camelCase")]
+    InsertOutOfRange {
+        path: String,
+        after_line: u64,
+        total: u64,
+    },
+    /// Two line edits on one file overlap (or an insert lands inside a
+    /// replaced range).
+    #[serde(rename_all = "camelCase")]
+    OverlappingLines { path: String },
+    /// One patch hunk did not apply.
+    #[serde(rename_all = "camelCase")]
+    PatchReject {
+        file: String,
+        hunk: usize,
+        reason: String,
+    },
+    /// An op read a base file that is not there.
+    #[serde(rename_all = "camelCase")]
+    FileNotFound { path: String },
+    /// A caller-supplied base (`parent`, `fromSha` or `copyTreeFrom`) does
+    /// not resolve. `current` is the ref's tip (`None` when the ref
+    /// starts empty) — the message names it too, so `details` reveals
+    /// nothing the message withholds.
+    #[serde(rename_all = "camelCase")]
+    UnknownBase {
+        base: String,
+        current: Option<String>,
+    },
+}
+
+/// The `{code, message}` shape a commit refusal renders (which the
+/// transport edge passes through untouched), plus the optional
+/// machine-readable `details` object for typed commit-op refusals.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitErrorBody {
+    /// The machine-stable code the caller matches on.
+    pub code: String,
+    /// The human refusal text, rendered from the same typed value.
+    pub message: String,
+    /// Machine-readable refusal facts, for typed commit-op refusals only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<CommitErrorDetails>,
+}
+
+/// The failure of a commit mutation: the coded [`ApiError`] the route
+/// would have answered, plus — for commit-op refusals the engine reports
+/// as a typed [`CommitRefusal`] — the machine-readable
+/// [`CommitErrorDetails`] built from the same typed value. Renders
+/// exactly like the `ApiError` when there are no `details`, and
+/// `{code, message, details}` with them.
+pub struct CommitFailure {
+    api: ApiError,
+    details: Option<Box<CommitErrorDetails>>,
+}
+
+impl From<ApiError> for CommitFailure {
+    fn from(api: ApiError) -> Self {
+        Self { api, details: None }
+    }
+}
+
+impl CommitFailure {
+    /// Whether the wrapped error is a coded conflict: a lost
+    /// compare-and-swap converges to a concurrent winner instead of
+    /// answering bare.
+    fn is_conflict(&self) -> bool {
+        matches!(self.api, ApiError::ConflictCode { .. })
+    }
+}
+
+impl IntoResponse for CommitFailure {
+    fn into_response(self) -> Response {
+        let Some(details) = self.details else {
+            return self.api.into_response();
+        };
+        match self.api {
+            ApiError::ConflictCode { code, message } => (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({ "code": code, "message": message, "details": details })),
+            )
+                .into_response(),
+            ApiError::BadCode { code, message } => (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "code": code, "message": message, "details": details })),
+            )
+                .into_response(),
+            ApiError::NotFoundCode { code, message } => (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "code": code, "message": message, "details": details })),
+            )
+                .into_response(),
+            api => api.into_response(),
+        }
+    }
 }
 
 /// One file write: exactly one of `content` (UTF-8) or `contentBase64` (raw
@@ -608,6 +888,10 @@ pub fn commit_router(state: &AppState) -> Router<AppState> {
         CommitAuthor,
         CreateCommitBody,
         CommitCreated,
+        CommitErrorBody,
+        CommitErrorDetails,
+        EditFailureBody,
+        ClosestWindowBody,
         PromoteBody,
         Promoted,
         source::TreeResponse,
@@ -881,7 +1165,7 @@ pub async fn create_commit(
     access: &Access,
     project: &str,
     body: CreateCommitBody,
-) -> Result<(CommitCreated, bool), ApiError> {
+) -> Result<(CommitCreated, bool), CommitFailure> {
     let project = project.trim();
     if let Err(limited) = crate::service::git::mutation_rate_limit(access, project) {
         audit_mutation(
@@ -893,7 +1177,7 @@ pub async fn create_commit(
             "denied",
         )
         .await;
-        return Err(limited);
+        return Err(limited.into());
     }
     let app = crate::service::projects::resolve_scoped_project(
         &state.pool,
@@ -910,7 +1194,7 @@ pub async fn create_commit(
     let target = match mode {
         "draft" => {
             if body.r#ref.is_some() {
-                return Err(ApiError::bad("draft mode takes draft, not ref"));
+                return Err(ApiError::bad("draft mode takes draft, not ref").into());
             }
             let Some(draft) = body
                 .draft
@@ -918,16 +1202,16 @@ pub async fn create_commit(
                 .map(str::trim)
                 .filter(|d| !d.is_empty())
             else {
-                return Err(ApiError::bad("draft mode needs a draft id"));
+                return Err(ApiError::bad("draft mode needs a draft id").into());
             };
             if !forge::valid_draft_id(draft) {
-                return Err(ApiError::bad(format!("invalid draft id {draft:?}")));
+                return Err(ApiError::bad(format!("invalid draft id {draft:?}")).into());
             }
             forge::draft_refname(draft)
         }
         "direct" | "" => {
             if body.draft.is_some() {
-                return Err(ApiError::bad("direct mode takes ref, not draft"));
+                return Err(ApiError::bad("direct mode takes ref, not draft").into());
             }
             match body
                 .r#ref
@@ -938,13 +1222,13 @@ pub async fn create_commit(
                 None => format!("refs/heads/{}", forge::DEFAULT_BRANCH),
                 Some(r#ref) => {
                     if !forge::publishable_ref(r#ref) || forge::is_draft_ref(r#ref) {
-                        return Err(ApiError::bad(format!("invalid ref {ref:?}")));
+                        return Err(ApiError::bad(format!("invalid ref {ref:?}")).into());
                     }
                     r#ref.to_string()
                 }
             }
         }
-        other => return Err(ApiError::bad(format!("invalid mode {other:?}"))),
+        other => return Err(ApiError::bad(format!("invalid mode {other:?}")).into()),
     };
 
     let actor = validate_author(&body.author)?;
@@ -1049,7 +1333,7 @@ pub async fn create_commit(
                     "denied",
                 )
                 .await;
-                return Err(idempotency_mismatch());
+                return Err(idempotency_mismatch().into());
             }
             ReceiptOutcome::Absent => {}
         }
@@ -1088,43 +1372,45 @@ pub async fn create_commit(
     {
         Ok(sha) => sha,
         Err(e) => {
-            let api = commit_error(e);
+            let api = commit_error(e, include_closest);
             // A concurrent retry with the same key may have won while this
             // call lost the CAS: converge to the winner instead of a bare
             // conflict — unless the key belongs to another request.
-            if let (Some(key), ApiError::ConflictCode { .. }) = (key.as_deref(), &api) {
-                match resolve_receipt(&state.pool, access, &app.id, key, &body_hash).await? {
-                    ReceiptOutcome::Replay(sha) => {
-                        audit_mutation(
-                            &state.pool,
-                            access,
-                            "commit.create",
-                            &app.id,
-                            Some(&sha),
-                            "ok",
-                        )
-                        .await;
-                        return Ok((
-                            CommitCreated {
-                                sha,
-                                git_ref: target,
-                            },
-                            false,
-                        ));
+            if let Some(key) = key.as_deref() {
+                if api.is_conflict() {
+                    match resolve_receipt(&state.pool, access, &app.id, key, &body_hash).await? {
+                        ReceiptOutcome::Replay(sha) => {
+                            audit_mutation(
+                                &state.pool,
+                                access,
+                                "commit.create",
+                                &app.id,
+                                Some(&sha),
+                                "ok",
+                            )
+                            .await;
+                            return Ok((
+                                CommitCreated {
+                                    sha,
+                                    git_ref: target,
+                                },
+                                false,
+                            ));
+                        }
+                        ReceiptOutcome::Mismatch => {
+                            audit_mutation(
+                                &state.pool,
+                                access,
+                                "commit.create",
+                                &app.id,
+                                None,
+                                "denied",
+                            )
+                            .await;
+                            return Err(idempotency_mismatch().into());
+                        }
+                        ReceiptOutcome::Absent => {}
                     }
-                    ReceiptOutcome::Mismatch => {
-                        audit_mutation(
-                            &state.pool,
-                            access,
-                            "commit.create",
-                            &app.id,
-                            None,
-                            "denied",
-                        )
-                        .await;
-                        return Err(idempotency_mismatch());
-                    }
-                    ReceiptOutcome::Absent => {}
                 }
             }
             audit_mutation(
@@ -1173,7 +1459,7 @@ pub async fn create_commit(
                         "denied",
                     )
                     .await;
-                    return Err(idempotency_mismatch());
+                    return Err(idempotency_mismatch().into());
                 }
                 ReceiptOutcome::Absent => {}
             }
@@ -2001,9 +2287,9 @@ pub async fn read_diff(
     responses(
         (status = 201, description = "The created commit", body = CommitCreated),
         (status = 200, description = "The commit the idempotency key already created", body = CommitCreated),
-        (status = 400, description = "Coded `invalid_argument` with the refusal detail the caller retries from"),
-        (status = 404, description = "Coded `not_found` naming the missing base file"),
-        (status = 409, description = "Coded `tip_moved`, `blob_conflict` or `idempotency_key_mismatch`"),
+        (status = 400, description = "Coded `invalid_argument` with the refusal detail the caller retries from, plus a machine-readable `details` object (`kind` plus the refusal facts)", body = CommitErrorBody),
+        (status = 404, description = "Coded `not_found` naming the missing base file, plus a machine-readable `details` object", body = CommitErrorBody),
+        (status = 409, description = "Coded `tip_moved`, `blob_conflict` or `idempotency_key_mismatch` (`details` on the first two)", body = CommitErrorBody),
         (status = 429, description = "Per-principal-per-project mutation budget spent; retry after `Retry-After`")
     ),
     security(("grant" = []))
@@ -2013,7 +2299,7 @@ async fn create_commit_handler(
     Extension(access): Extension<Access>,
     Path(project_id): Path<String>,
     Json(body): Json<CreateCommitBody>,
-) -> Result<Response, ApiError> {
+) -> Result<Response, CommitFailure> {
     let (created, is_new) = create_commit(&state, &access, &project_id, body).await?;
     if is_new {
         Ok((StatusCode::CREATED, Json(created)).into_response())
@@ -2686,13 +2972,19 @@ mod tests {
         let rw = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
         let mut first = commit_put("src/one.ts", "1\n");
         first["parent"] = json!(t0.clone());
-        let (status, _) = req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(first)).await;
+        let (status, created) =
+            req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(first)).await;
         assert_eq!(status, StatusCode::CREATED);
+        let s1 = created["sha"].as_str().expect("sha").to_string();
         let mut stale = commit_put("src/two.ts", "2\n");
         stale["parent"] = json!(t0.clone());
         let (status, body) = req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(stale)).await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(body["code"], "tip_moved");
+        assert_eq!(body["details"]["kind"], "tip_moved");
+        assert_eq!(body["details"]["ref"], "refs/heads/main");
+        assert_eq!(body["details"]["current"], json!(s1));
+        assert_eq!(body["details"]["expected"], json!(t0));
         h.finish().await;
     }
 
@@ -2727,6 +3019,9 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(body["code"], "blob_conflict");
         assert_ne!(body["message"].as_str().unwrap_or(""), "");
+        assert_eq!(body["details"]["kind"], "blob_conflict");
+        assert_eq!(body["details"]["path"], "src/index.ts");
+        assert_eq!(body["details"]["expected"], json!(stale));
         // The fresh pin still writes.
         let (_, file) = req(
             &h,
@@ -2738,6 +3033,7 @@ mod tests {
         .await;
         let fresh = file["blob"].as_str().expect("blob").to_string();
         assert_ne!(fresh, stale);
+        assert_eq!(body["details"]["current"], json!(fresh));
         let mut pinned = commit_put("src/index.ts", "export const a = 3;\n");
         pinned["puts"][0]["expectBlob"] = json!(fresh.clone());
         let (status, _) = req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(pinned)).await;
@@ -2794,6 +3090,18 @@ mod tests {
         assert_eq!(body["code"], "invalid_argument");
         assert!(body["message"].to_string().contains("matched 0 times"));
         assert!(body["message"].to_string().contains("closest lines"));
+        assert_eq!(body["details"]["kind"], "edit_mismatches");
+        let failure = &body["details"]["failures"][0];
+        assert_eq!(failure["index"], 0);
+        assert_eq!(failure["path"], "src/index.ts");
+        assert_eq!(failure["matches"], 0);
+        assert_eq!(failure["closest"]["startLine"], 1);
+        assert_eq!(failure["closest"]["endLine"], 1);
+        assert!(failure["closest"]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("export const a = 2;"));
+        assert_eq!(failure["closest"]["whitespaceOnly"], false);
         h.finish().await;
     }
 
@@ -2817,6 +3125,15 @@ mod tests {
         assert_eq!(body["code"], "invalid_argument");
         assert!(body["message"].to_string().contains("matched 0 times"));
         assert!(!body["message"].to_string().contains("closest lines"));
+        // The typed facts still answer, but the file text stays withheld:
+        // `closest` is absent from `details` exactly when the message
+        // withholds it.
+        assert_eq!(body["details"]["kind"], "edit_mismatches");
+        let failure = &body["details"]["failures"][0];
+        assert_eq!(failure["index"], 0);
+        assert_eq!(failure["path"], "src/index.ts");
+        assert_eq!(failure["matches"], 0);
+        assert!(failure.get("closest").is_none());
         h.finish().await;
     }
 
@@ -2887,6 +3204,25 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["code"], "invalid_argument");
         assert!(body["message"].to_string().contains("out of range"));
+        assert_eq!(body["details"]["kind"], "line_range_out_of_range");
+        assert_eq!(body["details"]["path"], "src/index.ts");
+        assert_eq!(body["details"]["startLine"], 9);
+        assert_eq!(body["details"]["endLine"], 9);
+        assert_eq!(body["details"]["total"], 2);
+        // An insert past the end of the file names the requested line.
+        let body = json!({
+            "message": "oob insert",
+            "author": {"name": "Agent", "email": "agent@example.com"},
+            "inserts": [{"path": "src/index.ts", "afterLine": 5, "text": "x"}],
+        });
+        let (status, body) = req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "invalid_argument");
+        assert!(body["message"].to_string().contains("out of range"));
+        assert_eq!(body["details"]["kind"], "insert_out_of_range");
+        assert_eq!(body["details"]["path"], "src/index.ts");
+        assert_eq!(body["details"]["afterLine"], 5);
+        assert_eq!(body["details"]["total"], 2);
         // Overlapping ranges in one commit are refused.
         let body = json!({
             "message": "overlap",
@@ -2896,8 +3232,11 @@ mod tests {
                 {"path": "src/index.ts", "startLine": 1, "endLine": 1, "new": "y"}
             ],
         });
-        let (status, _) = req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(body)).await;
+        let (status, body) = req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(body)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "invalid_argument");
+        assert_eq!(body["details"]["kind"], "overlapping_lines");
+        assert_eq!(body["details"]["path"], "src/index.ts");
         h.finish().await;
     }
 
@@ -2938,6 +3277,13 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["code"], "invalid_argument");
         assert!(body["message"].to_string().contains("does not apply"));
+        assert_eq!(body["details"]["kind"], "patch_reject");
+        assert_eq!(body["details"]["file"], "src/index.ts");
+        assert_eq!(body["details"]["hunk"], 1);
+        assert!(body["details"]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("removal mismatch at line 1"));
         // A patch carrying a write is refused, not half-applied.
         let body = json!({
             "message": "mixed",
@@ -2948,6 +3294,118 @@ mod tests {
         let (status, body) = req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(body)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["code"], "invalid_argument");
+        h.finish().await;
+    }
+
+    /// Every failing exact edit answers in request order: the match count
+    /// always, the closest window only with the read scope.
+    #[tokio::test]
+    async fn commit_edit_mismatches_report_all_in_order() {
+        let h = Harness::new().await;
+        let app = h.seed_app("multi-app").await;
+        seed_main(&h, &app.slug).await;
+        let rw = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
+        let body = json!({
+            "message": "multi",
+            "author": {"name": "Agent", "email": "agent@example.com"},
+            "edits": [
+                {"path": "src/index.ts", "old": "o", "new": "0"},
+                {"path": "src/index.ts", "old": "zzz", "new": "q"}
+            ],
+        });
+        let (status, body) = req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "invalid_argument");
+        assert!(body["message"].to_string().contains("matched 2 times"));
+        assert!(body["message"].to_string().contains("matched 0 times"));
+        assert_eq!(body["details"]["kind"], "edit_mismatches");
+        let failures = body["details"]["failures"].as_array().expect("failures");
+        assert_eq!(failures.len(), 2);
+        assert_eq!(failures[0]["index"], 0);
+        assert_eq!(failures[0]["matches"], 2);
+        assert!(failures[0].get("closest").is_none());
+        assert_eq!(failures[1]["index"], 1);
+        assert_eq!(failures[1]["matches"], 0);
+        assert!(failures[1]["closest"]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("export const"));
+        h.finish().await;
+    }
+
+    /// An edit on a missing base file is a 404 naming the path.
+    #[tokio::test]
+    async fn commit_edit_missing_file_is_not_found() {
+        let h = Harness::new().await;
+        let app = h.seed_app("gone-app").await;
+        seed_main(&h, &app.slug).await;
+        let rw = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
+        let body = json!({
+            "message": "gone",
+            "author": {"name": "Agent", "email": "agent@example.com"},
+            "edits": [{"path": "src/gone.ts", "old": "a", "new": "b"}],
+        });
+        let (status, body) = req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(body)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["code"], "not_found");
+        assert_eq!(body["details"]["kind"], "file_not_found");
+        assert_eq!(body["details"]["path"], "src/gone.ts");
+        h.finish().await;
+    }
+
+    /// A blob pin on an absent file conflicts with `current: null`: the
+    /// file is explicitly gone, not an unknown blob.
+    #[tokio::test]
+    async fn commit_blob_conflict_deleted_has_null_current() {
+        let h = Harness::new().await;
+        let app = h.seed_app("absent-pin-app").await;
+        seed_main(&h, &app.slug).await;
+        let rw = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
+        let mut body = commit_put("src/fresh.ts", "export const f = 1;\n");
+        body["puts"][0]["expectBlob"] = json!("0000000000000000000000000000000000000000");
+        let (status, body) = req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(body)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], "blob_conflict");
+        assert_eq!(body["details"]["kind"], "blob_conflict");
+        assert_eq!(body["details"]["path"], "src/fresh.ts");
+        assert_eq!(
+            body["details"]["expected"],
+            "0000000000000000000000000000000000000000"
+        );
+        assert!(body["details"]["current"].is_null());
+        assert!(body["message"].to_string().contains("<deleted>"));
+        h.finish().await;
+    }
+
+    /// A base the ref cannot resolve to is a 400 naming the base and the
+    /// ref's current tip, so the caller re-reads instead of guessing.
+    #[tokio::test]
+    async fn commit_unknown_base_has_details() {
+        let h = Harness::new().await;
+        let app = h.seed_app("base-app").await;
+        let t0 = seed_main(&h, &app.slug).await;
+        let rw = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
+        let bogus = "0123456789abcdef0123456789abcdef01234567";
+        let mut body = commit_put("src/after.ts", "1\n");
+        body["parent"] = json!(bogus);
+        let (status, body) = req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "invalid_argument");
+        assert_eq!(body["details"]["kind"], "unknown_base");
+        assert_eq!(body["details"]["base"], json!(bogus));
+        assert_eq!(body["details"]["current"], json!(t0));
+        // `copyTreeFrom` names a base the same way.
+        let body = json!({
+            "message": "copy bogus",
+            "author": {"name": "Agent", "email": "agent@example.com"},
+            "copyTreeFrom": bogus,
+        });
+        let (status, body) = req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "invalid_argument");
+        assert_eq!(body["details"]["kind"], "unknown_base");
+        assert_eq!(body["details"]["base"], json!(bogus));
+        assert_eq!(body["details"]["current"], json!(t0));
         h.finish().await;
     }
 

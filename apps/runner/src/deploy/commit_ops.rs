@@ -8,10 +8,11 @@
 // The functions here are pure (no git IO): the caller preloads every base
 // blob the ops read (through `content_paths` plus the existence sets from
 // `patch_plan`), then `apply_ops` runs the same order with the same
-// errors Outer's `apply_changes` produced. Error strings are kept
-// identical to Outer's `CommitError` displays on purpose: the API layer
-// maps them by substring (`blob conflict` → 409 `blob_conflict`,
-// `not found` → 404, everything else → 400), so the texts are the contract.
+// errors Outer's `apply_changes` produced. Refusals with facts the caller
+// retries from are the typed [`CommitRefusal`]: its `Display` keeps the
+// strings identical to Outer's `CommitError` displays on purpose (so prose
+// readers keep working), while the API layer maps the variant — never the
+// text — to a stable `code` plus a `details` object.
 
 use std::collections::{HashMap, HashSet};
 
@@ -106,6 +107,128 @@ pub struct ClosestRegion {
     /// `line_edits`, not a retried exact edit.
     pub whitespace_only: bool,
 }
+
+/// Every way a commit op can be refused with facts the caller retries from.
+/// The `Display` is the refusal message the API renders (byte-identical to
+/// the historical strings Outer matched on, so prose readers keep working);
+/// the API layer maps the variant to a stable `code` plus a `details`
+/// object built from these same fields, never by parsing the message.
+#[derive(Debug, Clone)]
+pub enum CommitRefusal {
+    /// The ref moved since the caller read it: which ref, its current tip
+    /// (`None` when the ref still does not exist) and the expected tip.
+    TipMoved {
+        refname: String,
+        current: Option<String>,
+        expected: String,
+    },
+    /// A per-file blob pin went stale: the path, the expected blob, and
+    /// the current blob (`None` when the file is now absent).
+    BlobConflict {
+        path: String,
+        expected: String,
+        current: Option<String>,
+    },
+    /// Exact-match edits that failed, in request order (all of them, so
+    /// the caller fixes every edit in one retry). Counts always report;
+    /// `closest` quotes file text only when the caller could read the file.
+    EditMismatches { failures: Vec<EditFailure> },
+    /// A line-range replacement past the end of the file, with the
+    /// requested range and the file's line count.
+    LineRangeOutOfRange {
+        path: String,
+        start_line: u64,
+        end_line: u64,
+        total: u64,
+    },
+    /// An insertion past the end of the file, with the requested line and
+    /// the file's line count.
+    InsertOutOfRange {
+        path: String,
+        after_line: u64,
+        total: u64,
+    },
+    /// Two line edits on one file overlap (or an insert lands inside a
+    /// replaced range).
+    OverlappingLines { path: String },
+    /// One patch hunk did not apply: the file, the 1-based hunk number
+    /// and the reason (line numbers and counts only, never file text).
+    PatchReject {
+        file: String,
+        hunk: usize,
+        reason: String,
+    },
+    /// An op read a base file that is not there.
+    FileNotFound { path: String },
+    /// A caller-supplied base (`parent`, `fromSha` or `copyTreeFrom`) does
+    /// not resolve: the base it named and the ref's current tip (`None`
+    /// when the ref starts empty).
+    UnknownBase {
+        base: String,
+        current: Option<String>,
+    },
+}
+
+impl std::fmt::Display for CommitRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TipMoved {
+                refname,
+                current,
+                expected,
+            } => write!(
+                f,
+                "tip moved under this update: {refname} is {current:?}, expected {expected}"
+            ),
+            Self::BlobConflict {
+                path,
+                expected,
+                current,
+            } => match current {
+                Some(current) => write!(
+                    f,
+                    "blob conflict in {path}: expected {expected}, current {current}"
+                ),
+                None => write!(
+                    f,
+                    "blob conflict in {path}: expected {expected}, current <deleted>"
+                ),
+            },
+            Self::EditMismatches { failures } => write!(f, "{}", edit_mismatches_message(failures)),
+            Self::LineRangeOutOfRange {
+                path,
+                start_line,
+                end_line,
+                total,
+            } => write!(
+                f,
+                "line range {start_line}-{end_line} in {path} is out of range (the file has {total} lines)"
+            ),
+            Self::InsertOutOfRange {
+                path,
+                after_line,
+                total,
+            } => write!(
+                f,
+                "insert after line {after_line} in {path} is out of range (the file has {total} lines)"
+            ),
+            Self::OverlappingLines { path } => write!(
+                f,
+                "overlapping line edits in {path}: ranges must not overlap, and inserts must not land inside a replaced range"
+            ),
+            Self::PatchReject { file, hunk, reason } => {
+                write!(f, "patch hunk {hunk} in {file} does not apply: {reason}")
+            }
+            Self::FileNotFound { path } => write!(f, "{path} not found"),
+            Self::UnknownBase { base, current } => write!(
+                f,
+                "unknown base {base:?}; current tip is {current:?}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CommitRefusal {}
 
 fn edit_mismatches_message(failures: &[EditFailure]) -> String {
     // Byte-identical to Outer's `EditMismatches` display: failures join
@@ -263,9 +386,10 @@ fn validate_line_overlap(line_edits: &[LineEditOp], inserts: &[InsertOp]) -> any
         spans.sort();
         for w in spans.windows(2) {
             if w[0].1 >= w[1].0 {
-                bail!(
-                    "overlapping line edits in {path}: ranges must not overlap, and inserts must not land inside a replaced range"
-                );
+                return Err(CommitRefusal::OverlappingLines {
+                    path: path.to_string(),
+                }
+                .into());
             }
         }
     }
@@ -274,10 +398,10 @@ fn validate_line_overlap(line_edits: &[LineEditOp], inserts: &[InsertOp]) -> any
             .iter()
             .any(|e| e.path == i.path && e.start_line <= i.after_line && i.after_line < e.end_line)
         {
-            bail!(
-                "overlapping line edits in {}: ranges must not overlap, and inserts must not land inside a replaced range",
-                i.path
-            );
+            return Err(CommitRefusal::OverlappingLines {
+                path: i.path.clone(),
+            }
+            .into());
         }
     }
     Ok(())
@@ -504,25 +628,31 @@ fn apply_patch_file(
         }
         PatchKind::Delete(path) => {
             if !is_blob.get(path).copied().unwrap_or(false) {
-                bail!("{path} not found");
+                return Err(CommitRefusal::FileNotFound { path: path.clone() }.into());
             }
             if !hunks.is_empty() {
                 // A delete hunk removes every line; anything left behind
                 // means the hunk is stale.
-                let text = base.get(path).ok_or_else(|| anyhow!("{path} not found"))?;
+                let text = base
+                    .get(path)
+                    .ok_or_else(|| CommitRefusal::FileNotFound { path: path.clone() })?;
                 let old: Vec<String> = text.lines().map(str::to_string).collect();
                 let (lines, _) = apply_hunks(&old, text.ends_with('\n'), hunks, path)?;
                 if !lines.is_empty() {
-                    bail!(
-                        "patch hunk {} in {path} does not apply: delete hunk leaves lines behind",
-                        hunks.len()
-                    );
+                    return Err(CommitRefusal::PatchReject {
+                        file: path.clone(),
+                        hunk: hunks.len(),
+                        reason: "delete hunk leaves lines behind".to_string(),
+                    }
+                    .into());
                 }
             }
             deletes.push(path.clone());
         }
         PatchKind::Modify(path) => {
-            let text = base.get(path).ok_or_else(|| anyhow!("{path} not found"))?;
+            let text = base
+                .get(path)
+                .ok_or_else(|| CommitRefusal::FileNotFound { path: path.clone() })?;
             let old: Vec<String> = text.lines().map(str::to_string).collect();
             let (lines, trailing) = apply_hunks(&old, text.ends_with('\n'), hunks, path)?;
             let mut content = lines.join("\n");
@@ -533,7 +663,7 @@ fn apply_patch_file(
         }
         PatchKind::Rename { from, to } => {
             if !is_blob.get(from).copied().unwrap_or(false) {
-                bail!("{from} not found");
+                return Err(CommitRefusal::FileNotFound { path: from.clone() }.into());
             }
             if is_blob.get(to).copied().unwrap_or(false) {
                 bail!("bad patch: {to} already exists");
@@ -544,7 +674,9 @@ fn apply_patch_file(
                     to: to.clone(),
                 });
             } else {
-                let text = base.get(from).ok_or_else(|| anyhow!("{from} not found"))?;
+                let text = base
+                    .get(from)
+                    .ok_or_else(|| CommitRefusal::FileNotFound { path: from.clone() })?;
                 let old: Vec<String> = text.lines().map(str::to_string).collect();
                 let (lines, trailing) = apply_hunks(&old, text.ends_with('\n'), hunks, to)?;
                 let mut content = lines.join("\n");
@@ -637,7 +769,9 @@ pub fn apply_edits(
             None => {
                 let content = base
                     .get(&e.path)
-                    .ok_or_else(|| anyhow!("{} not found", e.path))?;
+                    .ok_or_else(|| CommitRefusal::FileNotFound {
+                        path: e.path.clone(),
+                    })?;
                 texts.push((e.path.clone(), content.clone()));
                 texts.len() - 1
             }
@@ -663,7 +797,7 @@ pub fn apply_edits(
         texts[slot].1 = next;
     }
     if !failures.is_empty() {
-        bail!("{}", edit_mismatches_message(&failures));
+        return Err(CommitRefusal::EditMismatches { failures }.into());
     }
     Ok(texts)
 }
@@ -829,19 +963,23 @@ pub fn apply_line_ops(
         reps.sort_by_key(|e| e.start_line);
         for e in &reps {
             if e.end_line > n {
-                bail!(
-                    "line range {}-{} in {path} is out of range (the file has {n} lines)",
-                    e.start_line,
-                    e.end_line,
-                );
+                return Err(CommitRefusal::LineRangeOutOfRange {
+                    path: path.to_string(),
+                    start_line: e.start_line,
+                    end_line: e.end_line,
+                    total: n,
+                }
+                .into());
             }
         }
         for i in insertions.iter() {
             if i.after_line > n {
-                bail!(
-                    "insert after line {} in {path} is out of range (the file has {n} lines)",
-                    i.after_line,
-                );
+                return Err(CommitRefusal::InsertOutOfRange {
+                    path: path.to_string(),
+                    after_line: i.after_line,
+                    total: n,
+                }
+                .into());
             }
         }
         let mut out: Vec<String> = Vec::new();
@@ -1501,8 +1639,13 @@ fn apply_hunks(
     let mut touches_eof = false;
     for (hi, h) in hunks.iter().enumerate() {
         let hunk_no = hi + 1;
-        let reject =
-            |reason: String| anyhow!("patch hunk {hunk_no} in {file} does not apply: {reason}");
+        let reject = |reason: String| {
+            anyhow::Error::new(CommitRefusal::PatchReject {
+                file: file.to_string(),
+                hunk: hunk_no,
+                reason,
+            })
+        };
         let start = match h.old_start {
             Some(s) => {
                 if s == 0 {
