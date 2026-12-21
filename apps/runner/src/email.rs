@@ -1021,7 +1021,11 @@ pub async fn smtp_submit(
             {
                 Ok(_) => accepted.push(recipient.clone()),
                 Err(fail) => {
-                    let _permanent = fail.reply.as_ref().map(|r| r.code >= 500).unwrap_or(true);
+                    // A permanent 5xx on RCPT is a different fact from a
+                    // transient refusal: the instance send route reports it
+                    // as `recipient_rejected` so callers can drop the address
+                    // instead of retrying it.
+                    let permanent = fail.reply.as_ref().map(|r| r.code >= 500).unwrap_or(true);
                     outcomes.insert(
                         recipient.clone(),
                         RecipientOutcome {
@@ -1029,7 +1033,11 @@ pub async fn smtp_submit(
                             ok: false,
                             message_id: None,
                             state: Some("failed".to_string()),
-                            code: Some("UPSTREAM_ERROR".to_string()),
+                            code: Some(if permanent {
+                                "RECIPIENT_REJECTED".to_string()
+                            } else {
+                                "UPSTREAM_ERROR".to_string()
+                            }),
                             message: Some(smtp_failure_text(&fail)),
                         },
                     );

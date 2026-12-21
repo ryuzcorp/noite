@@ -345,6 +345,18 @@ pub async fn apply_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             provider_reference TEXT
         )",
         "CREATE INDEX IF NOT EXISTS idx_email_log_project_time ON email_log(project_id, timestamp DESC, id DESC)",
+        // Instance-originated mail (`POST /api/v1/email/send`) counts in its
+        // own bucket, never against a project's quota: one row per send,
+        // never the subject or body.
+        "CREATE TABLE IF NOT EXISTS instance_email_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            operation_id TEXT NOT NULL,
+            timestamp TEXT NOT NULL,
+            recipient TEXT NOT NULL,
+            status TEXT NOT NULL,
+            error_code TEXT
+        )",
+        "CREATE INDEX IF NOT EXISTS idx_instance_email_log_time ON instance_email_log(timestamp DESC, id DESC)",
         "CREATE TABLE IF NOT EXISTS email_limit (
             project_id TEXT PRIMARY KEY NOT NULL REFERENCES app(id) ON DELETE CASCADE,
             monthly INTEGER,

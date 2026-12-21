@@ -36,6 +36,7 @@ pub const GRANT_SCOPES: &[&str] = &[
     "instance:usage",
     "instance:grants",
     "instance:audit",
+    "instance:email",
 ];
 
 const INIT_USAGE: &str = "noite init [--display <name>] [--admin-dir <dir>] [--runner-bin <bin>] [--dir <dir>] [--dry-run]";

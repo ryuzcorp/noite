@@ -144,7 +144,7 @@ noite admin reissue
 noite grant create --principal <id> --scope project:deploy --project <id> [--label <text>]
 noite grant list [--principal <id>]      # never prints bearers
 noite grant revoke <grant-id>
-noite grant create --principal <id> --instance --scope instance:projects,instance:limits,instance:state,instance:domains,instance:usage,instance:grants,instance:audit --label outer
+noite grant create --principal <id> --instance --scope instance:projects,instance:limits,instance:state,instance:domains,instance:usage,instance:grants,instance:audit,instance:email --label outer
 ```
 
 `noite grant create` mints a narrower grant and prints its bearer once. A `service` principal is the program acting for a whole install, created and granted over the same local socket (`--kind service`; see [Service plane](/reference/api#service-plane)).

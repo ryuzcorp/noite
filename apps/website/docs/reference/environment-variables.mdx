@@ -211,6 +211,9 @@ See [Edge protection](/self-hosting/protection) for how these fit together.
 | `NOITE_EMAIL_RECIPIENTS` | `verified` | `verified` (only verified destinations) or `any` | runner-owned |
 | `NOITE_EMAIL_MONTHLY_LIMIT` | `200` | Per-project recipient attempts per UTC calendar month | runner-owned |
 | `NOITE_EMAIL_MINUTE_LIMIT` | `10` | Per-project recipient attempts per rolling 60 seconds | runner-owned |
+| `NOITE_INSTANCE_EMAIL_FROM_DOMAINS` | `NOITE_EMAIL_DOMAIN` | Sender-domain allowlist for instance mail (`POST /api/v1/email/send`): comma/whitespace-separated bare domains; the `from` address must land on one of them | runner-owned |
+| `NOITE_INSTANCE_EMAIL_MONTHLY_LIMIT` | `3000` | Instance-mail sends per UTC calendar month; a separate bucket from the per-project limits | runner-owned |
+| `NOITE_INSTANCE_EMAIL_MINUTE_LIMIT` | `60` | Instance-mail sends per rolling 60 seconds | runner-owned |
 | `NOITE_AI_BASE_URL` | _(empty)_ | OpenAI-compatible base URL; setting it enables AI, empty disables it (every `/ai/*` call answers `501`) | runner-owned |
 | `NOITE_AI_API_KEY` | _(empty)_ | Optional upstream bearer key; rendered into the proxy only, never into app Worker variables | runner-owned |
 | `NOITE_AI_MODELS` | _(empty)_ | Optional JSON alias map `Void model name -> upstream model`; unmapped names pass through | runner-owned |

@@ -46,7 +46,7 @@ pub(crate) mod requests;
 mod revalidate;
 #[cfg(test)]
 mod route_tests;
-mod schema;
+pub(crate) mod schema;
 mod secrets;
 mod stubs;
 mod zero_trust;

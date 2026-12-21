@@ -34,6 +34,17 @@ pub struct VoidProxyConfig {
     /// Rolling 60-second recipient-attempt allowance
     /// (`NOITE_EMAIL_MINUTE_LIMIT`, default 10).
     pub email_minute_limit: u32,
+    /// Sender-domain allowlist for instance mail (`POST /api/v1/email/send`,
+    /// `NOITE_INSTANCE_EMAIL_FROM_DOMAINS`): the `from` address must land on
+    /// one of these domains. Empty means [`Self::email_domain`]; read it
+    /// through [`Self::effective_instance_email_from_domains`].
+    pub instance_email_from_domains: Vec<String>,
+    /// Monthly instance-send allowance (`NOITE_INSTANCE_EMAIL_MONTHLY_LIMIT`,
+    /// default 3000): a separate bucket from the per-project limits above.
+    pub instance_email_monthly_limit: u32,
+    /// Rolling 60-second instance-send allowance
+    /// (`NOITE_INSTANCE_EMAIL_MINUTE_LIMIT`, default 60).
+    pub instance_email_minute_limit: u32,
     /// OpenAI-compatible upstream base URL (`NOITE_AI_BASE_URL`). Setting
     /// it enables AI for every app on this install; empty disables it.
     pub ai_base_url: String,
@@ -61,6 +72,18 @@ impl std::fmt::Debug for VoidProxyConfig {
             .field("email_recipients", &self.email_recipients)
             .field("email_monthly_limit", &self.email_monthly_limit)
             .field("email_minute_limit", &self.email_minute_limit)
+            .field(
+                "instance_email_from_domains",
+                &self.instance_email_from_domains,
+            )
+            .field(
+                "instance_email_monthly_limit",
+                &self.instance_email_monthly_limit,
+            )
+            .field(
+                "instance_email_minute_limit",
+                &self.instance_email_minute_limit,
+            )
             .field("ai_base_url", &self.ai_base_url)
             .field(
                 "ai_api_key",
@@ -83,6 +106,9 @@ impl Default for VoidProxyConfig {
             email_recipients: EmailRecipientsPolicy::Verified,
             email_monthly_limit: 200,
             email_minute_limit: 10,
+            instance_email_from_domains: Vec::new(),
+            instance_email_monthly_limit: 3000,
+            instance_email_minute_limit: 60,
             ai_base_url: String::new(),
             ai_api_key: String::new(),
             ai_models: String::new(),
@@ -101,6 +127,18 @@ impl VoidProxyConfig {
     pub fn effective_smtp_port(&self) -> u16 {
         self.smtp_port
             .unwrap_or_else(|| self.smtp_security.default_port())
+    }
+
+    /// The sender domains instance mail may send from: the explicit
+    /// allowlist, or the shared mail domain when it is unset (an explicit
+    /// empty value counts as unset: unsetting SMTP disables the route, so
+    /// there is no way to spell "no sender domain").
+    pub fn effective_instance_email_from_domains(&self) -> Vec<String> {
+        if self.instance_email_from_domains.is_empty() && !self.email_domain.is_empty() {
+            vec![self.email_domain.clone()]
+        } else {
+            self.instance_email_from_domains.clone()
+        }
     }
 
     pub(crate) fn from_env(problems: &mut Vec<String>) -> Self {
@@ -174,10 +212,20 @@ impl VoidProxyConfig {
                 })
                 .filter(|v| !v.is_empty())
         };
+        let email_domain: String = env::var("NOITE_EMAIL_DOMAIN")
+            .map(|v| v.trim().to_string())
+            .unwrap_or_default();
+        let instance_email_from_domains: Vec<String> =
+            env::var("NOITE_INSTANCE_EMAIL_FROM_DOMAINS")
+                .map(|v| {
+                    v.split([',', ' ', '\t', '\n', '\r'])
+                        .map(|entry| entry.trim().trim_end_matches('.').to_ascii_lowercase())
+                        .filter(|entry| !entry.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
         Self {
-            email_domain: env::var("NOITE_EMAIL_DOMAIN")
-                .map(|v| v.trim().to_string())
-                .unwrap_or_default(),
+            email_domain,
             smtp_host: env::var("NOITE_SMTP_HOST")
                 .map(|v| v.trim().to_string())
                 .unwrap_or_default(),
@@ -188,6 +236,13 @@ impl VoidProxyConfig {
             email_recipients,
             email_monthly_limit: count("NOITE_EMAIL_MONTHLY_LIMIT", 200, problems),
             email_minute_limit: count("NOITE_EMAIL_MINUTE_LIMIT", 10, problems),
+            instance_email_from_domains,
+            instance_email_monthly_limit: count(
+                "NOITE_INSTANCE_EMAIL_MONTHLY_LIMIT",
+                3000,
+                problems,
+            ),
+            instance_email_minute_limit: count("NOITE_INSTANCE_EMAIL_MINUTE_LIMIT", 60, problems),
             ai_base_url: env::var("NOITE_AI_BASE_URL")
                 .map(|v| v.trim().to_string())
                 .unwrap_or_default(),
@@ -222,6 +277,13 @@ impl VoidProxyConfig {
                 "NOITE_EMAIL_DOMAIN must be a bare domain (e.g. `mail.example.com`), got {:?}",
                 self.email_domain
             ));
+        }
+        for domain in &self.instance_email_from_domains {
+            if domain.contains([' ', '\t', '\n', '\r', '@', '/']) || !domain.contains('.') {
+                problems.push(format!(
+                    "NOITE_INSTANCE_EMAIL_FROM_DOMAINS must hold bare domains (e.g. `mail.example.com`), got {domain:?}"
+                ));
+            }
         }
         if self.smtp_host.contains([' ', '\t', '\n', '\r', '/']) {
             problems.push(format!(

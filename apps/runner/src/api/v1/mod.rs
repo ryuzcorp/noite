@@ -27,6 +27,7 @@ pub(crate) mod builds;
 pub(crate) mod commits;
 pub(crate) mod console;
 mod data;
+pub(crate) mod email;
 pub(crate) mod fence;
 pub(crate) mod grants;
 mod mcp;
@@ -271,6 +272,7 @@ fn build_openapi() -> utoipa::openapi::OpenApi {
     api.merge(alerts::AlertsApi::openapi());
     api.merge(console::ConsoleApi::openapi());
     api.merge(audit::AuditApi::openapi());
+    api.merge(email::InstanceEmailApi::openapi());
     api.merge(grants::GrantsApi::openapi());
     api.merge(ops::OpsApi::openapi());
     api.merge(builds::BuildsApi::openapi());
@@ -340,6 +342,7 @@ pub(super) fn router(state: &AppState, origins: DashboardOrigins) -> Router<AppS
         .merge(projects::router())
         .merge(console::router())
         .merge(audit::router())
+        .merge(email::router())
         .merge(builds::router())
         .merge(commits::router())
         .merge(fence::router())

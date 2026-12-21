@@ -62,9 +62,9 @@ use crate::models::now_iso;
 /// The `instance:*` family (except `instance:admin`) is the closed
 /// service-principal set: each names exactly one instance-level operation
 /// (`projects` create/delete/labels, `limits`, `state`, `domains`, `usage`,
-/// `grants` minting, `audit` reads). They match exactly, only on
-/// instance-scoped grants — a project-scoped grant carrying one authorizes
-/// nothing — and they never imply each other.
+/// `grants` minting, `audit` reads, `email` platform-originated sends).
+/// They match exactly, only on instance-scoped grants — a project-scoped
+/// grant carrying one authorizes nothing — and they never imply each other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Scope {
     ProjectRead,
@@ -95,6 +95,9 @@ pub enum Scope {
     InstanceGrants,
     /// Reading the audit trail (`GET /api/v1/audit`).
     InstanceAudit,
+    /// Instance-originated mail (`POST /api/v1/email/send`): one
+    /// operator-allowlisted sender for service principals such as Outer.
+    InstanceEmail,
 }
 
 impl Scope {
@@ -116,6 +119,7 @@ impl Scope {
             Self::InstanceUsage => "instance:usage",
             Self::InstanceGrants => "instance:grants",
             Self::InstanceAudit => "instance:audit",
+            Self::InstanceEmail => "instance:email",
         }
     }
 
@@ -137,6 +141,7 @@ impl Scope {
             "instance:usage" => Some(Self::InstanceUsage),
             "instance:grants" => Some(Self::InstanceGrants),
             "instance:audit" => Some(Self::InstanceAudit),
+            "instance:email" => Some(Self::InstanceEmail),
             _ => None,
         }
     }
@@ -158,6 +163,7 @@ impl Scope {
         "instance:usage",
         "instance:grants",
         "instance:audit",
+        "instance:email",
     ];
 
     /// Whether this is an `instance:*` scope. The whole family (including
@@ -175,13 +181,15 @@ impl Scope {
                 | Self::InstanceUsage
                 | Self::InstanceGrants
                 | Self::InstanceAudit
+                | Self::InstanceEmail
         )
     }
 
     /// The closed set a `service` principal's instance grant may carry
     /// (stack spec §4.3): project lifecycle, quotas, state, ingress,
-    /// metering, grant minting, and audit reads. Never `instance:admin`,
-    /// never `project:sandbox` (enforced in `admin.rs` and at mint time).
+    /// metering, grant minting, audit reads, and instance mail. Never
+    /// `instance:admin`, never `project:sandbox` (enforced in `admin.rs`
+    /// and at mint time).
     pub const SERVICE_INSTANCE_SCOPES: &[Scope] = &[
         Scope::InstanceProjects,
         Scope::InstanceLimits,
@@ -190,6 +198,7 @@ impl Scope {
         Scope::InstanceUsage,
         Scope::InstanceGrants,
         Scope::InstanceAudit,
+        Scope::InstanceEmail,
     ];
 
     /// Project scopes a minted grant may carry: the readable/runnable set.

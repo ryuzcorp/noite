@@ -1,0 +1,7 @@
+### Added
+
+- `POST /api/v1/email/send`: instance-originated mail for operator principals such as Outer's service principal, under the new `instance:email` scope (part of the service closed set, never `instance:admin`). Body `from` (`name`, `address`), `to`, `subject`, `text`, optional `html` and allowlisted extra `headers` (`List-Unsubscribe`, `List-Unsubscribe-Post`, `Reply-To`, `X-Outer-App`); the sender domain must be allowlisted (`NOITE_INSTANCE_EMAIL_FROM_DOMAINS`, default `NOITE_EMAIL_DOMAIN`) and every field is line-break validated. Refusals are typed JSON: `invalid_argument` (400), `recipient_rejected` (422, a permanent 5xx on RCPT), `rate_limited` (429 with `Retry-After`), `mail_not_configured` (503). Sends count against a per-instance monthly/per-minute budget (`NOITE_INSTANCE_EMAIL_MONTHLY_LIMIT` default 3000, `NOITE_INSTANCE_EMAIL_MINUTE_LIMIT` default 60), separate from every project's quota, and each send is audit-logged as `email.instance.send` without the subject or body. A permanent 5xx on RCPT now surfaces as `RECIPIENT_REJECTED` in the shared SMTP outcome (project-mail `deliveries` codes only).
+
+### Operator action required
+
+- To let Outer (or another service principal) send instance mail, mint or extend its instance grant with the `instance:email` scope (`noite-runner admin grant create --principal <id> --instance --scope ...,instance:email`), and set `NOITE_INSTANCE_EMAIL_FROM_DOMAINS` when the sender domain differs from `NOITE_EMAIL_DOMAIN`.

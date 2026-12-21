@@ -2864,6 +2864,85 @@
         ],
         "type": "object"
       },
+      "InstanceEmailBody": {
+        "description": "`POST /api/v1/email/send` JSON body.",
+        "properties": {
+          "from": {
+            "$ref": "#/components/schemas/InstanceEmailFrom",
+            "description": "Sender identity (name + address)."
+          },
+          "headers": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Optional extra headers (allowlisted names only).",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "html": {
+            "description": "Optional HTML alternative.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subject": {
+            "description": "Subject line.",
+            "type": "string"
+          },
+          "text": {
+            "description": "Plain-text body.",
+            "type": "string"
+          },
+          "to": {
+            "description": "The single recipient.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "from",
+          "to",
+          "subject",
+          "text"
+        ],
+        "type": "object"
+      },
+      "InstanceEmailFrom": {
+        "description": "The sender identity: a display name plus an allowlisted-domain address.",
+        "properties": {
+          "address": {
+            "description": "Sender address; its domain must be allowlisted.",
+            "type": "string"
+          },
+          "name": {
+            "description": "Display name, e.g. `Outer`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "address"
+        ],
+        "type": "object"
+      },
+      "InstanceEmailSent": {
+        "description": "`200` body for an accepted send.",
+        "properties": {
+          "messageId": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "messageId"
+        ],
+        "type": "object"
+      },
       "InstanceEmailView": {
         "properties": {
           "domain": {
@@ -7726,6 +7805,95 @@
               }
             },
             "description": "Audit rows, id-paged"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
+    "/api/v1/email/send": {
+      "post": {
+        "operationId": "instance_send_handler",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InstanceEmailBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InstanceEmailSent"
+                }
+              }
+            },
+            "description": "Message accepted by the relay"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Invalid argument"
+          },
+          "401": {
+            "description": "Missing or unknown bearer"
+          },
+          "403": {
+            "description": "Grant does not hold instance:email"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Recipient permanently rejected"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Instance budget spent; Retry-After carries the wait"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Relay submission failed"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Email is not configured"
           }
         },
         "security": [
