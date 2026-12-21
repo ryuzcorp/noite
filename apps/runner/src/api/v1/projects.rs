@@ -1173,9 +1173,9 @@ mod tests {
     async fn v1_deploy_ids_serve_the_v1_row() {
         let harness = Harness::new().await;
         let pool = &harness.state.pool;
-        crate::deployment_target::store::apply_schema(pool)
+        crate::db::ensure_boot_schema(pool)
             .await
-            .expect("targets schema");
+            .expect("boot schema");
         let app = seed_app(pool, "v1compat", 30120).await;
         let other = seed_app(pool, "v1sibling", 30122).await;
         let reader = grant_access(pool, &[Scope::ProjectRead], Resource::Instance).await;
@@ -1308,9 +1308,9 @@ mod tests {
         use crate::deployment_target::{transition, TargetDeployStatus};
         let harness = Harness::new().await;
         let pool = &harness.state.pool;
-        crate::deployment_target::store::apply_schema(pool)
+        crate::db::ensure_boot_schema(pool)
             .await
-            .expect("targets schema");
+            .expect("boot schema");
         let app = seed_app(pool, "failedlog", 30128).await;
         let reader = grant_access(pool, &[Scope::ProjectRead], Resource::Instance).await;
         // The earlier run's v1 row: success with a stored build log.
@@ -1391,9 +1391,9 @@ mod tests {
         };
         let harness = Harness::new().await;
         let pool = &harness.state.pool;
-        crate::deployment_target::store::apply_schema(pool)
+        crate::db::ensure_boot_schema(pool)
             .await
-            .expect("targets schema");
+            .expect("boot schema");
         let app = seed_app(pool, "previewlog", 30130).await;
         let reader = grant_access(pool, &[Scope::ProjectRead], Resource::Instance).await;
         // A production success for this SHA must never leak into the preview.
@@ -1520,9 +1520,9 @@ mod tests {
         use crate::deployment_target::{record_attempt_deploy_id, transition, TargetDeployStatus};
         let harness = Harness::new().await;
         let pool = &harness.state.pool;
-        crate::deployment_target::store::apply_schema(pool)
+        crate::db::ensure_boot_schema(pool)
             .await
-            .expect("targets schema");
+            .expect("boot schema");
         let app = seed_app(pool, "v1driver", 30134).await;
         let reader = grant_access(pool, &[Scope::ProjectRead], Resource::Instance).await;
         let v1 = db::upsert_deploy(
@@ -1634,9 +1634,9 @@ mod tests {
     async fn v1_row_without_sha_serves_its_status() {
         let harness = Harness::new().await;
         let pool = &harness.state.pool;
-        crate::deployment_target::store::apply_schema(pool)
+        crate::db::ensure_boot_schema(pool)
             .await
-            .expect("targets schema");
+            .expect("boot schema");
         let app = seed_app(pool, "v1nosha", 30136).await;
         let reader = grant_access(pool, &[Scope::ProjectRead], Resource::Instance).await;
         let v1 = db::upsert_deploy(
@@ -1676,9 +1676,9 @@ mod tests {
     async fn v1_row_without_target_names_no_target() {
         let harness = Harness::new().await;
         let pool = &harness.state.pool;
-        crate::deployment_target::store::apply_schema(pool)
+        crate::db::ensure_boot_schema(pool)
             .await
-            .expect("targets schema");
+            .expect("boot schema");
         let app = seed_app(pool, "v1notarget", 30138).await;
         let reader = grant_access(pool, &[Scope::ProjectRead], Resource::Instance).await;
         let v1 = db::upsert_deploy(
@@ -1720,9 +1720,9 @@ mod tests {
         use crate::deployment_target::{record_attempt_deploy_id, transition, TargetDeployStatus};
         let harness = Harness::new().await;
         let pool = &harness.state.pool;
-        crate::deployment_target::store::apply_schema(pool)
+        crate::db::ensure_boot_schema(pool)
             .await
-            .expect("targets schema");
+            .expect("boot schema");
         let app = seed_app(pool, "failonce", 30140).await;
         let reader = grant_access(pool, &[Scope::ProjectRead], Resource::Instance).await;
         let deployer = deploy_access(pool).await;
@@ -1790,9 +1790,9 @@ mod tests {
     async fn deployment_reads_reject_preview_and_unknown_v1() {
         let harness = Harness::new().await;
         let pool = &harness.state.pool;
-        crate::deployment_target::store::apply_schema(pool)
+        crate::db::ensure_boot_schema(pool)
             .await
-            .expect("targets schema");
+            .expect("boot schema");
         let app = seed_app(pool, "v1preview", 30124).await;
         let reader = grant_access(pool, &[Scope::ProjectRead], Resource::Instance).await;
         let env = db::create_environment(
@@ -1982,9 +1982,9 @@ mod tests {
         };
         let harness = Harness::new().await;
         let pool = &harness.state.pool;
-        crate::deployment_target::store::apply_schema(pool)
+        crate::db::ensure_boot_schema(pool)
             .await
-            .expect("targets schema");
+            .expect("boot schema");
         let app = seed_app(pool, "rollback", 30112).await;
         let access = deploy_access(pool).await;
         // Serve SHA_A through the guarded writers first.
@@ -2069,17 +2069,11 @@ mod tests {
     async fn sync_status_reports_observation_and_pointers() {
         let harness = Harness::new().await;
         let pool = &harness.state.pool;
-        crate::deployment_target::store::apply_schema(pool)
+        crate::db::ensure_boot_schema(pool)
             .await
-            .expect("targets schema");
+            .expect("boot schema");
         // `project_sync_status` also reads the reconciler's observation row
-        // and the delivery pending set: same idempotent ensures boot runs.
-        crate::fleet::reconcile::ensure_schema(pool)
-            .await
-            .expect("reconcile schema");
-        crate::api::github_webhook::ensure_schema(pool)
-            .await
-            .expect("delivery schema");
+        // and the delivery pending set: the boot function covers all three.
         let app = seed_app(pool, "syncstat", 30114).await;
         let reader = grant_access(pool, &[Scope::ProjectRead], Resource::Instance).await;
         let status =

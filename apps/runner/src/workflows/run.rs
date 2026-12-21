@@ -741,7 +741,9 @@ mod tests {
         let pool = crate::db::connect("sqlite::memory:")
             .await
             .expect("connect");
-        crate::workflows::apply_schema(&pool).await.expect("schema");
+        crate::db::ensure_boot_schema(&pool)
+            .await
+            .expect("boot schema");
         pool
     }
 
@@ -932,9 +934,9 @@ mod tests {
             TargetIntent, TransitionOutcome as TargetOutcome,
         };
         let pool = pool().await;
-        crate::deployment_target::store::apply_schema(&pool)
+        crate::db::ensure_boot_schema(&pool)
             .await
-            .expect("targets");
+            .expect("boot schema");
         // Seed the app row the target store hangs off (mirrors its own tests).
         let cfg = crate::config::config_for_tests();
         sqlx::query(

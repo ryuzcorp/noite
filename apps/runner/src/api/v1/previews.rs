@@ -437,9 +437,7 @@ mod tests {
         .await;
         assert!(matches!(missing, Err(ApiError::NotFound(_))), "{missing:?}");
         // Unknown refs leave no orphan target or environment rows behind.
-        crate::deployment_target::store::apply_schema(&harness.state.pool)
-            .await
-            .expect("targets schema");
+
         let targets: Vec<(String,)> =
             sqlx::query_as("SELECT id FROM deployment_target WHERE app_id = ?")
                 .bind(&app.id)
@@ -535,9 +533,7 @@ mod tests {
         let harness = Harness::new().await;
         let app = harness.seed_app("prev-del-td").await;
         let access = project_access(&app.id);
-        crate::deployment_target::store::apply_schema(&harness.state.pool)
-            .await
-            .expect("targets schema");
+
         // Production targets are never deletable through the preview route.
         let production =
             crate::deployment_target::ensure_production_target(&harness.state.pool, &app.id)

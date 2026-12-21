@@ -485,15 +485,9 @@ mod tests {
         let pool = crate::db::connect("sqlite::memory:")
             .await
             .expect("memory db");
-        for schema in [
-            include_str!("../../schema.sql"),
-            reconcile::SCHEMA_RECONCILE,
-        ] {
-            sqlx::raw_sql(schema)
-                .execute(&pool)
-                .await
-                .expect("test schema");
-        }
+        crate::db::ensure_boot_schema(&pool)
+            .await
+            .expect("boot schema");
         sqlx::query(
             "INSERT INTO app (id, slug, name, subdomain, git_prefix, fleet_bucket, created_at, updated_at) \
              VALUES (?, 'shop', 'seed', 'shop.localhost', 'git/shop/', 's3://noite/fleets/shop', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",

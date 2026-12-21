@@ -100,9 +100,9 @@ mod driver {
             // node — never the S3 bundle listing.
         })
         .await;
-        crate::deployment_target::store::apply_schema(&harness.state.pool)
+        crate::db::ensure_boot_schema(&harness.state.pool)
             .await
-            .expect("targets schema");
+            .expect("boot schema");
         (harness, objects)
     }
 
@@ -147,9 +147,9 @@ mod driver {
             cfg.source_internal_port = control;
         })
         .await;
-        crate::deployment_target::store::apply_schema(&harness.state.pool)
+        crate::db::ensure_boot_schema(&harness.state.pool)
             .await
-            .expect("targets schema");
+            .expect("boot schema");
         harness
     }
 
@@ -598,9 +598,9 @@ mod driver {
                 .into_owned();
         })
         .await;
-        crate::deployment_target::store::apply_schema(&harness.state.pool)
+        crate::db::ensure_boot_schema(&harness.state.pool)
             .await
-            .expect("targets schema");
+            .expect("boot schema");
         let pool = &harness.state.pool;
         let app = harness.seed_app("divertrestore").await;
         crate::db::mark_deploy_live(
@@ -691,9 +691,9 @@ mod driver {
         let pool = crate::db::connect("sqlite::memory:")
             .await
             .expect("memory db");
-        crate::deployment_target::store::apply_schema(&pool)
+        crate::db::ensure_boot_schema(&pool)
             .await
-            .expect("targets schema");
+            .expect("boot schema");
 
         let dir =
             std::env::temp_dir().join(format!("noite-divert-inherit-{}", crate::models::new_id()));
@@ -1038,9 +1038,9 @@ mod driver {
             cfg.s3_public_endpoint = "http://127.0.0.1:1".to_string();
         })
         .await;
-        crate::deployment_target::store::apply_schema(&harness.state.pool)
+        crate::db::ensure_boot_schema(&harness.state.pool)
             .await
-            .expect("targets schema");
+            .expect("boot schema");
         let pool = &harness.state.pool;
         let app = harness.seed_app("oldoutage").await;
         let target = ensure_production_target(pool, &app.id)
@@ -1158,9 +1158,9 @@ mod driver {
             cfg.s3_public_endpoint = "http://127.0.0.1:1".to_string();
         })
         .await;
-        crate::deployment_target::store::apply_schema(&harness.state.pool)
+        crate::db::ensure_boot_schema(&harness.state.pool)
             .await
-            .expect("targets schema");
+            .expect("boot schema");
         let pool = &harness.state.pool;
         let app = harness.seed_app("outage").await;
         let target = ensure_production_target(pool, &app.id)
@@ -2037,9 +2037,9 @@ async fn boot_recovery_resumes_after_crash_between_sweep_and_cleanup() {
     };
     let harness = crate::api::tests::Harness::new().await;
     let pool = &harness.state.pool;
-    crate::deployment_target::store::apply_schema(pool)
+    crate::db::ensure_boot_schema(pool)
         .await
-        .expect("targets schema");
+        .expect("boot schema");
     let app = harness.seed_app("restartcrash").await;
     let target = ensure_production_target(pool, &app.id)
         .await

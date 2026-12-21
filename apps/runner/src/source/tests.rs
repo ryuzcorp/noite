@@ -661,7 +661,9 @@ async fn platform_round_trip_push_webhook_fetch() {
     let pool = sqlx::SqlitePool::connect("sqlite::memory:")
         .await
         .expect("pool");
-    receiver::ensure_schema(&pool).await.expect("schema");
+    crate::db::ensure_boot_schema(&pool)
+        .await
+        .expect("boot schema");
     let tips = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             sink.notify.notified().await;
@@ -1054,9 +1056,9 @@ async fn web_commit_lands_on_node_and_fires_the_webhook() {
     crate::source::platform::ensure_repo(&pool, &config, &app.id)
         .await
         .expect("node repo");
-    crate::source::receiver::ensure_schema(&pool)
+    crate::db::ensure_boot_schema(&pool)
         .await
-        .expect("delivery schema");
+        .expect("boot schema");
     let actor = crate::git::git_identity::noreply(&config, "user_1", "Ada");
     let file = |path: &str, content: &str| crate::deploy::web_commit::WebFile {
         path: path.to_string(),
@@ -1331,7 +1333,9 @@ async fn legacy_import_verifies_refs_then_purges() {
         b"check-bytes",
         &[],
     );
-    super::import::ensure_schema(&pool).await.expect("schema");
+    crate::db::ensure_boot_schema(&pool)
+        .await
+        .expect("boot schema");
     // Purge refuses while any row is unverified — here a planted pending row.
     sqlx::query(
         "INSERT INTO source_import (app_id, slug, state, detail, updated_at) VALUES ('ghost', 'stuck', 'pending', '', 't')",

@@ -31,7 +31,7 @@
 //!   setup (manifest, PEM, webhook secret) stays an explicit owner step.
 //!
 //! Parent integration contract:
-//! - Boot applies [`ensure_schema`] once via `db::ensure_boot_schema`,
+//! - Boot applies this module's tables once via `db::ensure_boot_schema`,
 //!   then spawns [`run_forever`] with the webhook waker's receiver
 //!   (see `main.rs`).
 //! - [`sync_status`] / [`sync_status_all`] are the CLI/MCP/status read path
@@ -91,17 +91,6 @@ const SETTING_GITHUB_APP: &str = "github.app_sealed";
 /// `blocking_error` bound: GitHub error bodies echo API status text, so a
 /// hostile or verbose reply must not bloat the status row.
 const MAX_BLOCKING_ERROR_LEN: usize = 500;
-
-/// DDL for the binding + sync-state tables, applied idempotently. The parent
-/// boot applies it after `schema.sql` (bindings reference the `app` row).
-pub static SCHEMA_RECONCILE: &str = include_str!("../../schema.reconcile.sql");
-
-/// Apply [`SCHEMA_RECONCILE`] on a pool. Idempotent; safe to run on every
-/// boot next to `schema.sql`.
-pub async fn ensure_schema(pool: &SqlitePool) -> sqlx::Result<()> {
-    sqlx::raw_sql(SCHEMA_RECONCILE).execute(pool).await?;
-    Ok(())
-}
 
 /// The customer-owned GitHub App this install reconciles through (stack spec
 /// §6.1): numeric App id, PEM bytes, webhook secret bytes. Opened per tick
@@ -1270,9 +1259,9 @@ async fn preview_targets(pool: &SqlitePool, app_id: &str) -> sqlx::Result<Vec<Pr
 // reconcile loop already parks the same way, so nothing here fabricates
 // work while setup is pending.
 //
-// The PR-metadata table lives in `schema.reconcile.sql` next to
-// `SCHEMA_RECONCILE` (single DDL source; boot applies it once via
-// `db::ensure_boot_schema`, entry points never re-apply it).
+// The PR-metadata table lives in `schema.reconcile.sql` (single DDL source;
+// boot applies it once via `db::ensure_boot_schema`, entry points never
+// re-apply it).
 
 /// The `(installation_id, repository_id)` binding for one project, when the
 /// project is attached to a GitHub repository.
@@ -1675,12 +1664,6 @@ pub async fn run_forever(
     mut waker_rx: watch::Receiver<u64>,
     shutdown: Arc<AtomicBool>,
 ) {
-    let Ok(()) = ensure_schema(&pool).await.map_err(|e| {
-        tracing::error!(error = %format!("{e:#}"), "github reconcile schema failed; loop parked");
-        e
-    }) else {
-        return;
-    };
     match github_webhook::requeue_claims(&pool).await {
         Ok(n) if n > 0 => {
             tracing::info!(requeued = n, "github reconcile reclaimed orphaned claims")
@@ -1794,17 +1777,9 @@ mod tests {
         let pool = crate::db::connect("sqlite::memory:")
             .await
             .expect("memory db");
-        for schema in [
-            include_str!("../../schema.sql"),
-            include_str!("../../schema.targets.sql"),
-            github_webhook::DELIVERY_SCHEMA,
-            SCHEMA_RECONCILE,
-        ] {
-            sqlx::query(schema)
-                .execute(&pool)
-                .await
-                .expect("test schema");
-        }
+        crate::db::ensure_boot_schema(&pool)
+            .await
+            .expect("boot schema");
         sqlx::query(
             "INSERT INTO app (id, slug, name, subdomain, git_prefix, fleet_bucket, created_at, updated_at) \
              VALUES ('app-1', 'shop', 'seed', 'shop.localhost', 'git/shop/', 's3://noite/fleets/shop', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",

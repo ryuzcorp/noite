@@ -35,16 +35,6 @@ use sqlx::SqlitePool;
 
 use super::status::{PinReason, TargetDeployStatus, TargetIntent, TargetKind};
 
-/// DDL for these tables (`schema.targets.sql`), applied idempotently. The
-/// parent boot applies it after `schema.sql`; tests apply it directly so the
-/// suite stays green before and after the boot wiring lands.
-pub static SCHEMA_TARGETS: &str = include_str!("../../schema.targets.sql");
-
-pub async fn apply_schema(pool: &SqlitePool) -> sqlx::Result<()> {
-    sqlx::raw_sql(SCHEMA_TARGETS).execute(pool).await?;
-    Ok(())
-}
-
 fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
@@ -1760,7 +1750,9 @@ mod tests {
         let pool = crate::db::connect("sqlite::memory:")
             .await
             .expect("connect");
-        apply_schema(&pool).await.expect("targets schema");
+        crate::db::ensure_boot_schema(&pool)
+            .await
+            .expect("boot schema");
         pool
     }
 
@@ -3013,7 +3005,9 @@ mod tests {
         let guard = crate::testutil::TempDir::new(name);
         let url = format!("sqlite:{}/noite.sqlite?mode=rwc", guard.path().display());
         let pool = crate::db::connect(&url).await.expect("connect");
-        apply_schema(&pool).await.expect("targets schema");
+        crate::db::ensure_boot_schema(&pool)
+            .await
+            .expect("boot schema");
         (pool, guard)
     }
 

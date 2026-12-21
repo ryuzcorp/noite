@@ -4051,10 +4051,6 @@ mod tests {
     async fn deployments_list_emits_bounded_projection() {
         let state = void_test_state().await;
         insert_app(&state).await;
-        sqlx::raw_sql(crate::deployment_target::store::SCHEMA_TARGETS)
-            .execute(&state.pool)
-            .await
-            .expect("targets schema");
         let now = now_iso();
         sqlx::query(
             "INSERT INTO deployment_target (id, app_id, kind, source_ref, serving_deployment_id, created_at, updated_at) \

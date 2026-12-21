@@ -2139,10 +2139,7 @@ mod tests {
         use base64::Engine as _;
         use tower::ServiceExt;
         let state = void_test_state().await;
-        sqlx::raw_sql(crate::deployment_target::store::SCHEMA_TARGETS)
-            .execute(&state.pool)
-            .await
-            .expect("targets schema");
+
         sqlx::query(
             "INSERT INTO app (id, slug, name, subdomain, git_prefix, fleet_bucket, created_at, updated_at) \
              VALUES ('app_1', 'void-one', 't', 'void-one', 'g', 'b', ?, ?)",
@@ -3118,10 +3115,7 @@ mod tests {
     async fn fresh_put_race_against_stale_gc_candidate_survives() {
         use tower::ServiceExt;
         let state = void_test_state_with_s3().await;
-        sqlx::raw_sql(crate::deployment_target::store::SCHEMA_TARGETS)
-            .execute(&state.pool)
-            .await
-            .expect("targets schema");
+
         let bearer = seed_void_app_with_grant(&state).await;
         let app = router_app(&state);
         let bytes = b"fresh module bytes";
@@ -3179,10 +3173,7 @@ mod tests {
     #[tokio::test]
     async fn staged_finalize_pin_blocks_gc_until_cleared() {
         let state = void_test_state_with_s3().await;
-        sqlx::raw_sql(crate::deployment_target::store::SCHEMA_TARGETS)
-            .execute(&state.pool)
-            .await
-            .expect("targets schema");
+
         let _bearer = seed_void_app_with_grant(&state).await;
         let bytes = b"module bytes for pin test";
         let sha = sha256_hex(bytes);
@@ -3252,10 +3243,7 @@ mod tests {
     async fn carried_asset_with_missing_blob_fails_deploy() {
         use tower::ServiceExt;
         let state = void_test_state_with_s3().await;
-        sqlx::raw_sql(crate::deployment_target::store::SCHEMA_TARGETS)
-            .execute(&state.pool)
-            .await
-            .expect("targets schema");
+
         let bearer = seed_void_app_with_grant(&state).await;
         let now = now_iso();
         let digest = "ab".repeat(16);
@@ -3310,10 +3298,7 @@ mod tests {
     async fn preflight_reuploads_missing_carried_asset_and_deploy_succeeds() {
         use tower::ServiceExt;
         let state = void_test_state_with_s3().await;
-        sqlx::raw_sql(crate::deployment_target::store::SCHEMA_TARGETS)
-            .execute(&state.pool)
-            .await
-            .expect("targets schema");
+
         let bearer = seed_void_app_with_grant(&state).await;
         let now = now_iso();
         let bytes = b"<html><body>carried asset</body></html>";
@@ -3414,10 +3399,6 @@ mod tests {
     }
 
     async fn seed_active_asset_manifest(state: &AppState, assets: serde_json::Value) -> String {
-        sqlx::raw_sql(crate::deployment_target::store::SCHEMA_TARGETS)
-            .execute(&state.pool)
-            .await
-            .expect("targets schema");
         let bearer = seed_void_app_with_grant(state).await;
         let now = now_iso();
         sqlx::query(

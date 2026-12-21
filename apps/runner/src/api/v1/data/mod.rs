@@ -432,9 +432,6 @@ pub(crate) mod test_support {
 
     pub(crate) async fn harness_with_targets() -> (Harness, App, String, String) {
         let harness = Harness::new().await;
-        crate::deployment_target::store::apply_schema(&harness.state.pool)
-            .await
-            .expect("targets schema");
         let app = seed_app(&harness.state.pool, "shop", 31000).await;
         let production = deployment_target::ensure_production_target(&harness.state.pool, &app.id)
             .await

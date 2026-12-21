@@ -206,6 +206,24 @@ pub async fn connect(database_url: &str) -> anyhow::Result<SqlitePool> {
     Ok(pool)
 }
 
+/// Every post-`schema.sql` DDL source the boot applies, in dependency order.
+/// `ensure_boot_schema` executes exactly this list (then the code-only
+/// heal); the guard test parses exactly this list. Add new schema here —
+/// nowhere else — so boot coverage cannot be forgotten by omission.
+pub fn boot_schema_sql() -> Vec<&'static str> {
+    vec![
+        include_str!("../../schema.targets.sql"),
+        include_str!("../../schema.source.sql"),
+        include_str!("../../schema.sandbox.sql"),
+        include_str!("../../schema.reconcile.sql"),
+        include_str!("../../schema.github.sql"),
+        include_str!("../../schema.void.sql"),
+        include_str!("../../schema.replay.sql"),
+        crate::workflows::WORKFLOW_SCHEMA,
+        crate::git::mirror::MIRROR_SCHEMA,
+    ]
+}
+
 /// Every table the runner owns that `schema.sql` does not create, applied
 /// once at boot (and only there): request paths, the admin socket and
 /// background workers all run after this returns, so none of them creates
@@ -214,18 +232,13 @@ pub async fn connect(database_url: &str) -> anyhow::Result<SqlitePool> {
 /// is a no-op. Test harnesses call this instead of the individual schema
 /// functions, so a test cannot pass on a schema the boot does not create.
 pub async fn ensure_boot_schema(pool: &SqlitePool) -> sqlx::Result<()> {
-    crate::deployment_target::store::apply_schema(pool).await?;
-    crate::api::github_webhook::ensure_schema(pool).await?;
-    crate::fleet::reconcile::ensure_schema(pool).await?;
-    crate::sandbox::sandbox_mgr::ensure_schema(pool).await?;
-    crate::api::void_platform::schema::apply_schema(pool).await?;
-    crate::workflows::apply_schema(pool).await?;
-    crate::git::mirror::apply_schema(pool).await?;
-    crate::replay::store::ReplayStore::new(pool.clone())
-        .ensure_schema()
-        .await?;
-    crate::source::receiver::ensure_schema(pool).await?;
-    crate::source::import::ensure_schema(pool).await?;
+    for ddl in boot_schema_sql() {
+        sqlx::raw_sql(ddl).execute(pool).await?;
+    }
+    // Steps that need code, not just DDL: the 308-shape heal probes the
+    // live tables, so it runs after the CREATEs above.
+    let mut conn = pool.acquire().await?;
+    crate::migrate::heal_void_cas_gc_schema(&mut conn).await?;
     Ok(())
 }
 
@@ -529,25 +542,12 @@ mod tests {
         let url = format!("sqlite:{}?mode=rwc", dir.join("noite.sqlite").display());
         let pool = connect(&url).await.expect("boot");
         ensure_boot_schema(&pool).await.expect("boot schema");
-        let mut expected = Vec::new();
-        for ddl in [
-            include_str!("../../schema.sql"),
-            include_str!("../../schema.targets.sql"),
-            include_str!("../../schema.source.sql"),
-            include_str!("../../schema.sandbox.sql"),
-            include_str!("../../schema.reconcile.sql"),
-            include_str!("../../schema.github.sql"),
-            crate::workflows::WORKFLOW_SCHEMA,
-            crate::git::mirror::MIRROR_SCHEMA,
-        ] {
+        // `schema.sql` rides along with `connect`; the rest is exactly what
+        // the boot executes — one list, so the two cannot drift apart.
+        let mut expected = table_names(include_str!("../../schema.sql"));
+        for ddl in boot_schema_sql() {
             expected.extend(table_names(ddl));
         }
-        // The replay store builds these inline in `ensure_schema`.
-        expected.extend(
-            ["replay_run", "replay_report", "replay_report_link"]
-                .iter()
-                .map(ToString::to_string),
-        );
         assert!(!expected.is_empty(), "the schemas declare tables");
         let tables: Vec<String> =
             sqlx::query_scalar("SELECT name FROM main.sqlite_master WHERE type = 'table'")

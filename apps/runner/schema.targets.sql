@@ -3,10 +3,10 @@
 -- split. Applied after `schema.sql` (the `app` row it references must
 -- exist first); idempotent, CREATE-only, no ALTERs/DROPs.
 --
--- Parent integration: execute this file at boot after `schema.sql`
--- (e.g. `deployment_target::store::apply_schema(&pool)`), on both fresh
--- and existing installs. Fresh `SCHEMA_VERSION` bookkeeping stays in
--- `schema_version.rs`; this file never touches `user_version`.
+-- Parent integration: `db::ensure_boot_schema` executes this file at boot
+-- after `schema.sql`, on both fresh and existing installs. Fresh
+-- `SCHEMA_VERSION` bookkeeping stays in `schema_version.rs`; this file
+-- never touches `user_version`.
 --
 -- `app.id` is the current project id. Table names avoid the existing
 -- `deploy` table: nothing here reads or writes `deploy`,

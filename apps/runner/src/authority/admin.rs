@@ -2576,9 +2576,9 @@ mod tests {
         assert!(parse_op(&args(&["source", "status", "extra"])).is_err());
         assert!(parse_op(&args(&["source", "status", "--force"])).is_err());
         let (pool, _guard) = pool().await;
-        crate::source::import::ensure_schema(&pool)
+        crate::db::ensure_boot_schema(&pool)
             .await
-            .expect("schema");
+            .expect("boot schema");
         // Empty table: no projects, nothing to purge.
         let op = parse_op(&args(&["source", "status"])).expect("parse");
         let (result, mutated) = exec_op(&pool, &op, "t", None, None).await.expect("status");
@@ -2595,9 +2595,9 @@ mod tests {
     #[tokio::test]
     async fn source_status_lists_pending_and_failed_rows() {
         let (pool, _guard) = pool().await;
-        crate::source::import::ensure_schema(&pool)
+        crate::db::ensure_boot_schema(&pool)
             .await
-            .expect("schema");
+            .expect("boot schema");
         sqlx::query(
             "INSERT INTO source_import (app_id, slug, state, detail, updated_at) VALUES \
              ('a1', 'demo', 'failed', 'boom', 't'), ('a2', 'other', 'pending', '', 't')",

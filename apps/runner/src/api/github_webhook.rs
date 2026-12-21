@@ -12,8 +12,8 @@
 //! - Build `WebhookSecret` from the configured webhook secret (config/env in
 //!   the parent — this module never reads env) and keep one `ReconcileWaker`
 //!   for the reconciler loop.
-//! - Apply `schema.github.sql` at boot next to `schema.sql` (idempotent
-//!   CREATEs; `ensure_schema` does it on any pool).
+//! - `db::ensure_boot_schema` applies `schema.github.sql` at boot next to
+//!   `schema.sql` (idempotent CREATEs).
 //!
 //! Reconcile consumer contract (`crate::fleet::reconcile::run_forever`, spawned at
 //! boot):
@@ -61,18 +61,6 @@ const MAX_DELIVERY_LEN: usize = 128;
 
 /// Longest accepted `X-GitHub-Event` value (`push`, `pull_request`, …).
 const MAX_EVENT_LEN: usize = 64;
-
-/// The delivery-log shape for fresh databases and tests. The parent applies
-/// it at boot; statements are idempotent CREATEs.
-pub const DELIVERY_SCHEMA: &str = include_str!("../../schema.github.sql");
-
-/// Apply [`DELIVERY_SCHEMA`] on a pool. Idempotent; safe to run on every boot
-/// next to `schema.sql`.
-pub async fn ensure_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    let mut conn = pool.acquire().await?;
-    sqlx::Executor::execute(&mut *conn, sqlx::raw_sql(DELIVERY_SCHEMA)).await?;
-    Ok(())
-}
 
 /// The configured GitHub webhook secret, injected by the parent through
 /// [`router`]. An empty secret refuses every delivery (an HMAC under an empty
@@ -675,7 +663,9 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .expect("in-memory pool");
-        ensure_schema(&pool).await.expect("delivery schema");
+        crate::db::ensure_boot_schema(&pool)
+            .await
+            .expect("boot schema");
         pool
     }
 
