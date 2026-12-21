@@ -358,6 +358,10 @@ pub(crate) fn env_reserved(name: &str) -> bool {
         || name.starts_with("AWS_")
         || name.starts_with("S3_")
         || name.starts_with("CELLO_")
+        // The platform owns the OTLP export: a tenant row under
+        // `OTEL_EXPORTER_OTLP_*` would ride the operator's collector with
+        // the operator's headers, and `OTEL_TRACES_SAMPLER` could blind it.
+        || name.starts_with("OTEL_")
         // Pre-0.1.0 names stay reserved: a `CELLD_*` row would land
         // verbatim in fleet process env, and Cello refuses to start with
         // any `CELLD_*` set — so the fleet would never boot.
@@ -808,6 +812,8 @@ mod tests {
             // with any `CELLD_*` set.
             "CELLD_WATCH",
             "CELLD_OPERATOR_TOKEN",
+            "OTEL_EXPORTER_OTLP_HEADERS",
+            "OTEL_TRACES_SAMPLER",
             "RUNNER_TOKEN",
             "NOITE_IMAGE",
             "BETTER_AUTH_URL",

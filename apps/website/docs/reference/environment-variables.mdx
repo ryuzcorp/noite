@@ -155,6 +155,8 @@ shutdown, and migration quiesce trusts only that exit. Boot probes
 | `RUNNER_PRESSURE_IDLE_S` | `300` | How long an app must be idle before pressure may park it | runner-owned |
 | `RUNNER_PRESSURE_SWEEP_S` | `30` | Pressure check interval (minimum `10`) | runner-owned |
 | `RUNNER_OTEL_FLUSH_MS` | `30000` | → `CELLO_OTEL_FLUSH_MS`; bucket-flush + ingest tick cadence (min `1000`); dashboards lag ~40 s | worker-passthrough (fleet) |
+| `RUNNER_OTEL_COLLECTOR` | — | Opt-in OTLP collector base URL (`http`/`https`, no userinfo/query/fragment): every fleet's `CELLO_OTEL` points at it instead of `1`, plus `CELLO_OTEL_LOGS=bucket` so logs stay in the bucket Parquet the tabs read; unset keeps the bucket sink only. A bad URL refuses boot | worker-passthrough (fleet) |
+| `RUNNER_OTEL_HEADERS` | — | `name=value,...` exporter auth headers → `OTEL_EXPORTER_OTLP_HEADERS` (only when the collector is set; needs `RUNNER_OTEL_COLLECTOR`). Secret-bearing: redacted from runner `Debug` output, never logged | worker-passthrough (fleet) |
 | `RUNNER_BUILD_CACHE_MB` | `1024` | Per-app persistent build cache cap (package managers and their caches); `0` disables | runner-owned |
 | `RUNNER_TELEMETRY_RETENTION_DAYS` | `30` | Days kept in bucket prune, metric tables, glob floor (min `1`; a non-integer or `< 1` value fails boot validation) | runner-owned |
 | `NOITE_SNAPSHOT_MAX_BYTES` | `33554432` | Largest D1 snapshot dump kept or restored, in bytes (min 1 MiB; smaller fails boot validation — a dump past the cap is refused instead of stored unrestorable) | runner-owned |

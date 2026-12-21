@@ -591,6 +591,8 @@ mod tests {
             "CELLO_OTEL",
             "CELLO_OTEL_FLUSH_MS",
             "CELLO_OTEL_RETENTION",
+            "CELLO_OTEL_LOGS",
+            "OTEL_EXPORTER_OTLP_HEADERS",
         ]
         .into_iter()
         .chain(INHERITED.iter().copied())
@@ -934,6 +936,50 @@ mod tests {
         assert_eq!(flat["AWS_SECRET_ACCESS_KEY"], "scoped-secret");
         assert_eq!(flat["S3_ENDPOINT"], "http://rustfs:9000");
         assert!(!flat.contains_key("RUNNER_TOKEN"));
+    }
+
+    /// The collector export rides the platform env: a configured collector
+    /// points `CELLO_OTEL` at it with bucket logs primary (the tabs' source)
+    /// and the operator's headers; unset keeps the bucket-only triple and a
+    /// tenant row squatting on the exporter names loses (platform wins by
+    /// construction, and `db::env_reserved` drops the rows a layer up).
+    #[test]
+    fn tenant_fleet_env_carries_the_collector_export() {
+        let tenant_env = vec![
+            ("CELLO_OTEL".to_string(), "0".to_string()),
+            ("CELLO_OTEL_LOGS".to_string(), "0".to_string()),
+            (
+                "OTEL_EXPORTER_OTLP_HEADERS".to_string(),
+                "Authorization=Bearer tenant".to_string(),
+            ),
+        ];
+        let inherited = vec![];
+        // Bucket-only default: no exporter vars at all.
+        let flat = flattened(&tenant_fleet_env(&tenant_input(
+            &crate::config::config_for_tests(),
+            &tenant_env,
+            &inherited,
+        )));
+        assert_eq!(flat["CELLO_OTEL"], "1");
+        assert!(!flat.contains_key("CELLO_OTEL_LOGS"));
+        assert!(!flat.contains_key("OTEL_EXPORTER_OTLP_HEADERS"));
+        // Configured collector: traces export, logs stay bucket-primary.
+        let mut cfg = crate::config::config_for_tests();
+        cfg.otel_collector = Some("https://collector.example:4318".into());
+        cfg.otel_headers =
+            crate::config::telemetry::parse_otel_headers(Some("Authorization=Bearer op"))
+                .expect("headers");
+        let flat = flattened(&tenant_fleet_env(&tenant_input(
+            &cfg,
+            &tenant_env,
+            &inherited,
+        )));
+        assert_eq!(flat["CELLO_OTEL"], "https://collector.example:4318");
+        assert_eq!(flat["CELLO_OTEL_LOGS"], "bucket");
+        assert_eq!(
+            flat["OTEL_EXPORTER_OTLP_HEADERS"],
+            "Authorization=Bearer op"
+        );
     }
 
     /// The token passes verbatim — including empty, which Cello refuses to

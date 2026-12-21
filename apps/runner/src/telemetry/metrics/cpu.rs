@@ -74,20 +74,90 @@ pub(super) fn otel_flush_ms(cfg: &Config) -> u64 {
 /// Cello writes under `telemetry/` relative to its `--bucket`, so a
 /// fleet's files land at `<bucket>/telemetry/...` (see
 /// [`telemetry_prefix`] for what that prefix is per source).
-pub fn otel_env(cfg: &Config) -> [(&'static str, String); 3] {
-    [
-        ("CELLO_OTEL", "1".to_string()),
+///
+/// With `RUNNER_OTEL_COLLECTOR` set, `CELLO_OTEL` carries the collector URL
+/// instead of `1`, plus `CELLO_OTEL_LOGS=bucket`: traces export OTLP while
+/// the bucket Parquet stream — the Errors/Logs tabs' and hourly rollups'
+/// source — keeps flowing. `CELLO_OTEL_LOGS=0` is never stamped: a
+/// traces-only fleet would starve the tabs the bucket feeds.
+///
+/// A dead collector cannot back-pressure requests: Cello's hot path `record`
+/// is a `try_send` on a bounded channel (a full queue sheds, counted), and a
+/// failing export owns only its one batch across 5 backoff-capped attempts
+/// while the channel keeps shedding behind it.
+pub fn otel_env(cfg: &Config) -> Vec<(&'static str, String)> {
+    let mut env = vec![
+        (
+            "CELLO_OTEL",
+            cfg.otel_collector.clone().unwrap_or_else(|| "1".into()),
+        ),
         ("CELLO_OTEL_FLUSH_MS", cfg.otel_flush_ms.to_string()),
         (
             "CELLO_OTEL_RETENTION",
             format!("{}d", cfg.telemetry_retention_days),
         ),
-    ]
+    ];
+    if cfg.otel_collector.is_some() {
+        // Bucket logs stay primary: the ingest reads Parquet, not the
+        // operator's collector.
+        env.push(("CELLO_OTEL_LOGS", "bucket".to_string()));
+        if !cfg.otel_headers.is_empty() {
+            env.push((
+                "OTEL_EXPORTER_OTLP_HEADERS",
+                cfg.otel_headers.expose().to_string(),
+            ));
+        }
+    }
+    env
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::telemetry::{parse_otel_collector, parse_otel_headers};
+
+    fn env_map(cfg: &Config) -> std::collections::HashMap<&'static str, String> {
+        otel_env(cfg).into_iter().collect()
+    }
+
+    #[test]
+    fn otel_env_is_bucket_only_by_default() {
+        let cfg = crate::config::config_for_tests();
+        let env = env_map(&cfg);
+        assert_eq!(env["CELLO_OTEL"], "1");
+        assert!(!env.contains_key("CELLO_OTEL_LOGS"));
+        assert!(!env.contains_key("OTEL_EXPORTER_OTLP_HEADERS"));
+    }
+
+    #[test]
+    fn otel_env_exports_traces_with_bucket_logs_primary() {
+        let mut cfg = crate::config::config_for_tests();
+        cfg.otel_collector =
+            parse_otel_collector(Some("https://collector.example:4318")).expect("URL");
+        cfg.otel_headers = parse_otel_headers(Some("Authorization=Bearer tok")).expect("headers");
+        let env = env_map(&cfg);
+        assert_eq!(env["CELLO_OTEL"], "https://collector.example:4318");
+        assert_eq!(
+            env["CELLO_OTEL_LOGS"], "bucket",
+            "logs stay in the bucket the tabs read"
+        );
+        assert_eq!(
+            env["OTEL_EXPORTER_OTLP_HEADERS"],
+            "Authorization=Bearer tok"
+        );
+        assert_eq!(env["CELLO_OTEL_FLUSH_MS"], "30000");
+        assert_eq!(env["CELLO_OTEL_RETENTION"], "30d");
+    }
+
+    #[test]
+    fn otel_env_omits_headers_when_unset() {
+        let mut cfg = crate::config::config_for_tests();
+        cfg.otel_collector =
+            parse_otel_collector(Some("https://collector.example:4318")).expect("URL");
+        let env = env_map(&cfg);
+        assert_eq!(env["CELLO_OTEL_LOGS"], "bucket");
+        assert!(!env.contains_key("OTEL_EXPORTER_OTLP_HEADERS"));
+    }
 
     #[test]
     fn cpu_sampling_covers_only_supervised_fleets() {

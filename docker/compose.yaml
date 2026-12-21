@@ -207,6 +207,13 @@ services:
       RUNNER_PRESSURE_SWEEP_S: ${RUNNER_PRESSURE_SWEEP_S:-30}
       RUNNER_FLEET_DEPLOY_POLL_S: ${RUNNER_FLEET_DEPLOY_POLL_S:-300}
       RUNNER_OTEL_FLUSH_MS: ${RUNNER_OTEL_FLUSH_MS:-30000}
+      # Opt-in OTLP trace export (SPEC, Observability): an http(s) collector
+      # base URL every fleet's Cello traces export to (http/protobuf), with
+      # optional `name=value,...` exporter auth headers. Traces go to the
+      # collector; logs stay in the bucket Parquet stream the Errors/Logs
+      # tabs read. Empty (the default) keeps the bucket sink only.
+      RUNNER_OTEL_COLLECTOR: ${RUNNER_OTEL_COLLECTOR:-}
+      RUNNER_OTEL_HEADERS: ${RUNNER_OTEL_HEADERS:-}
       RUNNER_TELEMETRY_RETENTION_DAYS: ${RUNNER_TELEMETRY_RETENTION_DAYS:-30}
       RUNNER_TIP_SWEEP_S: ${RUNNER_TIP_SWEEP_S:-60}
       # Scale to zero (SPEC): park apps idle past this threshold (0 = never);
