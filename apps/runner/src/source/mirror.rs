@@ -84,6 +84,7 @@ fn test_remote(app_id: &str) -> Option<String> {
 #[cfg(test)]
 pub struct FakeNode {
     app_id: String,
+    node: std::path::PathBuf,
 }
 
 #[cfg(test)]
@@ -125,7 +126,15 @@ impl FakeNode {
         set_test_remote(app_id, node.to_str().expect("node path"));
         Ok(Self {
             app_id: app_id.to_string(),
+            node,
         })
+    }
+
+    /// The bare repo standing in for the node (seed refs with
+    /// `git update-ref`, which needs no objects for an advertisement).
+    #[cfg(test)]
+    pub fn path(&self) -> &std::path::Path {
+        &self.node
     }
 }
 

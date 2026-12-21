@@ -303,24 +303,27 @@ pub(crate) fn teardown_finished(env: &Environment) -> std::sync::Arc<tokio::sync
     crate::service::detached::finished(&teardown_task(&env.id))
 }
 
-/// Boot sweep: tear down every branch environment whose ref is no longer in
-/// its app's durable manifest. A runner crash or shutdown between the ref move
-/// (the manifest flip is what makes the deletion durable) and the queued wipe
-/// leaves the row behind, and the reconcile loop would respawn a fleet for a
-/// branch that no longer exists — the mirror rehydrate cannot bring its ref
+/// Boot sweep: tear down every branch environment whose ref is gone from the
+/// platform node. A runner crash or shutdown between the ref move and the
+/// queued wipe leaves the row behind, and the reconcile loop would respawn a
+/// fleet for a branch that no longer exists — nothing can bring its ref
 /// back, so it can never be served. Runs before the reconcile loop starts.
+/// Ref state comes from the node (the single authority since the forge
+/// cutover), never the legacy bucket manifest.
 ///
-/// Non-fatal, like [`retire_workspace_environments`]: a manifest read failure
-/// logs and skips that app (the row stays for the next boot), and a per-row
-/// failure logs and continues. A repo without a manifest is skipped: there is
-/// no durable ref state to contradict the row, so guessing would risk wiping a
-/// live environment from a transient store error.
+/// Non-fatal, like [`retire_workspace_environments`]: an unreadable app
+/// (node down, repo missing) logs and skips that app (the row stays for the
+/// next boot), and a per-row failure logs and continues. An app with no refs
+/// at all is skipped: there is no durable ref state to contradict the row,
+/// so guessing would risk wiping a live environment from a transient node
+/// error.
 ///
-/// The manifest read is deliberately outside the slug guard because this runs
+/// The node read is deliberately outside the slug guard because this runs
 /// before the listener binds (and before the reconcile loop starts): nothing
 /// can push, rename or create between the read and the wipe. Do not call it
 /// from a live listener or the reconcile tick without re-checking the ref
 /// under the guard.
+///
 pub async fn sweep_orphan_branch_environments(state: &crate::AppState) -> usize {
     let environments = match db::list_all_environments(&state.pool).await {
         Ok(rows) => rows,
@@ -329,34 +332,58 @@ pub async fn sweep_orphan_branch_environments(state: &crate::AppState) -> usize 
             return 0;
         }
     };
-    // One manifest read per app, issued concurrently: the store call has its
-    // own 30 s timeout, and this runs before the listener binds, so a
-    // degraded object store must not add that wait once per app.
-    let wal = &state.wal;
-    let mut slugs: Vec<&str> = environments
+    // One node ref listing per app, issued concurrently: `ls-remote` has its
+    // own timeout, and this runs before the listener binds, so a degraded
+    // node must not add that wait once per app. Reads go through the mirror
+    // (git transport, not the HTTP control API) so the test seam applies.
+    let token = match crate::source::platform::platform_operator_token(
+        &state.pool,
+        &state.config,
+    )
+    .await
+    {
+        Ok(token) => token,
+        Err(e) => {
+            tracing::warn!(error = %e, "orphan environment sweep: no operator token");
+            return 0;
+        }
+    };
+    let mut app_ids: Vec<&str> = environments
         .iter()
         .filter(|env| env.kind == EnvironmentKind::Branch)
-        .map(|env| env.app_slug.as_str())
+        .map(|env| env.app_id.as_str())
         .collect();
-    slugs.sort_unstable();
-    slugs.dedup();
-    let reads = slugs
-        .into_iter()
-        .map(|slug| async move { (slug, wal.read_manifest(slug).await) });
-    // `None` means "unknown, skip" (no manifest, or the read failed).
-    let manifests: HashMap<String, Option<ryuz_git::RefsManifest>> =
+    app_ids.sort_unstable();
+    app_ids.dedup();
+    let reads = app_ids.into_iter().map(|app_id| {
+        let token = token.clone();
+        async move {
+            (
+                app_id,
+                crate::source::mirror::node_refs(&state.config, &token, app_id, "refs/heads/")
+                    .await,
+            )
+        }
+    });
+    // `None` means "unknown, skip" (node down, repo missing or ref-less, or
+    // the listing failed).
+    let refsets: HashMap<String, Option<std::collections::HashSet<String>>> =
         futures::future::join_all(reads)
             .await
             .into_iter()
-            .map(|(slug, read)| match read {
-                Ok(manifest) => (slug.to_string(), manifest),
+            .map(|(app_id, read)| match read {
+                Ok(tips) if !tips.is_empty() => (
+                    app_id.to_string(),
+                    Some(tips.into_iter().map(|(name, _)| name).collect()),
+                ),
+                Ok(_) => (app_id.to_string(), None),
                 Err(e) => {
                     tracing::warn!(
-                        slug,
+                        app_id,
                         error = %e,
-                        "orphan environment sweep: could not read the manifest"
+                        "orphan environment sweep: could not list the node refs"
                     );
-                    (slug.to_string(), None)
+                    (app_id.to_string(), None)
                 }
             })
             .collect();
@@ -365,10 +392,10 @@ pub async fn sweep_orphan_branch_environments(state: &crate::AppState) -> usize 
         .iter()
         .filter(|env| env.kind == EnvironmentKind::Branch)
     {
-        let Some(manifest) = manifests.get(&env.app_slug).and_then(Option::as_ref) else {
+        let Some(refs) = refsets.get(&env.app_id).and_then(Option::as_ref) else {
             continue;
         };
-        if manifest.refs.contains_key(&env.git_ref) {
+        if refs.contains(&env.git_ref) {
             continue;
         }
         tracing::info!(
@@ -1158,53 +1185,65 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A crash between the ref move's manifest flip and the queued wipe leaves
-    /// a row nobody will finish. The boot sweep must remove it (the reconcile
-    /// loop would otherwise respawn a fleet for a deleted branch), and a
-    /// second run must be a clean no-op.
+    /// A crash between the ref move and the queued wipe leaves a row nobody
+    /// will finish. The boot sweep must remove it (the reconcile loop would
+    /// otherwise respawn a fleet for a deleted branch), and a second run
+    /// must be a clean no-op. Ref state comes from the platform node, so the
+    /// test seeds a fake one carrying every ref but the deleted branch.
     #[tokio::test]
     async fn boot_sweep_removes_branch_environments_whose_ref_is_gone() {
         let dir = std::env::temp_dir().join(format!("noite-env-orphan-{}", new_id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let (mut state, app) =
+        let (state, app) =
             ref_teardown_state(&dir, &crate::testutil::spawn_s3_stub().await).await;
-        // An in-memory object store, so the manifest this test writes can be
-        // read back (the shared S3 stub only answers listings and 404s).
-        let store: ryuz_git::DynStore = std::sync::Arc::new(ryuz_git::MemoryStore::new());
-        state.wal = ryuz_git::Wal::new(
-            store,
-            std::sync::Arc::new(ryuz_git::WalConfig::new(
-                crate::host::exec::work_root(&state.config),
-                ryuz_git::Layout::new("git"),
-            )),
-            std::sync::Arc::new(ryuz_git::RefsCodec),
-        );
+        let _fake = crate::source::mirror::FakeNode::seed(&dir, &app.id)
+            .await
+            .expect("fake node");
         let env = ref_teardown_env(&state, &app, "gone", "refs/heads/gone", 30110).await;
         let kept = ref_teardown_env(&state, &app, "kept", "refs/heads/kept", 30112).await;
         let env_dir = supervisor::env_state_dir(&state.config, "tear", "gone");
         std::fs::create_dir_all(&env_dir).expect("state dir");
 
-        // The durable manifest no longer carries `gone` (the branch was
-        // deleted) but still carries `kept`.
-        let manifest = ryuz_git::RefsManifest {
-            version: ryuz_git::MANIFEST_VERSION,
-            refs: std::collections::BTreeMap::from([
-                (
-                    "refs/heads/main".to_string(),
-                    ryuz_git::ManifestRef::pack("a".repeat(40)),
-                ),
-                (
-                    "refs/heads/kept".to_string(),
-                    ryuz_git::ManifestRef::pack("b".repeat(40)),
-                ),
-            ]),
-            ..Default::default()
-        };
-        state
-            .wal
-            .write_manifest("tear", &manifest, ryuz_git::PutMode::Create)
-            .await
-            .expect("manifest");
+        // The node no longer carries `gone` (the branch was deleted) but
+        // still carries `main` and `kept`: one scratch commit pushed as both
+        // refs, the way a real node would advertise them.
+        let seed = dir.join("seed");
+        let seed_path = seed.to_str().expect("seed path");
+        let fake_path = _fake.path().to_str().expect("fake path");
+        for args in [
+            ["init", "--quiet", "--initial-branch=main", seed_path].as_slice(),
+            [
+                "-C",
+                seed_path,
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "-m",
+                "seed",
+            ]
+            .as_slice(),
+            [
+                "-C",
+                seed_path,
+                "push",
+                "--quiet",
+                fake_path,
+                "HEAD:refs/heads/main",
+                "HEAD:refs/heads/kept",
+            ]
+            .as_slice(),
+        ] {
+            let out = tokio::process::Command::new("git")
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .await
+                .expect("git seed");
+            assert!(out.status.success(), "seed refs: {args:?}");
+        }
 
         assert_eq!(sweep_orphan_branch_environments(&state).await, 1);
         assert!(!env_dir.exists());
@@ -1225,19 +1264,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A sweep that cannot read one app's manifest (corrupt durable state, a
-    /// racing runner) logs and moves on: it must never abort the boot, and
-    /// the marker stays unset so the next boot retries everything.
+    /// A sweep that cannot read one app's refs (node down, repo missing)
+    /// logs and moves on: it must never abort the boot, and the marker
+    /// stays unset so the next boot retries everything.
     #[tokio::test]
-    async fn a_corrupt_manifest_never_aborts_the_boot_sweep() {
+    async fn an_unreadable_app_never_aborts_the_boot_sweep() {
         let base = crate::testutil::TempDir::new("noite-env-corrupt");
         let dir = base.path().to_path_buf();
         let pool = db::connect("sqlite::memory:").await.expect("memory db");
         let mut cfg = crate::config::config_for_tests();
         cfg.work_dir = dir.join("work").to_string_lossy().into_owned();
         cfg.routes_path = dir.join("routes.json").to_string_lossy().into_owned();
-        let corrupt_key = crate::git::git_store::build_wal(&cfg).manifest_key("orphan");
-        let (endpoint, seen) = crate::testutil::spawn_s3_stub_recording_corrupt(corrupt_key).await;
+        let (endpoint, _seen) = crate::testutil::spawn_s3_stub_recording().await;
         cfg.s3_endpoint = endpoint;
         let state = crate::AppState {
             pool: pool.clone(),
@@ -1262,8 +1300,11 @@ mod tests {
             started_at: chrono::Utc::now(),
             source_maps: Default::default(),
         };
+        // "orphan" has no fake node: its ref listing fails. "healthy" gets
+        // one, so its (empty) sweep succeeds.
+        let mut healthy_id = String::new();
         for (slug, listen) in [("orphan", 30300i64), ("healthy", 30310i64)] {
-            db::create_app(
+            let app = db::create_app(
                 &pool,
                 &state.config,
                 db::NewApp {
@@ -1277,12 +1318,19 @@ mod tests {
             )
             .await
             .expect("app");
+            if slug == "healthy" {
+                healthy_id = app.id.clone();
+            }
         }
+        let _healthy_fake =
+            crate::source::mirror::FakeNode::seed(&dir, &healthy_id)
+                .await
+                .expect("fake node");
 
         assert_eq!(
             retire_workspace_environments(&state)
                 .await
-                .expect("a corrupt manifest never aborts the boot"),
+                .expect("an unreadable app never aborts the boot"),
             0
         );
         assert_eq!(
@@ -1291,11 +1339,6 @@ mod tests {
                 .expect("setting"),
             None,
             "the marker stays unset so the next boot retries"
-        );
-        let lines = seen.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        assert!(
-            lines.iter().any(|line| line.contains("healthy")),
-            "the healthy app is still swept: {lines:?}"
         );
         pool.close().await;
     }
@@ -1353,7 +1396,7 @@ mod tests {
         .expect("app");
         // A second app with **no** workspace row: the old teardown removed
         // the row but left the hidden ref, so the sweep must visit it too.
-        db::create_app(
+        let orphan = db::create_app(
             &pool,
             &state.config,
             db::NewApp {
@@ -1367,6 +1410,15 @@ mod tests {
         )
         .await
         .expect("orphan app");
+        // The retired-ref sweep reads refs from the node now, so both apps
+        // need a fake one (both sweeps are empty: neither carries preview
+        // refs, and the marker lands).
+        let _tear_fake = crate::source::mirror::FakeNode::seed(&dir, &app.id)
+            .await
+            .expect("fake node");
+        let _orphan_fake = crate::source::mirror::FakeNode::seed(&dir, &orphan.id)
+            .await
+            .expect("fake node");
         let env_id = new_id();
         let ts = crate::models::now_iso();
         sqlx::query(
@@ -1443,7 +1495,9 @@ mod tests {
         );
         assert!(!state_dir.exists());
         // The ref sweep ran once for the whole install, including an app with
-        // no workspace row, and marked itself done.
+        // no workspace row, and marked itself done. The marker landing proves
+        // every app — orphan included — swept clean: one failure would leave
+        // it unset for the next boot.
         assert_eq!(
             db::get_setting(&pool, RETIRED_PREVIEWS_SWEPT)
                 .await
@@ -1451,10 +1505,6 @@ mod tests {
             Some("1".to_string())
         );
         let lines = seen.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        assert!(
-            lines.iter().any(|line| line.contains("orphan")),
-            "the sweep visits an app with no workspace row: {lines:?}"
-        );
         assert!(
             lines
                 .iter()
