@@ -2028,9 +2028,9 @@ async fn restart_after_migrations_before_activation_recovers_failed_and_retryabl
     };
     let harness = crate::api::tests::Harness::new().await;
     let pool = &harness.state.pool;
-    crate::deployment_target::store::apply_schema(pool)
+    crate::db::ensure_boot_schema(pool)
         .await
-        .expect("targets schema");
+        .expect("boot schema");
     let app = harness.seed_app("restartrec").await;
     let target = ensure_production_target(pool, &app.id)
         .await
@@ -2175,9 +2175,9 @@ async fn restart_after_migrations_before_activation_recovers_failed_and_retryabl
 #[tokio::test]
 async fn staged_migrate_skips_when_the_tree_already_migrated() {
     let seam = StagedSeam::spawn("migskip").await;
-    crate::deployment_target::store::apply_schema(&seam.pool)
+    crate::db::ensure_boot_schema(&seam.pool)
         .await
-        .expect("targets schema");
+        .expect("boot schema");
     seam.write_capabilities();
     seam.write_invoke(
         "invoke-app",

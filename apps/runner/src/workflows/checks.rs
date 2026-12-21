@@ -210,9 +210,9 @@ mod tests {
         ))
         .await
         .expect("pool");
-        crate::workflows::apply_schema(&pool)
+        crate::db::ensure_boot_schema(&pool)
             .await
-            .expect("workflow schema");
+            .expect("boot schema");
         (pool, dir)
     }
 

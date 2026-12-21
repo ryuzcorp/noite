@@ -65,10 +65,6 @@ use crate::authority::{bearer_digest, mint_bearer};
 use crate::config::Config;
 use crate::models::{new_id, parse_time};
 
-/// The embedded `schema.sandbox.sql`: the two tables this module owns,
-/// applied idempotently by [`ensure_schema`].
-pub const SCHEMA: &str = include_str!("../../schema.sandbox.sql");
-
 /// Opt-in key prefix in the existing `instance_setting` kv table. The
 /// suffix is the project id; the value is `"1"`.
 const OPTIN_PREFIX: &str = "farol_sandbox_optin:";
@@ -381,14 +377,6 @@ impl SandboxManager {
 /// `<work_dir>/farol-sandboxes`.
 pub fn scratch_root(config: &Config) -> PathBuf {
     PathBuf::from(&config.work_dir).join("farol-sandboxes")
-}
-
-/// Create the two tables this module owns, idempotently. Runs once at boot
-/// via `db::ensure_boot_schema`; entry points never re-apply it. Never
-/// touches `instance_setting` — that table belongs to `schema.sql`.
-pub async fn ensure_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    sqlx::raw_sql(SCHEMA).execute(pool).await?;
-    Ok(())
 }
 
 /// `true` for pinned SHAs only: 40 or 64 hex chars, never a branch.
@@ -1573,7 +1561,9 @@ mod tests {
             .execute(&pool)
             .await
             .expect("base schema");
-        ensure_schema(&pool).await.expect("sandbox schema");
+        crate::db::ensure_boot_schema(&pool)
+            .await
+            .expect("boot schema");
         sqlx::query("PRAGMA foreign_keys = ON")
             .execute(&pool)
             .await

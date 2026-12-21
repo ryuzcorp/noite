@@ -900,12 +900,9 @@ mod tests {
             .execute(&pool)
             .await
             .expect("base schema");
-        crate::deployment_target::store::apply_schema(&pool)
+        crate::db::ensure_boot_schema(&pool)
             .await
-            .expect("targets schema");
-        super::super::schema::apply_schema(&pool)
-            .await
-            .expect("void schema");
+            .expect("boot schema");
         sqlx::raw_sql("ATTACH DATABASE ':memory:' AS metrics")
             .execute(&pool)
             .await

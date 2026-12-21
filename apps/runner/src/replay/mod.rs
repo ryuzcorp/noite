@@ -26,8 +26,8 @@
 //! - `apps/runner/Cargo.toml` `[dependencies]`: add `serde_yaml_ng = "0.10"`
 //!   (already in `Cargo.lock` at 0.10.0 via `ryuz_workflow`; building
 //!   refreshes the package's dependency list).
-//! - No `schema.sql` / `schema_version.rs` change: the replay tables are
-//!   created idempotently by [`store::ReplayStore::ensure_schema`], and
+//! - No `schema.sql` / `schema_version.rs` change: the replay tables live in
+//!   `schema.replay.sql`, applied at boot by `db::ensure_boot_schema`, and
 //!   digests travel inside the executor-owned `replay_run` row.
 
 pub mod diff;

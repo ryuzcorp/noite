@@ -2116,9 +2116,9 @@ mod tests {
     #[tokio::test]
     async fn push_routes_carries_serving_isr_policy_and_protection() {
         let (pool, mut cfg, dir) = push_env().await;
-        crate::deployment_target::store::apply_schema(&pool)
+        crate::db::ensure_boot_schema(&pool)
             .await
-            .expect("targets schema");
+            .expect("boot schema");
         let (url, _admin) = admin_server().await;
         cfg.caddy_admin_url = url;
         let app = crate::db::create_app(
@@ -3467,9 +3467,9 @@ mod tests {
     /// Seed one app row plus its production target, for the committed
     /// publish tests (the legacy mark the guard runs reads this row).
     async fn committed_env(pool: &sqlx::SqlitePool) -> String {
-        crate::deployment_target::store::apply_schema(pool)
+        crate::db::ensure_boot_schema(pool)
             .await
-            .expect("targets schema");
+            .expect("boot schema");
         sqlx::query(
             "INSERT INTO app (id, slug, name, subdomain, git_prefix, fleet_bucket, created_at, updated_at) \
              VALUES ('app-1', 'shop', 'seed', 'shop.localhost', 'git/shop/', 's3://noite/fleets/shop', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",

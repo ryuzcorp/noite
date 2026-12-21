@@ -46,8 +46,9 @@ pub use spec::{parse_ci_yaml, StandaloneSpec};
 #[allow(unused_imports)]
 pub use status::{for_check, state_for_conclusion, statuses_for_jobs, CommitState, CommitStatus};
 
-/// Idempotent DDL for every table this module owns. Applied once at boot
-/// via `db::ensure_boot_schema`; entry points never re-apply it.
+/// Idempotent DDL for every table this module owns, applied once at boot via
+/// `db::ensure_boot_schema` (one of its `boot_schema_sql` sources); entry
+/// points never re-apply it.
 pub static WORKFLOW_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS workflow_run ( \
      id TEXT PRIMARY KEY NOT NULL, \
      project_id TEXT NOT NULL, \
@@ -90,12 +91,3 @@ pub static WORKFLOW_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS workflow_run ( \
      created_at TEXT NOT NULL, \
      PRIMARY KEY (project_id, idem_key) \
    );";
-
-/// Apply every table this module owns. Idempotent; runs once at boot via
-/// `db::ensure_boot_schema` (tests call it directly).
-/// Multi-statement DDL runs through `raw_sql` (one `query` would prepare
-/// only the first statement).
-pub async fn apply_schema(pool: &sqlx::SqlitePool) -> sqlx::Result<()> {
-    sqlx::raw_sql(WORKFLOW_SCHEMA).execute(pool).await?;
-    Ok(())
-}

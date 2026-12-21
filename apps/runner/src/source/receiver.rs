@@ -32,17 +32,6 @@ use super::identity;
 /// Longest accepted batch body (a window of ref events, not a pack).
 pub const MAX_BODY_BYTES: usize = 1024 * 1024;
 
-/// Delivery-log DDL for fresh databases and tests. Applied at boot next to
-/// the other per-request schemas; statements are idempotent CREATEs.
-pub const DELIVERY_SCHEMA: &str = include_str!("../../schema.source.sql");
-
-/// Apply [`DELIVERY_SCHEMA`] on a pool. Idempotent; safe on every boot.
-pub async fn ensure_schema(pool: &sqlx::SqlitePool) -> Result<(), sqlx::Error> {
-    let mut conn = pool.acquire().await?;
-    sqlx::Executor::execute(&mut *conn, sqlx::raw_sql(DELIVERY_SCHEMA)).await?;
-    Ok(())
-}
-
 /// The configured webhook secret, injected through [`router`]. An empty
 /// secret refuses every delivery (an HMAC under an empty key proves
 /// nothing), so a misconfigured install fails closed.
@@ -416,7 +405,9 @@ mod tests {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:")
             .await
             .expect("pool");
-        ensure_schema(&pool).await.expect("schema");
+        crate::db::ensure_boot_schema(&pool)
+            .await
+            .expect("boot schema");
         pool
     }
 

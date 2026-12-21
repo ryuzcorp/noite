@@ -1499,9 +1499,9 @@ mod tests {
         kind: TargetKind,
         stamps: &[&str],
     ) -> String {
-        crate::deployment_target::store::apply_schema(pool)
+        crate::db::ensure_boot_schema(pool)
             .await
-            .expect("target schema");
+            .expect("boot schema");
         let target_id = new_id();
         sqlx::query(
             "INSERT INTO deployment_target (id, app_id, kind, source_ref, created_at, updated_at) \

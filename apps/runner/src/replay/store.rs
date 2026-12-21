@@ -2,9 +2,8 @@
 //!
 //! Runs live in runner SQLite next to grants and audit rows, created by the
 //! same idempotent idiom as `schema.sql` (`CREATE TABLE IF NOT EXISTS` in
-//! [`ReplayStore::ensure_schema`], called once at boot via
-//! `db::ensure_boot_schema`): no migration version, no backfill, no
-//! cross-peer schema file to collide on.
+//! `schema.replay.sql`, executed once at boot via `db::ensure_boot_schema`):
+//! no migration version, no backfill, no cross-peer schema file to collide on.
 //!
 //! State machine discipline is enforced here, not in callers:
 //! [`ReplayStore::set_status`] refuses terminal-state overwrites and
@@ -120,68 +119,6 @@ impl ReplayStore {
     /// The underlying pool, for worker boot queries outside this module.
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
-    }
-
-    /// Create the replay tables when missing. Idempotent: safe to call on
-    /// every boot and in every test.
-    pub async fn ensure_schema(&self) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS replay_run ( \
-               id TEXT PRIMARY KEY NOT NULL, \
-               project_id TEXT NOT NULL, \
-               base_sha TEXT NOT NULL, \
-               head_sha TEXT NOT NULL, \
-               scenario_digest TEXT NOT NULL, \
-               fixture_digests TEXT NOT NULL, \
-               input_fingerprint TEXT NOT NULL, \
-               status TEXT NOT NULL, \
-               side_error TEXT, \
-               base_artifact TEXT, \
-               head_artifact TEXT, \
-               cello_version TEXT NOT NULL DEFAULT '', \
-               runner_version TEXT NOT NULL DEFAULT '', \
-               fence TEXT NOT NULL DEFAULT '', \
-               report_id TEXT, \
-               scenario_text TEXT NOT NULL DEFAULT '', \
-               fixtures_text TEXT NOT NULL DEFAULT '{}', \
-               env_text TEXT NOT NULL DEFAULT '{}', \
-               created_at TEXT NOT NULL, \
-               updated_at TEXT NOT NULL \
-             )",
-        )
-        .execute(&self.pool)
-        .await?;
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_replay_run_project ON replay_run(project_id, created_at DESC)")
-            .execute(&self.pool)
-            .await?;
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS replay_report ( \
-               id TEXT PRIMARY KEY NOT NULL, \
-               replay_id TEXT NOT NULL UNIQUE, \
-               verdict TEXT NOT NULL, \
-               step_diffs TEXT NOT NULL, \
-               table_diffs TEXT NOT NULL, \
-               truncated INTEGER NOT NULL DEFAULT 0, \
-               base_schema TEXT NOT NULL DEFAULT '', \
-               head_schema TEXT NOT NULL DEFAULT '', \
-               created_at TEXT NOT NULL \
-             )",
-        )
-        .execute(&self.pool)
-        .await?;
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS replay_report_link ( \
-               id TEXT PRIMARY KEY NOT NULL, \
-               replay_id TEXT NOT NULL, \
-               token_digest TEXT NOT NULL UNIQUE, \
-               created_at TEXT NOT NULL, \
-               expires_at TEXT, \
-               revoked_at TEXT \
-             )",
-        )
-        .execute(&self.pool)
-        .await?;
-        Ok(())
     }
 
     /// Insert a Queued run with its full inputs: the worker claims it later
@@ -556,7 +493,9 @@ mod tests {
             .await
             .expect("memory pool");
         let store = ReplayStore::new(pool);
-        store.ensure_schema().await.expect("schema ensures");
+        crate::db::ensure_boot_schema(store.pool())
+            .await
+            .expect("boot schema");
         store
     }
 
@@ -572,7 +511,9 @@ mod tests {
     #[tokio::test]
     async fn schema_ensures_idempotently() {
         let store = store().await;
-        store.ensure_schema().await.expect("second ensure holds");
+        crate::db::ensure_boot_schema(store.pool())
+            .await
+            .expect("boot schema is idempotent");
     }
 
     #[tokio::test]

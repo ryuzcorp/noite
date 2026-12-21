@@ -3,7 +3,7 @@
 -- keeps its own tables) and from preview/production fleets: a sandbox is
 -- never a deploy check and can never promote a commit.
 --
--- Applied idempotently by `host::sandbox_mgr::ensure_schema` (CREATE TABLE
+-- Applied idempotently by `db::ensure_boot_schema` (CREATE TABLE
 -- IF NOT EXISTS), the same posture as `schema.sql`; there is no migration
 -- from anything else because this table family is new in v2.2.
 --

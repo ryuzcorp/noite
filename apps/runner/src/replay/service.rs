@@ -1216,7 +1216,9 @@ mod worker_tests {
             .await
             .expect("pool");
         let store = ReplayStore::new(pool);
-        store.ensure_schema().await.expect("schema");
+        crate::db::ensure_boot_schema(store.pool())
+            .await
+            .expect("boot schema");
         store
     }
 

@@ -67,10 +67,6 @@ use crate::models::App;
 use super::client::ArtifactsHost;
 use super::identity::{self, NAMESPACE};
 
-/// The whole source-plane schema (shared with the webhook delivery log; both
-/// `ensure_schema` entry points are idempotent).
-pub const IMPORT_SCHEMA: &str = include_str!("../../schema.source.sql");
-
 /// Node-side cap on one `import-bundle` body (contract §2): a larger legacy
 /// repo fails with the manual path instead of a truncated import.
 pub const MAX_IMPORT_BYTES: u64 = 1024 * 1024 * 1024;
@@ -152,15 +148,6 @@ pub struct ProjectMigration {
     pub state: ImportState,
     pub detail: String,
     pub updated_at: String,
-}
-
-/// Apply [`IMPORT_SCHEMA`] on a pool. Idempotent; safe on every boot. Runs
-/// once at boot via `db::ensure_boot_schema`; [`sweep`] and [`purge_legacy`]
-/// never re-apply it.
-pub async fn ensure_schema(pool: &sqlx::SqlitePool) -> Result<(), sqlx::Error> {
-    let mut conn = pool.acquire().await?;
-    sqlx::Executor::execute(&mut *conn, sqlx::raw_sql(IMPORT_SCHEMA)).await?;
-    Ok(())
 }
 
 fn now_utc() -> String {
@@ -1029,7 +1016,9 @@ mod tests {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:")
             .await
             .expect("pool");
-        ensure_schema(&pool).await.expect("schema");
+        crate::db::ensure_boot_schema(&pool)
+            .await
+            .expect("boot schema");
         ensure_row(&pool, "app-1", "demo").await.expect("row");
         // pending -> imported: allowed.
         assert_eq!(
@@ -1077,7 +1066,9 @@ mod tests {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:")
             .await
             .expect("pool");
-        ensure_schema(&pool).await.expect("schema");
+        crate::db::ensure_boot_schema(&pool)
+            .await
+            .expect("boot schema");
         // No row: nothing to migrate (fresh or node-created project).
         require_imported(&pool, "ghost")
             .await
@@ -1108,7 +1099,9 @@ mod tests {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:")
             .await
             .expect("pool");
-        ensure_schema(&pool).await.expect("schema");
+        crate::db::ensure_boot_schema(&pool)
+            .await
+            .expect("boot schema");
         sqlx::query(
             "INSERT INTO source_import (app_id, slug, state, detail, updated_at) VALUES ('a', 's', 'bogus', '', 't')",
         )

@@ -690,7 +690,6 @@ mod tests {
     use super::*;
     use crate::authority::{self, grants::NewGrant, Scope};
     use crate::models::new_id;
-    use crate::sandbox::sandbox_mgr;
     use crate::service::sandbox::{project_scope, require_sandbox};
 
     const POLICY_IMAGE: &str = "registry.example/work@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
@@ -768,9 +767,9 @@ mod tests {
             .execute(&pool)
             .await
             .expect("base schema");
-        sandbox_mgr::ensure_schema(&pool)
+        crate::db::ensure_boot_schema(&pool)
             .await
-            .expect("sandbox schema");
+            .expect("boot schema");
         let ghost = new_id();
         let access = sandbox_access(&pool, &ghost).await;
         let state = sealed(&pool).await;
@@ -826,9 +825,9 @@ mod tests {
             .execute(&pool)
             .await
             .expect("base schema");
-        sandbox_mgr::ensure_schema(&pool)
+        crate::db::ensure_boot_schema(&pool)
             .await
-            .expect("sandbox schema");
+            .expect("boot schema");
         let project = new_id();
         sqlx::query(
             "INSERT INTO app (id, slug, name, subdomain, git_prefix, fleet_bucket, created_at, updated_at) \

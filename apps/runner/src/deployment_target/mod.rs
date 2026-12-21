@@ -35,9 +35,8 @@
 //! 1. Mount: add `mod deployment_target;` to `apps/runner/src/main.rs`
 //!    (alphabetical slot, after `mod db;`). New dependency: none — only
 //!    `sqlx`, `chrono`, `uuid`, already in `Cargo.toml`.
-//! 2. SQL: execute `schema.targets.sql` at boot after `schema.sql` (the
-//!    `app` row it references must exist first), or call
-//!    [`store::apply_schema`]. Runs on fresh and existing installs;
+//! 2. SQL: `db::ensure_boot_schema` executes `schema.targets.sql` at boot
+//!    after `schema.sql` (the `app` row it references must exist first).
 //!    idempotent `CREATE TABLE / INDEX IF NOT EXISTS`, no ALTERs, and it
 //!    never touches the legacy `deploy` table or `app.last_deploy_sha`.
 //! 3. Pipeline: `advance_desired` on each upstream observation (carry the

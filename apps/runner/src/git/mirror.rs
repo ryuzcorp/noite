@@ -59,13 +59,6 @@ pub static MIRROR_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS mirror_state ( \
      PRIMARY KEY (repo, refname) \
    );";
 
-/// Apply every table this module owns. Idempotent; runs once at boot via
-/// `db::ensure_boot_schema` (tests call it directly).
-pub async fn apply_schema(pool: &sqlx::SqlitePool) -> sqlx::Result<()> {
-    sqlx::raw_sql(MIRROR_SCHEMA).execute(pool).await?;
-    Ok(())
-}
-
 /// One mirrored ref as the atomic manifest records it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ManifestRef {
@@ -1072,7 +1065,9 @@ mod tests {
         let pool = crate::db::connect("sqlite::memory:")
             .await
             .expect("connect");
-        apply_schema(&pool).await.expect("schema");
+        crate::db::ensure_boot_schema(&pool)
+            .await
+            .expect("boot schema");
         enqueue_sync(&pool, "p1", "refs/heads/main", &"a".repeat(40))
             .await
             .expect("q1");
@@ -1112,7 +1107,9 @@ mod tests {
         let pool = crate::db::connect("sqlite::memory:")
             .await
             .expect("connect");
-        apply_schema(&pool).await.expect("schema");
+        crate::db::ensure_boot_schema(&pool)
+            .await
+            .expect("boot schema");
         // A pre-GitHub install (no sync-state table) reads as no outage.
         assert!(!outage_active(&pool).await.expect("flag"));
         set_outage(&pool, true, "drill").await.expect("force");
@@ -1216,7 +1213,9 @@ mod tests {
         let pool = crate::db::connect("sqlite::memory:")
             .await
             .expect("connect");
-        apply_schema(&pool).await.expect("schema");
+        crate::db::ensure_boot_schema(&pool)
+            .await
+            .expect("boot schema");
         let cfg = crate::config::config_for_tests();
         let remote = [("refs/heads/main".to_string(), "d".repeat(40))]
             .into_iter()
