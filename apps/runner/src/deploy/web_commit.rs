@@ -257,19 +257,12 @@ fn unknown_base(
     if err.downcast_ref::<InvalidRef>().is_some() {
         return err;
     }
-    let current = current.cloned();
-    let message = if disclose {
-        format!("unknown base {base:?}; current tip is {current:?}")
-    } else {
-        // No read scope: the historical resolve error, byte for byte — the
-        // tip stays out of both the message and `details`.
-        format!("{err:#}")
-    };
+    // The refusal itself never carries the resolve error: its chain names
+    // host paths (`git in …`).
+    tracing::debug!(error = %format!("{err:#}"), base, "commit base did not resolve");
     anyhow::Error::new(UnknownBase {
         base: base.to_string(),
-        current,
-        disclose,
-        message,
+        current: disclose.then(|| current.cloned()),
     })
 }
 
@@ -290,27 +283,24 @@ fn mark_infra(e: anyhow::Error) -> anyhow::Error {
 /// An unresolvable caller-supplied base (`parent`/`fromSha`/`copyTreeFrom`,
 /// or the CAS `parent` on an existing ref): the base the caller named and
 /// the ref's current tip (`None` when the ref starts empty), with the read
-/// gate applied. The rendered message names the tip only when `disclose`
-/// is set — otherwise it repeats the historical resolve error verbatim —
-/// and `details` omits `current` exactly then (`null` means the ref does
-/// not exist). A deploy-only caller probing bases learns nothing beyond
-/// what the old `ref … not found` refusal said.
+/// gate applied: a caller without `project:read` gets no `current` in the
+/// message or in `details`, where `null` would mean the ref does not
+/// exist.
 #[derive(Debug, Clone)]
 pub struct UnknownBase {
     /// The base the caller named.
     pub base: String,
-    /// The ref's current tip (`None` when the ref starts empty).
-    pub current: Option<String>,
-    /// Whether the caller holds `project:read`: only then do the message
-    /// and `details` name `current`.
-    pub disclose: bool,
-    /// The exact message to render.
-    pub message: String,
+    /// The ref's current tip (`Some(None)` when the ref starts empty), or
+    /// `None` when withheld from a caller without `project:read`.
+    pub current: Option<Option<String>>,
 }
 
 impl std::fmt::Display for UnknownBase {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.message)
+        match &self.current {
+            Some(tip) => write!(f, "unknown base {:?}; current tip is {tip:?}", self.base),
+            None => write!(f, "ref {:?} not found", self.base),
+        }
     }
 }
 

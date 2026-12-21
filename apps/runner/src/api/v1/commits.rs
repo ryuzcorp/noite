@@ -216,15 +216,14 @@ fn commit_error(e: anyhow::Error, can_read: bool) -> CommitFailure {
     }
     if let Some(unknown) = e.downcast_ref::<UnknownBase>() {
         // The tip rides along only for callers who could read it: without
-        // `project:read` the message repeats the historical resolve error
-        // and `details` omits `current` (`null` means the ref does not
-        // exist). Either way the code stays `invalid_argument`.
+        // `project:read`, `current` is omitted (`null` means the ref does
+        // not exist).
         let details = CommitErrorDetails::UnknownBase {
             base: unknown.base.clone(),
-            current: unknown.disclose.then(|| unknown.current.clone()),
+            current: unknown.current.clone(),
         };
         return CommitFailure {
-            api: ApiError::bad_code("invalid_argument", unknown.message.clone()),
+            api: ApiError::bad_code("invalid_argument", unknown.to_string()),
             details: Some(Box::new(details)),
         };
     }
@@ -3582,11 +3581,10 @@ mod tests {
             req(&h, "POST", &commits_url(&app.id), Some(&deploy), Some(body)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["code"], "invalid_argument");
-        // The historical resolve refusal, byte for byte: names the missing
-        // base, never the tip the caller could not read.
-        assert!(body["message"].to_string().contains("not found"));
-        assert!(!body["message"].to_string().contains(&t0));
-        assert!(!body["message"].to_string().contains("current tip"));
+        // Names the missing base, never the tip the caller could not read
+        // nor the host path of the mirror.
+        assert_eq!(body["message"], json!(format!("ref {bogus:?} not found")));
+        assert!(!body.to_string().contains(&t0));
         assert_eq!(body["details"]["kind"], "unknown_base");
         assert_eq!(body["details"]["base"], json!(bogus));
         assert!(body["details"].get("current").is_none());
