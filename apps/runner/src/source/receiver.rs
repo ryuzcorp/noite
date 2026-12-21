@@ -6,10 +6,12 @@
 //! notification path (`TipNotify` over `tip_tx`, drained by the reconcile
 //! loop), keyed by the immutable project id parsed from the repo name.
 //!
-//! Mounted at `/internal/source-webhook`: no edge host routes to it, so only
-//! the loopback platform node (and the loopback interface itself) can reach
-//! it — and every delivery still carries the HMAC, so a wrong secret refuses
+//! Mounted at `/internal/source-webhook`: the api./id. full-path proxies
+//! forward it, so the runner refuses non-loopback peers itself (below) —
+//! and every delivery still carries the HMAC, so a wrong secret refuses
 //! even there.
+
+use std::net::SocketAddr;
 
 use axum::{
     body::Bytes,
@@ -72,8 +74,28 @@ pub fn router(secret: WebhookSecret) -> Router<AppState> {
     }
     Router::new()
         .route("/internal/source-webhook", post(handle))
+        .route_layer(axum::middleware::from_fn(refuse_non_loopback))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(Extension(secret))
+}
+
+/// Only loopback peers may deliver (the node dials loopback): the api./id.
+/// full-path proxies forward the path, so anything else is refused here even
+/// with a valid signature. HMAC still gates loopback deliveries below.
+fn peer_allowed(peer: &SocketAddr) -> bool {
+    peer.ip().is_loopback()
+}
+
+async fn refuse_non_loopback(
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
+    req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    if !peer_allowed(&peer) {
+        tracing::warn!(%peer, "source webhook refused for non-loopback peer");
+        return (StatusCode::FORBIDDEN, "refused").into_response();
+    }
+    next.run(req).await
 }
 
 /// One ref change inside a batch, exactly as the node signs it.
@@ -360,6 +382,14 @@ mod tests {
             .expect("pool");
         ensure_schema(&pool).await.expect("schema");
         pool
+    }
+
+    #[test]
+    fn only_loopback_peers_may_deliver() {
+        assert!(super::peer_allowed(&"127.0.0.1:9".parse().unwrap()));
+        assert!(super::peer_allowed(&"[::1]:9".parse().unwrap()));
+        assert!(!super::peer_allowed(&"203.0.113.7:443".parse().unwrap()));
+        assert!(!super::peer_allowed(&"10.0.0.2:8080".parse().unwrap()));
     }
 
     #[test]

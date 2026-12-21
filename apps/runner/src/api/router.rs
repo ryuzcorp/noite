@@ -34,8 +34,9 @@ pub fn router_for_tests(state: AppState) -> Router {
 /// Boot's router: the sealed GitHub App config supplies the webhook HMAC
 /// secret and the reconciler loop shares this waker, so accepted deliveries
 /// wake a drain instead of waiting for the next poll. The platform source
-/// secret authenticates the node's push deliveries on the loopback-only
-/// `/internal/source-webhook` route (never exposed by the edge); empty in
+/// secret authenticates the node's push deliveries on `/internal/source-webhook`;
+/// the api./id. full-path proxies forward that path, so the route refuses
+/// non-loopback peers itself (HMAC still gates loopback ones). Empty in
 /// tests, where the route refuses every delivery fail-closed.
 pub fn router_with_github(
     state: AppState,
