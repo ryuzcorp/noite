@@ -10,6 +10,22 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 <!-- Pending release notes live in ## [Unreleased] directly; new notes go in changelog.d/<topic>.md and the release PR assembles both with `bun docker/changelog-release.ts`. -->
 
+## [0.3.0-beta.28] - 2026-12-21
+
+### Operator action required
+
+- None.
+
+### Changed
+
+- `GET /api/v1/projects/{id}/deployments` and `GET /api/v1/projects/{id}/deployments/{id}` now report `startedAt`, `finishedAt` (RFC 3339 UTC) and `durationMs` on every attempt, derived from data the pipeline already stores (the linked run's creation time, the attempt's last update): no schema change.
+- The failure reason (`error`) and the pipeline stage (`status`) were already exposed and are unchanged.
+
+### Fixed
+
+- D1 verify stray sweeps are scoped to the owning runner: scratch nodes are tagged with a work-dir-derived instance token plus the operation id, and the sweep matches only that tag. A sibling runner (or a concurrent test) sharing the pid namespace and the scratch prefix no longer gets its nodes SIGTERMed by another runner's reap.
+- The dropped-caller create/rename tests rendezvous on the detached task's `started` hook before aborting the caller: aborting on a blind 300 ms sleep could drop the waiter before it spawned the owned work under load, and the `finished` notification would never fire (30 s `Elapsed`). Same-race coverage for `rename`, plus deterministic `detached` unit tests for abort-before-spawn silence and the `started` rendezvous.
+
 ## [0.3.0-beta.27] - 2026-12-21
 
 ### Operator action required
