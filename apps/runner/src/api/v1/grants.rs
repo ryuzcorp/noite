@@ -41,12 +41,35 @@ pub const MAX_GRANT_TTL_SECS: i64 = 900;
 pub const DEFAULT_GRANT_TTL_SECS: i64 = 900;
 /// Max mint label length, in bytes.
 pub const MAX_GRANT_LABEL_LEN: usize = 64;
-/// Per-principal mint budget: minting creates credentials, so one principal
-/// may not mint without bound. Same backstop shape as the OAuth token
-/// endpoint (`TOKEN_LIMITER`): 60 mints a minute per principal, 429 with
-/// `Retry-After` past it.
+/// Mint budget: minting creates credentials, so one principal may not mint
+/// without bound on any one project. Same backstop shape as the OAuth token
+/// endpoint (`TOKEN_LIMITER`) and the same principal+project split as the
+/// commit-mutation and build-admission budgets: 60 mints a minute per
+/// principal per project, 429 with `Retry-After` past it — so one service
+/// principal fronting many projects (Outer) gets a full budget per
+/// project. Attempts that never reach a validated project (no minting
+/// privilege, malformed body, unknown project, unmintable scope) share one
+/// per-principal fallback bucket at the same budget instead: inventing
+/// project ids mints no new buckets, and legitimate multi-project minting
+/// never spends the fallback.
 static GRANT_MINT_LIMITER: LazyLock<KeyRateLimiter> =
     LazyLock::new(|| KeyRateLimiter::with_budget(60, Duration::from_secs(60)));
+
+/// Limiter key for the grant-mint budget: principal *and* project, the same
+/// split as the commit-mutation and build-admission budgets. The project is
+/// the validated app id (its row was just read), never the raw body value,
+/// so one project mints one bucket no matter the spelling.
+pub(crate) fn mint_limit_key(principal_id: &str, project_id: &str) -> String {
+    format!("grant-mint:{principal_id}:{project_id}")
+}
+
+/// Limiter key for mint attempts that name no validated project: one bucket
+/// per principal, so floods of invented ids stay bounded without growing
+/// the limiter map (idle keys expire out of `KeyRateLimiter`'s capped map;
+/// live keys are bounded by real principals, not attacker input).
+fn mint_fallback_key(principal_id: &str) -> String {
+    format!("grant-mint:{principal_id}")
+}
 
 /// `POST /api/v1/grants` body.
 #[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
@@ -137,6 +160,27 @@ fn grantable(access: &Access, scope: Scope, project: &str) -> bool {
     minter && Scope::MINTABLE_PROJECT_SCOPES.contains(&scope)
 }
 
+/// Denied mint: audit it, then spend the caller's per-principal fallback
+/// budget. Past that budget the answer is 429 with `Retry-After`, exactly
+/// like the mint budget — a caller spraying invented project ids,
+/// unmintable scopes, or attempts it may never make learns nothing new
+/// past this point, valid request or not.
+async fn deny(
+    state: &AppState,
+    access: &Access,
+    project_id: Option<&str>,
+    scopes: &[Scope],
+    error: ApiError,
+) -> ApiError {
+    audit_mint(&state.pool, access, project_id, scopes, "denied").await;
+    if let Err(retry_after) =
+        GRANT_MINT_LIMITER.decision(&mint_fallback_key(&access.principal_id), Instant::now())
+    {
+        return ApiError::rate_limited(retry_after.as_secs().max(1));
+    }
+    error
+}
+
 /// MCP/HTTP shared mutation: mint a short-lived project grant for the
 /// caller's own principal.
 pub async fn mint_grant(
@@ -144,51 +188,70 @@ pub async fn mint_grant(
     access: &Access,
     body: MintGrantBody,
 ) -> Result<MintedGrant, ApiError> {
-    // Per-principal budget first: a spent principal learns nothing new past
-    // this point, valid request or not.
-    if let Err(retry_after) = GRANT_MINT_LIMITER.decision(
-        &format!("grant-mint:{}", access.principal_id),
-        Instant::now(),
-    ) {
-        audit_mint(&state.pool, access, None, &[], "denied").await;
-        return Err(ApiError::rate_limited(retry_after.as_secs().max(1)));
-    }
     if !matches!(access.resource, Resource::Instance)
         || !access.allows(Scope::InstanceGrants, None, None)
     {
-        audit_mint(&state.pool, access, None, &[], "denied").await;
-        return Err(ApiError::forbidden(
-            "minting grants requires the instance:grants scope",
-        ));
+        return Err(deny(
+            state,
+            access,
+            None,
+            &[],
+            ApiError::forbidden("minting grants requires the instance:grants scope"),
+        )
+        .await);
     }
     let project = body.project_id.trim().to_string();
     if project.is_empty() {
-        audit_mint(&state.pool, access, None, &[], "denied").await;
-        return Err(ApiError::bad("projectId is required"));
+        return Err(deny(
+            state,
+            access,
+            None,
+            &[],
+            ApiError::bad("projectId is required"),
+        )
+        .await);
     }
     let label = body.label.trim().to_string();
     if label.is_empty() || label.len() > MAX_GRANT_LABEL_LEN {
-        audit_mint(&state.pool, access, Some(&project), &[], "denied").await;
-        return Err(ApiError::bad("label is required (at most 64 bytes)"));
+        return Err(deny(
+            state,
+            access,
+            Some(&project),
+            &[],
+            ApiError::bad("label is required (at most 64 bytes)"),
+        )
+        .await);
     }
     if body.scopes.is_empty() {
-        audit_mint(&state.pool, access, Some(&project), &[], "denied").await;
-        return Err(ApiError::bad("at least one scope is required"));
+        return Err(deny(
+            state,
+            access,
+            Some(&project),
+            &[],
+            ApiError::bad("at least one scope is required"),
+        )
+        .await);
     }
     let mut scopes = Vec::with_capacity(body.scopes.len());
     for raw in &body.scopes {
         match Scope::parse(raw.trim()) {
             Some(scope) if Scope::MINTABLE_PROJECT_SCOPES.contains(&scope) => scopes.push(scope),
             _ => {
-                audit_mint(&state.pool, access, Some(&project), &[], "denied").await;
-                return Err(ApiError::bad(format!(
-                    "scope `{raw}` is not mintable (one of: {})",
-                    Scope::MINTABLE_PROJECT_SCOPES
-                        .iter()
-                        .map(|scope| scope.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )));
+                return Err(deny(
+                    state,
+                    access,
+                    Some(&project),
+                    &[],
+                    ApiError::bad(format!(
+                        "scope `{raw}` is not mintable (one of: {})",
+                        Scope::MINTABLE_PROJECT_SCOPES
+                            .iter()
+                            .map(|scope| scope.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )),
+                )
+                .await);
             }
         }
     }
@@ -203,25 +266,54 @@ pub async fn mint_grant(
             ApiError::internal("internal error")
         })?;
     if !exists {
-        audit_mint(&state.pool, access, Some(&project), &scopes, "denied").await;
-        return Err(ApiError::not_found("project not found"));
+        return Err(deny(
+            state,
+            access,
+            Some(&project),
+            &scopes,
+            ApiError::not_found("project not found"),
+        )
+        .await);
     }
     for scope in &scopes {
         if !grantable(access, *scope, &project) {
-            audit_mint(&state.pool, access, Some(&project), &scopes, "denied").await;
-            return Err(ApiError::forbidden(
-                "grant mint is limited to scopes the caller holds on the project",
-            ));
+            return Err(deny(
+                state,
+                access,
+                Some(&project),
+                &scopes,
+                ApiError::forbidden(
+                    "grant mint is limited to scopes the caller holds on the project",
+                ),
+            )
+            .await);
         }
     }
     let ttl = match body.ttl_secs {
         None => DEFAULT_GRANT_TTL_SECS,
         Some(ttl) if ttl > 0 => ttl.min(MAX_GRANT_TTL_SECS),
         _ => {
-            audit_mint(&state.pool, access, Some(&project), &scopes, "denied").await;
-            return Err(ApiError::bad("ttlSecs must be positive"));
+            return Err(deny(
+                state,
+                access,
+                Some(&project),
+                &scopes,
+                ApiError::bad("ttlSecs must be positive"),
+            )
+            .await);
         }
     };
+    // Per-project budget on the validated project: its row was just read
+    // and the caller may mint here, so this key can neither be invented
+    // into existence nor shared across projects. 429 carries `Retry-After`,
+    // as before.
+    if let Err(retry_after) = GRANT_MINT_LIMITER.decision(
+        &mint_limit_key(&access.principal_id, &project),
+        Instant::now(),
+    ) {
+        audit_mint(&state.pool, access, Some(&project), &scopes, "denied").await;
+        return Err(ApiError::rate_limited(retry_after.as_secs().max(1)));
+    }
     // Never outlive the caller's own grant: a minted bearer that survives
     // its minter's revocation window would escape containment.
     let ttl = match access
@@ -291,7 +383,7 @@ pub async fn mint_grant(
     request_body = MintGrantBody,
     responses(
         (status = 201, description = "The minted grant (bearer shown once)", body = MintedGrant),
-        (status = 429, description = "Per-principal mint budget spent; retry after `Retry-After`"),
+        (status = 429, description = "Per-principal-per-project mint budget spent; retry after `Retry-After`"),
     ),
     security(("grant" = []))
 )]
@@ -837,10 +929,10 @@ mod tests {
     }
 
     /// The mint budget over HTTP: one principal mints 60 grants in a
-    /// minute, and the 61st is a 429 with `Retry-After` — same backstop
-    /// shape as the OAuth token endpoint.
+    /// minute on one project, and the 61st is a 429 with `Retry-After` —
+    /// same backstop shape as the OAuth token endpoint.
     #[tokio::test]
-    async fn grant_mint_is_rate_limited_per_principal_over_http() {
+    async fn grant_mint_is_rate_limited_per_project_over_http() {
         use tower::ServiceExt as _;
         let harness = Harness::new().await;
         let pool = &harness.state.pool;
@@ -880,6 +972,170 @@ mod tests {
             }
         }
         assert!(limited >= 1, "the 61st mint in a minute is refused");
+        harness.finish().await;
+    }
+
+    /// The mint budget splits by principal *and* project (grants parity
+    /// with the commit-mutation and build-admission budgets): one principal
+    /// mints the full 60-grant budget on each of two projects, and the 61st
+    /// mint on either project is a 429 — so one service principal fronting
+    /// many projects (Outer) no longer 429s one project's handoff against
+    /// another's.
+    #[tokio::test]
+    async fn grant_mint_budget_splits_per_project() {
+        // Limiter keys split by project, the same shape as the commit and
+        // build budgets.
+        assert_eq!(mint_limit_key("p", "a"), mint_limit_key("p", "a"));
+        assert_ne!(mint_limit_key("p", "a"), mint_limit_key("p", "b"));
+        assert_ne!(mint_limit_key("p", "a"), mint_fallback_key("p"));
+        let harness = Harness::new().await;
+        let app_a = harness.seed_app("mint-split-a").await;
+        let app_b = harness.seed_app("mint-split-b").await;
+        let (scopes, resource) = instance(Scope::SERVICE_INSTANCE_SCOPES);
+        let service = grant_access(&harness.state.pool, "service", &scopes, resource, None).await;
+        let mint = |project_id: &str, i: usize| MintGrantBody {
+            project_id: project_id.to_string(),
+            scopes: vec!["project:read".to_string()],
+            ttl_secs: None,
+            label: format!("mcp:loop-{i}"),
+        };
+        for i in 0..60 {
+            mint_grant(&harness.state, &service, mint(&app_a.id, i))
+                .await
+                .expect("full budget on project A");
+            mint_grant(&harness.state, &service, mint(&app_b.id, i))
+                .await
+                .expect("full budget on project B");
+        }
+        for app in [&app_a, &app_b] {
+            let limited = mint_grant(&harness.state, &service, mint(&app.id, 60)).await;
+            assert!(
+                matches!(limited, Err(ApiError::RateLimited { .. })),
+                "the 61st mint on one project is refused: {limited:?}",
+            );
+        }
+        harness.finish().await;
+    }
+
+    /// Attempts that never reach a validated project share one
+    /// per-principal fallback bucket instead of minting per-id buckets:
+    /// invented project ids, attempts the caller may never make, and
+    /// unmintable (instance) scopes all stay bounded per principal — while
+    /// legitimate multi-project minting never spends that bucket.
+    #[tokio::test]
+    async fn grant_mint_failures_share_a_per_principal_fallback() {
+        let harness = Harness::new().await;
+        let app = harness.seed_app("mint-fallback").await;
+        let (scopes, resource) = instance(Scope::SERVICE_INSTANCE_SCOPES);
+        let service = grant_access(&harness.state.pool, "service", &scopes, resource, None).await;
+        // Invented ids never mint buckets: 60 distinct unknown projects read
+        // 404, then the shared fallback budget answers 429.
+        let mut limited = 0;
+        for i in 0..65 {
+            let denied = mint_grant(
+                &harness.state,
+                &service,
+                MintGrantBody {
+                    project_id: format!("no-such-project-{i}"),
+                    scopes: vec!["project:read".to_string()],
+                    ttl_secs: None,
+                    label: "mcp:commit".to_string(),
+                },
+            )
+            .await;
+            match denied {
+                Err(ApiError::NotFound(_)) => {}
+                Err(ApiError::RateLimited { .. }) => limited += 1,
+                other => panic!("invented project id reads 404 until bounded: {other:?}"),
+            }
+        }
+        assert!(
+            limited >= 1,
+            "invented project ids stay bounded per principal"
+        );
+        // The fallback spend leaves legitimate minting alone: a validated
+        // project still mints on its own per-project budget.
+        mint_grant(
+            &harness.state,
+            &service,
+            MintGrantBody {
+                project_id: app.id.clone(),
+                scopes: vec!["project:read".to_string()],
+                ttl_secs: None,
+                label: "mcp:commit".to_string(),
+            },
+        )
+        .await
+        .expect("validated mint survives a spent fallback");
+        // Attempts the caller may never make spend the same bucket: a
+        // project reader without the minting scope reads 403, then 429.
+        let reader = grant_access(
+            &harness.state.pool,
+            "operator",
+            &[Scope::ProjectRead],
+            Resource::Project {
+                project_id: app.id.clone(),
+            },
+            None,
+        )
+        .await;
+        let mut limited = 0;
+        for _ in 0..65 {
+            match mint_grant(
+                &harness.state,
+                &reader,
+                MintGrantBody {
+                    project_id: app.id.clone(),
+                    scopes: vec!["project:read".to_string()],
+                    ttl_secs: None,
+                    label: "mcp:commit".to_string(),
+                },
+            )
+            .await
+            {
+                Err(ApiError::Forbidden(_)) => {}
+                Err(ApiError::RateLimited { .. }) => limited += 1,
+                other => panic!("unprivileged mint reads 403 until bounded: {other:?}"),
+            }
+        }
+        assert!(
+            limited >= 1,
+            "unauthorized mints stay bounded per principal"
+        );
+        harness.finish().await;
+    }
+
+    /// An instance-scoped mint names no single project, so it stays on the
+    /// per-principal fallback bucket: 60 refusals, then 429.
+    #[tokio::test]
+    async fn grant_mint_instance_scope_stays_per_principal() {
+        let harness = Harness::new().await;
+        let app = harness.seed_app("mint-instance").await;
+        let (scopes, resource) = instance(Scope::SERVICE_INSTANCE_SCOPES);
+        let service = grant_access(&harness.state.pool, "service", &scopes, resource, None).await;
+        let mut limited = 0;
+        for _ in 0..65 {
+            match mint_grant(
+                &harness.state,
+                &service,
+                MintGrantBody {
+                    project_id: app.id.clone(),
+                    scopes: vec!["instance:admin".to_string()],
+                    ttl_secs: None,
+                    label: "mcp:commit".to_string(),
+                },
+            )
+            .await
+            {
+                Err(ApiError::BadRequest(_)) => {}
+                Err(ApiError::RateLimited { .. }) => limited += 1,
+                other => panic!("instance scope is refused until bounded: {other:?}"),
+            }
+        }
+        assert!(
+            limited >= 1,
+            "instance-scoped mints stay bounded per principal"
+        );
         harness.finish().await;
     }
 

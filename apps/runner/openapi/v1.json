@@ -8008,7 +8008,7 @@
             "description": "The minted grant (bearer shown once)"
           },
           "429": {
-            "description": "Per-principal mint budget spent; retry after `Retry-After`"
+            "description": "Per-principal-per-project mint budget spent; retry after `Retry-After`"
           }
         },
         "security": [
