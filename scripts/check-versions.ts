@@ -442,6 +442,7 @@ if (import.meta.main) {
     `platform:x:${platformUid ?? "MISSING"}:${platformUid ?? "MISSING"}:`,
     "u"
   ).exec(dockerfile);
+
   const platformGroup = new RegExp(
     `platform:x:${platformUid ?? "MISSING"}:`,
     "u"
@@ -451,11 +452,12 @@ if (import.meta.main) {
     const uid = Number(platformUid);
     const base = Number(uidBase);
     const range = Number(uidRange);
+
     if (uid >= base && uid < base + range) {
       fail(
         `platform uid: ${uid} is inside the build uid range ${base}..${base + range - 1}`
       );
-    } else if (uid === 10020) {
+    } else if (uid === 10_020) {
       fail(`platform uid: ${uid} is the shared fleet uid`);
     } else {
       console.log(`platform uid: ${uid}`);
