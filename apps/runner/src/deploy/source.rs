@@ -508,8 +508,52 @@ mod tests {
     async fn a_stale_index_lock_in_the_mirror_does_not_fail_a_checkout() {
         let h = Harness::new().await;
         let cfg = &h.state.config;
-        let bare = bare_mirror(&h.dir, "lockbrew").await;
-        std::fs::write(bare.join("index.lock"), "").expect("stale lock");
+        let app = h.seed_app("lockbrew").await;
+        // The deploy mirror hydrates from the node now, so seed through it:
+        // one commit published to main on the harness fake.
+        let work = h.dir.join("lockbrew-work");
+        std::fs::create_dir_all(&work).expect("work");
+        std::fs::write(work.join("app.js"), "main\n").expect("app.js");
+        std::fs::write(work.join("run.sh"), "#!/bin/sh\necho hi\n").expect("run.sh");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                work.join("run.sh"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .expect("exec bit");
+            std::os::unix::fs::symlink("app.js", work.join("link.js")).expect("symlink");
+        }
+        git(&work, &["init", "-q", "--initial-branch=main", "."]).await;
+        git(&work, &["add", "-A"]).await;
+        git(&work, &["commit", "-qm", "main"]).await;
+        let sha = git(&work, &["rev-parse", "HEAD"]).await.trim().to_string();
+        let forge = crate::git::git_http::http_bare(cfg, &app.slug);
+        std::fs::create_dir_all(forge.parent().expect("forge parent")).expect("forge parent");
+        git(&h.dir, &["init", "-q", "--bare", forge.to_str().expect("forge")]).await;
+        git(
+            &forge,
+            &[
+                "fetch",
+                "-q",
+                work.to_str().expect("work path"),
+                "HEAD:refs/heads/main",
+            ],
+        )
+        .await;
+        crate::git::forge::publish_refname(&h.state, &app, "refs/heads/main", None, Some(&sha))
+            .await
+            .expect("publish main");
+
+        // First checkout hydrates the deploy mirror; the stale lock lands
+        // after, the way a killed checkout used to leave it.
+        let first = h.dir.join("dest-first");
+        checkout_worktree(&h.state.pool, cfg, "lockbrew", "refs/heads/main", &first)
+            .await
+            .expect("hydrate");
+        let mirror = bare_repo(cfg, "lockbrew");
+        std::fs::write(mirror.join("index.lock"), "").expect("stale lock");
 
         let dest = h.dir.join("dest");
         checkout_worktree(&h.state.pool, cfg, "lockbrew", "refs/heads/main", &dest)
