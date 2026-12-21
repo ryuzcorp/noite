@@ -11,14 +11,18 @@
 //! - [`platform`] — the always-on platform node: supervision, config knobs,
 //!   sealed secrets, spawn, readiness probe;
 //! - [`receiver`] — the push webhook receiver (HMAC, dedupe, TipNotify);
-//! - [`mirror`] — the runner's local bare mirror, now synced by `git fetch`
-//!   from the platform node (including fetch-by-sha for rollbacks);
+//! - [`mirror`] — the runner's local bare mirrors, synced by `git fetch`
+//!   from the platform node (including fetch-by-sha for rollbacks), plus the
+//!   server-side write transport: CAS against the node's tip
+//!   ([`mirror::node_tip`]) and `git push` with the operator token and the
+//!   push-policy header ([`mirror::push_objects`]);
 //! - [`proxy`] — the authenticated streaming smart-HTTP reverse proxy
 //!   behind `git.<base>/<slug>`.
 //!
-//! Server-side writes (web commits, drafts, branch create), the GitHub sync
-//! push target, build-check input bundles and the legacy importer still read
-//! the old WAL — they move in later slices.
+//! Server-side writes (web commits, draft create/promote/delete, branch
+//! create/delete) and the GitHub sync push target publish through
+//! [`mirror::push_objects`]; build-check input bundles and the legacy
+//! importer move in later slices.
 
 pub mod client;
 pub mod identity;

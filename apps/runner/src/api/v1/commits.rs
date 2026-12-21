@@ -1759,7 +1759,7 @@ pub async fn read_diff(
     if query.base.trim().is_empty() || query.head.trim().is_empty() {
         return Err(ApiError::bad("base and head are required"));
     }
-    let (app, bare) =
+    let (_app, bare) =
         crate::service::git::scoped_app_repo(state, access, project, require_project_read).await?;
     let base_sha = forge::resolve_api_ref(&bare, query.base.trim())
         .await
@@ -1768,8 +1768,6 @@ pub async fn read_diff(
         .await
         .map_err(forge_error)?;
     forge::compare_shas(
-        &state.config,
-        &app.slug,
         &bare,
         query.base.trim(),
         &base_sha,
@@ -2068,17 +2066,49 @@ mod tests {
         .unwrap_or_else(|e| panic!("git {args:?}: {e:#}"))
     }
 
-    /// Seed `main` the way a push leaves it: objects fetched into the WAL
-    /// mirror, then published through the same CAS path the push adapter
-    /// uses, so the manifest (and the WAL ref state the commits API
-    /// compares against) carries the tip. Returns the tip sha. A bare `git
-    /// push` at the mirror path would bypass the WAL and every later
-    /// compare-and-swap would see a foreign tip.
-    async fn seed_main(h: &Harness, slug: &str) -> String {
+    /// Point one app's node remote at a local bare repo (the fake platform
+    /// node this test publishes to and reads from through the
+    /// `source::mirror` test seam). Returns the seeded app row.
+    async fn with_node(h: &Harness, slug: &str) -> crate::models::App {
         let app = crate::db::get_app_by_slug(&h.state.pool, slug)
             .await
             .expect("app row")
             .expect("app seeded");
+        let node = h.dir.join(format!("node-{slug}.git"));
+        crate::host::exec::run_cmd(
+            "git",
+            &[
+                "init",
+                "--quiet",
+                "--bare",
+                "--initial-branch=main",
+                node.to_str().expect("node path"),
+            ],
+            None,
+            &[],
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("init fake node");
+        crate::host::exec::run_cmd(
+            "git",
+            &["symbolic-ref", "HEAD", "refs/heads/_fake-unborn"],
+            Some(&node),
+            &[],
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("unborn fake head");
+        crate::source::mirror::set_test_remote(&app.id, node.to_str().expect("node path"));
+        app
+    }
+
+    /// Seed `main` the way a push leaves it: objects fetched into the forge
+    /// mirror, then published through the same CAS path the push adapter
+    /// uses, so the platform node (and the node ref state the commits API
+    /// compares against) carries the tip. Returns the tip sha.
+    async fn seed_main(h: &Harness, slug: &str) -> String {
+        let app = with_node(h, slug).await;
         let work = h.dir.join(format!("work-{slug}"));
         std::fs::create_dir_all(work.join("src")).expect("worktree");
         std::fs::write(work.join("src/index.ts"), "export const a = 1;\n").expect("source");
@@ -3051,6 +3081,7 @@ mod tests {
     async fn search_is_bounded() {
         let h = Harness::new().await;
         let app = h.seed_app("search-app").await;
+        with_node(&h, &app.slug).await;
         let rw = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
         let mut seed = commit_put("src/needles.ts", "needle one\nneedle two\nneedle three\n");
         seed["puts"] = json!([
@@ -3274,6 +3305,7 @@ mod tests {
     async fn put_over_symlink_writes_regular_file() {
         let h = Harness::new().await;
         let app = h.seed_app("link-app").await;
+        with_node(&h, &app.slug).await;
         let work = h.dir.join("work-link");
         std::fs::create_dir_all(work.join("src")).expect("worktree");
         std::fs::write(work.join("src/index.ts"), "export const a = 1;\n").expect("source");

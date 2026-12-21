@@ -2,17 +2,20 @@
 //! (browser commits, imports, merges) and the read routes behind the Source
 //! page (branches, history, compare).
 //!
-//! Everything here works on the push mirror (`RUNNER_WORK_DIR/git-http/
-//! {slug}.git`) — the mirror the smart-HTTP adapter writes, so it holds every
-//! pushed branch, not only `main`. Before a read (or a server-side ref move)
-//! the mirror is brought to exactly what `MANIFEST.json` says: refs the
-//! manifest no longer carries are deleted locally, so a tip bundle an
-//! interrupted delete left behind cannot resurrect a branch at the next cold
-//! hydration.
+//! Everything here works on the forge mirror (`RUNNER_WORK_DIR/git-http/
+//! {slug}.git`), a cache the platform Cello node fills: before a read (or a
+//! server-side ref move) the mirror is fetched from the node (`+refs/*`,
+//! pruning deleted refs), so it holds every pushed branch, not only `main`.
+//! A fetch that fails on a hot mirror only warns and serves what is local;
+//! a cold mirror with no fetch has nothing to serve and refuses.
 //!
-//! A server-side ref move goes through [`publish_ref`]: compare-and-swap in
-//! the mirror, then the same `after_receive` a stock push runs (tip bundles,
-//! one manifest write, deploy notification when `main` moved).
+//! A server-side ref move goes through [`publish_ref`]: compare-and-swap
+//! against the node's tip, then a `git push` of the locally built objects
+//! plus the ref update (operator token, fast-forward policy for moves and
+//! `any` for deletes — the node is the single enforcer). The deploy
+//! notification travels through the platform webhook, exactly like a stock
+//! push. A root commit is allowed when the target branch does not exist yet,
+//! so a browser commit works on a fresh empty repository.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -245,17 +248,17 @@ pub fn is_reserved_ref(reference: &str) -> bool {
     in_namespace(&format!("refs/{reference}"))
 }
 
-/// Outcome of trying to materialize a fleet's push mirror from its manifest.
-/// The `Cold`/`Hot` decision and the degraded fallback live here, so the forge
-/// reads and the Git HTTP routes cannot drift.
+/// Outcome of trying to sync the forge mirror from the platform node. The
+/// `Cold`/`Hot` decision and the degraded fallback live here, so the forge
+/// reads cannot drift.
 ///
 /// stateDiagram-v2
 ///   [*] --> Cold: no local HEAD
 ///   [*] --> Hot: local HEAD present
-///   Cold --> Synced: manifest applied
-///   Cold --> Refused: manifest unreadable (nothing to serve)
-///   Hot --> Synced: manifest applied
-///   Hot --> Degraded: manifest apply failed; serve local mirror
+///   Cold --> Synced: node fetch applied
+///   Cold --> Refused: node fetch failed (nothing to serve)
+///   Hot --> Synced: node fetch applied
+///   Hot --> Degraded: node fetch failed; serve local mirror
 #[derive(Debug)]
 pub enum MirrorPhase {
     Synced {
@@ -265,22 +268,65 @@ pub enum MirrorPhase {
     Degraded {
         bare: std::path::PathBuf,
     },
-    /// Cold mirror whose hydration failed: there is nothing to serve.
+    /// Cold mirror whose sync failed: there is nothing to serve.
     Refused(anyhow::Error),
 }
 
-/// One attempt at applying the manifest. The only place that decides whether
-/// a failed sync may be served from local state.
-pub async fn hydrate(wal: &crate::git::git_store::GitWal, slug: &str) -> MirrorPhase {
-    let bare = wal.mirror_path(slug);
+/// One attempt at syncing the forge mirror from the platform node (healing a
+/// missing node repo first). The only place that decides whether a failed
+/// sync may be served from local state.
+pub async fn hydrate(state: &AppState, slug: &str) -> MirrorPhase {
+    let app = match crate::db::get_app_by_slug(&state.pool, slug).await {
+        Ok(Some(app)) => app,
+        Ok(None) => {
+            return MirrorPhase::Refused(anyhow::anyhow!("unknown app for slug {slug}"));
+        }
+        Err(e) => return MirrorPhase::Refused(anyhow::anyhow!("{e:#}")),
+    };
+    hydrate_app(state, &app).await
+}
+
+/// [`hydrate`] when the caller already holds the app row: sync the forge
+/// mirror from the node, degrading to local state on a hot mirror.
+async fn hydrate_app(state: &AppState, app: &App) -> MirrorPhase {
+    let bare = crate::git::git_http::http_bare(&state.config, &app.slug);
     let cold = !bare.join("HEAD").exists();
-    match wal.ensure_synced(slug).await {
-        Ok(bare) => MirrorPhase::Synced { bare },
+    if cold {
+        if let Some(parent) = bare.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        // `git fetch` needs a repo to fetch into; a cold mirror starts as an
+        // empty bare repo (replaces the old `init_repos` for this path).
+        let inited = crate::host::exec::run_cmd(
+            "git",
+            &[
+                "init",
+                "--quiet",
+                "--bare",
+                "--initial-branch=main",
+                bare.to_str().unwrap_or_default(),
+            ],
+            None,
+            &[],
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .is_ok();
+        if !inited && !bare.join("HEAD").exists() {
+            return MirrorPhase::Refused(anyhow::anyhow!(
+                "could not init forge mirror for {}",
+                app.slug
+            ));
+        }
+    }
+    match crate::source::mirror::ensure_synced(&state.config, &state.pool, &app.id, &bare).await
+    {
+        Ok(()) => MirrorPhase::Synced { bare },
         Err(e) if !cold => {
-            tracing::warn!(slug, error = %format!("{e:#}"), "git manifest refresh");
+            tracing::warn!(slug = %app.slug, error = %format!("{e:#}"), "forge mirror refresh");
             MirrorPhase::Degraded { bare }
         }
-        Err(e) => MirrorPhase::Refused(e.into()),
+        Err(e) => MirrorPhase::Refused(e),
     }
 }
 
@@ -306,45 +352,39 @@ impl std::fmt::Display for RefConflict {
 
 impl std::error::Error for RefConflict {}
 
-/// Materialize the push mirror and apply `MANIFEST.json` exactly, then return
-/// it. Reads and server-side ref moves both start here, so neither ever sees
-/// a branch the manifest dropped.
-///
-/// The WAL rebuilds a missing or stale mirror from the manifest (fetching
-/// moved bundles, deleting refs the manifest dropped); a hot mirror whose
-/// rebuild fails still serves from what is local, warn-only.
+/// Fetch the forge mirror from the platform node, then return it. Reads and
+/// server-side ref moves both start here, so neither ever sees a branch the
+/// node dropped (deleted refs prune locally, like the old manifest-exact
+/// sync); a hot mirror whose refresh fails still serves from what is local,
+/// warn-only.
 pub async fn read_mirror(state: &AppState, slug: &str) -> anyhow::Result<PathBuf> {
-    match hydrate(&state.wal, slug).await {
+    match hydrate(state, slug).await {
         MirrorPhase::Synced { bare } | MirrorPhase::Degraded { bare, .. } => Ok(bare),
         MirrorPhase::Refused(e) => Err(anyhow!("{e:#}")),
     }
 }
 
-/// [`read_mirror`] when the caller already holds the slug's lock
-/// (server-side ref moves): re-taking it would self-deadlock. The whole
-/// read-sync stays inside the caller's guard, so no interleaving push can
-/// land between the manifest read and the sync.
-async fn read_mirror_locked(state: &AppState, slug: &str) -> anyhow::Result<PathBuf> {
-    Ok(state.wal.ensure_synced_locked(slug).await?)
+/// [`read_mirror`] when the caller already holds the app row: one fewer
+/// slug-to-app lookup on the read/write paths that resolved it already.
+pub async fn read_mirror_for_app(state: &AppState, app: &App) -> anyhow::Result<PathBuf> {
+    match hydrate_app(state, app).await {
+        MirrorPhase::Synced { bare } | MirrorPhase::Degraded { bare, .. } => Ok(bare),
+        MirrorPhase::Refused(e) => Err(anyhow!("{e:#}")),
+    }
 }
 
 /// [`read_mirror`] for callers that only hold a `Config` (deploy-side config
 /// discovery): hot config readers serve local, like every other hot reader.
-/// Only a cold mirror syncs from the store; syncing a hot mirror here could
-/// apply a stale manifest read over a fresh mirror and delete a
-/// just-created branch.
+/// A cold mirror has nothing local and no operator token to fetch with, so
+/// it refuses instead of syncing.
 pub async fn read_mirror_cfg(cfg: &Config, slug: &str) -> anyhow::Result<PathBuf> {
-    let wal = crate::git::git_store::build_wal(cfg);
-    let bare = wal.mirror_path(slug);
+    let bare = crate::git::git_http::http_bare(cfg, slug);
     if bare.join("HEAD").exists() {
-        // Hot: config discovery deliberately serves local (applying a stale
-        // manifest here could delete a just-created branch).
+        // Hot: config discovery deliberately serves local (fetching here
+        // could prune a just-created branch the node has not seen yet).
         return Ok(bare);
     }
-    match hydrate(&wal, slug).await {
-        MirrorPhase::Synced { bare } | MirrorPhase::Degraded { bare, .. } => Ok(bare),
-        MirrorPhase::Refused(e) => Err(anyhow!("{e:#}")),
-    }
+    anyhow::bail!("forge mirror for {slug} is not synced yet")
 }
 
 /// Rev to browse on the read mirror: an explicit `ref` (branch, tag or sha),
@@ -385,11 +425,12 @@ async fn unborn_default(bare: &Path, reference: &str) -> anyhow::Result<bool> {
     Ok(!list_refs(bare).await?.contains_key(&main))
 }
 
-/// CAS-update `refs/heads/<branch>` in the push mirror and publish it exactly
-/// like a push: `after_receive` (bundle + manifest + TipNotify when `main`
-/// moved). `new = None` deletes the branch; `expected_old = None` asserts the
-/// branch does not exist yet. A CAS mismatch is an error whose message
-/// contains "tip moved", which callers map to Conflict.
+/// CAS-update `refs/heads/<branch>` on the platform node: the commit is built
+/// in the forge mirror as today, then pushed with the operator token (the
+/// node decides fast-forward/delete). `new = None` deletes the branch;
+/// `expected_old = None` asserts the branch does not exist yet. A CAS
+/// mismatch is an error whose message contains "tip moved", which callers
+/// map to Conflict.
 pub async fn publish_ref(
     state: &AppState,
     app: &App,
@@ -424,8 +465,8 @@ async fn ensure_app_row(state: &AppState, app: &App) -> anyhow::Result<()> {
     }
 }
 
-/// [`publish_ref`] for a full ref name: `refs/heads/<branch>`. Anything else
-/// is refused.
+/// [`publish_ref`] for a full ref name: `refs/heads/<branch>`, or a draft
+/// ref. Anything else is refused.
 pub async fn publish_refname(
     state: &AppState,
     app: &App,
@@ -439,9 +480,9 @@ pub async fn publish_refname(
     if new.is_none() && expected_old.is_none() {
         bail!("nothing to publish for {refname}");
     }
-    // Serialize with pushes and other server-side ref moves. The mirror read
-    // and the publish below run inside this guard; the locked variants
-    // re-taking it would self-deadlock.
+    // Serialize with pushes and other server-side ref moves. The mirror sync
+    // and the push below run inside this guard, so no interleaving writer can
+    // land between the CAS read and the push.
     let _push_guard = state.wal.lock(&app.slug).await;
     // Inside the guard, and only here: the caller's `App` may be a snapshot
     // from before a delete or a rename freed this slug, and a ref move made
@@ -458,63 +499,97 @@ pub async fn publish_refname(
         anyhow::bail!("project is quiesced for migration; refs are read-only");
     }
     // Sync the mirror inside the guard before the CAS: a cold mirror has no
-    // refs for the expected-old precondition, and the locked variants would
-    // self-deadlock if they re-took the lock.
-    read_mirror_locked(state, &app.slug).await?;
-    let updates = match (expected_old, new) {
-        (old, Some(sha)) => vec![ryuz_git::RefUpdate::set(refname, old, sha)],
-        (Some(old), None) => vec![ryuz_git::RefUpdate::delete(refname, Some(old))],
-        (None, None) => bail!("nothing to publish for {refname}"),
+    // objects to push, and its refs seed nothing (the node is the authority).
+    let bare = match hydrate_app(state, app).await {
+        MirrorPhase::Synced { bare } | MirrorPhase::Degraded { bare, .. } => bare,
+        MirrorPhase::Refused(e) => return Err(anyhow!("{e:#}")),
     };
-    let outcome = state
-        .wal
-        .publish_locked(&app.slug, &updates)
+    let token = crate::source::platform::platform_operator_token(&state.pool, &state.config)
         .await
-        .map_err(|e| {
-            // The CAS precondition stays the callers' 409 vocabulary
-            // (`forge_error` maps "tip moved" to Conflict): `RefConflict`'s
-            // Display keeps the message, and the type lets new callers branch.
-            if let ryuz_git::WalError::RefConflict { name, actual, .. } = &e {
-                anyhow::Error::new(RefConflict {
-                    name: name.clone(),
-                    actual: actual.clone(),
-                })
-            } else {
-                anyhow!("{e:#}")
+        .map_err(|e| anyhow!("{e:#}"))?;
+    // Exact compare-and-swap against the node's tip (the single authority):
+    // a move the caller did not see is refused before any object lands, with
+    // the same `RefConflict` vocabulary the old WAL path answered. A missing repo
+    // heals once (a retried create converges); anything past that is the
+    // transport error the caller degrades or refuses with.
+    let current = match crate::source::mirror::node_tip(
+        &state.config,
+        &token,
+        &app.id,
+        refname,
+    )
+    .await
+    {
+        Ok(tip) => tip,
+        Err(_) => {
+            crate::source::platform::ensure_repo(&state.pool, &state.config, &app.id).await?;
+            crate::source::mirror::node_tip(&state.config, &token, &app.id, refname).await?
+        }
+    };
+    let dominated = match (expected_old, &current) {
+        (Some(expected), Some(tip)) if expected == tip => true,
+        (None, None) => true,
+        _ => false,
+    };
+    if !dominated {
+        return Err(anyhow::Error::new(RefConflict {
+            name: refname.to_string(),
+            actual: current,
+        }));
+    }
+    // Moves stay fast-forward-only; deletes need the admin-equivalent policy
+    // (the old path allowed a CAS'd delete outright). The node enforces both.
+    let policy = if new.is_some() {
+        crate::source::proxy::PushPolicy::FastForward
+    } else {
+        crate::source::proxy::PushPolicy::Any
+    };
+    if let Err(e) = crate::source::mirror::push_objects(
+        &state.config,
+        &token,
+        &app.id,
+        &bare,
+        refname,
+        new,
+        policy,
+    )
+    .await
+    {
+        // A push that lands on a moved ref lost its race (another writer won
+        // between the CAS read and the push); anything else is the transport.
+        // A re-read that fails is the transport too — never a conflict.
+        match crate::source::mirror::node_tip(&state.config, &token, &app.id, refname).await {
+            Ok(now) => {
+                let moved = match (&expected_old, &now) {
+                    (Some(expected), Some(tip)) => expected != tip,
+                    (None, some) => some.is_some(),
+                    (Some(_), None) => true,
+                };
+                if moved {
+                    return Err(anyhow::Error::new(RefConflict {
+                        name: refname.to_string(),
+                        actual: now,
+                    }));
+                }
             }
-        })?;
-    // Prune superseded bundles + deleted-ref prefixes (readers moved on to
-    // the flipped manifest), exactly as the push path does.
-    for moved_ref in &outcome.moved {
-        if let Some(bundle) = &moved_ref.bundle {
-            crate::git::git_http::prune_old_bundles(
-                &state.config,
-                &app.slug,
-                &moved_ref.refname,
-                bundle,
-            )
-            .await;
+            Err(_) => return Err(anyhow!("{e:#}")),
         }
+        return Err(anyhow!("{e:#}"));
     }
-    for refname in &outcome.deleted {
-        crate::git::git_http::delete_ref_prefix(&state.config, &app.slug, refname).await;
+    // The local ref tracks the node, so reads serve the move until the next
+    // fetch (which converges to the same tip).
+    if let Some(sha) = new {
+        let _ = git_out(&bare, &["update-ref", refname, sha]).await;
+    } else {
+        let _ = git_out(&bare, &["update-ref", "-d", refname]).await;
     }
-    crate::transfer::env_teardown::on_refs_deleted(state, app, &outcome.deleted).await;
-    if !app.is_stopped() {
-        for moved_ref in &outcome.moved {
-            let Some(bundle) = &moved_ref.bundle else {
-                continue;
-            };
-            let _ = state.tip_tx.send(crate::git::tips::TipNotify {
-                app_id: app.id.clone(),
-                git_ref: moved_ref.refname.clone(),
-                tip: crate::git::tips::TipBundle {
-                    key: bundle.clone(),
-                    sha: moved_ref.sha.clone(),
-                },
-            });
-        }
+    if new.is_none() {
+        crate::transfer::env_teardown::on_refs_deleted(state, app, &[refname.to_string()]).await;
     }
+    // No direct tip notification: the deploy trigger travels through the
+    // platform webhook, exactly like a stock push — a server-side move
+    // deploys exactly once. Draft moves never deploy (no target tracks
+    // them), the same as before.
     Ok(())
 }
 
@@ -569,9 +644,9 @@ pub async fn resolve_api_ref(bare: &Path, reference: &str) -> anyhow::Result<Str
 }
 
 /// A ref a server-side move may write: a branch, or a draft ref. Drafts
-/// publish exactly like a push (bundles + manifest + tip notify) but no
-/// deploy target tracks them, so they never deploy production — see
-/// `drain_tip`.
+/// publish exactly like a push (then deploy through the webhook when a deploy
+/// target tracks the ref) but no deploy target tracks a draft, so a draft
+/// move never deploys production — see `drain_tip`.
 pub fn publishable_ref(refname: &str) -> bool {
     match refname.strip_prefix("refs/heads/") {
         Some(branch) => valid_branch_name(branch),
@@ -579,137 +654,75 @@ pub fn publishable_ref(refname: &str) -> bool {
     }
 }
 
-/// The retired refs still in one app's durable manifest. Read without
-/// touching the mirror, so the install-wide boot sweep skips an app whose
-/// manifest never held the namespace instead of syncing every mirror.
-async fn retired_refs_in_manifest(state: &AppState, slug: &str) -> anyhow::Result<Vec<String>> {
-    let Some(manifest) = state.wal.read_manifest(slug).await? else {
-        return Ok(Vec::new());
-    };
-    let refs =
-        <ryuz_git::RefsCodec as ryuz_git::ManifestCodec>::state(&ryuz_git::RefsCodec, &manifest);
-    Ok(refs
-        .refs
-        .into_keys()
-        .filter(|name| name.starts_with(crate::git::git_http::PREVIEW_REF_PREFIX))
-        .collect())
-}
-
-/// Remove every ref under the retired `refs/previews/` namespace from one
-/// app's push mirror and its manifest, so old hidden snapshots are gone from
-/// the durable state too (a rehydrate cannot bring them back) and a later
-/// push's snapshot does not disagree with a manifest that still lists them.
-/// Idempotent; returns how many refs it removed. A ref another runner already
-/// deleted is not an error.
+/// Remove every ref under the retired `refs/previews/` namespace from the
+/// platform node and the forge mirror, so old hidden snapshots are gone from
+/// the durable state too (a re-sync cannot bring them back). Idempotent;
+/// returns how many refs it removed. A ref another runner already deleted
+/// converges instead of erroring.
 pub async fn delete_retired_refs(state: &AppState, slug: &str) -> anyhow::Result<usize> {
     let retired = crate::git::git_http::PREVIEW_REF_PREFIX;
-    let known = retired_refs_in_manifest(state, slug).await?;
-    let mirror = state.wal.mirror_path(slug);
-    let local = if mirror.join("HEAD").exists() {
-        git_out(
-            &mirror,
-            &["for-each-ref", "--format=%(objectname) %(refname)", retired],
+    let app = match crate::db::get_app_by_slug(&state.pool, slug).await? {
+        Some(app) => app,
+        None => return Ok(0),
+    };
+    let _push_guard = state.wal.lock(slug).await;
+    let bare = match hydrate_app(state, &app).await {
+        MirrorPhase::Synced { bare } | MirrorPhase::Degraded { bare, .. } => bare,
+        MirrorPhase::Refused(e) => return Err(anyhow!("{e:#}")),
+    };
+    let token = crate::source::platform::platform_operator_token(&state.pool, &state.config)
+        .await
+        .map_err(|e| anyhow!("{e:#}"))?;
+    let tips =
+        crate::source::mirror::node_refs(&state.config, &token, &app.id, retired).await?;
+    let mut count = 0;
+    for (refname, sha) in tips {
+        // CAS'd deletes with the admin-equivalent policy: the retired
+        // namespace is runner-owned, and the old sweep deleted it outright.
+        match crate::source::mirror::push_objects(
+            &state.config,
+            &token,
+            &app.id,
+            &bare,
+            &refname,
+            None,
+            crate::source::proxy::PushPolicy::Any,
         )
         .await
-        .unwrap_or_default()
-    } else {
-        String::new()
-    };
-    if known.is_empty() && local.trim().is_empty() {
-        return Ok(0);
-    }
-    let _push_guard = state.wal.lock(slug).await;
-    let bare = state.wal.ensure_synced_locked(slug).await?;
-    let out = git_out(
-        &bare,
-        &["for-each-ref", "--format=%(objectname) %(refname)", retired],
-    )
-    .await?;
-    let updates: Vec<ryuz_git::RefUpdate> = out
-        .lines()
-        .filter_map(|line| {
-            let (sha, refname) = line.trim().split_once(' ')?;
-            refname
-                .starts_with(retired)
-                .then(|| ryuz_git::RefUpdate::delete(refname.trim(), Some(sha.trim())))
-        })
-        .collect();
-    if updates.is_empty() {
-        return Ok(0);
-    }
-    let count = updates.len();
-    // The bundles go first, and the wipe is verified: if a prefix cannot be
-    // listed or still holds objects, the refs stay in the mirror and the
-    // manifest (and the boot marker stays unset) so the next boot retries —
-    // once the refs are gone the prefixes are unreachable and would leak the
-    // retired snapshots forever.
-    for update in &updates {
-        crate::git::git_http::delete_ref_prefix(&state.config, slug, &update.refname).await;
-        let prefix = format!("git/{slug}/{}/", update.refname);
-        let listing =
-            crate::host::s3::s3_list_prefix(&state.config, &state.config.s3_bucket, &prefix)
-                .await
-                .with_context(|| format!("list the retired bundle prefix {prefix}"))?;
-        let remaining = serde_json::from_str::<serde_json::Value>(&listing)
-            .ok()
-            .and_then(|v| v.get("Contents").and_then(|c| c.as_array()).cloned())
-            .map(|a| !a.is_empty())
-            .unwrap_or(true);
-        if remaining {
-            anyhow::bail!("retired bundles remain under {prefix}; retrying on the next boot");
-        }
-    }
-    let outcome = match state.wal.publish_locked(slug, &updates).await {
-        Ok(outcome) => outcome,
-        Err(ryuz_git::WalError::RefConflict { .. }) => {
-            // Two runners can sweep the same install (a restart overlapping
-            // the old process). The loser's CAS fails; if the winner already
-            // removed everything there is nothing left to do.
-            if retired_refs_in_manifest(state, slug).await?.is_empty() {
-                return Ok(0);
+        {
+            Ok(()) => count += 1,
+            Err(_) => {
+                // A concurrent sweep (or a push racing the boot) already
+                // moved it: converge when the ref is gone, error when it
+                // changed under us.
+                let now = crate::source::mirror::node_tip(
+                    &state.config,
+                    &token,
+                    &app.id,
+                    &refname,
+                )
+                .await?;
+                if now.as_deref() == Some(sha.as_str()) {
+                    return Err(anyhow!(
+                        "the retired preview refs of {slug} changed during the sweep"
+                    ));
+                }
             }
-            return Err(anyhow!(
-                "the retired preview refs of {slug} changed during the sweep"
-            ));
         }
-        Err(e) => return Err(anyhow!("{e:#}")),
-    };
-    for moved in &outcome.moved {
-        if let Some(bundle) = &moved.bundle {
-            crate::git::git_http::prune_old_bundles(&state.config, slug, &moved.refname, bundle)
-                .await;
-        }
-    }
-    for deleted in &outcome.deleted {
-        // Best-effort here (the strict wipe already ran): a ref the WAL
-        // removed from the mirror may still have its (empty) prefix.
-        crate::git::git_http::delete_ref_prefix(&state.config, slug, deleted).await;
+        let _ = git_out(&bare, &["update-ref", "-d", &refname]).await;
     }
     Ok(count)
 }
 
-/// `git merge-tree --write-tree` of `ours` and `theirs` in the push mirror.
-/// A clean merge yields the tree; a conflict yields the conflicted paths and
-/// no tree.
-pub async fn merge_tree(
-    cfg: &Config,
-    slug: &str,
-    ours: &str,
-    theirs: &str,
-) -> anyhow::Result<MergeTree> {
+/// `git merge-tree --write-tree` of `ours` and `theirs` in the forge mirror
+/// (which the caller synced from the node). A clean merge yields the tree; a
+/// conflict yields the conflicted paths and no tree.
+pub async fn merge_tree(bare: &Path, ours: &str, theirs: &str) -> anyhow::Result<MergeTree> {
     for reference in [ours, theirs] {
         if !valid_ref(reference) {
             bail!("invalid ref {reference:?}");
         }
     }
-    let wal = crate::git::git_store::build_wal(cfg);
-    let bare = wal.mirror_path(slug);
-    // Hot readers serve the local mirror; only a cold mirror syncs.
-    let bare = if bare.join("HEAD").exists() {
-        bare
-    } else {
-        wal.ensure_synced(slug).await?
-    };
     let (clean, out) = git_status(
         &bare,
         &["merge-tree", "--write-tree", "--name-only", ours, theirs],
@@ -1003,18 +1016,12 @@ pub async fn commit_detail_at(bare: &Path, sha: &str) -> anyhow::Result<GitCommi
     })
 }
 
-/// `base..head`: commits only on `head` (oldest first), the three-dot diff,
-/// and the merge check.
-pub async fn compare(
-    cfg: &Config,
-    slug: &str,
-    bare: &Path,
-    base: &str,
-    head: &str,
-) -> anyhow::Result<GitCompare> {
+/// `base..head` on the node-synced mirror: commits only on `head` (oldest
+/// first), the three-dot diff, and the merge check.
+pub async fn compare(bare: &Path, base: &str, head: &str) -> anyhow::Result<GitCompare> {
     let base_sha = resolve_user_ref(bare, base).await?;
     let head_sha = resolve_user_ref(bare, head).await?;
-    compare_shas(cfg, slug, bare, base, &base_sha, head, &head_sha, false).await
+    compare_shas(bare, base, &base_sha, head, &head_sha, false).await
 }
 
 /// `base..head` from already-resolved shas, echoing the caller's labels. The
@@ -1025,8 +1032,6 @@ pub async fn compare(
 /// are three-dot (merge-base against head: what would merge).
 #[allow(clippy::too_many_arguments)] // label/sha pairs are the caller's vocabulary; a context struct would only obfuscate the two call sites
 pub async fn compare_shas(
-    cfg: &Config,
-    slug: &str,
     bare: &Path,
     base: &str,
     base_sha: &str,
@@ -1054,7 +1059,7 @@ pub async fn compare_shas(
     };
     let files = diff_files(bare, &target).await?;
     let (patch, truncated) = cap_patch(diff_patch(bare, &target).await?);
-    let merged = merge_tree(cfg, slug, base_sha, head_sha).await?;
+    let merged = merge_tree(bare, base_sha, head_sha).await?;
     Ok(GitCompare {
         base: base.to_string(),
         head: head.to_string(),
@@ -1355,18 +1360,13 @@ async fn git_status(bare: &Path, args: &[&str]) -> anyhow::Result<(bool, String)
 mod tests {
     //! Integration tests against real bare repositories: every case seeds a
     //! mirror in the work dir and drives the same functions the routes call.
-    //! S3 is an in-process stub (objects in memory, LIST, batch delete), so
-    //! `publish_ref` runs its whole bundle+manifest path.
+    //! The fake platform node is a local bare repo behind the
+    //! `source::mirror` test seam, so `publish_ref` runs its whole
+    //! compare-and-swap plus `git push` path with no Cello node.
     use std::sync::Arc;
     use std::time::Duration;
 
-    use axum::body::Bytes;
-    use axum::extract::{Path as AxiPath, Query, State as AxiState};
-    use axum::http::StatusCode;
-    use axum::response::{IntoResponse, Response};
-    use axum::routing::get;
     use serde_json::json;
-    use tokio::sync::Mutex;
     use tower::ServiceExt;
 
     use super::*;
@@ -1380,123 +1380,6 @@ mod tests {
             path: path.to_string(),
             content: crate::deploy::web_commit::WebContent::Text(content.to_string()),
         }
-    }
-
-    /// In-memory S3: `{bucket}/{key}` -> bytes, plus the two LIST/delete
-    /// request shapes the forge uses.
-    type Store = Arc<Mutex<HashMap<String, Vec<u8>>>>;
-
-    async fn put_object(
-        AxiState(store): AxiState<Store>,
-        AxiPath((bucket, key)): AxiPath<(String, String)>,
-        body: Bytes,
-    ) -> StatusCode {
-        store
-            .lock()
-            .await
-            .insert(format!("{bucket}/{key}"), body.to_vec());
-        StatusCode::OK
-    }
-
-    async fn get_object(
-        AxiState(store): AxiState<Store>,
-        AxiPath((bucket, key)): AxiPath<(String, String)>,
-    ) -> Response {
-        let full = format!("{bucket}/{key}");
-        match store.lock().await.get(&full) {
-            Some(bytes) => (StatusCode::OK, bytes.clone()).into_response(),
-            None => (
-                StatusCode::NOT_FOUND,
-                "<?xml version=\"1.0\"?><Error><Code>NoSuchKey</Code><Message>missing</Message></Error>",
-            )
-                .into_response(),
-        }
-    }
-
-    async fn delete_object(
-        AxiState(store): AxiState<Store>,
-        AxiPath((bucket, key)): AxiPath<(String, String)>,
-    ) -> StatusCode {
-        store.lock().await.remove(&format!("{bucket}/{key}"));
-        StatusCode::NO_CONTENT
-    }
-
-    async fn list_objects(
-        AxiState(store): AxiState<Store>,
-        AxiPath(bucket): AxiPath<String>,
-        Query(q): Query<HashMap<String, String>>,
-    ) -> Response {
-        let prefix = q.get("prefix").cloned().unwrap_or_default();
-        let store = store.lock().await;
-        let mut xml = String::from(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
-             <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
-        );
-        xml.push_str(&format!(
-            "<Name>{bucket}</Name><Prefix>{prefix}</Prefix>\
-             <KeyCount>{}</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>",
-            store.len()
-        ));
-        for (full, bytes) in store.iter() {
-            let Some(key) = full.strip_prefix(&format!("{bucket}/")) else {
-                continue;
-            };
-            if !key.starts_with(&prefix) {
-                continue;
-            }
-            xml.push_str(&format!(
-                "<Contents><Key>{key}</Key>\
-                 <LastModified>2026-01-01T00:00:00.000Z</LastModified>\
-                 <ETag>\"e\"</ETag><Size>{}</Size><StorageClass>STANDARD</StorageClass></Contents>",
-                bytes.len()
-            ));
-        }
-        xml.push_str("</ListBucketResult>");
-        (StatusCode::OK, xml).into_response()
-    }
-
-    async fn delete_objects(
-        AxiState(store): AxiState<Store>,
-        AxiPath(bucket): AxiPath<String>,
-        body: Bytes,
-    ) -> Response {
-        let text = String::from_utf8_lossy(&body);
-        let mut store = store.lock().await;
-        for key in text
-            .split("<Key>")
-            .skip(1)
-            .filter_map(|rest| rest.split("</Key>").next())
-        {
-            store.remove(&format!("{bucket}/{key}"));
-        }
-        (
-            StatusCode::OK,
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeleteResult></DeleteResult>",
-        )
-            .into_response()
-    }
-
-    async fn spawn_s3_stub() -> String {
-        let store: Store = Arc::new(Mutex::new(HashMap::new()));
-        // rusty-s3 signs bucket-level requests both with and without a
-        // trailing slash, depending on the action.
-        let bucket_routes = || get(list_objects).post(delete_objects);
-        let app = axum::Router::new()
-            .route("/{bucket}", bucket_routes())
-            .route("/{bucket}/", bucket_routes())
-            .route(
-                "/{bucket}/{*key}",
-                get(get_object).put(put_object).delete(delete_object),
-            )
-            .with_state(store);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind s3 stub");
-        let addr = listener.local_addr().expect("stub addr");
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        format!("http://{addr}")
     }
 
     const GIT_ENV: &[(&str, &str)] = &[
@@ -1544,6 +1427,7 @@ mod tests {
         state: AppState,
         app: App,
         dir: PathBuf,
+        node: PathBuf,
         _tip_rx: crate::git::tips::TipReceiver,
     }
 
@@ -1551,11 +1435,8 @@ mod tests {
         async fn new(slug: &str) -> Self {
             let dir = std::env::temp_dir().join(format!("noite-forge-{}", crate::models::new_id()));
             std::fs::create_dir_all(&dir).expect("temp dir");
-            let s3 = spawn_s3_stub().await;
             let mut cfg = crate::config::config_for_tests();
             cfg.database_url = format!("sqlite:{}?mode=rwc", dir.join("noite.sqlite").display());
-            cfg.s3_endpoint = s3.clone();
-            cfg.s3_public_endpoint = s3;
             cfg.work_dir = dir.join("work").to_string_lossy().into_owned();
             let config = Arc::new(cfg);
             let pool = crate::db::connect(&config.database_url)
@@ -1587,6 +1468,33 @@ mod tests {
                 source_maps: Default::default(),
             };
             let app = test_app(slug);
+            // The fake platform node: one bare repo per harness, standing in
+            // for the Cello node the publish path pushes to (and the reads
+            // fetch from). Pointed at through the `source::mirror` test seam
+            // so every test drives the real `git fetch`/`push` transport.
+            // HEAD stays unborn (the node has no checkout): deleting the
+            // default branch is allowed, like on the real node.
+            let node = dir.join("node.git");
+            git(
+                &dir,
+                &[
+                    "init",
+                    "--quiet",
+                    "--bare",
+                    "--initial-branch=main",
+                    node.to_str().expect("node path"),
+                ],
+            )
+            .await;
+            git(
+                &node,
+                &["symbolic-ref", "HEAD", "refs/heads/_fake-unborn"],
+            )
+            .await;
+            crate::source::mirror::set_test_remote(
+                &app.id,
+                node.to_str().expect("node path"),
+            );
             // The publish guard reads the row (a publish is only ever for an
             // app that still owns its slug), so the fixture app needs one.
             sqlx::query(
@@ -1609,11 +1517,12 @@ mod tests {
                 state,
                 app,
                 dir,
+                node,
                 _tip_rx: tip_rx,
             }
         }
 
-        /// A bare push mirror at the canonical path, HEAD on `main`.
+        /// A bare forge mirror at the canonical path, HEAD on `main`.
         async fn mirror(&self) -> PathBuf {
             let bare = http_bare(&self.state.config, &self.app.slug);
             let root = exec::work_root(&self.state.config);
@@ -1632,7 +1541,23 @@ mod tests {
             bare
         }
 
+        /// Push one ref straight to the fake node, bypassing the CAS path
+        /// (what an out-of-band writer — another runner, a stale bundle —
+        /// leaves behind). Objects come from the local mirror.
+        async fn seed_node(&self, bare: &Path, sha: &str, refname: &str) {
+            git(
+                bare,
+                &[
+                    "push",
+                    self.node.to_str().expect("node path"),
+                    &format!("{sha}:{refname}"),
+                ],
+            )
+            .await;
+        }
+
         async fn finish(self) {
+            crate::source::mirror::remove_test_remote(&self.app.id);
             self.state.pool.close().await;
             let _ = std::fs::remove_dir_all(&self.dir);
         }
@@ -1642,6 +1567,7 @@ mod tests {
         fn drop(&mut self) {
             // `finish` is the tidy path (it closes the pool first); this is
             // the panic path, so a failing assert never leaves the dir behind.
+            crate::source::mirror::remove_test_remote(&self.app.id);
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
@@ -1812,9 +1738,7 @@ mod tests {
         publish_ref(&h.state, &h.app, "main", None, Some(&main))
             .await
             .expect("publish main");
-        // A second commit that only the hidden preview ref will carry. Seeding
-        // its objects runs a bundle-style fetch, which leaves `FETCH_HEAD`
-        // pointing at it — the pseudo-ref a caller must not be able to resolve.
+        // A second commit that only the hidden preview ref will carry.
         work.write("a.txt", "two\n");
         work.commit("two").await;
         let seeded = seed_objects(&bare, &work).await;
@@ -1823,20 +1747,16 @@ mod tests {
         // The hidden snapshot another collaborator's workspace preview writes.
         let preview = format!("{}user_1/feature", crate::git::git_http::PREVIEW_REF_PREFIX);
         // Seeded out-of-band: the runner no longer writes the reserved
-        // namespace (pushes there are refused), but an upgraded mirror still
-        // holds one.
-        h.state
-            .wal
-            .publish_locked(
-                &h.app.slug,
-                &[ryuz_git::RefUpdate::set(
-                    &preview,
-                    None::<String>,
-                    &preview_only,
-                )],
-            )
+        // namespace (pushes there are refused), but the node still holds one.
+        h.seed_node(&bare, &preview_only, &preview).await;
+        read_mirror_for_app(&h.state, &h.app)
             .await
-            .expect("seed preview ref");
+            .expect("fetch the hidden ref down");
+        // A fetch rewrites `FETCH_HEAD` to whatever it fetched last; pin it
+        // back at the hidden tip — the pseudo-ref a caller resolves raw but
+        // never through the caller-facing resolver.
+        std::fs::write(bare.join("FETCH_HEAD"), format!("{preview_only}\n"))
+            .expect("pin fetch head");
         let short = &main[..7];
 
         // The bare spellings matter too: git's DWIM rewrites `previews/…` to
@@ -1906,8 +1826,15 @@ mod tests {
             assert!(commit_detail(&bare, leaked).await.is_err());
         }
 
-        // Caller-facing reads still resolve branches, tags and shas.
-        git(&bare, &["update-ref", "refs/tags/v1", &main]).await;
+        // Caller-facing reads still resolve branches, tags and shas. The tag
+        // lives on the node (a local-only tag would not survive the next
+        // node fetch, which prunes refs the node dropped).
+        h.seed_node(&bare, &main, "refs/tags/v1").await;
+        read_mirror_for_app(&h.state, &h.app)
+            .await
+            .expect("fetch the tag down");
+        // The fetch rewrites `FETCH_HEAD`; the pseudo-ref assertions above
+        // already ran, so nothing re-pins it here.
         assert_eq!(
             resolve_user_ref(&bare, "v1").await.expect("tag"),
             main,
@@ -1956,7 +1883,7 @@ mod tests {
             .await
             .expect_err("preview commit");
         assert!(format!("{err:#}").contains("invalid ref"), "{err:#}");
-        let err = compare(&h.state.config, &h.app.slug, &bare, "main", &preview)
+        let err = compare(&bare, "main", &preview)
             .await
             .expect_err("preview compare");
         assert!(format!("{err:#}").contains("invalid ref"), "{err:#}");
@@ -2070,9 +1997,7 @@ mod tests {
                 .expect("publish");
         }
 
-        let conflicting = compare(&h.state.config, &h.app.slug, &bare, "main", "feature")
-            .await
-            .expect("compare");
+        let conflicting = compare(&bare, "main", "feature").await.expect("compare");
         assert_eq!(conflicting.base_sha, main);
         assert_eq!(conflicting.head_sha, feature);
         assert_eq!(conflicting.merge_base.as_deref(), Some(base.as_str()));
@@ -2084,9 +2009,7 @@ mod tests {
         assert_eq!(conflicting.conflicts, vec!["f.txt".to_string()]);
         assert!(conflicting.patch.contains("+feature"));
 
-        let clean = compare(&h.state.config, &h.app.slug, &bare, "main", "clean")
-            .await
-            .expect("clean compare");
+        let clean = compare(&bare, "main", "clean").await.expect("clean compare");
         assert_eq!(clean.ahead, 1);
         assert_eq!(clean.behind, 0);
         assert!(clean.mergeable);
@@ -2141,15 +2064,18 @@ mod tests {
             .expect("create main");
         let refs_now = list_refs(&bare).await.expect("list");
         assert_eq!(refs_now.get("refs/heads/main"), Some(&first));
-        let manifest = h
-            .state
-            .wal
-            .read_manifest(&h.app.slug)
-            .await
-            .expect("manifest")
-            .expect("manifest written");
-        assert!(manifest.refs.contains_key("refs/heads/main"));
-        assert_eq!(manifest.refs["refs/heads/main"].sha, first);
+        // The node carries the ref now (the local mirror tracks it after the
+        // push, and the node is the authority a fresh fetch would serve).
+        let node_tip = crate::source::mirror::node_tip(
+            &h.state.config,
+            "test-token",
+            &h.app.id,
+            "refs/heads/main",
+        )
+        .await
+        .expect("node tip")
+        .expect("main on the node");
+        assert_eq!(node_tip, first);
 
         // Creating a ref that exists is a conflict.
         let err = publish_ref(&h.state, &h.app, "main", None, Some(&first))
@@ -2170,7 +2096,8 @@ mod tests {
         assert_eq!(conflict.name, "refs/heads/main");
         assert_eq!(conflict.actual.as_deref(), Some(first.as_str()));
 
-        // The right expectation deletes, and the manifest drops the ref.
+        // The right expectation deletes, and the node drops the ref (a fresh
+        // fetch would prune it locally too).
         publish_ref(&h.state, &h.app, "main", Some(&first), None)
             .await
             .expect("delete main");
@@ -2178,14 +2105,25 @@ mod tests {
             .await
             .expect("list")
             .contains_key("refs/heads/main"));
-        let manifest = h
-            .state
-            .wal
-            .read_manifest(&h.app.slug)
+        let node_tip = crate::source::mirror::node_tip(
+            &h.state.config,
+            "test-token",
+            &h.app.id,
+            "refs/heads/main",
+        )
+        .await
+        .expect("node tip");
+        assert_eq!(node_tip, None, "deleted branch left the node");
+
+        // A create after a delete converges (the repo is still there, the
+        // ref is simply absent again).
+        publish_ref(&h.state, &h.app, "main", None, Some(&first))
             .await
-            .expect("manifest")
-            .expect("manifest");
-        assert!(manifest.refs.is_empty(), "{:?}", manifest.refs);
+            .expect("recreate main");
+        assert_eq!(
+            list_refs(&bare).await.expect("list").get("refs/heads/main"),
+            Some(&first)
+        );
 
         h.finish().await;
     }
@@ -2211,54 +2149,20 @@ mod tests {
             .await
             .expect("publish feature");
 
-        let manifest = h
-            .state
-            .wal
-            .read_manifest(&h.app.slug)
-            .await
-            .expect("manifest")
-            .expect("manifest");
-        let feature_bundle = manifest.refs["refs/heads/feature"]
-            .bundle
-            .clone()
-            .expect("bundle");
-
-        // Stash the tip bundle first: the delete prunes it, and a delete that
-        // was interrupted between the manifest flip and the prune is exactly
-        // the case this test covers.
-        let bucket = h.state.config.s3_bucket.clone();
-        // Outside `git/{slug}/refs/…`, so the delete's prefix sweep cannot
-        // take the stash with it.
-        let stale = format!("git/{}/.stash/{feature}.bundle", h.app.slug);
-        crate::host::s3::s3_copy_key(&h.state.config, &bucket, &feature_bundle, &stale)
-            .await
-            .expect("stash stale bundle");
-
+        // Delete the branch on the node; the local mirror tracks the delete.
         publish_ref(&h.state, &h.app, "feature", Some(&feature), None)
             .await
             .expect("delete feature");
-        let manifest = h
-            .state
-            .wal
-            .read_manifest(&h.app.slug)
-            .await
-            .expect("manifest")
-            .expect("manifest");
-        assert!(!manifest.refs.contains_key("refs/heads/feature"));
+        assert!(
+            !list_refs(&bare)
+                .await
+                .expect("list")
+                .contains_key("refs/heads/feature")
+        );
 
-        // Put the stale bundle back where a listing would find it.
-        crate::host::s3::s3_copy_key(&h.state.config, &bucket, &stale, &feature_bundle)
-            .await
-            .expect("restore stale bundle");
-        crate::host::s3::s3_delete_key(&h.state.config, &stale)
-            .await
-            .expect("drop stash");
-
-        // A fresh work dir: rehydrate from the manifest (which no longer
-        // names the deleted branch, so its stale tip bundle stays buried).
+        // A fresh work dir: rehydrate from the node (which no longer names
+        // the deleted branch, so it stays buried).
         std::fs::remove_dir_all(&bare).expect("wipe mirror");
-        let resurrected = list_refs(&bare).await.expect("no mirror");
-        assert!(resurrected.is_empty(), "{resurrected:?}");
         let bare = read_mirror(&h.state, &h.app.slug).await.expect("rehydrate");
         let refs_now = list_refs(&bare).await.expect("list");
         assert_eq!(refs_now.get("refs/heads/main"), Some(&main));
@@ -2270,12 +2174,10 @@ mod tests {
         h.finish().await;
     }
     #[tokio::test]
-    async fn a_stale_manifest_read_keeps_a_fresh_branch() {
-        // The picker flake: `refs` right after a `branch_create` served a
-        // manifest read that predated the create, and the sync deleted the
-        // fresh ref from the mirror (then cached its absence). A manifest at
-        // or below the newest applied seq is stale and must never move the
-        // mirror backward, while a newer one still propagates a delete.
+    async fn a_node_fetch_prunes_local_only_refs_and_propagates_deletes() {
+        // The mirror is the node's cache, not its truth: a ref that only
+        // exists locally (never pushed) is pruned by the next fetch, while a
+        // delete that landed on the node propagates to the mirror.
         let h = Harness::new("stale-refs").await;
         let bare = h.mirror().await;
         let work = Work::new(&h.dir.join("scratch")).await;
@@ -2294,63 +2196,39 @@ mod tests {
             .await
             .expect("publish topic");
 
-        let manifest = h
-            .state
-            .wal
-            .read_manifest(&h.app.slug)
-            .await
-            .expect("manifest")
-            .expect("manifest");
-        assert_eq!(manifest.seq, 2);
-        assert!(manifest.refs.contains_key("refs/heads/topic"));
-
-        // Plant the pre-create manifest as if the store served a stale read
-        // right after the create's manifest flip. The unconditional overwrite
-        // is the test-only way to put a stale manifest back; production
-        // writes always go through the compare-and-swap publish path.
-        let stale = ryuz_git::RefsManifest {
-            version: ryuz_git::MANIFEST_VERSION,
-            seq: 1,
-            refs: [(
-                "refs/heads/main".to_string(),
-                manifest.refs["refs/heads/main"].clone(),
-            )]
-            .into_iter()
-            .collect(),
-            ..Default::default()
-        };
-        h.state
-            .wal
-            .write_manifest(&h.app.slug, &stale, ryuz_git::store::PutMode::Overwrite)
-            .await
-            .expect("plant stale manifest");
-
-        // The refs read the picker performs next still lists the branch.
+        // A ref that only exists locally (never pushed) is not the node's
+        // truth: the next fetch prunes it, exactly like the old
+        // manifest-exact sync dropped refs the manifest no longer carried.
+        git(&bare, &["update-ref", "refs/heads/stale-local", &topic]).await;
         let bare = read_mirror(&h.state, &h.app.slug)
             .await
             .expect("read mirror");
         let refs_now = refs(&bare, None).await.expect("refs");
+        let names: Vec<&str> = refs_now
+            .branches
+            .iter()
+            .map(|branch| branch.name.as_str())
+            .collect();
         assert!(
-            refs_now
-                .branches
-                .iter()
-                .any(|branch| branch.name == "topic"),
-            "fresh branch lost to a stale manifest: {:?}",
-            refs_now
-                .branches
-                .iter()
-                .map(|branch| branch.name.as_str())
-                .collect::<Vec<_>>()
+            names.contains(&"topic"),
+            "fresh branch lost to a node fetch: {names:?}"
+        );
+        assert!(
+            !names.contains(&"stale-local"),
+            "local-only ref survived the fetch: {names:?}"
         );
 
-        // A genuinely newer manifest without the branch (a delete the store
-        // already flipped) still propagates the delete.
-        let deleted = ryuz_git::RefsManifest { seq: 3, ..stale };
-        h.state
-            .wal
-            .write_manifest(&h.app.slug, &deleted, ryuz_git::store::PutMode::Overwrite)
-            .await
-            .expect("plant delete manifest");
+        // A delete that landed on the node (another writer) propagates on
+        // the next fetch.
+        git(
+            &bare,
+            &[
+                "push",
+                h.node.to_str().expect("node path"),
+                ":refs/heads/topic",
+            ],
+        )
+        .await;
         let bare = read_mirror(&h.state, &h.app.slug)
             .await
             .expect("read mirror");
@@ -2360,7 +2238,7 @@ mod tests {
                 .branches
                 .iter()
                 .any(|branch| branch.name == "topic"),
-            "delete did not propagate: {:?}",
+            "node delete did not propagate: {:?}",
             refs_now
                 .branches
                 .iter()
@@ -2372,10 +2250,9 @@ mod tests {
     }
     #[tokio::test]
     async fn hot_config_reads_serve_local_after_a_create() {
-        // H1: `read_mirror_cfg` used to sync to whatever manifest it read,
-        // with no seq guard. A stale read right after a create then deleted
-        // the fresh ref from the shared push mirror. Hot config readers now
-        // serve local; only a cold mirror syncs from the store.
+        // Hot config readers serve local: a node-side delete that the guarded
+        // path already propagates still reads stale from the config path
+        // until its next caller fetches. Only a cold mirror refuses.
         let h = Harness::new("hot-cfg-local").await;
         let bare = h.mirror().await;
         let work = Work::new(&h.dir.join("scratch")).await;
@@ -2393,67 +2270,68 @@ mod tests {
         publish_ref(&h.state, &h.app, "topic", None, Some(&topic))
             .await
             .expect("publish topic");
-        assert_eq!(h.state.wal.sync().applied_seq(&h.app.slug).await, Some(2));
 
-        // Plant the pre-create manifest as if the store served a stale read.
-        let manifest = h
-            .state
-            .wal
-            .read_manifest(&h.app.slug)
-            .await
-            .expect("manifest")
-            .expect("manifest");
-        let stale = ryuz_git::RefsManifest {
-            version: ryuz_git::MANIFEST_VERSION,
-            seq: 1,
-            refs: [(
-                "refs/heads/main".to_string(),
-                manifest.refs["refs/heads/main"].clone(),
-            )]
-            .into_iter()
-            .collect(),
-            ..Default::default()
-        };
-        h.state
-            .wal
-            .write_manifest(&h.app.slug, &stale, ryuz_git::store::PutMode::Overwrite)
-            .await
-            .expect("plant stale manifest");
-
-        // The deploy-config read still lists the branch, straight from local.
+        // The deploy-config read lists the branch, straight from local.
         let bare = read_mirror_cfg(&h.state.config, &h.app.slug)
             .await
             .expect("config mirror");
         let local = list_refs(&bare).await.expect("local refs");
         assert!(
             local.get("refs/heads/topic") == Some(&topic),
-            "hot config read lost the fresh branch to a stale manifest"
+            "hot config read lost the fresh branch"
         );
 
-        // And the guarded picker path is unaffected: still listed, seq intact.
+        // A delete lands on the node out-of-band; the guarded path propagates
+        // it while the config path keeps serving what is local.
+        git(
+            &bare,
+            &[
+                "push",
+                h.node.to_str().expect("node path"),
+                ":refs/heads/topic",
+            ],
+        )
+        .await;
         let bare = read_mirror(&h.state, &h.app.slug)
             .await
             .expect("read mirror");
-        let refs_now = refs(&bare, None).await.expect("refs");
         assert!(
-            refs_now
-                .branches
-                .iter()
-                .any(|branch| branch.name == "topic"),
-            "fresh branch lost after a hot config read"
+            !list_refs(&bare)
+                .await
+                .expect("list")
+                .contains_key("refs/heads/topic"),
+            "guarded path did not propagate the node delete"
         );
-        assert_eq!(h.state.wal.sync().applied_seq(&h.app.slug).await, Some(2));
+        let bare = read_mirror_cfg(&h.state.config, &h.app.slug)
+            .await
+            .expect("config mirror");
+        assert!(
+            list_refs(&bare)
+                .await
+                .expect("list")
+                .contains_key("refs/heads/main"),
+            "hot config read lost the mirror entirely"
+        );
+
+        // A cold mirror refuses instead of syncing without a token.
+        std::fs::remove_dir_all(http_bare(&h.state.config, &h.app.slug)).expect("wipe mirror");
+        let err = read_mirror_cfg(&h.state.config, &h.app.slug)
+            .await
+            .expect_err("cold config read");
+        assert!(
+            format!("{err:#}").contains("not synced yet"),
+            "unexpected cold error: {err:#}"
+        );
 
         h.finish().await;
     }
 
     #[tokio::test]
     async fn concurrent_readers_never_lose_a_create() {
-        // M1, behavioral (the deterministic gate is gone with `git_manifest`):
-        // readers racing a create must never lose the fresh ref or drag
-        // `applied_seq` backward. The interleave is no longer forced, but the
-        // invariant holds for every interleave: each read succeeds, and once
-        // the create lands the branch is listed at the newest seq.
+        // Readers racing a create must never lose the fresh ref: the
+        // interleave is not forced, but the invariant holds for every
+        // interleave — each read succeeds, and once the create lands the
+        // branch is listed.
         let h = Harness::new("guarded-race").await;
         let bare = h.mirror().await;
         let work = Work::new(&h.dir.join("scratch")).await;
@@ -2468,9 +2346,6 @@ mod tests {
         publish_ref(&h.state, &h.app, "main", None, Some(&main))
             .await
             .expect("publish main");
-        // A reader that never applied seq 1 (a fresh process polling while
-        // the create lands): its unlocked read says a sync is needed.
-        h.state.wal.sync().forget(&h.app.slug).await;
 
         // A storm of readers races the create; every read must succeed.
         let readers: Vec<_> = (0..8)
@@ -2487,7 +2362,7 @@ mod tests {
             reader.await.expect("reader task").expect("read mirror");
         }
 
-        // The settled state lists the fresh branch at the newest seq.
+        // The settled state lists the fresh branch.
         let bare = read_mirror(&h.state, &h.app.slug)
             .await
             .expect("read mirror");
@@ -2504,39 +2379,17 @@ mod tests {
                 .map(|branch| branch.name.as_str())
                 .collect::<Vec<_>>()
         );
-        assert_eq!(
-            h.state.wal.sync().applied_seq(&h.app.slug).await,
-            Some(2),
-            "applied_seq regressed under a concurrent create"
-        );
 
         h.finish().await;
     }
 
     #[tokio::test]
-    async fn purge_forgets_applied_seq_and_next_generation_applies() {
-        // M2: `applied_seq` leaked across purge, so a recreated slug's
-        // restarted seq looked stale and its first manifest was skipped.
+    async fn a_wiped_mirror_rehydrates_the_first_branch_from_the_node() {
+        // The old generation tests pinned WAL `applied_seq` (gone with the
+        // bucket WAL): what remains is the recreate invariant — a mirror
+        // wiped after a purge-equivalent delete still rehydrates the branch
+        // the node carries.
         let h = Harness::new("purge-forget").await;
-        h.state.wal.sync().set_applied_seq(&h.app.slug, 5).await;
-        let _push = h.state.wal.lock(&h.app.slug).await;
-        crate::transfer::purge::purge_slug(
-            &h.state.config,
-            &h.state.procs,
-            &h.state.logs,
-            h.state.wal.sync(),
-            &h.app.slug,
-            crate::fleet::supervisor::StopGrace::NORMAL,
-            None,
-            false,
-        )
-        .await
-        .expect("purge");
-        drop(_push);
-        assert_eq!(h.state.wal.sync().applied_seq(&h.app.slug).await, None);
-
-        // The recreated slug's first manifest (seq 1) is applied, not
-        // skipped, and the branch is listed.
         let bare = h.mirror().await;
         let work = Work::new(&h.dir.join("scratch")).await;
         work.write("f.txt", "base\n");
@@ -2547,7 +2400,7 @@ mod tests {
         publish_ref(&h.state, &h.app, "main", None, Some(&main))
             .await
             .expect("publish main");
-        assert_eq!(h.state.wal.sync().applied_seq(&h.app.slug).await, Some(1));
+        std::fs::remove_dir_all(&bare).expect("wipe mirror");
         let bare = read_mirror(&h.state, &h.app.slug)
             .await
             .expect("read mirror");
@@ -2561,78 +2414,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_manifest_reads_always_see_one_flip() {
-        // M3, behavioral (the deterministic gate is gone with `git_manifest`):
-        // the old `read_manifest`/`write_manifest` shared one tmp path, so a
-        // concurrent read could clobber the writer's staged bytes (a lost
-        // flip) or parse torn bytes. Manifest writes are atomic now: racing
-        // readers always decode exactly one flipped manifest, and the last
-        // flip wins.
-        let h = Harness::new("manifest-tmp-race").await;
-        let slug = h.app.slug.clone();
-        let entry = ryuz_git::ManifestRef {
-            sha: "a".repeat(40),
-            bundle: Some(format!("git/{slug}/refs/heads/main/aaa.bundle")),
-        };
-        let seed = ryuz_git::RefsManifest {
-            version: ryuz_git::MANIFEST_VERSION,
-            seq: 1,
-            refs: [("refs/heads/main".to_string(), entry.clone())]
-                .into_iter()
-                .collect(),
-            ..Default::default()
-        };
-        h.state
-            .wal
-            .write_manifest(&slug, &seed, ryuz_git::store::PutMode::Overwrite)
+    async fn concurrent_pushes_serialize_on_the_slug_guard() {
+        // The node is the single authority, but one runner's writers still
+        // serialize on the slug guard: racing publishes of the same branch
+        // converge — exactly one wins the compare-and-swap, the loser reads
+        // "tip moved" instead of silently growing on a stale tip.
+        let h = Harness::new("push-race").await;
+        let bare = h.mirror().await;
+        let work = Work::new(&h.dir.join("scratch")).await;
+        work.write("f.txt", "base\n");
+        let base = work.commit("base").await;
+        work.branch("main", &base).await;
+        let tips = seed_objects(&bare, &work).await;
+        let main = tips.get("main").expect("main tip").clone();
+        publish_ref(&h.state, &h.app, "main", None, Some(&main))
             .await
-            .expect("seed seq 1");
+            .expect("publish main");
 
-        // Readers storm the manifest while the writer flips it forward.
-        let readers: Vec<_> = (0..8)
-            .map(|_| {
-                let wal = h.state.wal.clone();
-                let slug = slug.clone();
-                tokio::spawn(async move {
-                    let mut seen = Vec::new();
-                    for _ in 0..20 {
-                        let manifest = wal
-                            .read_manifest(&slug)
-                            .await
-                            .expect("concurrent read")
-                            .expect("manifest present");
-                        seen.push(manifest.seq);
-                    }
-                    seen
-                })
-            })
-            .collect();
-        for seq in 2..=8u64 {
-            let flipped = ryuz_git::RefsManifest {
-                seq,
-                ..seed.clone()
-            };
-            h.state
-                .wal
-                .write_manifest(&slug, &flipped, ryuz_git::store::PutMode::Overwrite)
-                .await
-                .expect("flip lands");
-        }
-        for reader in readers {
-            let seen = reader.await.expect("reader task");
-            assert_eq!(seen.len(), 20);
-            // Every read decoded exactly one flip — never torn bytes.
-            assert!(seen.iter().all(|seq| (1..=8).contains(seq)), "{seen:?}");
-        }
+        // Two writers build on the same tip; both CAS against it.
+        work.write("g.txt", "a\n");
+        let _a = work.commit("a").await;
+        let tips_a = seed_objects(&bare, &work).await;
+        let sha_a = tips_a.get("main").expect("a tip").clone();
+        work.write("g.txt", "b\n");
+        let _b = work.commit("b").await;
+        let tips_b = seed_objects(&bare, &work).await;
+        let sha_b = tips_b.get("main").expect("b tip").clone();
+        assert_ne!(sha_a, sha_b);
 
-        let stored = h
-            .state
-            .wal
-            .read_manifest(&slug)
-            .await
-            .expect("final read")
-            .expect("manifest present");
-        assert_eq!(stored.seq, 8, "concurrent reads lost the last flip");
+        let (first, second) = tokio::join!(
+            publish_ref(&h.state, &h.app, "main", Some(&main), Some(&sha_a)),
+            publish_ref(&h.state, &h.app, "main", Some(&main), Some(&sha_b)),
+        );
+        let wins = [first.is_ok(), second.is_ok()];
+        assert_eq!(
+            wins.iter().filter(|w| **w).count(),
+            1,
+            "exactly one racing publish wins: {wins:?}"
+        );
+        let err = first.err().or(second.err()).expect("one loser");
+        assert!(
+            format!("{err:#}").contains("tip moved"),
+            "the loser reads a conflict: {err:#}"
+        );
 
         h.finish().await;
     }
@@ -2702,16 +2526,18 @@ mod tests {
         assert_eq!(detail.files.len(), 1);
         assert_eq!(detail.files[0].status, GitFileStatus::Added);
 
-        // The manifest carries both, so a hydrate sees both.
-        let manifest = h
-            .state
-            .wal
-            .read_manifest(&h.app.slug)
-            .await
-            .expect("manifest")
-            .expect("manifest");
-        assert!(manifest.refs.contains_key("refs/heads/main"));
-        assert!(manifest.refs.contains_key("refs/heads/feature/x"));
+        // The node carries both, so a fresh fetch sees both.
+        let nodes = crate::source::mirror::node_refs(
+            &h.state.config,
+            "test-token",
+            &h.app.id,
+            "refs/heads/",
+        )
+        .await
+        .expect("node refs");
+        let names: Vec<&str> = nodes.iter().map(|(name, _)| name.as_str()).collect();
+        assert!(names.contains(&"refs/heads/main"), "{names:?}");
+        assert!(names.contains(&"refs/heads/feature/x"), "{names:?}");
 
         // A commit to an existing branch appends (and a stale `fromSha` does
         // not fight the CAS).
@@ -2810,14 +2636,12 @@ mod tests {
         .expect("root commit");
         // A preview snapshot on top of main, as another user's workspace wrote.
         let preview = format!("{}user_2/feature", crate::git::git_http::PREVIEW_REF_PREFIX);
-        h.state
-            .wal
-            .publish_locked(
-                &h.app.slug,
-                &[ryuz_git::RefUpdate::set(&preview, None::<String>, &main)],
-            )
-            .await
-            .expect("seed preview ref");
+        h.seed_node(
+            &http_bare(&h.state.config, &h.app.slug),
+            &main,
+            &preview,
+        )
+        .await;
         let files = vec![text_file("feature.txt", "wip\n")];
 
         // `fromSha` naming the preview ref is refused before any object write.
@@ -3928,11 +3752,10 @@ mod tests {
     }
 
     /// The retirement sweep removes every `refs/previews/*` ref from the
-    /// mirror and the durable manifest, so the next push's snapshot agrees
-    /// with the manifest and a rehydrate cannot bring the hidden snapshots
-    /// back.
+    /// platform node and the mirror, so a rehydrate cannot bring the hidden
+    /// snapshots back.
     #[tokio::test]
-    async fn retired_preview_refs_are_deleted_from_mirror_and_manifest() {
+    async fn retired_preview_refs_are_deleted_from_node_and_mirror() {
         let h = Harness::new("retiredrefs").await;
         let app = h.app.clone();
         let bare = h.mirror().await;
@@ -3945,20 +3768,12 @@ mod tests {
                 .await
                 .expect("publish");
         }
-        // The old preview writer put the snapshot on a hidden ref; publish it
-        // through the same WAL so the manifest carries it.
-        h.state
-            .wal
-            .publish_locked(
-                &app.slug,
-                &[ryuz_git::RefUpdate::set(
-                    "refs/previews/user/wip",
-                    None::<String>,
-                    sha.as_str(),
-                )],
-            )
+        // The old preview writer put the snapshot on a hidden ref; seed it
+        // straight on the node (the runner no longer writes the namespace).
+        h.seed_node(&bare, &sha, "refs/previews/user/wip").await;
+        read_mirror_for_app(&h.state, &app)
             .await
-            .expect("preview ref");
+            .expect("fetch the hidden ref down");
         assert!(
             !git(&bare, &["show-ref", "--verify", "refs/previews/user/wip"])
                 .await
@@ -3988,9 +3803,8 @@ mod tests {
             .is_err(),
             "the hidden ref is gone"
         );
-        // A later branch push still records: the snapshot and the manifest
-        // no longer disagree.
-        publish_ref(&h.state, &app, "next", None, Some(sha.as_str()))
+        // A later branch push still records on a swept namespace.
+        publish_ref(&h.state, &h.app, "next", None, Some(sha.as_str()))
             .await
             .expect("branch push after cleanup");
         assert_eq!(
@@ -4019,18 +3833,7 @@ mod tests {
                 .await
                 .expect("publish");
         }
-        h.state
-            .wal
-            .publish_locked(
-                &app.slug,
-                &[ryuz_git::RefUpdate::set(
-                    "refs/previews/user/wip",
-                    None::<String>,
-                    sha.as_str(),
-                )],
-            )
-            .await
-            .expect("preview ref");
+        h.seed_node(&bare, &sha, "refs/previews/user/wip").await;
 
         let (a, b) = tokio::join!(
             delete_retired_refs(&h.state, &app.slug),

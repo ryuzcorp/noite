@@ -1,11 +1,12 @@
 //! Browser web-commit API: commit edited files without a worktree.
 //!
-//! The commit is built in the push mirror (blobs via `hash-object`, tree via
+//! The commit is built in the forge mirror (blobs via `hash-object`, tree via
 //! a scratch index, `commit-tree`), then handed to [`forge::publish_ref`],
-//! which does the compare-and-swap and publishes exactly like a `git push`
-//! (tip bundle, manifest, deploy notification when `main` moved). A root
-//! commit is allowed when the target branch does not exist yet, so a browser
-//! commit works on a fresh empty repository.
+//! which compare-and-swaps against the platform node and pushes the objects
+//! plus the ref update (the deploy notification travels through the platform
+//! webhook when `main` moved). A root commit is allowed when the target
+//! branch does not exist yet, so a browser commit works on a fresh empty
+//! repository.
 use std::collections::HashSet;
 use std::time::Duration;
 
