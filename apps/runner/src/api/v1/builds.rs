@@ -350,9 +350,14 @@ mod tests {
         assert_eq!(row.input_key, builds::pin_ref(&build_id));
         let repo = crate::source::identity::repo_name(&app.id);
         let refs = node.refs("noite", &repo);
-        assert_eq!(refs.get(&builds::pin_ref(&build_id)).map(String::as_str), Some(sha.as_str()));
+        assert_eq!(
+            refs.get(&builds::pin_ref(&build_id)).map(String::as_str),
+            Some(sha.as_str())
+        );
         assert!(
-            node.seen_policies().iter().any(|(_, policy)| policy == "any"),
+            node.seen_policies()
+                .iter()
+                .any(|(_, policy)| policy == "any"),
             "the pin push carries the admin policy"
         );
         crate::git::forge::publish_refname(&h.state, &app, "refs/drafts/d1", Some(&sha), None)
@@ -627,7 +632,8 @@ mod tests {
         let build_id = body["id"].as_str().unwrap().to_string();
         let repo = crate::source::identity::repo_name(&app.id);
         assert!(
-            node.refs("noite", &repo).contains_key(&builds::pin_ref(&build_id)),
+            node.refs("noite", &repo)
+                .contains_key(&builds::pin_ref(&build_id)),
             "the admission pushed the pin"
         );
 
@@ -641,15 +647,16 @@ mod tests {
             .await
             .unwrap();
         builds::sweep(&h.state.pool, &h.state.config).await;
-        let key: String =
-            sqlx::query_scalar("SELECT input_key FROM project_build WHERE id = ?")
-                .bind(&build_id)
-                .fetch_one(&h.state.pool)
-                .await
-                .unwrap();
+        let key: String = sqlx::query_scalar("SELECT input_key FROM project_build WHERE id = ?")
+            .bind(&build_id)
+            .fetch_one(&h.state.pool)
+            .await
+            .unwrap();
         assert!(key.is_empty(), "the sweep cleared the pin key");
         assert!(
-            !node.refs("noite", &repo).contains_key(&builds::pin_ref(&build_id)),
+            !node
+                .refs("noite", &repo)
+                .contains_key(&builds::pin_ref(&build_id)),
             "the sweep deleted the node pin"
         );
     }

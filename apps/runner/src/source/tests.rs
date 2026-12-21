@@ -478,7 +478,7 @@ async fn platform_round_trip_push_webhook_fetch() {
     // Push through the real smart-HTTP surface with the operator token.
     let local = work.join("local");
     std::fs::create_dir_all(&local).expect("local");
-    git(&work, &["init", local.to_str().expect("utf8")]).await;
+    git(work, &["init", local.to_str().expect("utf8")]).await;
     std::fs::write(local.join("f.txt"), "v1\n").expect("write");
     git(&local, &["add", "."]).await;
     git(&local, &["commit", "-m", "one", "--quiet"]).await;
@@ -788,7 +788,11 @@ async fn web_commit_lands_on_node_and_fires_the_webhook() {
     assert_eq!(log.len(), 1, "log holds the root commit");
     assert_eq!(log[0].hash, first);
     assert!(
-        log[0].message.as_deref().unwrap_or_default().contains("hello from the browser"),
+        log[0]
+            .message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("hello from the browser"),
         "node metadata carries the message: {:?}",
         log[0].message
     );
@@ -883,7 +887,7 @@ async fn seed_legacy_repo(
 ) -> Vec<(String, String)> {
     let seed = work.join(format!("seed-{slug}"));
     let _ = std::fs::remove_dir_all(&seed);
-    git(&work, &["init", seed.to_str().expect("utf8")]).await;
+    git(work, &["init", seed.to_str().expect("utf8")]).await;
     std::fs::write(seed.join("f.txt"), "v1\n").expect("write");
     git(&seed, &["add", "."]).await;
     git(&seed, &["commit", "-m", "one", "--quiet"]).await;

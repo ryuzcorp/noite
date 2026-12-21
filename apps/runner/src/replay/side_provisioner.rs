@@ -449,8 +449,14 @@ impl SideProvisioner for CelloSideProvisioner {
         let src_dir = state_dir.join("src");
         // A previous attempt's residue must never seed this side: start clean.
         let _ = tokio::fs::remove_dir_all(&state_dir).await;
-        if let Err(e) =
-            crate::deploy::source::checkout_worktree(&self.pool, &self.config, &app.slug, &sha, &src_dir).await
+        if let Err(e) = crate::deploy::source::checkout_worktree(
+            &self.pool,
+            &self.config,
+            &app.slug,
+            &sha,
+            &src_dir,
+        )
+        .await
         {
             tracing::warn!(replay = %replay_id, side = %side.as_str(), error = %format!("{e:#}"), "replay checkout failed");
             let _ = tokio::fs::remove_dir_all(&state_dir).await;

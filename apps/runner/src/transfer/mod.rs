@@ -3,9 +3,9 @@
 //! Every destructive step shares the S3-move discipline (`transfer`,
 //! `transfer_d1` for D1 verification); `import` copies from GitHub,
 //! `purge` and `env_teardown` delete, `rehydrate` rebuilds.
+pub mod env_teardown;
 #[cfg(test)]
 pub mod fakenode;
-pub mod env_teardown;
 pub mod import;
 pub mod purge;
 pub mod rehydrate;

@@ -107,7 +107,11 @@ impl FakeNode {
         let out = std::process::Command::new("git")
             .arg("--git-dir")
             .arg(&bare)
-            .args(["for-each-ref", "--format=%(refname)%00%(objectname)", "refs/"])
+            .args([
+                "for-each-ref",
+                "--format=%(refname)%00%(objectname)",
+                "refs/",
+            ])
             .output()
             .expect("for-each-ref");
         if !out.status.success() {
@@ -128,7 +132,6 @@ impl FakeNode {
     pub fn seen_policies(&self) -> Vec<(String, String)> {
         self.seen_policies.lock().expect("policies").clone()
     }
-
 }
 impl Drop for FakeNode {
     fn drop(&mut self) {
@@ -291,7 +294,11 @@ async fn list_refs(
     let out = std::process::Command::new("git")
         .arg("--git-dir")
         .arg(&bare)
-        .args(["for-each-ref", "--format=%(refname)%00%(objectname)%00%(objecttype)", "refs/"])
+        .args([
+            "for-each-ref",
+            "--format=%(refname)%00%(objectname)%00%(objecttype)",
+            "refs/",
+        ])
         .output()
         .expect("for-each-ref");
     if !out.status.success() {
@@ -350,7 +357,7 @@ async fn import_bundle(
         return contract_error(
             StatusCode::BAD_REQUEST,
             "INVALID_INPUT",
-            &String::from_utf8_lossy(&fetch.stderr).into_owned(),
+            &String::from_utf8_lossy(&fetch.stderr),
         );
     }
     (StatusCode::OK, Json(serde_json::json!({"imported": name}))).into_response()
@@ -406,11 +413,7 @@ async fn smart_http(
         .and_then(|mut child| {
             use std::io::Write;
             if !body.is_empty() {
-                let _ = child
-                    .stdin
-                    .as_mut()
-                    .expect("stdin")
-                    .write_all(&body);
+                let _ = child.stdin.as_mut().expect("stdin").write_all(&body);
             }
             child.wait_with_output()
         })
@@ -440,7 +443,12 @@ async fn smart_http(
     let mut content_type_out = "application/octet-stream".to_string();
     for line in String::from_utf8_lossy(head).lines() {
         if let Some(rest) = line.strip_prefix("Status:") {
-            let code: u16 = rest.trim().split_whitespace().next().unwrap_or("200").parse().unwrap_or(200);
+            let code: u16 = rest
+                .split_whitespace()
+                .next()
+                .unwrap_or("200")
+                .parse()
+                .unwrap_or(200);
             status = StatusCode::from_u16(code).unwrap_or(StatusCode::OK);
         } else if let Some(rest) = line.strip_prefix("Content-Type:") {
             content_type_out = rest.trim().to_string();

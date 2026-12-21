@@ -1100,9 +1100,7 @@ mod tests {
         transition(&pool, "a", ImportState::Verified, "match")
             .await
             .expect("verify");
-        require_imported(&pool, "a")
-            .await
-            .expect("verified passes");
+        require_imported(&pool, "a").await.expect("verified passes");
     }
 
     #[tokio::test]

@@ -466,8 +466,7 @@ async fn create_inner(
     // incarnation. A failure removes the row again so the retry is clean
     // (leftover rows trap it on "slug taken"); if that removal fails, the
     // tip sweep still heals the missing repo.
-    if let Err(e) =
-        crate::source::platform::ensure_repo(&state.pool, &state.config, &app.id).await
+    if let Err(e) = crate::source::platform::ensure_repo(&state.pool, &state.config, &app.id).await
     {
         let _ = db::delete_app(&state.pool, &app.id).await;
         let step = step_failure(
@@ -1035,8 +1034,7 @@ async fn delete_inner(state: &AppState, id: &str) -> Result<(), ApiError> {
     // id (never the slug), so no guard or ordering with the prefix wipe is
     // needed, and a failure fails the delete (a retry converges: the delete
     // is idempotent and the repo delete is too).
-    if let Err(e) =
-        crate::source::platform::delete_repo(&state.pool, &state.config, &app.id).await
+    if let Err(e) = crate::source::platform::delete_repo(&state.pool, &state.config, &app.id).await
     {
         let step = step_failure(
             "could not delete the project's source repository",

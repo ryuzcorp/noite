@@ -336,18 +336,14 @@ pub async fn sweep_orphan_branch_environments(state: &crate::AppState) -> usize 
     // own timeout, and this runs before the listener binds, so a degraded
     // node must not add that wait once per app. Reads go through the mirror
     // (git transport, not the HTTP control API) so the test seam applies.
-    let token = match crate::source::platform::platform_operator_token(
-        &state.pool,
-        &state.config,
-    )
-    .await
-    {
-        Ok(token) => token,
-        Err(e) => {
-            tracing::warn!(error = %e, "orphan environment sweep: no operator token");
-            return 0;
-        }
-    };
+    let token =
+        match crate::source::platform::platform_operator_token(&state.pool, &state.config).await {
+            Ok(token) => token,
+            Err(e) => {
+                tracing::warn!(error = %e, "orphan environment sweep: no operator token");
+                return 0;
+            }
+        };
     let mut app_ids: Vec<&str> = environments
         .iter()
         .filter(|env| env.kind == EnvironmentKind::Branch)
@@ -1194,8 +1190,7 @@ mod tests {
     async fn boot_sweep_removes_branch_environments_whose_ref_is_gone() {
         let dir = std::env::temp_dir().join(format!("noite-env-orphan-{}", new_id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let (state, app) =
-            ref_teardown_state(&dir, &crate::testutil::spawn_s3_stub().await).await;
+        let (state, app) = ref_teardown_state(&dir, &crate::testutil::spawn_s3_stub().await).await;
         let _fake = crate::source::mirror::FakeNode::seed(&dir, &app.id)
             .await
             .expect("fake node");
@@ -1322,10 +1317,9 @@ mod tests {
                 healthy_id = app.id.clone();
             }
         }
-        let _healthy_fake =
-            crate::source::mirror::FakeNode::seed(&dir, &healthy_id)
-                .await
-                .expect("fake node");
+        let _healthy_fake = crate::source::mirror::FakeNode::seed(&dir, &healthy_id)
+            .await
+            .expect("fake node");
 
         assert_eq!(
             retire_workspace_environments(&state)

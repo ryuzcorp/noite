@@ -179,11 +179,7 @@ mod tests {
     /// CAS path, the way a native-git push leaves it after the proxy. The
     /// mirror syncs from the node, so a direct mirror write would not
     /// survive the read. Returns the tip SHA.
-    async fn seed_branch(
-        harness: &Harness,
-        app: &crate::models::App,
-        branch: &str,
-    ) -> String {
+    async fn seed_branch(harness: &Harness, app: &crate::models::App, branch: &str) -> String {
         let bare = crate::git::git_http::http_bare(&harness.state.config, &app.slug);
         let work = harness.dir.join(format!("work-{branch}"));
         std::fs::create_dir_all(&work).expect("worktree");
@@ -192,10 +188,7 @@ mod tests {
         git(&work, &["add", "-A"]).await;
         git(&work, &["commit", "-qm", "init"]).await;
         git(&work, &["branch", "-q", branch]).await;
-        let sha = git(&work, &["rev-parse", branch])
-            .await
-            .trim()
-            .to_string();
+        let sha = git(&work, &["rev-parse", branch]).await.trim().to_string();
         std::fs::create_dir_all(bare.parent().expect("mirror parent")).expect("mirror parent");
         git(
             &harness.dir,

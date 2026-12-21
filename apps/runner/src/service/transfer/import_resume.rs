@@ -1587,11 +1587,8 @@ mod tests {
             "partial mirror cleared"
         );
         assert!(
-            node.refs(
-                "noite",
-                &crate::source::identity::repo_name(&dest.id)
-            )
-            .is_empty(),
+            node.refs("noite", &crate::source::identity::repo_name(&dest.id))
+                .is_empty(),
             "the orphan node repo is deleted"
         );
 

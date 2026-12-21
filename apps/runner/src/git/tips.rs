@@ -30,4 +30,3 @@ pub type TipReceiver = tokio::sync::mpsc::UnboundedReceiver<TipNotify>;
 pub fn channel() -> (TipSender, TipReceiver) {
     tokio::sync::mpsc::unbounded_channel()
 }
-

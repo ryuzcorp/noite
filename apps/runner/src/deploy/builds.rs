@@ -807,7 +807,14 @@ pub async fn pin_input(
     }
     platform::ensure_repo(pool, cfg, app_id).await?;
     let token = platform::platform_operator_token(pool, cfg).await?;
-    push_pin(&mirror::project_remote(cfg, app_id), &token, bare, build_id, sha).await
+    push_pin(
+        &mirror::project_remote(cfg, app_id),
+        &token,
+        bare,
+        build_id,
+        sha,
+    )
+    .await
 }
 
 /// Delete one build's pin ref on the platform node. An already-absent ref
@@ -1008,20 +1015,32 @@ mod tests {
                 seed.to_str().unwrap(),
                 "+refs/heads/main:refs/heads/main",
             ],
-        ).await;
+        )
+        .await;
 
         let build_id = crate::models::new_id();
-        pin_input(&h.state.pool, &h.state.config, &app.id, &bare, &build_id, &sha)
-            .await
-            .expect("pin pushes the sha to a hidden ref");
+        pin_input(
+            &h.state.pool,
+            &h.state.config,
+            &app.id,
+            &bare,
+            &build_id,
+            &sha,
+        )
+        .await
+        .expect("pin pushes the sha to a hidden ref");
         let repo = identity::repo_name(&app.id);
         assert_eq!(
-            node.refs("noite", &repo).get(&pin_ref(&build_id)).map(String::as_str),
+            node.refs("noite", &repo)
+                .get(&pin_ref(&build_id))
+                .map(String::as_str),
             Some(sha.as_str()),
             "the pin carries the exact sha"
         );
         assert!(
-            node.seen_policies().iter().any(|(_, policy)| policy == "any"),
+            node.seen_policies()
+                .iter()
+                .any(|(_, policy)| policy == "any"),
             "the pin push carries the admin policy"
         );
 
@@ -1082,15 +1101,13 @@ mod tests {
         })
         .await;
         // The runner's sealed token must equal the node's operator token.
-        let token = crate::source::platform::platform_operator_token(&h.state.pool, &h.state.config)
-            .await
-            .expect("harness token");
+        let token =
+            crate::source::platform::platform_operator_token(&h.state.pool, &h.state.config)
+                .await
+                .expect("harness token");
         let (s3_endpoint, _s3) = crate::source::tests::spawn_stub_s3().await;
         let (webhook_url, _sink) = crate::source::tests::spawn_sink().await;
-        let work = std::env::temp_dir().join(format!(
-            "noite-builds-pin-it-{}",
-            std::process::id()
-        ));
+        let work = std::env::temp_dir().join(format!("noite-builds-pin-it-{}", std::process::id()));
         let _node = crate::source::tests::boot_node(
             &bin,
             crate::source::tests::NodeOpts {
@@ -1124,12 +1141,20 @@ mod tests {
                 seed.to_str().unwrap(),
                 "+refs/heads/main:refs/heads/main",
             ],
-        ).await;
+        )
+        .await;
 
         let build_id = crate::models::new_id();
-        pin_input(&h.state.pool, &h.state.config, &app.id, &bare, &build_id, &sha)
-            .await
-            .expect("pin pushes the sha to a hidden ref");
+        pin_input(
+            &h.state.pool,
+            &h.state.config,
+            &app.id,
+            &bare,
+            &build_id,
+            &sha,
+        )
+        .await
+        .expect("pin pushes the sha to a hidden ref");
         let row = BuildRow {
             id: build_id.clone(),
             project_id: app.id.clone(),

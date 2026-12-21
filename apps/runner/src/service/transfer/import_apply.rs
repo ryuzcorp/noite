@@ -823,10 +823,8 @@ async fn install_git(
     let token = platform::platform_operator_token(&state.pool, &state.config)
         .await
         .map_err(|e| Failure::Internal(anyhow::anyhow!("source token unavailable: {e:#}")))?;
-    let host = crate::source::client::ArtifactsHost::new(
-        &platform::internal_base(&state.config),
-        &token,
-    );
+    let host =
+        crate::source::client::ArtifactsHost::new(&platform::internal_base(&state.config), &token);
     let name = identity::repo_name(&app.id);
     *launched = true;
     let intent = arm_effect(
@@ -842,10 +840,7 @@ async fn install_git(
     // repo fills, a repo that already holds exactly this artifact's refs
     // reads as installed), while any other history refuses instead of
     // mixing with the artifact.
-    match host
-        .create_repo(identity::NAMESPACE, &name, "main")
-        .await
-    {
+    match host.create_repo(identity::NAMESPACE, &name, "main").await {
         Ok(_) => {}
         Err(e) if e.is_conflict() => {}
         Err(e) => {
@@ -946,9 +941,7 @@ async fn node_refs_filtered(
         Duration::from_secs(300),
     )
     .await
-    .map_err(|e| {
-        Failure::Internal(anyhow::anyhow!("installed source fetch failed: {e:#}"))
-    })?;
+    .map_err(|e| Failure::Internal(anyhow::anyhow!("installed source fetch failed: {e:#}")))?;
     let fetched = git_refs(&scratch).await?;
     let _ = tokio::fs::remove_dir_all(&scratch).await;
     Ok(fetched
@@ -1141,8 +1134,15 @@ mod tests {
         // against the installed refs at install time).
         let repo = crate::source::identity::repo_name(&dest.id);
         let refs = node.refs("noite", &repo);
-        assert_eq!(refs.get("refs/heads/main").map(String::as_str), Some(source_sha.as_str()));
-        assert_eq!(refs.len(), 1, "only the manifest ref is installed: {refs:?}");
+        assert_eq!(
+            refs.get("refs/heads/main").map(String::as_str),
+            Some(source_sha.as_str())
+        );
+        assert_eq!(
+            refs.len(),
+            1,
+            "only the manifest ref is installed: {refs:?}"
+        );
 
         // Still held, never activated, and no serving/route state was added:
         // no deploy row and no fleet. The tip watcher must not start one.
@@ -1472,7 +1472,9 @@ mod tests {
     #[tokio::test]
     async fn export_import_round_trip_on_the_real_node() {
         let Some(bin) = crate::source::tests::real_node_bin() else {
-            eprintln!("SKIP export/import round trip: set CELLO_BIN to a 0.8 artifacts-host cello binary");
+            eprintln!(
+                "SKIP export/import round trip: set CELLO_BIN to a 0.8 artifacts-host cello binary"
+            );
             return;
         };
         let listen = crate::source::tests::free_port();
@@ -1483,15 +1485,13 @@ mod tests {
         })
         .await;
         // The runner's sealed token must equal the node's operator token.
-        let token = crate::source::platform::platform_operator_token(&h.state.pool, &h.state.config)
-            .await
-            .expect("harness token");
+        let token =
+            crate::source::platform::platform_operator_token(&h.state.pool, &h.state.config)
+                .await
+                .expect("harness token");
         let (s3_endpoint, _s3) = crate::source::tests::spawn_stub_s3().await;
         let (webhook_url, _sink) = crate::source::tests::spawn_sink().await;
-        let work = std::env::temp_dir().join(format!(
-            "noite-transfer-it-{}",
-            std::process::id()
-        ));
+        let work = std::env::temp_dir().join(format!("noite-transfer-it-{}", std::process::id()));
         let _node = crate::source::tests::boot_node(
             &bin,
             crate::source::tests::NodeOpts {

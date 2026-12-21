@@ -518,11 +518,8 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(
-                work.join("run.sh"),
-                std::fs::Permissions::from_mode(0o755),
-            )
-            .expect("exec bit");
+            std::fs::set_permissions(work.join("run.sh"), std::fs::Permissions::from_mode(0o755))
+                .expect("exec bit");
             std::os::unix::fs::symlink("app.js", work.join("link.js")).expect("symlink");
         }
         git(&work, &["init", "-q", "--initial-branch=main", "."]).await;
@@ -531,7 +528,11 @@ mod tests {
         let sha = git(&work, &["rev-parse", "HEAD"]).await.trim().to_string();
         let forge = crate::git::git_http::http_bare(cfg, &app.slug);
         std::fs::create_dir_all(forge.parent().expect("forge parent")).expect("forge parent");
-        git(&h.dir, &["init", "-q", "--bare", forge.to_str().expect("forge")]).await;
+        git(
+            &h.dir,
+            &["init", "-q", "--bare", forge.to_str().expect("forge")],
+        )
+        .await;
         git(
             &forge,
             &[

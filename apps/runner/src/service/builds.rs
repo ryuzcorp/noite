@@ -336,7 +336,9 @@ pub async fn start_build(
             "the project was renamed while this build was admitted; retry",
         ));
     }
-    if let Err(e) = builds::pin_input(&state.pool, &state.config, &app.id, &bare, &build_id, &sha).await {
+    if let Err(e) =
+        builds::pin_input(&state.pool, &state.config, &app.id, &bare, &build_id, &sha).await
+    {
         tracing::warn!(
             slug = %app.slug,
             sha = %sha,
