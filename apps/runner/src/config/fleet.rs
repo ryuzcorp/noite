@@ -774,6 +774,60 @@ mod tests {
     }
 
     #[test]
+    fn tenant_identities_must_not_be_root() {
+        // Dropping to uid/gid 0 succeeds silently, so the boot refuses it
+        // naming the var. Padded zero is still zero; garbage still refuses
+        // naming the var and value instead of falling back.
+        for (var, value) in [("RUNNER_FLEET_UID", "0"), ("RUNNER_FLEET_GID", "0")] {
+            with_env(&[(var, value)], || {
+                let err = Config::from_env().expect_err("root tenant identity must not boot");
+                let msg = format!("{err:#}");
+                assert!(msg.contains(var), "names the var: {msg}");
+                assert!(msg.contains("root"), "says why: {msg}");
+            });
+        }
+        with_env(&[("RUNNER_FLEET_UID", " 0 ")], || {
+            let err = Config::from_env().expect_err("padded zero must not boot");
+            assert!(
+                format!("{err:#}").contains("RUNNER_FLEET_UID"),
+                "names the var"
+            );
+        });
+        with_env(&[("RUNNER_FLEET_GID", "nope")], || {
+            let err = Config::from_env().expect_err("garbage gid must not boot");
+            let msg = format!("{err:#}");
+            assert!(msg.contains("RUNNER_FLEET_GID"), "names the var: {msg}");
+            assert!(msg.contains("nope"), "names the bad value: {msg}");
+        });
+    }
+
+    #[test]
+    fn fleet_uid_matching_the_runner_refuses_in_multi() {
+        // setuid to self succeeds: in multi/cloud the fleet would silently
+        // keep the runner's identity, so the boot refuses it. Single has no
+        // uid separation to collapse and keeps booting (unless the uid is
+        // root, which the ==0 rule above refuses everywhere).
+        let uid = unsafe { libc::geteuid() }.to_string();
+        for tenancy in ["multi", "cloud"] {
+            with_env(
+                &[("NOITE_TENANCY", tenancy), ("RUNNER_FLEET_UID", &uid)],
+                || {
+                    let err = Config::from_env().expect_err("runner-uid fleet must not boot");
+                    let msg = format!("{err:#}");
+                    assert!(msg.contains("RUNNER_FLEET_UID"), "names the var: {msg}");
+                },
+            );
+        }
+        with_env(&[("RUNNER_FLEET_UID", &uid)], || {
+            if unsafe { libc::geteuid() } == 0 {
+                Config::from_env().expect_err("root is refused in single too");
+            } else {
+                Config::from_env().expect("same-uid fleet boots in single");
+            }
+        });
+    }
+
+    #[test]
     fn platform_uid_and_ports_belong_to_no_tenant() {
         // The dedicated uid sits between the fleet uid and the build range:
         // defaults boot, and any tenant identity or fleet port aimed at the

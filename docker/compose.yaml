@@ -266,8 +266,8 @@ services:
       NOITE_CHANNEL:
       # Host-locked app cookies and the Cloudflare purge/fallback pair (the
       # token and zone id refuse the boot one-sided). The prefix must keep
-      # its `__Host-` head: unset keeps the default, an explicit empty
-      # refuses the boot.
+      # its `__Host-` head: unset or empty keeps the default, anything else
+      # without the head refuses the boot.
       NOITE_COOKIE_ISOLATION:
       NOITE_COOKIE_PREFIX:
       NOITE_CF_API_BASE:

@@ -820,6 +820,33 @@ impl super::Config {
                 }
             }
         }
+        // Tenant identities must never be root: dropping to uid/gid 0 runs
+        // tenant code as the container's root (the drop itself succeeds, so
+        // nothing fails loudly at runtime). Range bases carry the same rule,
+        // though their floors (`>= 1000` for builds, `>= APP_UID_MIN` for app
+        // projects) already refuse 0 below.
+        if self.fleet_uid == Some(0) {
+            problems.push("RUNNER_FLEET_UID 0 is root: tenant fleets must not run as root".into());
+        }
+        if self.fleet_gid == Some(0) {
+            problems.push(
+                "RUNNER_FLEET_GID 0 is root: tenant fleets must not run with the root group".into(),
+            );
+        }
+        // Dropping to the runner's own uid is a silent no-op: setuid to self
+        // succeeds, so the fleet keeps the runner's identity and files with
+        // no runtime error. In multi/cloud that collapses tenant isolation,
+        // so a shared fleet uid equal to the boot euid refuses here. (Root
+        // is refused by the ==0 rule above.)
+        if matches!(self.tenancy, Tenancy::Multi | Tenancy::Cloud) {
+            // SAFETY: geteuid cannot fail.
+            let euid = unsafe { libc::geteuid() };
+            if euid != 0 && self.fleet_uid == Some(euid) {
+                problems.push(format!(
+                    "RUNNER_FLEET_UID {euid} is the runner's own uid: tenant fleets must run as another user"
+                ));
+            }
+        }
         if self.stop_budget_ms < 5000 {
             problems.push("NOITE_STOP_BUDGET_MS must be >= 5000".into());
         }
