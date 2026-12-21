@@ -207,7 +207,7 @@ pub async fn node_refs(
     let out = cmd
         .arg("ls-remote")
         .arg(&remote)
-        .arg(&format!("{prefix}*"))
+        .arg(format!("{prefix}*"))
         .output()
         .await?;
     if !out.status.success() {

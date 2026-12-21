@@ -858,13 +858,8 @@ impl Syncer for WalSyncer {
                 return SyncResult::Blocked;
             }
         }
-        if let Err(e) = crate::source::mirror::ensure_synced(
-            &self.config,
-            &self.pool,
-            &app.id,
-            &bare,
-        )
-        .await
+        if let Err(e) =
+            crate::source::mirror::ensure_synced(&self.config, &self.pool, &app.id, &bare).await
         {
             tracing::warn!(project = %job.project_id, error = %format!("{e:#}"), "mirror sync blocked");
             return SyncResult::Blocked;

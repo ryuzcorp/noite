@@ -118,9 +118,7 @@ pub async fn compare(
     head: &str,
 ) -> Result<GitCompare, ApiError> {
     let (_app, bare) = app_repo(state, id).await?;
-    forge::compare(&bare, base, head)
-        .await
-        .map_err(forge_error)
+    forge::compare(&bare, base, head).await.map_err(forge_error)
 }
 
 /// Create a branch at `from`. An existing branch is a 409.
@@ -277,15 +275,8 @@ mod tests {
                 ],
             )
             .await;
-            git(
-                &node,
-                &["symbolic-ref", "HEAD", "refs/heads/_fake-unborn"],
-            )
-            .await;
-            crate::source::mirror::set_test_remote(
-                &app.id,
-                node.to_str().expect("node path"),
-            );
+            git(&node, &["symbolic-ref", "HEAD", "refs/heads/_fake-unborn"]).await;
+            crate::source::mirror::set_test_remote(&app.id, node.to_str().expect("node path"));
             Self {
                 state,
                 app,

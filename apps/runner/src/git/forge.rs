@@ -319,8 +319,7 @@ async fn hydrate_app(state: &AppState, app: &App) -> MirrorPhase {
             ));
         }
     }
-    match crate::source::mirror::ensure_synced(&state.config, &state.pool, &app.id, &bare).await
-    {
+    match crate::source::mirror::ensure_synced(&state.config, &state.pool, &app.id, &bare).await {
         Ok(()) => MirrorPhase::Synced { bare },
         Err(e) if !cold => {
             tracing::warn!(slug = %app.slug, error = %format!("{e:#}"), "forge mirror refresh");
@@ -512,20 +511,14 @@ pub async fn publish_refname(
     // the same `RefConflict` vocabulary the old WAL path answered. A missing repo
     // heals once (a retried create converges); anything past that is the
     // transport error the caller degrades or refuses with.
-    let current = match crate::source::mirror::node_tip(
-        &state.config,
-        &token,
-        &app.id,
-        refname,
-    )
-    .await
-    {
-        Ok(tip) => tip,
-        Err(_) => {
-            crate::source::platform::ensure_repo(&state.pool, &state.config, &app.id).await?;
-            crate::source::mirror::node_tip(&state.config, &token, &app.id, refname).await?
-        }
-    };
+    let current =
+        match crate::source::mirror::node_tip(&state.config, &token, &app.id, refname).await {
+            Ok(tip) => tip,
+            Err(_) => {
+                crate::source::platform::ensure_repo(&state.pool, &state.config, &app.id).await?;
+                crate::source::mirror::node_tip(&state.config, &token, &app.id, refname).await?
+            }
+        };
     let dominated = match (expected_old, &current) {
         (Some(expected), Some(tip)) if expected == tip => true,
         (None, None) => true,
@@ -673,8 +666,7 @@ pub async fn delete_retired_refs(state: &AppState, slug: &str) -> anyhow::Result
     let token = crate::source::platform::platform_operator_token(&state.pool, &state.config)
         .await
         .map_err(|e| anyhow!("{e:#}"))?;
-    let tips =
-        crate::source::mirror::node_refs(&state.config, &token, &app.id, retired).await?;
+    let tips = crate::source::mirror::node_refs(&state.config, &token, &app.id, retired).await?;
     let mut count = 0;
     for (refname, sha) in tips {
         // CAS'd deletes with the admin-equivalent policy: the retired
@@ -695,13 +687,8 @@ pub async fn delete_retired_refs(state: &AppState, slug: &str) -> anyhow::Result
                 // A concurrent sweep (or a push racing the boot) already
                 // moved it: converge when the ref is gone, error when it
                 // changed under us.
-                let now = crate::source::mirror::node_tip(
-                    &state.config,
-                    &token,
-                    &app.id,
-                    &refname,
-                )
-                .await?;
+                let now = crate::source::mirror::node_tip(&state.config, &token, &app.id, &refname)
+                    .await?;
                 if now.as_deref() == Some(sha.as_str()) {
                     return Err(anyhow!(
                         "the retired preview refs of {slug} changed during the sweep"
@@ -724,7 +711,7 @@ pub async fn merge_tree(bare: &Path, ours: &str, theirs: &str) -> anyhow::Result
         }
     }
     let (clean, out) = git_status(
-        &bare,
+        bare,
         &["merge-tree", "--write-tree", "--name-only", ours, theirs],
     )
     .await?;
@@ -1486,15 +1473,8 @@ mod tests {
                 ],
             )
             .await;
-            git(
-                &node,
-                &["symbolic-ref", "HEAD", "refs/heads/_fake-unborn"],
-            )
-            .await;
-            crate::source::mirror::set_test_remote(
-                &app.id,
-                node.to_str().expect("node path"),
-            );
+            git(&node, &["symbolic-ref", "HEAD", "refs/heads/_fake-unborn"]).await;
+            crate::source::mirror::set_test_remote(&app.id, node.to_str().expect("node path"));
             // The publish guard reads the row (a publish is only ever for an
             // app that still owns its slug), so the fixture app needs one.
             sqlx::query(
@@ -2009,7 +1989,9 @@ mod tests {
         assert_eq!(conflicting.conflicts, vec!["f.txt".to_string()]);
         assert!(conflicting.patch.contains("+feature"));
 
-        let clean = compare(&bare, "main", "clean").await.expect("clean compare");
+        let clean = compare(&bare, "main", "clean")
+            .await
+            .expect("clean compare");
         assert_eq!(clean.ahead, 1);
         assert_eq!(clean.behind, 0);
         assert!(clean.mergeable);
@@ -2153,12 +2135,10 @@ mod tests {
         publish_ref(&h.state, &h.app, "feature", Some(&feature), None)
             .await
             .expect("delete feature");
-        assert!(
-            !list_refs(&bare)
-                .await
-                .expect("list")
-                .contains_key("refs/heads/feature")
-        );
+        assert!(!list_refs(&bare)
+            .await
+            .expect("list")
+            .contains_key("refs/heads/feature"));
 
         // A fresh work dir: rehydrate from the node (which no longer names
         // the deleted branch, so it stays buried).
@@ -2636,12 +2616,8 @@ mod tests {
         .expect("root commit");
         // A preview snapshot on top of main, as another user's workspace wrote.
         let preview = format!("{}user_2/feature", crate::git::git_http::PREVIEW_REF_PREFIX);
-        h.seed_node(
-            &http_bare(&h.state.config, &h.app.slug),
-            &main,
-            &preview,
-        )
-        .await;
+        h.seed_node(&http_bare(&h.state.config, &h.app.slug), &main, &preview)
+            .await;
         let files = vec![text_file("feature.txt", "wip\n")];
 
         // `fromSha` naming the preview ref is refused before any object write.

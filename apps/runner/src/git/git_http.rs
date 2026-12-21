@@ -60,7 +60,6 @@ use crate::config::Config;
 use crate::db;
 use crate::git::git_policy;
 use crate::host::exec;
-use crate::host::s3;
 use crate::models::App;
 use crate::AppState;
 
@@ -345,36 +344,6 @@ pub(crate) async fn list_refs(bare: &Path) -> anyhow::Result<HashMap<String, Str
         map.insert(name.trim().to_string(), sha.trim().to_lowercase());
     }
     Ok(map)
-}
-
-/// Drop superseded tip bundles for a ref (keep the live one). Runs only
-/// after the manifest flip, so concurrent readers already moved on.
-pub(crate) async fn prune_old_bundles(cfg: &Config, slug: &str, refname: &str, keep_key: &str) {
-    let prefix = format!("git/{slug}/{refname}/");
-    let Ok(json) = s3::s3_list_prefix(cfg, &cfg.s3_bucket, &prefix).await else {
-        return;
-    };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&json) else {
-        return;
-    };
-    let Some(contents) = v.get("Contents").and_then(|c| c.as_array()) else {
-        return;
-    };
-    for obj in contents {
-        let Some(key) = obj.get("Key").and_then(|k| k.as_str()) else {
-            continue;
-        };
-        if key != keep_key && key.ends_with(".bundle") {
-            let _ = s3::s3_delete_key(cfg, key).await;
-        }
-    }
-}
-
-/// Best-effort recursive delete of one ref's prefix (ref deletions).
-pub(crate) async fn delete_ref_prefix(cfg: &Config, slug: &str, refname: &str) {
-    let bucket = cfg.s3_bucket.clone();
-    let prefix = format!("git/{slug}/{refname}/");
-    let _ = s3::s3_rm_prefix(cfg, &bucket, &prefix).await;
 }
 
 pub async fn info_refs(
