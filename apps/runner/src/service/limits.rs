@@ -63,6 +63,24 @@ impl KeyRateLimiter {
         }
     }
 
+    /// Non-spending read of one key's budget: `Some(retry_after)` when a
+    /// live bucket is already over budget, `None` otherwise. Never creates
+    /// or advances a bucket, so a spent caller can be refused before any
+    /// validation, database, or audit work. A poisoned lock fails open
+    /// (the bound is an abuse backstop, not an auth decision).
+    pub(crate) fn exceeded(&self, key: &str, now: Instant) -> Option<Duration> {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(key.as_bytes());
+        let mut id = [0u8; 32];
+        id.copy_from_slice(&digest);
+        let buckets = self.buckets.lock().unwrap_or_else(|p| p.into_inner());
+        let bucket = buckets.get(&id)?;
+        if bucket.reset_at > now && bucket.count > self.budget {
+            return Some(bucket.reset_at.saturating_duration_since(now));
+        }
+        None
+    }
+
     /// `Ok(remaining)` when the request may proceed, `Err(retry_after)` when
     /// the key is over budget. A poisoned lock fails open (the bound is an
     /// abuse backstop, not an auth decision); auth stays fail-closed.
@@ -705,6 +723,34 @@ mod tests {
         );
         let reread = get(&state, &app.id).await.expect("get stays role-free");
         assert_eq!(reread.client_rpm, Some(100));
+    }
+
+    #[test]
+    fn exceeded_reads_without_spending() {
+        let limiter = KeyRateLimiter::with_budget(2, Duration::from_secs(60));
+        let now = Instant::now();
+        assert!(
+            limiter.exceeded("k", now).is_none(),
+            "an empty key is not exceeded"
+        );
+        assert!(limiter.decision("k", now).is_ok());
+        assert!(limiter.decision("k", now).is_ok());
+        assert!(
+            limiter.exceeded("k", now).is_none(),
+            "exactly at budget is not over"
+        );
+        assert!(
+            limiter.decision("k", now).is_err(),
+            "the third spend breaks the budget"
+        );
+        let retry = limiter
+            .exceeded("k", now)
+            .expect("a spent key reads exceeded");
+        assert!(retry <= Duration::from_secs(60));
+        // The reads spent nothing: a fresh key mints its own bucket, and
+        // the spent key is still exactly one past the budget.
+        assert!(limiter.decision("other", now).is_ok());
+        assert!(limiter.decision("k", now).is_err());
     }
 
     #[test]
