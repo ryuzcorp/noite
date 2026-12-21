@@ -3155,13 +3155,13 @@ mod tests {
         let prefix = "scratch/d1-verify/op";
 
         // A fake operator API proves the graceful attempt happened. It kills
-        // the persisted pid so wait_or_kill returns promptly.
+        // the persisted pid so wait_or_kill returns promptly, then signals
+        // the graceful event the ordering assertion below waits on.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let internal = listener.local_addr().unwrap().port();
-        let graceful_at: std::sync::Arc<Mutex<Option<Instant>>> = Default::default();
+        let (graceful_tx, graceful_rx) = tokio::sync::oneshot::channel();
         let pid_slot: std::sync::Arc<Mutex<Option<u32>>> = Default::default();
         let server = {
-            let graceful_at = graceful_at.clone();
             let pid_slot = pid_slot.clone();
             tokio::spawn(async move {
                 let (mut sock, _) = listener.accept().await.unwrap();
@@ -3170,7 +3170,7 @@ mod tests {
                 if let Some(pid) = *pid_slot.lock().unwrap() {
                     sigterm(pid);
                 }
-                *graceful_at.lock().unwrap() = Some(Instant::now());
+                let _ = graceful_tx.send(Instant::now());
                 let _ = sock
                     .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
                     .await;
@@ -3225,15 +3225,23 @@ mod tests {
         reap_obligation("op", &artifact, &scratch, &root)
             .await
             .expect("obligated reap");
-        tokio::time::timeout(Duration::from_secs(5), server)
+        // Hang guards only, not timing assertions: reap already returned, so
+        // the production deadlines (the 2 s Preserve POST timeout and the
+        // stop-budget kill inside reap_obligation) have all elapsed. A loaded
+        // box can stall this runtime's tasks for seconds, so these bounds
+        // only stop a broken rendezvous from hanging the suite.
+        let graceful = tokio::time::timeout(Duration::from_secs(60), graceful_rx)
             .await
-            .expect("graceful attempt")
-            .expect("server");
-        let gone = tokio::time::timeout(Duration::from_secs(5), stray_rx)
+            .expect("graceful attempt hung: reap never POSTed the Preserve shutdown")
+            .expect("graceful attempt dropped");
+        tokio::time::timeout(Duration::from_secs(60), server)
             .await
-            .expect("stray sweep")
+            .expect("fake operator hung after the graceful attempt")
+            .expect("server task panicked");
+        let gone = tokio::time::timeout(Duration::from_secs(60), stray_rx)
+            .await
+            .expect("stray sweep hung: the sweep SIGKILLs strays before reap returns")
             .expect("stray reaped");
-        let graceful = graceful_at.lock().unwrap().expect("preserve requested");
         assert!(
             graceful <= gone,
             "graceful Preserve must be attempted before the stray sweep"
