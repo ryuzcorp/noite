@@ -314,11 +314,11 @@ pub async fn start_build(
         ));
     }
     let build_id = crate::models::new_id();
-    let input_key = builds::input_key(&app.slug, &build_id);
-    // Pin the exact source while holding the app's WAL lock: pushes, server
-    // ref moves, rename and delete serialize on it, so the copied bundle is
-    // provably the commit resolved above. The guard is held through the
-    // admission transaction so a delete cannot win between pin and row.
+    let input_key = builds::pin_ref(&build_id);
+    // Pin the exact source while holding the app's WAL lock: pushes and
+    // delete serialize on it, so the pushed pin is provably the commit
+    // resolved above. The guard is held through the admission transaction
+    // so a delete cannot win between pin and row.
     let _pin_guard = state.wal.lock(&app.slug).await;
     let Some(current) = crate::db::get_app(&state.pool, &app.id)
         .await
@@ -328,15 +328,15 @@ pub async fn start_build(
     };
     // A rename that committed while this admission waited for the lock
     // moved the slug; the lock we hold belongs to the freed one, so retrying
-    // under the new slug is the only safe answer (never write a pin under a
-    // prefix the renamed app no longer owns).
+    // under the new slug is the only safe answer. Pins are keyed by project
+    // id, so the retry pins the same repo either way.
     if current.slug != app.slug {
         return Err(ApiError::busy(
             "project_moved",
             "the project was renamed while this build was admitted; retry",
         ));
     }
-    if let Err(e) = builds::pin_input(state, &app, &build_id, &source_ref, &sha, &input_key).await {
+    if let Err(e) = builds::pin_input(&state.pool, &state.config, &app.id, &bare, &build_id, &sha).await {
         tracing::warn!(
             slug = %app.slug,
             sha = %sha,
@@ -368,9 +368,9 @@ pub async fn start_build(
         }
         Ok(None) => {
             // A concurrent request with the same key won after our pin: drop
-            // the orphan object (no committed row names it) and replay the
+            // the orphan pin (no committed row names it) and replay the
             // winner, including its horizon.
-            let _ = crate::host::s3::s3_delete_key(&state.config, &input_key).await;
+            let _ = builds::unpin_input(&state.pool, &state.config, &app.id, &build_id).await;
             let (row, _) = receipt_build(&state.pool, &app.id, &key)
                 .await?
                 .ok_or_else(|| ApiError::internal_fixed("idempotency receipt vanished"))?;
@@ -388,7 +388,7 @@ pub async fn start_build(
         // unreferenced and may be dropped. A committed admission never
         // reaches this arm, so a live receipt's pin is never deleted.
         Err(e) => {
-            let _ = crate::host::s3::s3_delete_key(&state.config, &input_key).await;
+            let _ = builds::unpin_input(&state.pool, &state.config, &app.id, &build_id).await;
             Err(e)
         }
     }

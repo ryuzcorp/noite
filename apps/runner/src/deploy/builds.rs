@@ -12,15 +12,14 @@
 //! the moment a deploy root exists.
 //!
 //! **The source is pinned at admission, never re-resolved here.** A draft
-//! ref is mutable (`prune_old_bundles` drops a superseded tip bundle, a
-//! draft delete removes the mirror ref), so a queued build that re-resolved
-//! the ref could build newer bytes or nothing at all. `pin_input` copies the
-//! exact commit's bundle into a runner-owned, per-build object
-//! (`build-checks/<slug>/<build-id>.bundle`) while holding the app's WAL
-//! lock — the same lock pushes, server-side ref moves, rename and delete
-//! take — and the worker fetches only that object. A missing input fails
-//! closed (`stale`); it never falls back to the live ref. The object is
-//! removed when the row turns terminal (and by the boot sweep if a crash
+//! ref is mutable (a force-push moves it, a draft delete removes it), so a
+//! queued build that re-resolved the ref could build newer bytes or nothing
+//! at all. `pin_input` pushes the exact commit to a hidden, per-build ref
+//! (`refs/noite/builds/<build-id>`) in the project's repo on the platform
+//! node while holding the app's WAL lock — the same lock pushes and delete
+//! take — and the worker fetches only that sha from the node. A missing
+//! input fails closed (`stale`); it never falls back to the live ref. The
+//! pin is deleted when the row turns terminal (and by the sweep if a crash
 //! beat that).
 //!
 //! Bounds: the log keeps a 64 KiB UTF-8 tail (`log_truncated` records the
@@ -30,12 +29,12 @@
 //! row `stale` while queued rows resume from their pinned input. Terminal
 //! rows are receipts with a documented [`RECEIPT_TTL_SECS`] read horizon.
 //!
-//! Quiescence: the worker writes no shared refs and no serving state, so a
-//! rename/move fence need not drain a running check; admission takes the
-//! WAL lock (so a delete or rename cannot interleave the pin) and
-//! `db::delete_app` removes this project's rows, so a delete always wins.
+//! Quiescence: pins are keyed by project id (never the slug), so a rename
+//! cannot orphan them — a queued or running check survives a move — and the
+//! worker writes no serving state. Admission takes the WAL lock (so a
+//! delete cannot interleave the pin) and `db::delete_app` removes this
+//! project's rows, so a delete always wins.
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -45,11 +44,11 @@ use sqlx::SqlitePool;
 
 use crate::config::Config;
 use crate::deploy::{self, BuildLog, DeployTarget};
-use crate::models::{new_id, now_iso, App};
+use crate::models::{now_iso, App};
 use crate::{
     deploy::source,
-    git::git_http,
-    host::{exec, s3},
+    host::exec,
+    source::{identity, mirror, platform, proxy},
 };
 
 /// `project_build.status` vocabulary. `stale` is terminal and means the run
@@ -82,8 +81,15 @@ const STEP_OUTPUT_TAIL: usize = 4 * 1024;
 /// Marker file inside a build worktree: only directories carrying it are
 /// removed by the boot sweep, so a deploy worktree is never touched.
 const WORK_MARKER: &str = ".noite-build-check";
-/// Prefix of the immutable per-build input bundle (runner-owned).
+/// Bucket prefix that once held the immutable per-build input bundles.
+/// Nothing writes here any more (pins live on the platform node); the
+/// purge and rename sweeps keep draining it so pre-upgrade leftovers do not
+/// leak.
 pub const INPUT_PREFIX: &str = "build-checks";
+/// Namespace of the hidden per-build pin refs in a project's node repo.
+/// Pin refs are operational, never source: transfer export filters them out
+/// and the deploy loop ignores tips for refs nothing tracks.
+pub const PIN_REF_PREFIX: &str = "refs/noite/builds/";
 
 /// One build row as stored.
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -133,9 +139,11 @@ impl BuildRow {
     }
 }
 
-/// The immutable input object key for one build.
-pub fn input_key(slug: &str, build_id: &str) -> String {
-    format!("{INPUT_PREFIX}/{slug}/{build_id}.bundle")
+/// The hidden node ref pinning one build's input. Stored in the row's
+/// `input_key` column (same lifecycle: set at admission, cleared when the
+/// pin is deleted) and keyed by build id only, so a rename never orphans it.
+pub fn pin_ref(build_id: &str) -> String {
+    format!("{PIN_REF_PREFIX}{build_id}")
 }
 
 /// The maximum wall time one check may run: three per-step budgets (install,
@@ -361,7 +369,6 @@ pub async fn sweep(pool: &SqlitePool, cfg: &Config) {
         tracing::warn!(error = %format!("{e:#}"), "build worker: queue sweep failed");
     }
     cleanup_terminal_inputs(pool, cfg).await;
-    gc_orphan_pins(pool, cfg).await;
     cleanup_worktrees(
         cfg,
         Duration::from_secs(u64::try_from(lifetime + 60).unwrap_or(u64::MAX)),
@@ -369,14 +376,17 @@ pub async fn sweep(pool: &SqlitePool, cfg: &Config) {
     .await;
 }
 
-/// Delete the pinned input object of terminal rows (finished a minute ago or
-/// more, so the worker's own delete is never raced) and clear its key. A
-/// failed delete keeps the key for the next sweep.
+/// Delete the pin ref of terminal rows (finished a minute ago or more, so
+/// the worker's own delete is never raced) and clear its key. A failed
+/// delete keeps the key for the next sweep. Rows admitted before the
+/// Artifacts move carry a stale `build-checks/` key: their pin ref never
+/// existed, so the unpin converges immediately and clears it (the
+/// pre-upgrade S3 object itself is left for the slug purge).
 async fn cleanup_terminal_inputs(pool: &SqlitePool, cfg: &Config) {
     let cut = (chrono::Utc::now() - chrono::Duration::seconds(60))
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let rows: Vec<(String, String)> = match sqlx::query_as(
-        "SELECT id, input_key FROM project_build \
+        "SELECT id, project_id FROM project_build \
          WHERE status IN ('success','failed','stale') AND input_key != '' \
          AND finished_at IS NOT NULL AND finished_at < ? LIMIT 20",
     )
@@ -390,8 +400,8 @@ async fn cleanup_terminal_inputs(pool: &SqlitePool, cfg: &Config) {
             return;
         }
     };
-    for (id, key) in rows {
-        match s3::s3_delete_key(cfg, &key).await {
+    for (id, project_id) in rows {
+        match unpin_input(pool, cfg, &project_id, &id).await {
             Ok(()) => {
                 let _ = sqlx::query("UPDATE project_build SET input_key = '' WHERE id = ?")
                     .bind(&id)
@@ -399,169 +409,10 @@ async fn cleanup_terminal_inputs(pool: &SqlitePool, cfg: &Config) {
                     .await;
             }
             Err(e) => {
-                tracing::warn!(build_id = %id, error = %format!("{e:#}"), "build worker: input delete failed; retrying next sweep")
+                tracing::warn!(build_id = %id, error = %format!("{e:#}"), "build worker: pin delete failed; retrying next sweep")
             }
         }
     }
-}
-
-/// Orphan-pin GC cadence: a full list of the pin namespace is cheap enough
-/// every 15 minutes, never on the 2 s worker tick (a store slowdown must not
-/// delay builds).
-const GC_INTERVAL: Duration = Duration::from_secs(15 * 60);
-/// Pins examined per GC pass; the cursor rotates over the candidate list so
-/// every orphan is eventually considered even past this window.
-const GC_WINDOW: usize = 200;
-static GC_LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static GC_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-fn millis_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
-}
-
-/// Throttled entry point called from every sweep.
-pub(crate) async fn gc_orphan_pins(pool: &SqlitePool, cfg: &Config) {
-    let now = millis_now();
-    let last = GC_LAST_MS.load(std::sync::atomic::Ordering::Relaxed);
-    if now.saturating_sub(last) < u64::try_from(GC_INTERVAL.as_millis()).unwrap_or(u64::MAX) {
-        return;
-    }
-    GC_LAST_MS.store(now, std::sync::atomic::Ordering::Relaxed);
-    let cutoff = chrono::Utc::now() - chrono::Duration::hours(1);
-    if let Err(e) = gc_orphan_pins_pass(pool, cfg, cutoff).await {
-        tracing::warn!(error = %format!("{e:#}"), "build worker: orphan pin GC failed");
-    }
-}
-
-/// One GC pass: list the pin namespace, rotate a window over the candidates
-/// older than `cutoff`, batch-check their rows, and delete unreferenced
-/// objects. Pins younger than the cutoff may belong to an admission still
-/// committing.
-pub(crate) async fn gc_orphan_pins_pass(
-    pool: &SqlitePool,
-    cfg: &Config,
-    cutoff: chrono::DateTime<chrono::Utc>,
-) -> anyhow::Result<()> {
-    let listing = s3::s3_list_prefix(cfg, &cfg.s3_bucket, &format!("{INPUT_PREFIX}/")).await?;
-    let value: serde_json::Value = serde_json::from_str(&listing)?;
-    let Some(contents) = value.get("Contents").and_then(|c| c.as_array()) else {
-        return Ok(());
-    };
-    let candidates = orphan_pin_candidates(contents, cutoff);
-    if candidates.is_empty() {
-        return Ok(());
-    }
-    let start =
-        GC_CURSOR.fetch_add(GC_WINDOW, std::sync::atomic::Ordering::Relaxed) % candidates.len();
-    let window: Vec<(String, String)> = rotated_indices(candidates.len(), start, GC_WINDOW)
-        .into_iter()
-        .map(|index| candidates[index].clone())
-        .collect();
-    let mut known: HashSet<String> = HashSet::new();
-    for chunk in window.chunks(200) {
-        let mut sql = String::from("SELECT id FROM project_build WHERE id IN (");
-        sql.push_str(&vec!["?"; chunk.len()].join(","));
-        sql.push(')');
-        let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql));
-        for (_, id) in chunk {
-            query = query.bind(id);
-        }
-        for id in query.fetch_all(pool).await? {
-            known.insert(id);
-        }
-    }
-    for (key, id) in &window {
-        if !known.contains(id) {
-            let _ = s3::s3_delete_key(cfg, key).await;
-        }
-    }
-    Ok(())
-}
-
-/// Pins older than `cutoff`, as `(key, build id)`. A key without the
-/// `<id>.bundle` shape or a parseable `LastModified` is left alone.
-pub(crate) fn orphan_pin_candidates(
-    contents: &[serde_json::Value],
-    cutoff: chrono::DateTime<chrono::Utc>,
-) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for object in contents {
-        let Some(key) = object.get("Key").and_then(|k| k.as_str()) else {
-            continue;
-        };
-        let Some(modified) = object
-            .get("LastModified")
-            .and_then(|v| v.as_str())
-            .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
-        else {
-            continue;
-        };
-        if modified.with_timezone(&chrono::Utc) >= cutoff {
-            continue;
-        }
-        let Some(id) = key
-            .rsplit('/')
-            .next()
-            .and_then(|name| name.strip_suffix(".bundle"))
-        else {
-            continue;
-        };
-        out.push((key.to_string(), id.to_string()));
-    }
-    out
-}
-
-/// `take` indices starting at `start`, wrapping: the GC window rotates over
-/// the whole candidate list across passes.
-pub(crate) fn rotated_indices(len: usize, start: usize, take: usize) -> Vec<usize> {
-    if len == 0 {
-        return Vec::new();
-    }
-    (0..take.min(len))
-        .map(|offset| (start + offset) % len)
-        .collect()
-}
-
-/// Rename support: queued builds under the old slug can never be fetched
-/// again, so they close `stale`; every remaining key (running and terminal)
-/// is rewritten to the moved prefix under the same guards the rename holds.
-pub async fn on_slug_moved(
-    pool: &SqlitePool,
-    project_id: &str,
-    old_prefix: &str,
-    new_prefix: &str,
-) -> sqlx::Result<()> {
-    let now = now_iso();
-    let stale = format!(
-        "project renamed; start the build again ({} -> {})",
-        old_prefix, new_prefix
-    );
-    sqlx::query(
-        "UPDATE project_build SET status = 'stale', error = ?, finished_at = ?, updated_at = ?, \
-         log = log || ? WHERE project_id = ? AND status = 'queued'",
-    )
-    .bind(&stale)
-    .bind(&now)
-    .bind(&now)
-    .bind(format!("ERROR: {stale}\n"))
-    .bind(project_id)
-    .execute(pool)
-    .await?;
-    let like = format!("{old_prefix}%");
-    sqlx::query(
-        "UPDATE project_build SET input_key = ? || substr(input_key, ?) \
-         WHERE project_id = ? AND input_key LIKE ?",
-    )
-    .bind(new_prefix)
-    .bind(i64::try_from(old_prefix.len() + 1).unwrap_or(i64::MAX))
-    .bind(project_id)
-    .bind(&like)
-    .execute(pool)
-    .await?;
-    Ok(())
 }
 
 /// Remove marked, abandoned build worktrees (a crash leaves them behind).
@@ -799,9 +650,8 @@ async fn run_one(pool: &SqlitePool, cfg: &Config, app: App, row: BuildRow) {
     cleanup_after_run(pool, cfg, &app, &row, &work.path).await;
 }
 
-/// Worktree/cache cleanup plus the input delete the sweep would otherwise
-/// retry. Deleting an already-moved (renamed) key is a no-op for the next
-/// sweep because the row's key was rewritten with the prefix.
+/// Worktree/cache cleanup plus the pin delete the sweep would otherwise
+/// retry. A failed delete keeps the key for the sweep.
 async fn cleanup_after_run(
     pool: &SqlitePool,
     cfg: &Config,
@@ -818,11 +668,11 @@ async fn cleanup_after_run(
             .await
             .ok()
             .flatten();
-    let Some(key) = key.filter(|k| !k.is_empty()) else {
+    if key.as_deref().filter(|k| !k.is_empty()).is_none() {
         return;
-    };
-    if let Err(e) = s3::s3_delete_key(cfg, &key).await {
-        tracing::warn!(build_id = %row.id, error = %format!("{e:#}"), "build worker: input delete failed; sweep retries");
+    }
+    if let Err(e) = unpin_input(pool, cfg, &row.project_id, &row.id).await {
+        tracing::warn!(build_id = %row.id, error = %format!("{e:#}"), "build worker: pin delete failed; sweep retries");
     } else {
         let _ = sqlx::query("UPDATE project_build SET input_key = '' WHERE id = ?")
             .bind(&row.id)
@@ -890,149 +740,187 @@ async fn run_build(
     Ok(())
 }
 
-/// Download the per-build input bundle and check out exactly its pinned sha.
-/// There is deliberately no fallback to a live ref or mirror: the input is
-/// the pin, and a missing/undecodable one fails the build instead of
-/// building different bytes.
+/// Fetch the pinned sha from the platform node into a private bare mirror
+/// and check out exactly it. There is deliberately no fallback to a live
+/// ref: the input is the pin, and a sha the node cannot serve fails the
+/// build (`stale`, unknown outcome) instead of building different bytes.
 pub(crate) async fn fetch_pinned(
     pool: &SqlitePool,
     cfg: &Config,
     row: &BuildRow,
     work: &Path,
 ) -> anyhow::Result<PathBuf> {
-    // Rename rewrites the row's key after moving the prefix; a worker that
-    // loaded the row before that retries with the committed key rather than
-    // failing a still-valid pin.
-    let mut key = row.input_key.clone();
-    let mut result = fetch_bundle(cfg, work, &key, &row.sha).await;
-    if result.is_err() {
-        if let Some(fresh) = get(pool, &row.project_id, &row.id)
-            .await
-            .ok()
-            .flatten()
-            .map(|row| row.input_key)
-            .filter(|fresh| !fresh.is_empty() && *fresh != key)
-        {
-            key = fresh;
-            result = fetch_bundle(cfg, work, &key, &row.sha).await;
-        }
-    }
-    result.map_err(|e| anyhow::anyhow!("pinned build input {key} is unavailable: {e:#}"))
-}
-
-/// Download one bundle and check out exactly its pinned sha. There is
-/// deliberately no fallback to a live ref or mirror: the input is the pin.
-async fn fetch_bundle(cfg: &Config, work: &Path, key: &str, sha: &str) -> anyhow::Result<PathBuf> {
     let bare = work.join("repo.git");
+    let Some(bare_arg) = bare.to_str() else {
+        anyhow::bail!("bare path is not UTF-8: {}", bare.display());
+    };
     tokio::fs::create_dir_all(&bare).await?;
-    let bare_arg = bare
-        .to_str()
-        .ok_or_else(|| anyhow::anyhow!("bare path is not UTF-8"))?
-        .to_string();
     exec::run_cmd(
         "git",
-        &["init", "--bare", &bare_arg],
+        &["init", "--bare", bare_arg],
         Some(work),
         &[],
         Duration::from_secs(30),
     )
     .await?;
-    let bundle = work.join("input.bundle");
-    s3::s3_cp_download(cfg, &cfg.s3_uri(key), &bundle).await?;
-    let bundle_arg = bundle
-        .to_str()
-        .ok_or_else(|| anyhow::anyhow!("bundle path is not UTF-8"))?;
-    exec::run_cmd(
+    let dir = format!("--git-dir={}", bare.display());
+    let known = exec::run_cmd(
         "git",
-        &[
-            &format!("--git-dir={}", bare.display()),
-            "fetch",
-            bundle_arg,
-            &format!("+{sha}:refs/build-check/tip"),
-        ],
+        &[&dir, "rev-parse", "-q", "--verify", &row.sha],
         Some(work),
         &[],
-        Duration::from_secs(60),
+        Duration::from_secs(10),
     )
     .await
-    .map_err(|e| anyhow::anyhow!("bundle does not contain {sha}: {e:#}"))?;
+    .is_ok();
+    if !known {
+        let token = platform::platform_operator_token(pool, cfg)
+            .await
+            .map_err(|e| anyhow::anyhow!("build input has no operator token: {e:#}"))?;
+        mirror::fetch_sha(cfg, &token, &row.project_id, &bare, &row.sha)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "pinned build input {} ({}) is unavailable: {e:#}",
+                    row.input_key,
+                    row.sha
+                )
+            })?;
+    }
     let src = work.join("src");
-    source::checkout_into(&bare, "refs/build-check/tip", &src).await?;
+    source::checkout_into(&bare, &row.sha, &src).await?;
     Ok(src)
 }
 
-/// Pin the exact source of one build into a runner-owned object before the
-/// request is accepted. The caller holds the app's WAL lock, so pushes,
-/// server-side ref moves, rename and delete cannot interleave: the source
-/// either exists now (and is copied) or the admission fails.
+/// Pin the exact source of one build on the platform node before the request
+/// is accepted: push `<sha>` to the hidden per-build ref with the admin
+/// push policy, so the objects are servable by hash even after the draft
+/// ref moves or is deleted. The caller holds the app's WAL lock, so a
+/// delete cannot interleave: the source either pins now or the admission
+/// fails. A retried admission for the same build id converges (the push is
+/// a create-or-fast-forward of a ref only this pin writes), and the worker
+/// deletes the ref when the row turns terminal.
 pub async fn pin_input(
-    state: &crate::AppState,
-    app: &App,
+    pool: &SqlitePool,
+    cfg: &Config,
+    app_id: &str,
+    bare: &Path,
     build_id: &str,
-    source_ref: &str,
     sha: &str,
-    key: &str,
 ) -> anyhow::Result<()> {
-    // The ref move's own bundle is the cheapest source: copy it server-side
-    // while the lock is held (prune cannot remove it under us).
-    let tip_key = format!("git/{}/{}/{}.bundle", app.slug, source_ref, sha);
-    if s3::s3_object_exists(&state.config, &state.config.s3_bucket, &tip_key).await {
-        s3::s3_copy_key(&state.config, &state.config.s3_bucket, &tip_key, key).await?;
+    if sha.len() > 64 || sha.len() < 7 || !sha.bytes().all(|c| c.is_ascii_hexdigit()) {
+        anyhow::bail!("refusing to pin non-sha {sha:?}");
+    }
+    platform::ensure_repo(pool, cfg, app_id).await?;
+    let token = platform::platform_operator_token(pool, cfg).await?;
+    push_pin(&mirror::project_remote(cfg, app_id), &token, bare, build_id, sha).await
+}
+
+/// Delete one build's pin ref on the platform node. An already-absent ref
+/// (and a repo the purge already deleted) converges the retry the same way:
+/// both read as success, never as an error to retry.
+pub async fn unpin_input(
+    pool: &SqlitePool,
+    cfg: &Config,
+    app_id: &str,
+    build_id: &str,
+) -> anyhow::Result<()> {
+    let host = platform::host_client(pool, cfg).await?;
+    let name = identity::repo_name(app_id);
+    let pin = pin_ref(build_id);
+    let present = match host.list_refs(identity::NAMESPACE, &name, Some(&pin)).await {
+        Ok(list) => list.refs.iter().any(|r| r.name == pin),
+        Err(e) if e.is_not_found() => return Ok(()),
+        Err(e) => return Err(anyhow::anyhow!("pin lookup failed: {e}")),
+    };
+    if !present {
         return Ok(());
     }
-    // Server-side commits lay the bundle asynchronously or prune it with the
-    // next ref move; the push mirror holds the objects but has no bundle
-    // file, so build one from it (under the same lock).
-    let bare = git_http::http_bare(&state.config, &app.slug);
-    let git_dir = format!("--git-dir={}", bare.display());
-    exec::run_cmd(
-        "git",
-        &[&git_dir, "cat-file", "-e", sha],
-        None,
-        &[],
-        Duration::from_secs(10),
+    let token = platform::platform_operator_token(pool, cfg).await?;
+    // The delete carries no objects, so any existing directory works as the
+    // spawn cwd; the platform state dir may not exist in tests.
+    delete_pin(
+        &mirror::project_remote(cfg, app_id),
+        &token,
+        &std::env::temp_dir(),
+        build_id,
     )
     .await
-    .map_err(|e| anyhow::anyhow!("commit {sha} is not available in the project mirror: {e:#}"))?;
-    // `git bundle create <file> <sha>` refuses a raw revision ("empty
-    // bundle"); bundle a named temporary ref under the pushed refs, then drop
-    // it (the WAL lock excludes any concurrent ref move).
-    let pin_ref = format!("refs/build-checks/pin-{build_id}");
+}
+
+/// Push `<sha>` to the hidden per-build ref over smart-HTTP, carrying the
+/// operator token as a Bearer extra header (never in the URL) and the admin
+/// push policy, so creates and force-updates of the pin land while plain
+/// pushes stay fast-forward-only. `remote` is the node's smart-HTTP repo
+/// URL in production and a plain repo path in tests (the headers are
+/// harmless off HTTP).
+pub(crate) async fn push_pin(
+    remote: &str,
+    token: &str,
+    bare: &Path,
+    build_id: &str,
+    sha: &str,
+) -> anyhow::Result<()> {
+    let Some(bare_arg) = bare.to_str() else {
+        anyhow::bail!("bare path is not UTF-8: {}", bare.display());
+    };
     exec::run_cmd(
         "git",
-        &[&git_dir, "update-ref", &pin_ref, sha],
-        None,
-        &[],
-        Duration::from_secs(10),
-    )
-    .await?;
-    let tmp = std::env::temp_dir().join(format!("noite-build-input-{}", new_id()));
-    let tmp_arg = tmp
-        .to_str()
-        .ok_or_else(|| anyhow::anyhow!("temporary path is not UTF-8"))?
-        .to_string();
-    let bundled = exec::run_cmd(
-        "git",
-        &[&git_dir, "bundle", "create", &tmp_arg, &pin_ref],
+        &[
+            "-C",
+            bare_arg,
+            "-c",
+            &format!("http.extraHeader={}", mirror::auth_header(token)),
+            "-c",
+            &format!(
+                "http.extraHeader={}: {}",
+                proxy::PUSH_POLICY_HEADER,
+                proxy::PushPolicy::Any.header_value()
+            ),
+            "push",
+            remote,
+            &format!("{sha}:{}", pin_ref(build_id)),
+        ],
         None,
         &[],
         Duration::from_secs(120),
     )
-    .await;
-    let _ = exec::run_cmd(
+    .await
+    .map_err(|e| anyhow::anyhow!("pin push failed: {e:#}"))?;
+    Ok(())
+}
+
+/// Delete the hidden per-build ref over smart-HTTP (same auth as the pin
+/// push). A ref the node never had fails the push, so callers check first
+/// with `list_refs` and treat absence as success.
+pub(crate) async fn delete_pin(
+    remote: &str,
+    token: &str,
+    cwd: &Path,
+    build_id: &str,
+) -> anyhow::Result<()> {
+    exec::run_cmd(
         "git",
-        &[&git_dir, "update-ref", "-d", &pin_ref],
-        None,
+        &[
+            "-c",
+            &format!("http.extraHeader={}", mirror::auth_header(token)),
+            "-c",
+            &format!(
+                "http.extraHeader={}: {}",
+                proxy::PUSH_POLICY_HEADER,
+                proxy::PushPolicy::Any.header_value()
+            ),
+            "push",
+            remote,
+            &format!(":{}", pin_ref(build_id)),
+        ],
+        Some(cwd),
         &[],
-        Duration::from_secs(10),
+        Duration::from_secs(60),
     )
-    .await;
-    let result = match bundled {
-        Ok(_) => s3::s3_cp_upload(&state.config, &tmp, key).await,
-        Err(e) => Err(e),
-    };
-    let _ = tokio::fs::remove_file(&tmp).await;
-    result.map(|_| ())
+    .await
+    .map_err(|e| anyhow::anyhow!("pin delete failed: {e:#}"))?;
+    Ok(())
 }
 
 /// The worker's [`BuildLog`]: every line goes to the bounded row log, and a

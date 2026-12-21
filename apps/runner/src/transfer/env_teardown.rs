@@ -20,6 +20,7 @@ use crate::db;
 use crate::fleet::supervisor::{self, ProcMap};
 use crate::host::s3;
 use crate::models::{App, Environment, EnvironmentKind};
+use crate::source::{identity, platform};
 use crate::telemetry::logs::LogState;
 
 /// What teardown needs to know about one environment: its row id, owning app,
@@ -303,20 +304,23 @@ pub(crate) fn teardown_finished(env: &Environment) -> std::sync::Arc<tokio::sync
     crate::service::detached::finished(&teardown_task(&env.id))
 }
 
-/// Boot sweep: tear down every branch environment whose ref is no longer in
-/// its app's durable manifest. A runner crash or shutdown between the ref move
-/// (the manifest flip is what makes the deletion durable) and the queued wipe
-/// leaves the row behind, and the reconcile loop would respawn a fleet for a
-/// branch that no longer exists — the mirror rehydrate cannot bring its ref
-/// back, so it can never be served. Runs before the reconcile loop starts.
+/// Boot sweep: tear down every branch environment whose ref is gone from its
+/// app's source of truth. A runner crash or shutdown between the ref move
+/// and the queued wipe leaves the row behind, and the reconcile loop would
+/// respawn a fleet for a branch that no longer exists — the deploy mirror
+/// cannot bring its ref back, so it can never be served. Runs before the
+/// reconcile loop starts.
 ///
-/// Non-fatal, like [`retire_workspace_environments`]: a manifest read failure
-/// logs and skips that app (the row stays for the next boot), and a per-row
-/// failure logs and continues. A repo without a manifest is skipped: there is
-/// no durable ref state to contradict the row, so guessing would risk wiping a
-/// live environment from a transient store error.
+/// The source of truth is the project's repo on the platform node (its live
+/// ref set); only when the source plane is disabled (tests, dev) is it the
+/// legacy WAL manifest. Either way the sweep is non-fatal, like
+/// [`retire_workspace_environments`]: a ref-listing failure logs and skips
+/// that app (the row stays for the next boot), and a per-row failure logs
+/// and continues. An app with no listing is skipped: there is no durable ref
+/// state to contradict the row, so guessing would risk wiping a live
+/// environment from a transient store error.
 ///
-/// The manifest read is deliberately outside the slug guard because this runs
+/// The listing is deliberately outside the slug guard because this runs
 /// before the listener binds (and before the reconcile loop starts): nothing
 /// can push, rename or create between the read and the wipe. Do not call it
 /// from a live listener or the reconcile tick without re-checking the ref
@@ -329,46 +333,84 @@ pub async fn sweep_orphan_branch_environments(state: &crate::AppState) -> usize 
             return 0;
         }
     };
-    // One manifest read per app, issued concurrently: the store call has its
-    // own 30 s timeout, and this runs before the listener binds, so a
-    // degraded object store must not add that wait once per app.
-    let wal = &state.wal;
-    let mut slugs: Vec<&str> = environments
+    // One ref listing per app, issued concurrently: this runs before the
+    // listener binds, so a degraded node must not add that wait once per
+    // app. `None` means "unknown, skip" (no repo/listing, or the read
+    // failed).
+    let mut apps: Vec<(String, String)> = environments
         .iter()
         .filter(|env| env.kind == EnvironmentKind::Branch)
-        .map(|env| env.app_slug.as_str())
+        .map(|env| (env.app_id.clone(), env.app_slug.clone()))
         .collect();
-    slugs.sort_unstable();
-    slugs.dedup();
-    let reads = slugs
-        .into_iter()
-        .map(|slug| async move { (slug, wal.read_manifest(slug).await) });
-    // `None` means "unknown, skip" (no manifest, or the read failed).
-    let manifests: HashMap<String, Option<ryuz_git::RefsManifest>> =
-        futures::future::join_all(reads)
+    apps.sort_unstable();
+    apps.dedup();
+    let refsets: HashMap<String, Option<std::collections::HashSet<String>>> =
+        if state.config.source_enabled {
+            let Ok(host) = platform::host_client(&state.pool, &state.config).await else {
+                tracing::warn!("orphan environment sweep: no source client");
+                return 0;
+            };
+            futures::future::join_all(apps.into_iter().map(|(app_id, _)| {
+                let host = &host;
+                async move {
+                    let name = identity::repo_name(&app_id);
+                    let refs = match host
+                        .list_refs(identity::NAMESPACE, &name, None)
+                        .await
+                    {
+                        Ok(list) => {
+                            Some(list.refs.into_iter().map(|r| r.name).collect())
+                        }
+                        Err(e) if e.is_not_found() => None,
+                        Err(e) => {
+                            tracing::warn!(
+                                %app_id,
+                                error = %e,
+                                "orphan environment sweep: could not list source refs"
+                            );
+                            None
+                        }
+                    };
+                    (app_id, refs)
+                }
+            }))
             .await
             .into_iter()
-            .map(|(slug, read)| match read {
-                Ok(manifest) => (slug.to_string(), manifest),
-                Err(e) => {
-                    tracing::warn!(
-                        slug,
-                        error = %e,
-                        "orphan environment sweep: could not read the manifest"
-                    );
-                    (slug.to_string(), None)
+            .collect()
+        } else {
+            let wal = &state.wal;
+            futures::future::join_all(apps.into_iter().map(|(app_id, slug)| {
+                async move {
+                    // The WAL manifest is keyed by slug.
+                    let refs = match wal.read_manifest(&slug).await {
+                        Ok(manifest) => {
+                            manifest.map(|m| m.refs.into_keys().collect())
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                %app_id,
+                                error = %e,
+                                "orphan environment sweep: could not read the manifest"
+                            );
+                            None
+                        }
+                    };
+                    (app_id, refs)
                 }
-            })
-            .collect();
+            }))
+            .await
+            .into_iter()
+            .collect()
+        };
     let mut swept = 0;
     for env in environments
         .iter()
         .filter(|env| env.kind == EnvironmentKind::Branch)
     {
-        let Some(manifest) = manifests.get(&env.app_slug).and_then(Option::as_ref) else {
+        let Some(refs) = refsets.get(&env.app_id).and_then(Option::as_ref) else {
             continue;
         };
-        if manifest.refs.contains_key(&env.git_ref) {
+        if refs.contains(&env.git_ref) {
             continue;
         }
         tracing::info!(

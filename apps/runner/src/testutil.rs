@@ -574,35 +574,6 @@ pub async fn spawn_stateful_s3_stub() -> (
     });
     (format!("http://{addr}"), objects)
 }
-/// One stored object's raw bytes, decoding the stateful stub's binary-body
-/// marker. Tests that hand a stored git bundle or pack to git must use this
-/// instead of the map value: a binary body is hex-encoded there so the map
-/// stays `String`.
-pub fn stub_object_bytes(
-    objects: &std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>,
-    key: &str,
-) -> Option<Vec<u8>> {
-    const BINARY_PREFIX: &str = "\u{0}hex\u{0}";
-    let value = objects
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(key)?
-        .clone();
-    let Some(hex) = value.strip_prefix(BINARY_PREFIX) else {
-        return Some(value.into_bytes());
-    };
-    if !hex.len().is_multiple_of(2) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(hex.len() / 2);
-    for pair in hex.as_bytes().chunks(2) {
-        let hi = (pair[0] as char).to_digit(16)?;
-        let lo = (pair[1] as char).to_digit(16)?;
-        out.push(((hi << 4) | lo) as u8);
-    }
-    Some(out)
-}
-
 type StubObjectMap = std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>;
 
 /// Request counts of the stateful S3 stubs, keyed by the stub's object map.

@@ -16,7 +16,8 @@
 //! - a **blank** `own.json` per cell (`{"node":"","epoch":E}`), never the
 //!   source owner record, with the source node/epoch recorded in the
 //!   manifest;
-//! - one `git bundle --all` of the project's mirror, with refs/tips recorded;
+//! - one full-history `git bundle` of the project's node repo (source refs
+//!   only; hidden operational refs never travel), with refs/tips recorded;
 //! - `project.json` with the project head, state, effective limits, plaintext
 //!   env values and sealed secret *names only* (sealed values are never
 //!   exported; the destination must re-set them);
@@ -576,12 +577,12 @@ fn ensure_destination_key(key: &str) -> Result<(), Failure> {
     Ok(())
 }
 
-/// The project's bare mirror under the runner work volume. Shared by the
-/// preflight (to know whether a git bundle key exists) and the bundler.
-fn git_mirror(config: &crate::config::Config, app: &App) -> std::path::PathBuf {
-    exec::work_root(config)
-        .join("git-http")
-        .join(format!("{}.git", app.slug))
+/// Refs the platform node serves that are never source: hidden operational
+/// refs (per-build pins). The fetch pulls them (there is no refspec that
+/// excludes a namespace), but the bundle and the manifest carry only real
+/// source refs, so operational churn never leaks into an artifact.
+fn is_hidden_ref(name: &str) -> bool {
+    name.starts_with("refs/noite/")
 }
 
 fn normalized_destination(
@@ -1407,7 +1408,7 @@ async fn run_inner(
         kv_inventories.push((kind, blobs));
     }
 
-    // Validate the bundle's destination even when the mirror has no HEAD
+    // Validate the bundle's destination even when the node repo has no refs
     // yet: an admitted Git writer can finish before the later bundle step.
     let git_key = destination_key(&destination.prefix, &format!("git/{}.bundle", app.slug));
 
@@ -1517,7 +1518,7 @@ async fn run_inner(
         }
     }
 
-    // Git: one bundle of every ref in the project's mirror.
+    // Git: one bundle of every source ref in the project's node repo.
     let (git, git_headers) =
         export_git(state, app, &dest_store, &dest_keys, git_key, spool_dir).await?;
     if let (Some(key), Some(size), Some(sha256)) = (git.key.clone(), git.size, git.sha256.clone()) {
@@ -1671,49 +1672,109 @@ async fn export_git(
     key: String,
     spool_dir: &std::path::Path,
 ) -> Result<(GitView, Vec<(String, String)>), Failure> {
-    let bare = git_mirror(&state.config, app);
-    if !bare.join("HEAD").exists() {
-        return Ok((
-            GitView {
-                state: "empty".into(),
-                key: None,
-                head: None,
-                refs: BTreeMap::new(),
-                size: None,
-                sha256: None,
-            },
-            Vec::new(),
-        ));
-    }
-    let bundle = transfer::spool_path(spool_dir, "project.bundle");
-    let (refs, head) = {
-        let _guard = state.wal.sync().lock(&app.slug).await;
-        let refs = git_refs(&bare).await?;
-        if refs.is_empty() {
+    use crate::source::client::ArtifactsHost;
+    use crate::source::{identity, mirror, platform};
+    // The node is the source of truth; the certified fence froze writers, so
+    // the ref set read here is the set the bundle carries. A repo that was
+    // never created (or healed away) has no source: an empty git view.
+    let token = platform::platform_operator_token(&state.pool, &state.config)
+        .await
+        .map_err(|e| Failure::Internal(anyhow::anyhow!("source token unavailable: {e:#}")))?;
+    let host = ArtifactsHost::new(&platform::internal_base(&state.config), &token);
+    let name = identity::repo_name(&app.id);
+    let default_branch = match host.repo_info(identity::NAMESPACE, &name).await {
+        Ok(info) => info.default_branch,
+        Err(e) if e.is_not_found() => {
             return Ok((
                 GitView {
                     state: "empty".into(),
                     key: None,
                     head: None,
-                    refs,
+                    refs: BTreeMap::new(),
                     size: None,
                     sha256: None,
                 },
                 Vec::new(),
             ));
         }
-        let head = git_head(&bare).await?;
+        Err(e) => {
+            return Err(Failure::Internal(anyhow::anyhow!(
+                "source repo read failed: {e}"
+            )));
+        }
+    };
+    // Fetch every ref into a scratch bare repo, then bundle exactly the
+    // source refs: hidden operational refs travel over the fetch but never
+    // into the artifact.
+    let scratch = spool_dir.join("source-fetch.git");
+    if scratch.exists() {
+        tokio::fs::remove_dir_all(&scratch)
+            .await
+            .map_err(|e| Failure::Internal(e.into()))?;
+    }
+    let Some(scratch_arg) = scratch.to_str() else {
+        return Err(Failure::Internal(anyhow::anyhow!(
+            "spool path is not UTF-8: {}",
+            scratch.display()
+        )));
+    };
+    exec::run_cmd(
+        "git",
+        &["init", "--bare", "-q", scratch_arg],
+        None,
+        &[],
+        std::time::Duration::from_secs(60),
+    )
+    .await
+    .map_err(Failure::Internal)?;
+    let remote = mirror::project_remote(&state.config, &app.id);
+    exec::run_cmd(
+        "git",
+        &[
+            "-c",
+            &format!("http.extraHeader={}", mirror::auth_header(&token)),
+            &format!("--git-dir={}", scratch.display()),
+            "fetch",
+            "--quiet",
+            &remote,
+            "+refs/*:refs/*",
+        ],
+        None,
+        &[],
+        std::time::Duration::from_secs(300),
+    )
+    .await
+    .map_err(|e| Failure::Internal(anyhow::anyhow!("source fetch failed: {e:#}")))?;
+    let fetched = git_refs(&scratch).await?;
+    let refs: BTreeMap<String, String> = fetched
+        .into_iter()
+        .filter(|(name, _)| !is_hidden_ref(name))
+        .collect();
+    if refs.is_empty() {
+        return Ok((
+            GitView {
+                state: "empty".into(),
+                key: None,
+                head: None,
+                refs,
+                size: None,
+                sha256: None,
+            },
+            Vec::new(),
+        ));
+    }
+    let head = default_branch
+        .as_deref()
+        .and_then(|branch| refs.get(&format!("refs/heads/{branch}")).cloned());
+    let bundle = transfer::spool_path(spool_dir, "project.bundle");
+    {
         let path = bundle.to_string_lossy().into_owned();
         let mut args = vec!["bundle", "create", path.as_str()];
-        if head.is_some() {
-            // `--all` alone excludes a detached HEAD; name it explicitly.
-            args.push("HEAD");
-        }
-        args.push("--all");
+        args.extend(refs.keys().map(String::as_str));
         let output = exec::run_cmd_output(
             "git",
             &args,
-            Some(&bare),
+            Some(&scratch),
             &[],
             std::time::Duration::from_secs(300),
         )
@@ -1725,8 +1786,8 @@ async fn export_git(
                 String::from_utf8_lossy(&output.stderr).trim()
             )));
         }
-        (refs, head)
-    };
+    }
+    let _ = tokio::fs::remove_dir_all(&scratch).await;
     let size = transfer::file_size(&bundle).await?;
     let sha256 = transfer::sha256_file(&bundle).await?;
     let mut extra = vec![
@@ -1789,23 +1850,6 @@ async fn git_refs(bare: &std::path::Path) -> Result<BTreeMap<String, String>, Fa
         }
     }
     Ok(refs)
-}
-
-async fn git_head(bare: &std::path::Path) -> Result<Option<String>, Failure> {
-    let output = exec::run_cmd_output(
-        "git",
-        &["rev-parse", "--verify", "--quiet", "HEAD"],
-        Some(bare),
-        &[],
-        std::time::Duration::from_secs(30),
-    )
-    .await
-    .map_err(Failure::Internal)?;
-    if !output.status.success() {
-        return Ok(None);
-    }
-    let head = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    Ok((!head.is_empty()).then_some(head))
 }
 
 #[cfg(test)]

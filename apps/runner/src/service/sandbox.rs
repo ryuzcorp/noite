@@ -149,6 +149,7 @@ pub async fn open_sandbox(
     let project_id = app.id.clone();
     let mgr = manager(state);
     let config = state.config.clone();
+    let pool = state.pool.clone();
     let slug = app.slug.clone();
     let sha = sha.trim().to_string();
     let view = sandbox_mgr::open(
@@ -163,9 +164,10 @@ pub async fn open_sandbox(
         &crate::models::now_iso(),
         |dest| {
             let config = config.clone();
+            let pool = pool.clone();
             let dest = dest.to_path_buf();
             async move {
-                crate::deploy::source::checkout_worktree(&config, &slug, &sha, &dest)
+                crate::deploy::source::checkout_worktree(&pool, &config, &slug, &sha, &dest)
                     .await
                     .map_err(|e| format!("{:#}", e))
             }

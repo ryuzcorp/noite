@@ -267,41 +267,6 @@ mod tests {
         json!({ "ref": format!("refs/drafts/{draft}"), "idempotencyKey": key })
     }
 
-    /// The pinned input object is a real git bundle that contains exactly the
-    /// pinned sha — never a live ref's newer bytes.
-    async fn pinned_bundle_heads(h: &Harness, slug: &str, app: &crate::models::App) -> Vec<String> {
-        let key = format!("build-checks/{slug}/");
-        let objects: Vec<String> = h.s3_objects.lock().unwrap().keys().cloned().collect();
-        let mut found = Vec::new();
-        for stored in objects {
-            if !stored.ends_with(".bundle") || !stored.starts_with(&key) {
-                continue;
-            }
-            let Some(bytes) = crate::testutil::stub_object_bytes(&h.s3_objects, &stored) else {
-                continue;
-            };
-            let path = h
-                .dir
-                .join(format!("pinned-{}.bundle", stored.replace('/', "-")));
-            std::fs::write(&path, bytes).unwrap();
-            let out = crate::host::exec::run_cmd(
-                "git",
-                &["bundle", "list-heads", path.to_str().unwrap()],
-                None,
-                &[],
-                std::time::Duration::from_secs(30),
-            )
-            .await
-            .expect("bundle list-heads");
-            found.extend(
-                out.lines()
-                    .filter_map(|line| line.split_whitespace().next().map(str::to_string)),
-            );
-        }
-        let _ = app;
-        found
-    }
-
     #[tokio::test]
     async fn admission_rejects_bad_inputs_and_scopes() {
         let h = Harness::new().await;
@@ -360,9 +325,23 @@ mod tests {
         let _ = sha;
     }
 
+    /// Harness whose source plane runs against the hermetic fake node (the
+    /// admission pin pushes a hidden ref there over smart-HTTP).
+    async fn fake_harness() -> (Harness, crate::transfer::fakenode::FakeNode) {
+        let node = crate::transfer::fakenode::FakeNode::spawn().await;
+        let port = node.port();
+        let h = Harness::with_config(move |cfg| {
+            cfg.source_enabled = true;
+            cfg.source_listen_port = port;
+            cfg.source_internal_port = port;
+        })
+        .await;
+        (h, node)
+    }
+
     #[tokio::test]
     async fn admission_pins_exact_source_and_replays_without_deploy_state() {
-        let h = Harness::new().await;
+        let (h, node) = fake_harness().await;
         let (app, sha) = seed_draft(&h, "builds-pin", "d1").await;
         let token = grant_token(&h, r#"["project:deploy"]"#, &app.id).await;
         let base = format!("/api/v1/projects/{}/builds", app.id);
@@ -374,18 +353,20 @@ mod tests {
         assert_eq!(body["status"], "queued");
         let build_id = body["id"].as_str().unwrap().to_string();
 
-        // The accepted work is pinned in a runner-owned bundle that contains
-        // the exact sha, so moving/deleting the draft cannot change it.
-        let pinned = format!("build-checks/{}/{build_id}.bundle", app.slug);
+        // The accepted work is pinned to a hidden node ref carrying the
+        // exact sha, pushed with the admin policy — so moving/deleting the
+        // draft cannot change it, and the worker fetches it by hash.
+        let row = builds::get(&h.state.pool, &app.id, &build_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.input_key, builds::pin_ref(&build_id));
+        let repo = crate::source::identity::repo_name(&app.id);
+        let refs = node.refs("noite", &repo);
+        assert_eq!(refs.get(&builds::pin_ref(&build_id)).map(String::as_str), Some(sha.as_str()));
         assert!(
-            h.s3_objects.lock().unwrap().contains_key(&pinned),
-            "pinned input missing"
-        );
-        assert!(
-            pinned_bundle_heads(&h, &app.slug, &app)
-                .await
-                .contains(&sha),
-            "pinned bundle does not carry the accepted sha"
+            node.seen_policies().iter().any(|(_, policy)| policy == "any"),
+            "the pin push carries the admin policy"
         );
         crate::git::forge::publish_refname(&h.state, &app, "refs/drafts/d1", Some(&sha), None)
             .await
@@ -422,7 +403,7 @@ mod tests {
 
     #[tokio::test]
     async fn reused_key_with_different_body_is_a_typed_conflict() {
-        let h = Harness::new().await;
+        let (h, _node) = fake_harness().await;
         let (app, _) = seed_draft(&h, "builds-conflict", "d1").await;
         let (_, _) = seed_draft(&h, "builds-conflict-d2", "d2").await;
         let token = grant_token(&h, r#"["project:deploy"]"#, &app.id).await;
@@ -447,7 +428,7 @@ mod tests {
 
     #[tokio::test]
     async fn per_project_queue_cap_and_reads_are_typed_and_confined() {
-        let h = Harness::new().await;
+        let (h, _node) = fake_harness().await;
         let (app, sha) = seed_draft(&h, "builds-cap", "d1").await;
         let token = grant_token(&h, r#"["project:deploy"]"#, &app.id).await;
         let base = format!("/api/v1/projects/{}/builds", app.id);
@@ -645,172 +626,88 @@ mod tests {
         assert_eq!(status, "stale", "{error:?}");
     }
 
-    /// GC only considers pins older than the cutoff, and the window rotates
-    /// so every candidate is eventually examined.
+    /// Terminal cleanup deletes the node pin and clears the row key: a
+    /// finished build leaves no hidden ref behind.
     #[tokio::test]
-    async fn gc_cutoff_rotation_and_row_existence() {
-        let old = json!({
-            "Key": "build-checks/slug/orphan.bundle",
-            "LastModified": "2026-01-01T00:00:00.000Z"
-        });
-        let fresh = json!({
-            "Key": "build-checks/slug/fresh.bundle",
-            "LastModified": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-        });
-        let candidates = builds::orphan_pin_candidates(
-            &[old, fresh],
-            chrono::Utc::now() - chrono::Duration::hours(1),
-        );
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].1, "orphan");
-        assert_eq!(builds::rotated_indices(3, 2, 2), vec![2, 0]);
-        assert_eq!(builds::rotated_indices(0, 0, 2), Vec::<usize>::new());
-
-        let h = Harness::new().await;
-        let app = h.seed_app("builds-gc").await;
-        let now = now_iso();
-        sqlx::query(
-            "INSERT INTO project_build \
-             (id, project_id, source_ref, sha, input_key, status, log, log_truncated, created_at, updated_at) \
-             VALUES ('known-build', ?, 'refs/drafts/d1', ?, 'build-checks/builds-gc/known-build.bundle', 'success', '', 0, ?, ?)",
-        )
-        .bind(&app.id)
-        .bind("d".repeat(40))
-        .bind(&now)
-        .bind(&now)
-        .execute(&h.state.pool)
-        .await
-        .unwrap();
-        {
-            let mut store = h.s3_objects.lock().unwrap();
-            store.insert(
-                "build-checks/builds-gc/known-build.bundle".to_string(),
-                "known".to_string(),
-            );
-            store.insert(
-                "build-checks/builds-gc/orphan.bundle".to_string(),
-                "orphan".to_string(),
-            );
-        }
-        builds::gc_orphan_pins_pass(
-            &h.state.pool,
-            &h.state.config,
-            chrono::Utc::now() - chrono::Duration::hours(1),
-        )
-        .await
-        .unwrap();
-        let store = h.s3_objects.lock().unwrap();
-        assert!(store.contains_key("build-checks/builds-gc/known-build.bundle"));
+    async fn terminal_cleanup_deletes_the_node_pin() {
+        let (h, node) = fake_harness().await;
+        let (app, _sha) = seed_draft(&h, "builds-gc", "d1").await;
+        let token = grant_token(&h, r#"["project:deploy"]"#, &app.id).await;
+        let base = format!("/api/v1/projects/{}/builds", app.id);
+        let (status, body) = req(&h, "POST", &base, &token, Some(start_body("d1", "gc-1"))).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let build_id = body["id"].as_str().unwrap().to_string();
+        let repo = crate::source::identity::repo_name(&app.id);
         assert!(
-            !store.contains_key("build-checks/builds-gc/orphan.bundle"),
-            "a pin with no row must be deleted"
+            node.refs("noite", &repo).contains_key(&builds::pin_ref(&build_id)),
+            "the admission pushed the pin"
         );
-    }
 
-    /// A rename between loading the row and the download is retried against
-    /// the committed key, not failed on the stale one.
-    #[tokio::test]
-    async fn fetch_retries_a_renamed_pin_key() {
-        let h = Harness::new().await;
-        let app = h.seed_app("builds-fetch-retry").await;
-        let now = now_iso();
-        let id = crate::models::new_id();
-        sqlx::query(
-            "INSERT INTO project_build \
-             (id, project_id, source_ref, sha, input_key, status, log, log_truncated, created_at, updated_at) \
-             VALUES (?, ?, 'refs/drafts/d1', ?, ?, 'running', '', 0, ?, ?)",
-        )
-        .bind(&id)
-        .bind(&app.id)
-        .bind("e".repeat(40))
-        .bind(format!("build-checks/old/{id}.bundle"))
-        .bind(&now)
-        .bind(&now)
-        .execute(&h.state.pool)
-        .await
-        .unwrap();
-        // Snapshot before the rename (the worker's loaded row).
-        let stale_row = builds::get(&h.state.pool, &app.id, &id)
-            .await
-            .unwrap()
-            .unwrap();
-        let new_key = format!("build-checks/new/{id}.bundle");
-        sqlx::query("UPDATE project_build SET input_key = ? WHERE id = ?")
-            .bind(&new_key)
-            .bind(&id)
+        // Age the terminal row past the cleanup grace, then sweep.
+        let old = (chrono::Utc::now() - chrono::Duration::seconds(120))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        sqlx::query("UPDATE project_build SET status = 'success', finished_at = ? WHERE id = ?")
+            .bind(&old)
+            .bind(&build_id)
             .execute(&h.state.pool)
             .await
             .unwrap();
-        h.s3_objects
-            .lock()
-            .unwrap()
-            .insert(new_key.clone(), "not a git bundle".to_string());
-        let work = h.dir.join("fetch-retry-work");
-        std::fs::create_dir_all(&work).unwrap();
-        let err = builds::fetch_pinned(&h.state.pool, &h.state.config, &stale_row, &work)
-            .await
-            .expect_err("the placeholder is not a bundle");
+        builds::sweep(&h.state.pool, &h.state.config).await;
+        let key: String =
+            sqlx::query_scalar("SELECT input_key FROM project_build WHERE id = ?")
+                .bind(&build_id)
+                .fetch_one(&h.state.pool)
+                .await
+                .unwrap();
+        assert!(key.is_empty(), "the sweep cleared the pin key");
         assert!(
-            format!("{err:#}").contains(&new_key),
-            "must retry the committed key, got: {err:#}"
+            !node.refs("noite", &repo).contains_key(&builds::pin_ref(&build_id)),
+            "the sweep deleted the node pin"
         );
     }
 
-    /// Rename closes queued checks and rewrites every remaining key, so a
-    /// running fetch retries the moved object and no key points at the old
-    /// prefix.
+    /// Pins are project-id keyed, so a rename moves no build state: queued
+    /// and running rows keep their pin ref untouched.
     #[tokio::test]
-    async fn rename_stales_queued_and_rewrites_pins() {
+    async fn rename_keeps_queued_builds_pinned() {
         let h = Harness::new().await;
         let app = h.seed_app("builds-rename").await;
         let now = now_iso();
-        for (id, status) in [("q1", "queued"), ("r1", "running")] {
+        for id in ["q1", "r1"] {
             sqlx::query(
                 "INSERT INTO project_build \
                  (id, project_id, source_ref, sha, input_key, status, log, log_truncated, created_at, updated_at) \
-                 VALUES (?, ?, 'refs/drafts/d1', ?, ?, ?, '', 0, ?, ?)",
+                 VALUES (?, ?, 'refs/drafts/d1', ?, ?, 'queued', '', 0, ?, ?)",
             )
             .bind(id)
             .bind(&app.id)
             .bind("b".repeat(40))
-            .bind(format!("build-checks/old-slug/{id}.bundle"))
-            .bind(status)
+            .bind(builds::pin_ref(id))
             .bind(&now)
             .bind(&now)
             .execute(&h.state.pool)
             .await
             .unwrap();
         }
-        builds::on_slug_moved(
-            &h.state.pool,
-            &app.id,
-            "build-checks/old-slug/",
-            "build-checks/new-slug/",
-        )
-        .await
-        .unwrap();
-        let (queued, key, error): (String, String, Option<String>) =
-            sqlx::query_as("SELECT status, input_key, error FROM project_build WHERE id = 'q1'")
-                .fetch_one(&h.state.pool)
-                .await
-                .unwrap();
-        assert_eq!(queued, "stale");
-        assert!(error.unwrap().contains("renamed"));
-        assert_eq!(key, "build-checks/new-slug/q1.bundle");
-        let (running, key): (String, String) =
-            sqlx::query_as("SELECT status, input_key FROM project_build WHERE id = 'r1'")
-                .fetch_one(&h.state.pool)
-                .await
-                .unwrap();
-        assert_eq!(running, "running", "a running build must not be disturbed");
-        assert_eq!(key, "build-checks/new-slug/r1.bundle");
+        // No build-row migration runs on rename any more: the rows (and
+        // their id-keyed pins) survive untouched.
+        for id in ["q1", "r1"] {
+            let (status, key): (String, String) =
+                sqlx::query_as("SELECT status, input_key FROM project_build WHERE id = ?")
+                    .bind(id)
+                    .fetch_one(&h.state.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(status, "queued");
+            assert_eq!(key, builds::pin_ref(id));
+        }
     }
 
     /// A replay past the receipt horizon is a typed 410, not a forever-200
     /// burned key.
     #[tokio::test]
     async fn replay_after_expiry_is_typed_gone() {
-        let h = Harness::new().await;
+        let (h, _node) = fake_harness().await;
         let (app, _) = seed_draft(&h, "builds-expire", "d1").await;
         let token = grant_token(&h, r#"["project:deploy"]"#, &app.id).await;
         let base = format!("/api/v1/projects/{}/builds", app.id);

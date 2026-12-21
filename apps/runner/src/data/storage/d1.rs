@@ -655,7 +655,7 @@ impl<'a> D1<'a> {
         if !database_id_ok(database_id) {
             anyhow::bail!("invalid database");
         }
-        let proj = ensure_project(cfg, store).await?;
+        let proj = ensure_project(cfg, pool, store).await?;
         Ok(D1 {
             cfg,
             pool,
@@ -1008,7 +1008,11 @@ fn with_project_name(text: &str, slug: &str) -> String {
 /// call for the other target (or the other name) can never shadow the
 /// chosen one; production with both names checked in keeps both,
 /// byte-identical.
-async fn ensure_project(cfg: &Config, store: super::TargetStore<'_>) -> anyhow::Result<PathBuf> {
+async fn ensure_project(
+    cfg: &Config,
+    pool: &SqlitePool,
+    store: super::TargetStore<'_>,
+) -> anyhow::Result<PathBuf> {
     let app = store.app;
     let bare = forge::read_mirror_cfg(cfg, &app.slug).await?;
     let Some(rev) = forge::read_rev(&bare, app, None).await? else {
@@ -1022,7 +1026,7 @@ async fn ensure_project(cfg: &Config, store: super::TargetStore<'_>) -> anyhow::
     // source `wrangler.jsonc`).
     let _ = tokio::fs::remove_file(proj.join("wrangler.jsonc")).await;
     let _ = tokio::fs::remove_file(proj.join("wrangler.json")).await;
-    source::checkout_worktree(cfg, &app.slug, &rev, &proj).await?;
+    source::checkout_worktree(pool, cfg, &app.slug, &rev, &proj).await?;
     // Configs generated at deploy time (cloudflare.config.ts, a built
     // dist/wrangler.json) are not in the source tree; write what the last
     // deploy uploaded so Cello can resolve the database bindings.
@@ -2705,7 +2709,7 @@ mod tests {
             .await;
         let env = h.seed_env("feat", Some(preview_wrangler.as_str())).await;
 
-        let preview_proj = ensure_project(&h.cfg, h.store(Some(&env)))
+        let preview_proj = ensure_project(&h.cfg, &h.pool, h.store(Some(&env)))
             .await
             .expect("preview materializes");
         assert_eq!(
@@ -2722,7 +2726,7 @@ mod tests {
             "production's .jsonc must not linger in the preview dir"
         );
 
-        let prod_proj = ensure_project(&h.cfg, h.store(None))
+        let prod_proj = ensure_project(&h.cfg, &h.pool, h.store(None))
             .await
             .expect("production materializes");
         assert_eq!(prod_proj.file_name().and_then(|n| n.to_str()), Some("shop"),);
@@ -2736,7 +2740,7 @@ mod tests {
         );
 
         // Idempotent and non-interfering in both orders.
-        let again = ensure_project(&h.cfg, h.store(Some(&env)))
+        let again = ensure_project(&h.cfg, &h.pool, h.store(Some(&env)))
             .await
             .expect("preview re-materializes");
         assert_eq!(
@@ -2769,7 +2773,7 @@ mod tests {
             .seed_env("feat", Some(&prod_config("genapp", "PREVIEWDB")))
             .await;
 
-        let preview_proj = ensure_project(&h.cfg, h.store(Some(&env)))
+        let preview_proj = ensure_project(&h.cfg, &h.pool, h.store(Some(&env)))
             .await
             .expect("preview materializes");
         assert_eq!(
@@ -2796,7 +2800,7 @@ mod tests {
             .expect("app row");
         let env = h.seed_env("feat", None).await;
 
-        let preview_proj = ensure_project(&h.cfg, h.store(Some(&env)))
+        let preview_proj = ensure_project(&h.cfg, &h.pool, h.store(Some(&env)))
             .await
             .expect("preview materializes");
         assert_eq!(
@@ -2824,7 +2828,7 @@ mod tests {
             .expect("app row");
         let env = h.seed_env("feat", Some(&legacy_config("PREVIEWDB"))).await;
 
-        let preview_proj = ensure_project(&h.cfg, h.store(Some(&env)))
+        let preview_proj = ensure_project(&h.cfg, &h.pool, h.store(Some(&env)))
             .await
             .expect("preview materializes");
         let text =
@@ -2859,7 +2863,7 @@ mod tests {
             .expect("reread")
             .expect("app row");
 
-        let proj = ensure_project(&h.cfg, h.store(None))
+        let proj = ensure_project(&h.cfg, &h.pool, h.store(None))
             .await
             .expect("production materializes");
         assert_eq!(
@@ -2885,7 +2889,7 @@ mod tests {
             .expect("reread")
             .expect("app row");
 
-        let proj = ensure_project(&h.cfg, h.store(None))
+        let proj = ensure_project(&h.cfg, &h.pool, h.store(None))
             .await
             .expect("production materializes");
         let text = std::fs::read_to_string(proj.join("wrangler.json")).expect("prod config");
