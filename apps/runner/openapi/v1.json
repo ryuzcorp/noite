@@ -1047,7 +1047,7 @@
             "type": "object"
           },
           {
-            "description": "A caller-supplied base (`parent`, `fromSha` or `copyTreeFrom`) does\nnot resolve. `current` is the ref's tip (`None` when the ref\nstarts empty) — the message names it too, so `details` reveals\nnothing the message withholds.",
+            "description": "A caller-supplied base (`parent`, `fromSha` or `copyTreeFrom`) does\nnot resolve. `current` is the ref's tip: a string when known, `null`\nwhen the ref does not exist, and absent when the caller holds no\n`project:read` (withheld exactly as the message withholds it).",
             "properties": {
               "base": {
                 "type": "string"
