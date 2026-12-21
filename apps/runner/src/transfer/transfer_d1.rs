@@ -467,11 +467,11 @@ pub(crate) async fn reap_obligation(
     bucket_for(&scratch.store, &scratch.keys)?;
     let scratch_prefix = format!("{scratch_base}/d1-verify/{operation_id}");
     let work = work_root.join("d1-verify").join(operation_id);
-    let obligation_path = work.join("obligation.json");
     // The persisted obligation is the authority that scratch writes
     // happened. It must describe exactly this operation and this caller's
     // store/prefix; a mismatch is a wrong-grant/wrong-operation reap and
     // deletes nothing.
+    let obligation_path = work.join("obligation.json");
     let obligation: Option<Obligation> = if obligation_path.exists() {
         let obligation: Obligation = serde_json::from_slice(
             &tokio::fs::read(&obligation_path)
@@ -498,10 +498,16 @@ pub(crate) async fn reap_obligation(
     } else {
         None
     };
+    // The sweep matches only this runner's own node tag (owning work dir +
+    // op id): a sibling runner, or a concurrent test, sharing the pid
+    // namespace and the scratch prefix keeps its nodes. The tag here must
+    // equal the one the node started with, and `work` above is exactly the
+    // `Layout::new` work dir the obligation check pins `work_dir` to.
+    let node_tag = scratch_node_tag(&work, operation_id);
     let Some(obligation) = obligation else {
         // No obligation: there is no persisted token/pid to stop gracefully,
         // so the stray sweep runs before the empty-prefix probe.
-        kill_stray_scratch_nodes(&scratch_prefix).await;
+        kill_stray_scratch_nodes(&node_tag).await;
         // No obligation means no scratch write happened (the base obligation
         // is written before `copy_cells`). A surviving object is stale or
         // foreign state this operation must not inherit; refuse rather than
@@ -524,7 +530,7 @@ pub(crate) async fn reap_obligation(
     // Preserve stop. The cmdline sweep runs only after that attempt (and still
     // before any delete) so a group member cannot write during cleanup.
     if let Some(pid) = obligation.pid {
-        if pid_is_scratch_node(pid, &scratch_prefix) {
+        if pid_is_scratch_node(pid, &node_tag) {
             let client = reqwest::Client::builder()
                 .no_proxy()
                 .timeout(Duration::from_secs(2))
@@ -541,7 +547,7 @@ pub(crate) async fn reap_obligation(
             wait_or_kill(pid, obligation.term_budget()).await;
         }
     }
-    kill_stray_scratch_nodes(&scratch_prefix).await;
+    kill_stray_scratch_nodes(&node_tag).await;
     delete_scratch_prefix(&scratch.store, &scratch.keys, &scratch_prefix).await?;
     remove_work_dir(work_root, &work, operation_id)?;
     Ok(())
@@ -1461,7 +1467,10 @@ impl ScratchNode {
         let internal_addr = format!("127.0.0.1:{internal}");
         let mut command = Command::new(&runtime.cello_bin);
         command
-            .arg0(format!("noite-d1-verify-{}", layout.scratch_prefix))
+            .arg0(format!(
+                "noite-{}",
+                scratch_node_tag(&layout.work, &layout.operation_id)
+            ))
             .args([
                 "--bucket",
                 spec.as_str(),
@@ -2117,21 +2126,42 @@ fn sigterm(pid: u32) {
     let _ = pid;
 }
 
-fn pid_is_scratch_node(pid: u32, scratch_prefix: &str) -> bool {
+/// Per-runner instance token scoping a scratch node's identity to the runner
+/// that started it: hex of the SHA-256 of the operation work dir. Two
+/// runners (or two tests) never share a work dir, so a sweep scoped to this
+/// token cannot SIGTERM a foreign node even when the scratch prefixes are
+/// identical. The raw path is never embedded: one work dir can be a string
+/// prefix of another (`/tmp/a`, `/tmp/a2`), while the hashes do not nest.
+fn node_instance_token(work: &Path) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(work.as_os_str().as_encoded_bytes());
+    let digest = hasher.finalize();
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The arg0 tag stamped on every scratch node this runner starts, and the
+/// only pattern its stray sweep matches: the owning work dir's token plus
+/// the operation id. The `d1verify` marker stays so operators grepping ps
+/// still find scratch nodes.
+fn scratch_node_tag(work: &Path, operation_id: &str) -> String {
+    format!("d1verify-{}-{operation_id}", node_instance_token(work))
+}
+
+fn pid_is_scratch_node(pid: u32, node_tag: &str) -> bool {
     let Ok(bytes) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
         return false;
     };
     let cmdline = String::from_utf8_lossy(&bytes);
-    cmdline_has_scratch_prefix(&cmdline, scratch_prefix)
+    cmdline_has_node_tag(&cmdline, node_tag)
 }
 
-/// The scratch prefix must end at a path/argument boundary. A bare substring
+/// The node tag must end at a path/argument boundary. A bare substring
 /// match would let operation `op` reap operation `op2`'s node because
-/// `scratch/d1-verify/op` is a prefix of `scratch/d1-verify/op2`.
-fn cmdline_has_scratch_prefix(cmdline: &str, scratch_prefix: &str) -> bool {
+/// `d1verify-<token>-op` is a prefix of `d1verify-<token>-op2`.
+fn cmdline_has_node_tag(cmdline: &str, node_tag: &str) -> bool {
     let mut rest = cmdline;
-    while let Some(index) = rest.find(scratch_prefix) {
-        let after = &rest[index + scratch_prefix.len()..];
+    while let Some(index) = rest.find(node_tag) {
+        let after = &rest[index + node_tag.len()..];
         match after.chars().next() {
             None => return true,
             Some(next) if !(next.is_ascii_alphanumeric() || next == '-' || next == '_') => {
@@ -2143,7 +2173,7 @@ fn cmdline_has_scratch_prefix(cmdline: &str, scratch_prefix: &str) -> bool {
     false
 }
 
-async fn kill_stray_scratch_nodes(scratch_prefix: &str) {
+async fn kill_stray_scratch_nodes(node_tag: &str) {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return;
     };
@@ -2156,7 +2186,7 @@ async fn kill_stray_scratch_nodes(scratch_prefix: &str) {
         else {
             continue;
         };
-        if pid == own || !pid_is_scratch_node(pid, scratch_prefix) {
+        if pid == own || !pid_is_scratch_node(pid, node_tag) {
             continue;
         }
         sigterm(pid);
@@ -2175,7 +2205,7 @@ async fn kill_stray_scratch_nodes(scratch_prefix: &str) {
         else {
             continue;
         };
-        if pid != own && pid_is_scratch_node(pid, scratch_prefix) {
+        if pid != own && pid_is_scratch_node(pid, node_tag) {
             sigkill_tree(pid);
         }
     }
@@ -2742,23 +2772,43 @@ mod tests {
 
     #[test]
     fn scratch_process_matching_stops_at_a_path_boundary() {
-        let prefix = "scratch/d1-verify/op";
-        assert!(cmdline_has_scratch_prefix(
-            "noite-d1-verify-scratch/d1-verify/op\0--bucket\0s3://b/scratch/d1-verify/op",
-            prefix
+        let tag = "d1verify-0123456789abcdef-op";
+        assert!(cmdline_has_node_tag(
+            "noite-d1verify-0123456789abcdef-op\0--bucket\0s3://b/scratch/d1-verify/op",
+            tag
         ));
-        assert!(cmdline_has_scratch_prefix(
-            "cello\0--state\0scratch/d1-verify/op/state",
-            prefix
+        assert!(!cmdline_has_node_tag(
+            "noite-d1verify-0123456789abcdef-op2\0--bucket\0s3://b/scratch/d1-verify/op2",
+            tag
         ));
-        assert!(!cmdline_has_scratch_prefix(
-            "noite-d1-verify-scratch/d1-verify/op2\0--bucket\0s3://b/scratch/d1-verify/op2",
-            prefix
+        assert!(!cmdline_has_node_tag(
+            "noite-d1verify-0123456789abcdef-op-old",
+            tag
         ));
-        assert!(!cmdline_has_scratch_prefix(
-            "noite-d1-verify-scratch/d1-verify/op-old",
-            prefix
+        // A sibling runner's token never matches, even for the same op id.
+        assert!(!cmdline_has_node_tag(
+            "noite-d1verify-fedcba9876543210-op",
+            tag
         ));
+    }
+
+    #[test]
+    fn node_tags_are_scoped_to_the_work_dir() {
+        let work_a = Path::new("/tmp/d1-a/d1-verify/op");
+        let work_b = Path::new("/tmp/d1-b/d1-verify/op");
+        let tag_a = scratch_node_tag(work_a, "op");
+        // Same op id, different work dir: different token, no match either way.
+        assert_ne!(tag_a, scratch_node_tag(work_b, "op"));
+        assert!(!cmdline_has_node_tag(
+            &scratch_node_tag(work_b, "op"),
+            &tag_a
+        ));
+        assert!(cmdline_has_node_tag(&tag_a, &tag_a));
+        // A work dir that is a string prefix of another still scopes cleanly.
+        assert_ne!(
+            scratch_node_tag(Path::new("/tmp/d1-a"), "op"),
+            scratch_node_tag(Path::new("/tmp/d1-a2"), "op")
+        );
     }
 
     #[test]
@@ -3127,9 +3177,13 @@ mod tests {
             })
         };
 
+        // Both processes carry this runner's scoped node tag: the sweep
+        // must find them, while a sibling runner's same-prefix nodes stay
+        // untouched (see the stray-scope regression test below).
+        let tag = scratch_node_tag(&layout.work, "op");
         let mut persisted = Command::new("tail");
         persisted.arg("-f").arg("/dev/null");
-        persisted.arg0(format!("d1verify-{prefix}"));
+        persisted.arg0(tag.clone());
         persisted.kill_on_drop(true);
         let persisted_child = persisted.spawn().unwrap();
         let persisted_pid = persisted_child.id().unwrap();
@@ -3141,7 +3195,7 @@ mod tests {
 
         let mut stray = Command::new("tail");
         stray.arg("-f").arg("/dev/null");
-        stray.arg0(format!("d1verify-{prefix}"));
+        stray.arg0(tag);
         stray.kill_on_drop(true);
         let stray_child = stray.spawn().unwrap();
         let (stray_tx, stray_rx) = tokio::sync::oneshot::channel();
@@ -3185,6 +3239,46 @@ mod tests {
             "graceful Preserve must be attempted before the stray sweep"
         );
         assert!(objects.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The stray sweep kills only this runner's own nodes: a sibling's
+    /// `d1verify` process for the same op id but a different work dir
+    /// (different instance token) survives, while the own-token stray dies.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stray_sweep_spares_a_sibling_runners_nodes() {
+        let root = std::env::temp_dir().join(format!("d1-scope-{}", crate::models::new_id()));
+        let sibling = root.join("sibling");
+        let own_tag = scratch_node_tag(&root.join("d1-verify/op"), "op");
+        let sibling_tag = scratch_node_tag(&sibling.join("d1-verify/op"), "op");
+        assert_ne!(own_tag, sibling_tag, "distinct work dirs scope distinctly");
+
+        let spawn_tagged = |tag: &str| {
+            let mut cmd = Command::new("tail");
+            cmd.arg("-f").arg("/dev/null");
+            cmd.arg0(tag);
+            cmd.kill_on_drop(true);
+            cmd.spawn().unwrap()
+        };
+        let mut own = spawn_tagged(&own_tag);
+        let mut foreign = spawn_tagged(&sibling_tag);
+        let foreign_pid = foreign.id().unwrap();
+
+        kill_stray_scratch_nodes(&own_tag).await;
+
+        // `wait` reaps the SIGKILLed child: a dead-but-unreaped pid still
+        // owns its /proc entry, so existence alone cannot prove survival.
+        tokio::time::timeout(Duration::from_secs(10), own.wait())
+            .await
+            .expect("the own-token stray must die in the sweep")
+            .expect("reap the swept stray");
+        assert!(
+            Path::new(&format!("/proc/{foreign_pid}")).exists(),
+            "a sibling runner's same-op node must survive our sweep"
+        );
+        let _ = foreign.kill().await;
+        let _ = foreign.wait().await;
         let _ = std::fs::remove_dir_all(&root);
     }
 
