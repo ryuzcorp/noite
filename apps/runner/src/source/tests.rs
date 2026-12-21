@@ -351,7 +351,7 @@ pub(crate) async fn git_push(
     .expect("push task")
 }
 
-async fn git(dir: &Path, args: &[&str]) -> Vec<u8> {
+pub(crate) async fn git(dir: &Path, args: &[&str]) -> Vec<u8> {
     let out = git_output(dir, args).await;
     assert!(
         out.status.success(),
