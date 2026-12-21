@@ -248,15 +248,29 @@ pub async fn commit_api_ref(
 /// error. A reserved or malformed ref stays an `invalid ref` refusal with
 /// no `current` attached: collapsing it into `unknown base` would turn the
 /// refusal into a probe oracle for hidden namespaces.
-fn unknown_base(base: &str, current: Option<&String>, err: anyhow::Error) -> anyhow::Error {
+fn unknown_base(
+    base: &str,
+    current: Option<&String>,
+    err: anyhow::Error,
+    disclose: bool,
+) -> anyhow::Error {
     if err.downcast_ref::<InvalidRef>().is_some() {
         return err;
     }
-    commit_ops::CommitRefusal::UnknownBase {
+    let current = current.cloned();
+    let message = if disclose {
+        format!("unknown base {base:?}; current tip is {current:?}")
+    } else {
+        // No read scope: the historical resolve error, byte for byte — the
+        // tip stays out of both the message and `details`.
+        format!("{err:#}")
+    };
+    anyhow::Error::new(UnknownBase {
         base: base.to_string(),
-        current: current.cloned(),
-    }
-    .into()
+        current,
+        disclose,
+        message,
+    })
 }
 
 /// Mark a failure from the commit build as infrastructure unless it is a
@@ -272,6 +286,35 @@ fn mark_infra(e: anyhow::Error) -> anyhow::Error {
     }
     infra(e)
 }
+
+/// An unresolvable caller-supplied base (`parent`/`fromSha`/`copyTreeFrom`,
+/// or the CAS `parent` on an existing ref): the base the caller named and
+/// the ref's current tip (`None` when the ref starts empty), with the read
+/// gate applied. The rendered message names the tip only when `disclose`
+/// is set — otherwise it repeats the historical resolve error verbatim —
+/// and `details` omits `current` exactly then (`null` means the ref does
+/// not exist). A deploy-only caller probing bases learns nothing beyond
+/// what the old `ref … not found` refusal said.
+#[derive(Debug, Clone)]
+pub struct UnknownBase {
+    /// The base the caller named.
+    pub base: String,
+    /// The ref's current tip (`None` when the ref starts empty).
+    pub current: Option<String>,
+    /// Whether the caller holds `project:read`: only then do the message
+    /// and `details` name `current`.
+    pub disclose: bool,
+    /// The exact message to render.
+    pub message: String,
+}
+
+impl std::fmt::Display for UnknownBase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for UnknownBase {}
 
 /// `resolve_for` for one ref under `scope`.
 async fn resolve_for(
@@ -379,7 +422,7 @@ async fn commit_inner(
             Some(from) => Some(
                 resolve_for(&bare, scope, from)
                     .await
-                    .map_err(|e| unknown_base(from, existing.as_ref(), e))?,
+                    .map_err(|e| unknown_base(from, existing.as_ref(), e, include_closest))?,
             ),
             None => refs.get(&format!("refs/heads/{DEFAULT_BRANCH}")).cloned(),
         },
@@ -403,11 +446,11 @@ async fn commit_inner(
             if draft_target {
                 forge::resolve_ref(&bare, tip)
                     .await
-                    .map_err(|e| unknown_base(tip, existing.as_ref(), e))?;
+                    .map_err(|e| unknown_base(tip, existing.as_ref(), e, include_closest))?;
             } else {
                 resolve_for(&bare, scope, tip)
                     .await
-                    .map_err(|e| unknown_base(tip, existing.as_ref(), e))?;
+                    .map_err(|e| unknown_base(tip, existing.as_ref(), e, include_closest))?;
             }
             None
         }
@@ -415,11 +458,11 @@ async fn commit_inner(
             let tip_sha = if draft_target {
                 forge::resolve_ref(&bare, tip)
                     .await
-                    .map_err(|e| unknown_base(tip, existing.as_ref(), e))?
+                    .map_err(|e| unknown_base(tip, existing.as_ref(), e, include_closest))?
             } else {
                 resolve_for(&bare, scope, tip)
                     .await
-                    .map_err(|e| unknown_base(tip, existing.as_ref(), e))?
+                    .map_err(|e| unknown_base(tip, existing.as_ref(), e, include_closest))?
             };
             if existing.as_deref() != Some(tip_sha.as_str()) {
                 return Err(commit_ops::CommitRefusal::TipMoved {
@@ -535,7 +578,7 @@ async fn commit_inner(
         Some(src) => {
             let src_sha = resolve_for(&bare, scope, src)
                 .await
-                .map_err(|e| unknown_base(src, existing.as_ref(), e))?;
+                .map_err(|e| unknown_base(src, existing.as_ref(), e, include_closest))?;
             let tree = forge::git_out(&bare, &["rev-parse", &format!("{src_sha}^{{tree}}")])
                 .await
                 .map_err(mark_infra)?;

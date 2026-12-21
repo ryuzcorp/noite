@@ -56,6 +56,7 @@ use crate::models::{now_iso, App};
 use crate::service::git::{Archive, ArchiveBody};
 use crate::AppState;
 use crate::{
+    deploy::web_commit::UnknownBase,
     deploy::{commit_ops::CommitRefusal, source, web_commit},
     git::{
         forge,
@@ -213,6 +214,20 @@ fn commit_error(e: anyhow::Error, can_read: bool) -> CommitFailure {
         // The body stays generic; the full chain goes to the operator log.
         return ApiError::internal(infra.report()).into();
     }
+    if let Some(unknown) = e.downcast_ref::<UnknownBase>() {
+        // The tip rides along only for callers who could read it: without
+        // `project:read` the message repeats the historical resolve error
+        // and `details` omits `current` (`null` means the ref does not
+        // exist). Either way the code stays `invalid_argument`.
+        let details = CommitErrorDetails::UnknownBase {
+            base: unknown.base.clone(),
+            current: unknown.disclose.then(|| unknown.current.clone()),
+        };
+        return CommitFailure {
+            api: ApiError::bad_code("invalid_argument", unknown.message.clone()),
+            details: Some(Box::new(details)),
+        };
+    }
     if let Some(refusal) = e.downcast_ref::<CommitRefusal>() {
         let message = refusal.to_string();
         let (api, details) = match refusal {
@@ -302,13 +317,6 @@ fn commit_error(e: anyhow::Error, can_read: bool) -> CommitFailure {
             CommitRefusal::FileNotFound { path } => (
                 ApiError::not_found_code("not_found", message),
                 CommitErrorDetails::FileNotFound { path: path.clone() },
-            ),
-            CommitRefusal::UnknownBase { base, current } => (
-                ApiError::bad_code("invalid_argument", message),
-                CommitErrorDetails::UnknownBase {
-                    base: base.clone(),
-                    current: current.clone(),
-                },
             ),
         };
         return CommitFailure {
@@ -418,13 +426,14 @@ pub enum CommitErrorDetails {
     #[serde(rename_all = "camelCase")]
     FileNotFound { path: String },
     /// A caller-supplied base (`parent`, `fromSha` or `copyTreeFrom`) does
-    /// not resolve. `current` is the ref's tip (`None` when the ref
-    /// starts empty) — the message names it too, so `details` reveals
-    /// nothing the message withholds.
+    /// not resolve. `current` is the ref's tip: a string when known, `null`
+    /// when the ref does not exist, and absent when the caller holds no
+    /// `project:read` (withheld exactly as the message withholds it).
     #[serde(rename_all = "camelCase")]
     UnknownBase {
         base: String,
-        current: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        current: Option<Option<String>>,
     },
 }
 
@@ -3454,6 +3463,8 @@ mod tests {
         let (status, body) = req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(body)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["code"], "invalid_argument");
+        assert!(body["message"].to_string().contains("unknown base"));
+        assert!(body["message"].to_string().contains(&t0));
         assert_eq!(body["details"]["kind"], "unknown_base");
         assert_eq!(body["details"]["base"], json!(bogus));
         assert_eq!(body["details"]["current"], json!(t0));
@@ -3466,6 +3477,8 @@ mod tests {
         let (status, body) = req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(body)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["code"], "invalid_argument");
+        assert!(body["message"].to_string().contains("unknown base"));
+        assert!(body["message"].to_string().contains(&t0));
         assert_eq!(body["details"]["kind"], "unknown_base");
         assert_eq!(body["details"]["base"], json!(bogus));
         assert_eq!(body["details"]["current"], json!(t0));
@@ -3550,6 +3563,65 @@ mod tests {
         assert_eq!(body["details"]["ref"], "refs/heads/main");
         assert_ne!(body["details"]["current"], json!(t0));
         assert_eq!(body["details"]["expected"], json!(t0));
+        h.finish().await;
+    }
+
+    /// A deploy-only caller probing bases learns nothing beyond the old
+    /// refusal: no tip in the message, and `details` omits `current`
+    /// (where `null` would mean the ref does not exist).
+    #[tokio::test]
+    async fn commit_unknown_base_withholds_tip_without_read() {
+        let h = Harness::new().await;
+        let app = h.seed_app("base-noread-app").await;
+        let t0 = seed_main(&h, &app.slug).await;
+        let deploy = grant_token(&h, r#"["project:deploy"]"#, &app.id).await;
+        let bogus = "0123456789abcdef0123456789abcdef01234567";
+        let mut body = commit_put("src/after.ts", "1\n");
+        body["parent"] = json!(bogus);
+        let (status, body) =
+            req(&h, "POST", &commits_url(&app.id), Some(&deploy), Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "invalid_argument");
+        // The historical resolve refusal, byte for byte: names the missing
+        // base, never the tip the caller could not read.
+        assert!(body["message"].to_string().contains("not found"));
+        assert!(!body["message"].to_string().contains(&t0));
+        assert!(!body["message"].to_string().contains("current tip"));
+        assert_eq!(body["details"]["kind"], "unknown_base");
+        assert_eq!(body["details"]["base"], json!(bogus));
+        assert!(body["details"].get("current").is_none());
+        // A non-sha base keeps its exact old refusal text.
+        let mut body = commit_put("src/after.ts", "1\n");
+        body["parent"] = json!("nope");
+        let (status, body) =
+            req(&h, "POST", &commits_url(&app.id), Some(&deploy), Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "invalid_argument");
+        assert_eq!(body["message"], json!("ref \"nope\" not found"));
+        assert_eq!(body["details"]["kind"], "unknown_base");
+        assert_eq!(body["details"]["base"], json!("nope"));
+        assert!(body["details"].get("current").is_none());
+        h.finish().await;
+    }
+
+    /// A malformed draft ref keeps its historical refusal text with no
+    /// `details`, read scope or not.
+    #[tokio::test]
+    async fn commit_malformed_draft_ref_keeps_old_text() {
+        let h = Harness::new().await;
+        let app = h.seed_app("baddraft-app").await;
+        seed_main(&h, &app.slug).await;
+        let rw = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
+        let mut body = commit_put("src/after.ts", "1\n");
+        body["parent"] = json!("refs/drafts/a b");
+        let (status, body) = req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "invalid_argument");
+        assert_eq!(
+            body["message"],
+            json!("invalid draft ref \"refs/drafts/a b\"")
+        );
+        assert!(body.get("details").is_none());
         h.finish().await;
     }
 

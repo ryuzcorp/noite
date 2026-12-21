@@ -160,13 +160,6 @@ pub enum CommitRefusal {
     },
     /// An op read a base file that is not there.
     FileNotFound { path: String },
-    /// A caller-supplied base (`parent`, `fromSha` or `copyTreeFrom`) does
-    /// not resolve: the base it named and the ref's current tip (`None`
-    /// when the ref starts empty).
-    UnknownBase {
-        base: String,
-        current: Option<String>,
-    },
 }
 
 impl std::fmt::Display for CommitRefusal {
@@ -220,10 +213,6 @@ impl std::fmt::Display for CommitRefusal {
                 write!(f, "patch hunk {hunk} in {file} does not apply: {reason}")
             }
             Self::FileNotFound { path } => write!(f, "{path} not found"),
-            Self::UnknownBase { base, current } => write!(
-                f,
-                "unknown base {base:?}; current tip is {current:?}"
-            ),
         }
     }
 }

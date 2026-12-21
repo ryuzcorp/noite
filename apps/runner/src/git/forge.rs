@@ -699,7 +699,7 @@ pub fn is_draft_ref(reference: &str) -> bool {
 pub async fn resolve_api_ref(bare: &Path, reference: &str) -> anyhow::Result<String> {
     if let Some(id) = reference.strip_prefix(crate::git::git_http::DRAFT_REF_PREFIX) {
         if !valid_draft_id(id) {
-            bail!("invalid draft ref {reference:?}");
+            return Err(InvalidRef::new(format!("invalid draft ref {reference:?}")).into());
         }
         return resolve_ref(bare, reference).await;
     }
