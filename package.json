@@ -11,12 +11,11 @@
   "scripts": {
     "check": "ultracite check --disable-nested-config",
     "fix": "ultracite fix --disable-nested-config",
-    "prepare": "husky",
+    "prepare": "git rev-parse --git-dir >/dev/null 2>&1 || exit 0; git config core.hooksPath .husky",
     "test": "vp test run"
   },
   "devDependencies": {
     "@types/bun": "^1.4.4",
-    "husky": "^9.1.7",
     "oxfmt": "^0.78.0",
     "oxlint": "^1.93.0",
     "picomatch": "4.0.7",
