@@ -81,3 +81,57 @@ pub(crate) fn started(task: &str) -> std::sync::Arc<tokio::sync::Notify> {
 pub(crate) fn finished(task: &str) -> std::sync::Arc<tokio::sync::Notify> {
     signal(&format!("done:{task}"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Aborting the waiter before it spawns the owned task means no work
+    /// ever exists, so `finished` never fires. On a current-thread runtime
+    /// a spawned task cannot poll before the spawner awaits, so aborting
+    /// with no await in between deterministically aborts before the spawn:
+    /// this is the race the dropped-caller tests rendezvous out of with
+    /// `started` (a blind sleep is not proof the spawn happened under load).
+    #[tokio::test(flavor = "current_thread")]
+    async fn abort_before_spawn_never_reports_finish() {
+        let done = finished("abort-race-demo");
+        let caller = tokio::spawn(async move {
+            run("abort-race-demo".to_string(), async {
+                Ok::<(), ApiError>(())
+            })
+            .await
+        });
+        caller.abort();
+        tokio::task::yield_now().await;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), done.notified())
+                .await
+                .is_err(),
+            "nothing was ever spawned, so no finish may fire"
+        );
+    }
+
+    /// The rendezvous the dropped-caller tests use: `started` fires when the
+    /// owned task first polls, so waiting for it before aborting guarantees
+    /// the work exists no matter how late the caller was scheduled.
+    #[tokio::test(flavor = "current_thread")]
+    async fn started_rendezvous_covers_a_late_caller() {
+        let done = finished("late-caller-demo");
+        let caller = tokio::spawn(async move {
+            run("late-caller-demo".to_string(), async {
+                Ok::<(), ApiError>(())
+            })
+            .await
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            started("late-caller-demo").notified(),
+        )
+        .await
+        .expect("the owned task must spawn");
+        caller.abort();
+        tokio::time::timeout(std::time::Duration::from_secs(5), done.notified())
+            .await
+            .expect("the spawned work still finishes after the abort");
+    }
+}

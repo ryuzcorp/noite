@@ -1921,6 +1921,16 @@ mod tests {
                 .is_err(),
             "the create should be waiting on the slug guard"
         );
+        // The caller must have spawned the detached task before it may be
+        // aborted: aborting earlier drops the waiter before the owned work
+        // exists, and `done` would never fire (a 300 ms sleep is not proof
+        // the spawn happened under load).
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            crate::service::detached::started("create:slow-create").notified(),
+        )
+        .await
+        .expect("the detached create task never spawned");
         caller.abort();
         drop(guard);
         tokio::time::timeout(Duration::from_secs(30), done.notified())
@@ -3145,6 +3155,15 @@ mod tests {
                 .is_err(),
             "the rename should be waiting on the old-slug guard"
         );
+        // Same rendezvous as the dropped-create test: aborting before the
+        // caller spawns the detached task drops the only waiter before the
+        // owned work exists, and `done` would never fire.
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            crate::service::detached::started(&format!("rename:{}", app.id)).notified(),
+        )
+        .await
+        .expect("the detached rename task never spawned");
         caller.abort();
         drop(guard);
         tokio::time::timeout(Duration::from_secs(30), done.notified())
