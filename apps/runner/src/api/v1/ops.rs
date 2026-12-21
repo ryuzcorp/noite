@@ -319,8 +319,10 @@ fn json_error(error: ApiError) -> Response {
     }
     let status = match &error {
         ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
+        ApiError::BadCode { .. } => StatusCode::BAD_REQUEST,
         ApiError::Forbidden(_) => StatusCode::FORBIDDEN,
         ApiError::NotFound(_) => StatusCode::NOT_FOUND,
+        ApiError::NotFoundCode { .. } => StatusCode::NOT_FOUND,
         ApiError::Conflict(_) => StatusCode::CONFLICT,
         ApiError::ConflictCode { .. } => StatusCode::CONFLICT,
         ApiError::GoneCode { .. } => StatusCode::GONE,

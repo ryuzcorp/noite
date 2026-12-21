@@ -1073,6 +1073,10 @@ async fn web_commit_lands_on_node_and_fires_the_webhook() {
         crate::deploy::web_commit::WebChanges {
             files: &files,
             moves: &[],
+            edits: &[],
+            line_edits: &[],
+            inserts: &[],
+            patch: None,
             deletes: &[],
         },
         Some("main"),
@@ -1160,6 +1164,10 @@ async fn web_commit_lands_on_node_and_fires_the_webhook() {
         crate::deploy::web_commit::WebChanges {
             files: &files,
             moves: &[],
+            edits: &[],
+            line_edits: &[],
+            inserts: &[],
+            patch: None,
             deletes: &[],
         },
         Some("main"),

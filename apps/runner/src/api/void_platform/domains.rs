@@ -152,8 +152,10 @@ fn domain_status_response(
 fn domain_error(error: ApiError, what: &str) -> Response {
     match error {
         ApiError::BadRequest(message) => err(StatusCode::BAD_REQUEST, "invalid_request", message),
+        ApiError::BadCode { code, message } => err(StatusCode::BAD_REQUEST, &code, message),
         ApiError::Forbidden(message) => err(StatusCode::FORBIDDEN, "forbidden", message),
         ApiError::NotFound(message) => err(StatusCode::NOT_FOUND, "not_found", message),
+        ApiError::NotFoundCode { code, message } => err(StatusCode::NOT_FOUND, &code, message),
         ApiError::Conflict(message) => err(StatusCode::CONFLICT, "conflict", message),
         ApiError::ConflictCode { code, message } => err(StatusCode::CONFLICT, &code, message),
         ApiError::GoneCode { code, message } => err(StatusCode::GONE, &code, message),

@@ -1420,6 +1420,7 @@ pub mod build_output;
 pub mod builds;
 pub mod cancel;
 pub mod check_runs;
+pub mod commit_ops;
 pub mod container_image;
 pub mod fleet_env;
 pub mod generated_config;
