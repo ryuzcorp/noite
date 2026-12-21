@@ -16,12 +16,19 @@
 //! - [`proxy`] — the authenticated streaming smart-HTTP reverse proxy
 //!   behind `git.<base>/<slug>`.
 //!
+//! - [`import`] — the one-shot legacy migration: boot import → verify →
+//!   cutover, the git-route gate for unmigrated projects, and the explicit
+//!   `admin source purge-legacy` that deletes the old `git/` prefixes. The
+//!   importer is deleted in a later release; it is a migration tool, not a
+//!   second serving path.
+//!
 //! Server-side writes (web commits, drafts, branch create), the GitHub sync
-//! push target, build-check input bundles and the legacy importer still read
-//! the old WAL — they move in later slices.
+//! push target and build-check input bundles still read the old WAL — they
+//! move in later slices.
 
 pub mod client;
 pub mod identity;
+pub mod import;
 pub mod mirror;
 pub mod platform;
 pub mod proxy;

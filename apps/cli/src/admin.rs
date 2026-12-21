@@ -39,7 +39,8 @@ pub const GRANT_SCOPES: &[&str] = &[
 ];
 
 const INIT_USAGE: &str = "noite init [--display <name>] [--admin-dir <dir>] [--runner-bin <bin>] [--dir <dir>] [--dry-run]";
-const ADMIN_USAGE: &str = "noite admin <recover|principal create|reissue> [flags]";
+const ADMIN_USAGE: &str =
+    "noite admin <recover|principal create|reissue|source status|source purge-legacy> [flags]";
 const GRANT_USAGE: &str = "noite grant <create|list|revoke> [flags]";
 
 #[derive(Debug, Default, Clone)]
@@ -225,6 +226,16 @@ fn recover_op_args(display: &str, principal: &str) -> Vec<String> {
 
 fn reissue_op_args() -> Vec<String> {
     vec!["reissue".into()]
+}
+
+fn source_op_args(sub: &str) -> Result<Vec<String>, (u8, String)> {
+    match sub {
+        "status" | "purge-legacy" => Ok(vec!["source".into(), sub.into()]),
+        _ => Err((
+            2,
+            format!("unknown source subcommand `{sub}` (usage: source <status|purge-legacy>)"),
+        )),
+    }
 }
 
 fn grant_create_op_args(
@@ -432,6 +443,18 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         "reissue" => {
             unexpected(tail)?;
             exec_admin(&local, &reissue_op_args())
+        }
+        "source" => {
+            let Some(sub) = tail.first() else {
+                return Err((2, "usage: noite admin source <status|purge-legacy>".into()));
+            };
+            if sub.starts_with('-') {
+                return Err((2, format!("unknown flag `{sub}`")));
+            }
+            if tail.len() > 1 {
+                return Err((2, format!("unexpected argument `{}`", tail[1])));
+            }
+            exec_admin(&local, &source_op_args(sub)?)
         }
         other => Err((
             2,
@@ -663,6 +686,14 @@ mod tests {
             v(&["recover", "--principal", "p1", "--display", "ops"])
         );
         assert_eq!(reissue_op_args(), v(&["reissue"]));
+
+        assert_eq!(source_op_args("status").unwrap(), v(&["source", "status"]));
+        assert_eq!(
+            source_op_args("purge-legacy").unwrap(),
+            v(&["source", "purge-legacy"])
+        );
+        let (code, _) = source_op_args("wipe").unwrap_err();
+        assert_eq!(code, 2);
     }
 
     #[test]
