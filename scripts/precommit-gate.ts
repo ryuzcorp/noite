@@ -1403,8 +1403,6 @@ export const runGate = (options: GateOptions): GateReport => {
       skip(name, `deferred to main CI: ${reason}`);
     }
 
-    reportSummary(outcomes);
-
     return finish();
   } finally {
     rmSync(tmp, { force: true, recursive: true });
@@ -1414,6 +1412,10 @@ export const runGate = (options: GateOptions): GateReport => {
 if (import.meta.main) {
   const root = new URL("../", import.meta.url).pathname;
   const report = runGate({ root });
+
+  // Every exit path, including the early returns, prints its outcomes: a
+  // failed frozen install used to reject the commit with no detail at all.
+  reportSummary(report.outcomes);
 
   if (report.code !== 0) {
     console.error(
