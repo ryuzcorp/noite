@@ -503,31 +503,6 @@ async fn driving_attempt(
     Ok(row)
 }
 
-/// DDL for the deploy idempotency keys (`POST /api/v1/projects/{id}/deployments`
-/// retry safety): one row per `(project_id, key)` naming the attempt the
-/// first request queued. Applied idempotently by the trigger path, so the
-/// route never depends on boot ordering.
-pub static IDEMPOTENCY_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS deployment_idempotency ( \
-     project_id TEXT NOT NULL, \
-     idem_key TEXT NOT NULL, \
-     deployment_id TEXT NOT NULL, \
-     created_at TEXT NOT NULL, \
-     PRIMARY KEY (project_id, idem_key) \
- );";
-
-/// Apply the targets and idempotency tables for the trigger paths.
-/// Idempotent; safe to run per request next to the guarded writers.
-async fn ensure_trigger_schema(pool: &sqlx::SqlitePool) -> Result<(), ApiError> {
-    crate::deployment_target::store::apply_schema(pool)
-        .await
-        .map_err(internal)?;
-    sqlx::query(IDEMPOTENCY_SCHEMA)
-        .execute(pool)
-        .await
-        .map_err(internal)?;
-    Ok(())
-}
-
 pub(crate) fn require_project_deploy(access: &Access, project_id: &str) -> Result<(), ApiError> {
     if access.allows(Scope::ProjectDeploy, Some(project_id), None) {
         Ok(())
@@ -634,7 +609,6 @@ pub async fn trigger_deployment(
         }
         Some(other) => return Err(ApiError::bad(format!("unknown intent {other:?}"))),
     };
-    ensure_trigger_schema(&state.pool).await?;
     if let Some(key) = body
         .idempotency_key
         .as_deref()
@@ -796,7 +770,6 @@ pub async fn rollback_target(
     if !valid_trigger_sha(&sha) {
         return Err(ApiError::bad("sha must be a 40-char hex commit SHA"));
     }
-    ensure_trigger_schema(&state.pool).await?;
     let target = ensure_production_target(&state.pool, &app.id)
         .await
         .map_err(internal)?;

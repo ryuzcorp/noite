@@ -219,6 +219,8 @@ pub async fn ensure_boot_schema(pool: &SqlitePool) -> sqlx::Result<()> {
     crate::fleet::reconcile::ensure_schema(pool).await?;
     crate::sandbox::sandbox_mgr::ensure_schema(pool).await?;
     crate::api::void_platform::schema::apply_schema(pool).await?;
+    crate::workflows::apply_schema(pool).await?;
+    crate::git::mirror::apply_schema(pool).await?;
     crate::replay::store::ReplayStore::new(pool.clone())
         .ensure_schema()
         .await?;
@@ -489,5 +491,73 @@ mod tests {
             snapshot_path(&cfg),
             std::path::PathBuf::from("/data/noite-snapshot.sqlite")
         );
+    }
+
+    /// Every table the schema sources declare must exist after a fresh boot:
+    /// beta.25 shipped a route whose first request found its table missing
+    /// because only that route created it. This parses the same DDL the
+    /// boot applies (plus the inline replay tables, which live in queries
+    /// rather than a schema file) and asserts each one in `sqlite_master` —
+    /// a new table without boot coverage fails here, not in prod.
+    #[tokio::test]
+    async fn boot_schema_creates_every_declared_table() {
+        fn table_names(ddl: &str) -> Vec<String> {
+            let mut names = Vec::new();
+            let mut rest = ddl;
+            while let Some(start) = rest.find("CREATE TABLE") {
+                rest = &rest[start + "CREATE TABLE".len()..];
+                let mut after = rest.trim_start();
+                after = after
+                    .strip_prefix("IF NOT EXISTS")
+                    .map(str::trim_start)
+                    .unwrap_or(after);
+                let name: String = after
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                // A prose mention (`CREATE TABLE` in a comment) has no
+                // name here; real DDL always does.
+                if !name.is_empty() {
+                    names.push(name);
+                }
+            }
+            names
+        }
+
+        let dir = std::env::temp_dir().join(format!("noite-db-bootschema-{}", new_id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let url = format!("sqlite:{}?mode=rwc", dir.join("noite.sqlite").display());
+        let pool = connect(&url).await.expect("boot");
+        ensure_boot_schema(&pool).await.expect("boot schema");
+        let mut expected = Vec::new();
+        for ddl in [
+            include_str!("../../schema.sql"),
+            include_str!("../../schema.targets.sql"),
+            include_str!("../../schema.source.sql"),
+            include_str!("../../schema.sandbox.sql"),
+            include_str!("../../schema.reconcile.sql"),
+            include_str!("../../schema.github.sql"),
+            crate::workflows::WORKFLOW_SCHEMA,
+            crate::git::mirror::MIRROR_SCHEMA,
+        ] {
+            expected.extend(table_names(ddl));
+        }
+        // The replay store builds these inline in `ensure_schema`.
+        expected.extend(
+            ["replay_run", "replay_report", "replay_report_link"]
+                .iter()
+                .map(ToString::to_string),
+        );
+        assert!(!expected.is_empty(), "the schemas declare tables");
+        let tables: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM main.sqlite_master WHERE type = 'table'")
+                .fetch_all(&pool)
+                .await
+                .expect("table list");
+        for name in &expected {
+            assert!(tables.contains(name), "boot creates table {name}");
+        }
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

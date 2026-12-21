@@ -29,6 +29,9 @@ async fn activation_seal_matches_the_effective_config_read() {
     let pool = crate::db::connect("sqlite::memory:")
         .await
         .expect("memory db");
+    crate::db::ensure_boot_schema(&pool)
+        .await
+        .expect("boot schema");
     let cfg = crate::config::config_for_tests();
     let app = crate::db::create_app(
         &pool,
@@ -130,6 +133,9 @@ async fn fenced_publish_routes_only_the_winning_generation() {
     let pool = crate::db::connect("sqlite::memory:")
         .await
         .expect("memory db");
+    crate::db::ensure_boot_schema(&pool)
+        .await
+        .expect("boot schema");
     let dir = std::env::temp_dir().join(format!("noite-route-fenced-{}", crate::models::new_id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let mut cfg = crate::config::config_for_tests();
@@ -241,6 +247,9 @@ async fn publish_clears_a_leftover_divert_hold() {
     let pool = crate::db::connect("sqlite::memory:")
         .await
         .expect("memory db");
+    crate::db::ensure_boot_schema(&pool)
+        .await
+        .expect("boot schema");
     let dir = std::env::temp_dir().join(format!("noite-route-hold-{}", crate::models::new_id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let mut cfg = crate::config::config_for_tests();
@@ -450,6 +459,9 @@ async fn a_deploy_the_edge_refuses_to_route_fails() {
     let pool = crate::db::connect("sqlite::memory:")
         .await
         .expect("memory db");
+    crate::db::ensure_boot_schema(&pool)
+        .await
+        .expect("boot schema");
     let dir = std::env::temp_dir().join(format!("noite-route-refused-{}", crate::models::new_id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let mut cfg = crate::config::config_for_tests();

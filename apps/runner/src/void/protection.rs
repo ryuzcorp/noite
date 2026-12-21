@@ -308,46 +308,6 @@ pub async fn take_access_state(
     Ok(row.map(|(return_to,)| return_to))
 }
 
-/// Idempotent schema for request paths and tests that do not apply
-/// `schema.sql` first.
-pub async fn apply_schema(pool: &SqlitePool) -> sqlx::Result<()> {
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS project_protection (
-            app_id TEXT PRIMARY KEY NOT NULL,
-            protected INTEGER NOT NULL DEFAULT 0,
-            allowed_groups_json TEXT NOT NULL DEFAULT '[]',
-            updated_at TEXT NOT NULL
-        )",
-    )
-    .execute(pool)
-    .await?;
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS project_access_state (
-            state_digest TEXT PRIMARY KEY NOT NULL,
-            project_id TEXT NOT NULL,
-            host TEXT NOT NULL,
-            client_ip TEXT NOT NULL DEFAULT '',
-            return_to TEXT NOT NULL,
-            expires_at TEXT NOT NULL
-        )",
-    )
-    .execute(pool)
-    .await?;
-    sqlx::query(
-        "CREATE INDEX IF NOT EXISTS idx_project_access_state_expires \
-         ON project_access_state(expires_at)",
-    )
-    .execute(pool)
-    .await?;
-    sqlx::query(
-        "CREATE INDEX IF NOT EXISTS idx_project_access_state_host \
-         ON project_access_state(host, expires_at)",
-    )
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,7 +332,9 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .expect("pool");
-        apply_schema(&pool).await.expect("schema");
+        crate::db::ensure_boot_schema(&pool)
+            .await
+            .expect("boot schema");
         let future = "2999-01-01T00:00:00.000Z";
         for i in 0..MAX_PENDING_STATES_PER_HOST + 5 {
             let client = format!("192.0.2.{}", i % 250);
@@ -455,7 +417,9 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .expect("pool");
-        apply_schema(&pool).await.expect("schema");
+        crate::db::ensure_boot_schema(&pool)
+            .await
+            .expect("boot schema");
         let future = "2999-01-01T00:00:00.000Z";
         for i in 0..MAX_PENDING_STATES_PER_CLIENT + 2 {
             put_access_state(
@@ -522,7 +486,9 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .expect("pool");
-        apply_schema(&pool).await.expect("schema");
+        crate::db::ensure_boot_schema(&pool)
+            .await
+            .expect("boot schema");
         let future = "2999-01-01T00:00:00.000Z";
         for i in 0..MAX_PENDING_STATES_PER_CLIENT + 2 {
             let client = format!("2001:db8:abcd:1234::{i:x}");
@@ -588,7 +554,9 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .expect("pool");
-        apply_schema(&pool).await.expect("schema");
+        crate::db::ensure_boot_schema(&pool)
+            .await
+            .expect("boot schema");
         let future = "2999-01-01T00:00:00.000Z";
         for i in 0..MAX_PENDING_STATES_PER_CLIENT + 2 {
             put_access_state(
@@ -618,7 +586,9 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .expect("pool");
-        apply_schema(&pool).await.expect("schema");
+        crate::db::ensure_boot_schema(&pool)
+            .await
+            .expect("boot schema");
         assert_eq!(
             get(&pool, "app_1").await.unwrap(),
             ProjectProtection::default()

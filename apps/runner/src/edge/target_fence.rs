@@ -71,10 +71,6 @@ async fn ensure_fence_target(
     app: &App,
     target: &DeployTarget,
 ) -> sqlx::Result<String> {
-    // Belt and braces for test pools and boot races: the boot applies this
-    // once, but an idempotent re-apply here can never hurt and keeps every
-    // entry point fenced even if one forgot the boot step.
-    crate::deployment_target::store::apply_schema(pool).await?;
     let row = match target {
         DeployTarget::Production => ensure_production_target(pool, &app.id).await?,
         DeployTarget::Environment(env) => {

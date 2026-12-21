@@ -34,8 +34,8 @@ pub const MAX_REFNAME_LEN: usize = 1024;
 /// Longest manifest JSON, in bytes.
 pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 
-/// Idempotent DDL for this module's tables. Same per-request idiom as the
-/// workflow tables: no boot ordering change.
+/// Idempotent DDL for this module's tables. Applied once at boot via
+/// `db::ensure_boot_schema`; entry points never re-apply it.
 pub static MIRROR_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS mirror_state ( \
      id TEXT PRIMARY KEY NOT NULL CHECK (id = 'outage'), \
      forced INTEGER NOT NULL DEFAULT 0, \
@@ -59,7 +59,8 @@ pub static MIRROR_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS mirror_state ( \
      PRIMARY KEY (repo, refname) \
    );";
 
-/// Apply every table this module owns. Idempotent; safe per request.
+/// Apply every table this module owns. Idempotent; runs once at boot via
+/// `db::ensure_boot_schema` (tests call it directly).
 pub async fn apply_schema(pool: &sqlx::SqlitePool) -> sqlx::Result<()> {
     sqlx::raw_sql(MIRROR_SCHEMA).execute(pool).await?;
     Ok(())
@@ -306,7 +307,6 @@ pub async fn refresh_manifest_for_slug(
 /// or any bound project carries an unreachable blocking error from the
 /// reconcile loop. The loop clearing its error on recovery ends the outage.
 pub async fn outage_active(pool: &sqlx::SqlitePool) -> Result<bool, String> {
-    apply_schema(pool).await.map_err(|e| format!("db: {e}"))?;
     let forced: Option<(i64,)> =
         sqlx::query_as("SELECT forced FROM mirror_state WHERE id = 'outage'")
             .fetch_optional(pool)
@@ -335,7 +335,6 @@ pub async fn outage_active(pool: &sqlx::SqlitePool) -> Result<bool, String> {
 /// Force (or clear) outage mode explicitly. The reconcile loop still clears
 /// its own errors on recovery; forcing only adds a manual override.
 pub async fn set_outage(pool: &sqlx::SqlitePool, forced: bool, reason: &str) -> Result<(), String> {
-    apply_schema(pool).await.map_err(|e| format!("db: {e}"))?;
     sqlx::query(
         "INSERT INTO mirror_state (id, forced, reason, updated_at) VALUES ('outage', ?, ?, ?) \
          ON CONFLICT (id) DO UPDATE SET forced = excluded.forced, reason = excluded.reason, updated_at = excluded.updated_at",
@@ -561,7 +560,6 @@ pub async fn enqueue_sync(
     refname: &str,
     sha: &str,
 ) -> Result<String, String> {
-    apply_schema(pool).await.map_err(|e| format!("db: {e}"))?;
     let id = crate::models::new_id();
     sqlx::query(
         "INSERT INTO mirror_sync_queue (id, project_id, refname, sha, enqueued_at) VALUES (?, ?, ?, ?, ?)",
@@ -583,7 +581,6 @@ pub async fn drain_once<S: Syncer>(
     pool: &sqlx::SqlitePool,
     syncer: &mut S,
 ) -> Result<DrainReport, String> {
-    apply_schema(pool).await.map_err(|e| format!("db: {e}"))?;
     let rows: Vec<(String, String, String, String)> = sqlx::query_as(
         "SELECT id, project_id, refname, sha FROM mirror_sync_queue ORDER BY enqueued_at ASC",
     )
@@ -634,7 +631,6 @@ pub async fn note_fork_tip(
     refname: &str,
     sha: &str,
 ) -> Result<(), String> {
-    apply_schema(pool).await.map_err(|e| format!("db: {e}"))?;
     sqlx::query(
         "INSERT INTO mirror_fork_tip (repo, refname, sha, seen_at) VALUES (?, ?, ?, ?) \
          ON CONFLICT (repo, refname) DO UPDATE SET sha = excluded.sha, seen_at = excluded.seen_at",
@@ -689,7 +685,6 @@ pub fn parse_fork_tip(body: &serde_json::Value) -> Option<ForkTip> {
 /// List every watched fork tip (reconnect works through this list, then
 /// clears it).
 pub async fn pending_forks(pool: &sqlx::SqlitePool) -> Result<Vec<ForkTip>, String> {
-    apply_schema(pool).await.map_err(|e| format!("db: {e}"))?;
     let rows: Vec<(String, String, String)> =
         sqlx::query_as("SELECT repo, refname, sha FROM mirror_fork_tip ORDER BY repo, refname")
             .fetch_all(pool)
@@ -703,7 +698,6 @@ pub async fn pending_forks(pool: &sqlx::SqlitePool) -> Result<Vec<ForkTip>, Stri
 
 /// Clear the fork watch after reconnect reconciled it.
 pub async fn clear_forks(pool: &sqlx::SqlitePool) -> Result<u64, String> {
-    apply_schema(pool).await.map_err(|e| format!("db: {e}"))?;
     let deleted = sqlx::query("DELETE FROM mirror_fork_tip")
         .execute(pool)
         .await
@@ -745,6 +739,12 @@ pub async fn reconcile_once(config: &crate::config::Config) -> i32 {
             return 2;
         }
     };
+    // Standalone entry point (no server boot): the drain and the reconcile
+    // tick below need the same post-`schema.sql` tables the boot applies.
+    if let Err(e) = crate::db::ensure_boot_schema(&pool).await {
+        tracing::error!(error = %format!("{e:#}"), "reconcile --once: schema unavailable");
+        return 2;
+    }
     let mut syncer = WalSyncer {
         pool: pool.clone(),
         config: config.clone(),
@@ -1072,6 +1072,7 @@ mod tests {
         let pool = crate::db::connect("sqlite::memory:")
             .await
             .expect("connect");
+        apply_schema(&pool).await.expect("schema");
         enqueue_sync(&pool, "p1", "refs/heads/main", &"a".repeat(40))
             .await
             .expect("q1");

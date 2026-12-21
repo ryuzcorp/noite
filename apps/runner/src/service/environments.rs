@@ -1262,9 +1262,6 @@ pub async fn create_preview(
         })?;
     // The driver's preview gate: no environment row, no deploy.
     ensure_preview_environment(state, access, &app.id, &app.slug, &branch, &source_ref).await?;
-    crate::deployment_target::store::apply_schema(&state.pool)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
     let target = ensure_preview_target(&state.pool, &app.id, &source_ref)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;

@@ -149,9 +149,6 @@ pub async fn queue_run(
     if trigger == WorkflowTrigger::PullRequest && pr_number.is_none() {
         return Err("pull_request runs need a PR number".to_string());
     }
-    crate::workflows::apply_schema(pool)
-        .await
-        .map_err(|e| format!("db: {e}"))?;
     let id = crate::models::new_id();
     let now = crate::models::now_iso();
     sqlx::query(
@@ -720,10 +717,6 @@ pub async fn ci_worker(
     cfg: std::sync::Arc<crate::config::Config>,
     shutdown: Arc<AtomicBool>,
 ) {
-    if let Err(e) = crate::workflows::apply_schema(&pool).await {
-        tracing::warn!(error = %e, "workflow schema ensure failed; ci worker idle");
-        return;
-    }
     if let Err(e) = sqlx::query(
         "UPDATE workflow_run SET status = 'queued', updated_at = ? WHERE status = 'running'",
     )
