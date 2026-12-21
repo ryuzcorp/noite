@@ -73,6 +73,13 @@ const handleHealth = (config: ProxyConfig): Response =>
  * harmless — isolation comes from the transport (service bindings resolve only
  * within the fleet process), not from the token.
  *
+ * The platform proxy (runner-supervised, serving every project over the
+ * platform node's loopback listener) renders no `__PROJECT_ID`: with a token
+ * but no project pin it runs in platform mode, where the runner's forward is
+ * the trust root — any non-empty body `projectId` is accepted when `aiToken`
+ * equals the platform token. The env-identity fallback below is fleet-only:
+ * a credential-less body on the platform proxy answers 400.
+ *
  * States: `Authed` (the project id), or one refusal response — 400 (missing
  * or non-string credentials), 500 (proxy not configured), 403 (mismatch).
  * Every refusal is terminal; nothing is cached.
@@ -83,6 +90,31 @@ const handleHealth = (config: ProxyConfig): Response =>
  * keep no `__VOID_PROXY_TOKEN`. Explicit body credentials still follow the
  * full check.
  */
+/**
+ * Platform-mode auth: the proxy renders a token with no project pin, so
+ * the runner's forward is the trust root — any non-empty body `projectId`
+ * is accepted when `aiToken` equals the platform token. The fleet
+ * env-identity fallback never applies here: a credential-less body on the
+ * platform proxy answers 400.
+ */
+const authenticatePlatformRequest = (
+  expectedToken: string,
+  projectId: string | undefined,
+  aiToken: string | undefined
+): { projectId: string } | { response: Response } => {
+  if (!projectId || !aiToken) {
+    return {
+      response: json({ error: "projectId and aiToken required" }, 400),
+    };
+  }
+
+  if (!timingSafeEqual(aiToken, expectedToken)) {
+    return { response: json({ error: "invalid project token" }, 403) };
+  }
+
+  return { projectId };
+};
+
 const authenticateProxyRequest = (
   env: Env,
   body: Record<string, unknown>,
@@ -92,6 +124,10 @@ const authenticateProxyRequest = (
   const aiToken = asString(body.aiToken);
   const expectedProjectId = env.__PROJECT_ID;
   const expectedToken = env.__VOID_PROXY_TOKEN;
+
+  if ((expectedProjectId ?? "") === "" && (expectedToken ?? "") !== "") {
+    return authenticatePlatformRequest(expectedToken ?? "", projectId, aiToken);
+  }
 
   if (
     allowEnvIdentity &&
@@ -258,8 +294,18 @@ export const handleFetch = async (
 
   // Cello's send_email binding calls the cohosted service binding with no
   // body credentials; identity is the fleet proxy's own rendered env, the
-  // same values authenticateProxyRequest pins every other route against.
+  // same values authenticateProxyRequest pins every other route against. The
+  // platform proxy renders no fleet identity, so Cello's send_email wire has
+  // nothing to pin to there: runner-originated mail enters through
+  // `/email/send` like every other project send.
   if (route._tag === "Send") {
+    if (
+      (env.__PROJECT_ID ?? "") === "" &&
+      (env.__VOID_PROXY_TOKEN ?? "") !== ""
+    ) {
+      return json({ error: "not available on the platform proxy" }, 403);
+    }
+
     return handleCelloEmailSend(env, config, body, deps);
   }
 

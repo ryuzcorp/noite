@@ -17,6 +17,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
     Json,
 };
+use base64::Engine as _;
 use chrono::{Datelike, Duration, SecondsFormat, TimeZone, Utc};
 use constant_time_eq::constant_time_eq;
 use serde::Deserialize;
@@ -518,7 +519,9 @@ pub async fn destinations_add_handler(
                     "email store unavailable".into(),
                 );
             }
-            if let Err(error) = send_verification_mail(&state, &app, &address, &token).await {
+            if let Err(error) =
+                send_verification_mail(&state, &app, &address, &token, &verification_op).await
+            {
                 tracing::warn!(error = %error, "email verification mail failed");
                 finish_verification_mail(&state, &app.id, &verification_op, false).await;
                 return err(
@@ -561,7 +564,9 @@ pub async fn destinations_add_handler(
                     "email store unavailable".into(),
                 );
             }
-            if let Err(error) = send_verification_mail(&state, &app, &address, &token).await {
+            if let Err(error) =
+                send_verification_mail(&state, &app, &address, &token, &verification_op).await
+            {
                 tracing::warn!(error = %error, "email verification mail failed");
                 finish_verification_mail(&state, &app.id, &verification_op, false).await;
                 return err(
@@ -1850,11 +1855,22 @@ async fn finish_verification_mail(
     }
 }
 
+#[cfg(test)]
+static TEST_PLATFORM_PROXY_URL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_test_platform_proxy_url(url: Option<String>) {
+    if let Ok(mut slot) = TEST_PLATFORM_PROXY_URL.lock() {
+        *slot = url;
+    }
+}
+
 async fn send_verification_mail(
     state: &AppState,
     app: &App,
     address: &str,
     token: &str,
+    operation_id: &str,
 ) -> Result<(), email::EmailError> {
     let from = email::platform_from(&state.config);
     if from.is_empty() {
@@ -1875,7 +1891,78 @@ async fn send_verification_mail(
         address = address,
         link = link,
     );
-    email::send_text(&state.config, &from, address, &subject, &text).await
+    // The single project send path: the runner builds the platform MIME and
+    // submits it through the platform proxy, which forwards to the send
+    // engine (`proxy_send_handler`, platform-token authed) — the same
+    // outcome shapes a runtime send reports. The verification reserve owns
+    // quotas/cooldowns/caps; the operation id rides as the idempotency key
+    // so a retried verification replays instead of resending.
+    let raw = email::build_text_mime(&from, address, &subject, &text)?;
+    let proxy_token =
+        crate::source::platform_proxy::platform_proxy_token(&state.pool, &state.config)
+            .await
+            .map_err(|_| email::EmailError::NotConfigured)?;
+    #[cfg(test)]
+    let public_base = TEST_PLATFORM_PROXY_URL
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone())
+        .unwrap_or_else(|| crate::source::platform::public_base(&state.config));
+    #[cfg(not(test))]
+    let public_base = crate::source::platform::public_base(&state.config);
+    let outcome: Value = reqwest::Client::new()
+        .post(format!("{public_base}/email/send"))
+        .header("content-type", "application/json")
+        .json(&serde_json::json!({
+            "projectId": app.id,
+            "aiToken": proxy_token,
+            "from": from,
+            "recipients": [address],
+            "mimeBase64": base64::engine::general_purpose::STANDARD.encode(&raw),
+            "idempotencyKey": operation_id,
+        }))
+        .send()
+        .await
+        .map_err(|error| email::EmailError::Smtp(format!("platform proxy send: {error}")))?
+        .json()
+        .await
+        .map_err(|error| email::EmailError::Smtp(format!("platform proxy reply: {error}")))?;
+    if outcome.get("ok").and_then(Value::as_bool) == Some(true) {
+        return Ok(());
+    }
+    Err(email::EmailError::Smtp(verification_failure_message(
+        &outcome,
+    )))
+}
+
+/// The human-readable refusal for a failed runner-originated send, mirroring
+/// the proxy's flattening: a top-level `{error, message}`, a bare string
+/// error, or the first failed delivery's nested error.
+fn verification_failure_message(outcome: &Value) -> String {
+    if let Some(error) = outcome.get("error") {
+        if let Some(message) = error.get("message").and_then(Value::as_str) {
+            return message.to_string();
+        }
+        if let Some(code) = error.as_str() {
+            return code.to_string();
+        }
+    }
+    if let Some(deliveries) = outcome.get("deliveries").and_then(Value::as_array) {
+        for delivery in deliveries {
+            let failed = delivery.get("ok").and_then(Value::as_bool) == Some(false);
+            if !failed {
+                continue;
+            }
+            if let Some(message) = delivery
+                .get("error")
+                .and_then(|error| error.get("message"))
+                .and_then(Value::as_str)
+            {
+                return message.to_string();
+            }
+        }
+    }
+    "email delivery was refused".to_string()
 }
 
 /// When a project was created by a principal whose `display` is not an
@@ -1970,7 +2057,8 @@ pub(crate) async fn ensure_creator_destination(state: &AppState, app: &App, prin
     }
     if email_enabled(state) {
         if let Ok(verification_op) = reserve_verification_mail(state, app, &creator_email).await {
-            match send_verification_mail(state, app, &creator_email, &token).await {
+            match send_verification_mail(state, app, &creator_email, &token, &verification_op).await
+            {
                 Ok(()) => finish_verification_mail(state, &app.id, &verification_op, true).await,
                 Err(error) => {
                     tracing::warn!(error = %error, address = %creator_email, "email creator verification mail failed");
@@ -2418,15 +2506,8 @@ pub async fn proxy_send_handler(
         .and_then(|value| value.to_str().ok())
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let expected = match stored_proxy_token(&state, &app.id, environment_id).await {
-        Ok(Some(value)) => value,
-        Ok(None) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": "proxy not configured" })),
-            )
-                .into_response()
-        }
+    let fleet = match stored_proxy_token(&state, &app.id, environment_id).await {
+        Ok(value) => value,
         Err(e) => {
             tracing::error!(error = %e, "email proxy token read failed");
             return (
@@ -2436,12 +2517,36 @@ pub async fn proxy_send_handler(
                 .into_response();
         }
     };
-    if !constant_time_eq(token.as_bytes(), expected.as_bytes()) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": "invalid project token" })),
-        )
-            .into_response();
+    // Either the fleet's own proxy token (runtime sends through the
+    // cohosted proxy) or the platform proxy token (runner-originated sends
+    // through the platform proxy): both pin to the app, and the platform
+    // token additionally marks the send as runner-pre-authorized — quotas
+    // and verification state were settled by the verification reserve, so
+    // the platform engine below skips admission and quota re-checks. The
+    // fleet lookup runs first so a project that never deployed (no fleet
+    // token row yet) still verifies through the platform token.
+    let platform_token =
+        crate::source::platform_proxy::platform_proxy_token(&state.pool, &state.config)
+            .await
+            .ok();
+    let runner_originated = platform_token
+        .as_deref()
+        .is_some_and(|platform| constant_time_eq(token.as_bytes(), platform.as_bytes()));
+    if !runner_originated {
+        let Some(expected) = fleet else {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "proxy not configured" })),
+            )
+                .into_response();
+        };
+        if !constant_time_eq(token.as_bytes(), expected.as_bytes()) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "invalid project token" })),
+            )
+                .into_response();
+        }
     }
 
     if !email_enabled(&state) {
@@ -2459,7 +2564,191 @@ pub async fn proxy_send_handler(
         );
     };
 
+    if runner_originated {
+        return handle_platform_send(&state, &app, object).await;
+    }
     handle_send(&state, &app, object).await
+}
+
+/// One recipient's provider outcome, shared by the runtime send engine and
+/// the runner-originated platform engine below.
+enum Delivery {
+    Accepted { message_id: String },
+    Rejected { code: String, message: String },
+    Failed { code: String, message: String },
+    Unknown { code: String, message: String },
+}
+
+/// The Void runtime outcome shape both engines answer: `{ok: true, ids,
+/// operationId}` when every recipient was accepted, `{ok: false,
+/// deliveries, operationId}` otherwise. The platform proxy forwards the
+/// body verbatim, so runner-originated sends report the same shapes a
+/// runtime send would.
+fn send_outcome_body(operation_id: &str, deliveries: &[(&Mailbox, Delivery)]) -> Value {
+    let all_accepted = deliveries
+        .iter()
+        .all(|(_, delivery)| matches!(delivery, Delivery::Accepted { .. }));
+    if all_accepted {
+        let ids: Vec<Value> = deliveries
+            .iter()
+            .map(|(recipient, delivery)| match delivery {
+                Delivery::Accepted { message_id } => json!({
+                    "recipient": recipient.address,
+                    "messageId": message_id,
+                    "state": "provider_accepted",
+                }),
+                _ => Value::Null,
+            })
+            .collect();
+        json!({ "ok": true, "ids": ids, "operationId": operation_id })
+    } else {
+        let deliveries_json: Vec<Value> = deliveries
+            .iter()
+            .map(|(recipient, delivery)| match delivery {
+                Delivery::Accepted { message_id } => json!({
+                    "recipient": recipient.address,
+                    "ok": true,
+                    "messageId": message_id,
+                    "state": "provider_accepted",
+                }),
+                Delivery::Rejected { code, message } => json!({
+                    "recipient": recipient.address,
+                    "ok": false,
+                    "error": { "code": code, "message": message },
+                    "state": "rejected",
+                }),
+                Delivery::Failed { code, message } => json!({
+                    "recipient": recipient.address,
+                    "ok": false,
+                    "error": { "code": code, "message": message },
+                    "state": "failed",
+                }),
+                Delivery::Unknown { code, message } => json!({
+                    "recipient": recipient.address,
+                    "ok": false,
+                    "error": { "code": code, "message": message },
+                    "state": "outcome_unknown",
+                }),
+            })
+            .collect();
+        json!({
+            "ok": false,
+            "deliveries": deliveries_json,
+            "operationId": operation_id,
+        })
+    }
+}
+
+/// Idempotency lookup shared by both engines: expire old keys, then replay
+/// a stored outcome, report a pending send as unknown, or refuse a key
+/// whose content changed. `Ok(None)` = fresh key, the caller reserves it.
+/// Runs inside the caller's reservation transaction so a concurrent retry
+/// sees the committed row instead of double-sending.
+async fn check_send_idempotency(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    app_id: &str,
+    operation_key: &str,
+    digest: &str,
+    now_iso: &str,
+) -> Result<Option<Response>, Box<Response>> {
+    let _ = sqlx::query("DELETE FROM email_idempotency WHERE project_id = ? AND expires_at <= ?")
+        .bind(app_id)
+        .bind(now_iso)
+        .execute(&mut **tx)
+        .await;
+    let stored: Option<(String, String, i64, String)> = match sqlx::query_as(
+        "SELECT digest, body_json, status, operation_id FROM email_idempotency \
+         WHERE project_id = ? AND idem_key = ?",
+    )
+    .bind(app_id)
+    .bind(operation_key)
+    .fetch_optional(&mut **tx)
+    .await
+    {
+        Ok(row) => row,
+        Err(e) => {
+            tracing::error!(error = %e, "email idempotency read failed");
+            return Err(Box::new(body_error(
+                "UPSTREAM_ERROR",
+                "email idempotency store unavailable",
+                StatusCode::SERVICE_UNAVAILABLE,
+            )));
+        }
+    };
+    if let Some((stored_digest, body_json, status, stored_operation)) = stored {
+        if stored_digest != digest {
+            return Ok(Some(body_error(
+                "IDEMPOTENCY_CONFLICT",
+                "idempotency key has different content",
+                StatusCode::CONFLICT,
+            )));
+        }
+        if status == 202 {
+            return Ok(Some(body_error_with_op(
+                "OUTCOME_UNKNOWN",
+                "email send outcome is unknown; inspect email logs before retrying",
+                StatusCode::BAD_GATEWAY,
+                Some(&stored_operation),
+            )));
+        }
+        let body_value: Value = serde_json::from_str(&body_json).unwrap_or(Value::Null);
+        return Ok(Some(
+            (
+                StatusCode::from_u16(status as u16).unwrap_or(StatusCode::OK),
+                Json(body_value),
+            )
+                .into_response(),
+        ));
+    }
+    Ok(None)
+}
+
+/// One stored send outcome: the idempotency key, payload digest and outcome
+/// body both engines record after submitting.
+struct SendOutcome<'a> {
+    app_id: &'a str,
+    operation_key: &'a str,
+    digest: &'a str,
+    operation_id: &'a str,
+    body: &'a Value,
+    now: chrono::DateTime<Utc>,
+    now_iso: &'a str,
+}
+
+/// Store one send outcome for 30 days so a retry with the same key replays
+/// it without another provider submission (best effort after a real send).
+async fn store_send_outcome(state: &AppState, outcome: &SendOutcome<'_>) {
+    let SendOutcome {
+        app_id,
+        operation_key,
+        digest,
+        operation_id,
+        body,
+        now,
+        now_iso,
+    } = outcome;
+    let idem_expires = iso_after(*now, Duration::days(IDEMPOTENCY_TTL_DAYS));
+    if let Err(e) = sqlx::query(
+        "INSERT INTO email_idempotency \
+         (project_id, idem_key, digest, status, body_json, operation_id, created_at, expires_at) \
+         VALUES (?, ?, ?, 200, ?, ?, ?, ?) \
+         ON CONFLICT (project_id, idem_key) DO UPDATE SET \
+           digest = excluded.digest, status = excluded.status, body_json = excluded.body_json, \
+           operation_id = excluded.operation_id, created_at = excluded.created_at, \
+           expires_at = excluded.expires_at",
+    )
+    .bind(app_id)
+    .bind(operation_key)
+    .bind(digest)
+    .bind(body.to_string())
+    .bind(operation_id)
+    .bind(now_iso)
+    .bind(&idem_expires)
+    .execute(&state.pool)
+    .await
+    {
+        tracing::warn!(error = %e, "email idempotency store failed");
+    }
 }
 
 async fn handle_send(state: &AppState, app: &App, body: &Map<String, Value>) -> Response {
@@ -2601,54 +2890,10 @@ async fn handle_send(state: &AppState, app: &App, body: &Map<String, Value>) -> 
             );
         }
     };
-    let expires_old_cutoff = now_iso.clone();
-    let _ = sqlx::query("DELETE FROM email_idempotency WHERE project_id = ? AND expires_at <= ?")
-        .bind(&app.id)
-        .bind(&expires_old_cutoff)
-        .execute(&mut *tx)
-        .await;
-    let stored: Option<(String, String, i64, String)> = match sqlx::query_as(
-        "SELECT digest, body_json, status, operation_id FROM email_idempotency \
-         WHERE project_id = ? AND idem_key = ?",
-    )
-    .bind(&app.id)
-    .bind(&operation_key)
-    .fetch_optional(&mut *tx)
-    .await
-    {
-        Ok(row) => row,
-        Err(e) => {
-            tracing::error!(error = %e, "email idempotency read failed");
-            return body_error(
-                "UPSTREAM_ERROR",
-                "email idempotency store unavailable",
-                StatusCode::SERVICE_UNAVAILABLE,
-            );
-        }
-    };
-    if let Some((stored_digest, body_json, status, stored_operation)) = stored {
-        drop(tx);
-        if stored_digest != digest {
-            return body_error(
-                "IDEMPOTENCY_CONFLICT",
-                "idempotency key has different content",
-                StatusCode::CONFLICT,
-            );
-        }
-        if status == 202 {
-            return body_error_with_op(
-                "OUTCOME_UNKNOWN",
-                "email send outcome is unknown; inspect email logs before retrying",
-                StatusCode::BAD_GATEWAY,
-                Some(&stored_operation),
-            );
-        }
-        let body_value: Value = serde_json::from_str(&body_json).unwrap_or(Value::Null);
-        return (
-            StatusCode::from_u16(status as u16).unwrap_or(StatusCode::OK),
-            Json(body_value),
-        )
-            .into_response();
+    match check_send_idempotency(&mut tx, &app.id, &operation_key, &digest, &now_iso).await {
+        Ok(Some(replay)) => return replay,
+        Ok(None) => {}
+        Err(unavailable) => return *unavailable,
     }
 
     // Quota: count this project's sent attempts in the UTC month and the
@@ -2875,12 +3120,6 @@ async fn handle_send(state: &AppState, app: &App, body: &Map<String, Value>) -> 
         }
     };
 
-    enum Delivery {
-        Accepted { message_id: String },
-        Rejected { code: String, message: String },
-        Failed { code: String, message: String },
-        Unknown { code: String, message: String },
-    }
     let deliveries: Vec<(&Mailbox, Delivery)> = recipients
         .iter()
         .map(|recipient| {
@@ -2948,82 +3187,229 @@ async fn handle_send(state: &AppState, app: &App, body: &Map<String, Value>) -> 
         }
     }
 
-    let all_accepted = deliveries
-        .iter()
-        .all(|(_, delivery)| matches!(delivery, Delivery::Accepted { .. }));
-    let body_value = if all_accepted {
-        let ids: Vec<Value> = deliveries
-            .iter()
-            .map(|(recipient, delivery)| match delivery {
-                Delivery::Accepted { message_id } => json!({
-                    "recipient": recipient.address,
-                    "messageId": message_id,
-                    "state": "provider_accepted",
-                }),
-                _ => Value::Null,
-            })
-            .collect();
-        json!({ "ok": true, "ids": ids, "operationId": operation_id })
-    } else {
-        let deliveries_json: Vec<Value> = deliveries
-            .iter()
-            .map(|(recipient, delivery)| match delivery {
-                Delivery::Accepted { message_id } => json!({
-                    "recipient": recipient.address,
-                    "ok": true,
-                    "messageId": message_id,
-                    "state": "provider_accepted",
-                }),
-                Delivery::Rejected { code, message } => json!({
-                    "recipient": recipient.address,
-                    "ok": false,
-                    "error": { "code": code, "message": message },
-                    "state": "rejected",
-                }),
-                Delivery::Failed { code, message } => json!({
-                    "recipient": recipient.address,
-                    "ok": false,
-                    "error": { "code": code, "message": message },
-                    "state": "failed",
-                }),
-                Delivery::Unknown { code, message } => json!({
-                    "recipient": recipient.address,
-                    "ok": false,
-                    "error": { "code": code, "message": message },
-                    "state": "outcome_unknown",
-                }),
-            })
-            .collect();
-        json!({
-            "ok": false,
-            "deliveries": deliveries_json,
-            "operationId": operation_id,
-        })
+    let body_value = send_outcome_body(&operation_id, &deliveries);
+    store_send_outcome(
+        state,
+        &SendOutcome {
+            app_id: &app.id,
+            operation_key: &operation_key,
+            digest: &digest,
+            operation_id: &operation_id,
+            body: &body_value,
+            now,
+            now_iso: &now_iso,
+        },
+    )
+    .await;
+    Json(body_value).into_response()
+}
+
+/// Runner-originated project sends (platform-token authed): the verification
+/// reserve already settled quotas, cooldowns, caps and its own log rows, so
+/// this engine skips admission and quota re-checks and writes no attempt
+/// rows — but it keeps the shared pieces: MIME/recipient validation,
+/// idempotency replay, the operator relay submit and the Void outcome
+/// shapes. The sender must be the platform's own sender: runner
+/// pre-authorization covers platform mail only, never a project sender.
+async fn handle_platform_send(state: &AppState, app: &App, body: &Map<String, Value>) -> Response {
+    let from = as_str_option(body.get("from")).filter(|v| !v.trim().is_empty());
+    let mime_base64 = as_str_option(body.get("mimeBase64")).filter(|v| !v.is_empty());
+    let Some(recipients_raw) = body.get("recipients").and_then(Value::as_array) else {
+        return body_error("UPSTREAM_ERROR", "invalid body", StatusCode::BAD_REQUEST);
     };
-    // Store the outcome for 30 days so a retry with the same key replays it
-    // without another provider submission (best effort after a real send).
-    let idem_expires = iso_after(now, Duration::days(IDEMPOTENCY_TTL_DAYS));
+    let caller_key = as_str_option(body.get("idempotencyKey"));
+    if let Some(key) = caller_key {
+        if key.is_empty() || key.len() > 128 || !key.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+            return body_error(
+                "INVALID_TO",
+                "invalid idempotency key",
+                StatusCode::BAD_REQUEST,
+            );
+        }
+    }
+    let request_id = as_str_option(body.get("requestId"));
+    let operation_key = caller_key
+        .map(str::to_string)
+        .or_else(|| {
+            request_id
+                .filter(|id| {
+                    !id.is_empty()
+                        && id.len() <= 128
+                        && id.bytes().all(|b| (0x20..=0x7e).contains(&b))
+                })
+                .map(str::to_string)
+        })
+        .unwrap_or_else(models::new_id);
+
+    let (Some(from), Some(mime_base64)) = (from, mime_base64) else {
+        return body_error("UPSTREAM_ERROR", "invalid body", StatusCode::BAD_REQUEST);
+    };
+    if recipients_raw.len() > email::MAX_RECIPIENTS {
+        return body_error(
+            "INVALID_TO",
+            format!(
+                "too many recipients (max {}, got {})",
+                email::MAX_RECIPIENTS,
+                recipients_raw.len()
+            ),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        );
+    }
+    let platform_sender = email::platform_from(&state.config).to_ascii_lowercase();
+    if from.trim().to_ascii_lowercase() != platform_sender {
+        return body_error(
+            "INVALID_FROM",
+            "runner-originated sends must use the platform sender",
+            StatusCode::FORBIDDEN,
+        );
+    }
+    let recipients = match normalize_recipients(recipients_raw) {
+        Ok(recipients) => recipients,
+        Err(refusal) => return refusal.into_response(None),
+    };
+    let raw = match email::validate_mime(mime_base64) {
+        Ok(raw) => raw,
+        Err(refusal) => {
+            let (status, code, message) = refusal.into();
+            return body_error(code, message, status);
+        }
+    };
+
+    let digest = payload_digest(&platform_sender, &recipients, &raw);
+    let operation_id = models::new_id();
+    let now = Utc::now();
+    let now_iso = now.to_rfc3339_opts(SecondsFormat::Millis, true);
+    let mut tx = match crate::authority::begin_immediate(&state.pool).await {
+        Ok(tx) => tx,
+        Err(e) => {
+            tracing::error!(error = %e, "email platform send transaction failed");
+            return body_error(
+                "UPSTREAM_ERROR",
+                "email admission unavailable",
+                StatusCode::SERVICE_UNAVAILABLE,
+            );
+        }
+    };
+    match check_send_idempotency(&mut tx, &app.id, &operation_key, &digest, &now_iso).await {
+        Ok(Some(replay)) => return replay,
+        Ok(None) => {}
+        Err(unavailable) => return *unavailable,
+    }
+    let pending_expires = iso_after(now, Duration::days(IDEMPOTENCY_TTL_DAYS));
     if let Err(e) = sqlx::query(
         "INSERT INTO email_idempotency \
          (project_id, idem_key, digest, status, body_json, operation_id, created_at, expires_at) \
-         VALUES (?, ?, ?, 200, ?, ?, ?, ?) \
-         ON CONFLICT (project_id, idem_key) DO UPDATE SET \
-           digest = excluded.digest, status = excluded.status, body_json = excluded.body_json, \
-           operation_id = excluded.operation_id, created_at = excluded.created_at, \
-           expires_at = excluded.expires_at",
+         VALUES (?, ?, ?, 202, '', ?, ?, ?)",
     )
     .bind(&app.id)
     .bind(&operation_key)
     .bind(&digest)
-    .bind(body_value.to_string())
     .bind(&operation_id)
     .bind(&now_iso)
-    .bind(&idem_expires)
-    .execute(&state.pool)
+    .bind(&pending_expires)
+    .execute(&mut *tx)
     .await
     {
-        tracing::warn!(error = %e, "email idempotency store failed");
+        tracing::error!(error = %e, "email platform idempotency reserve failed");
+        return body_error(
+            "UPSTREAM_ERROR",
+            "email admission unavailable",
+            StatusCode::SERVICE_UNAVAILABLE,
+        );
     }
+    if let Err(e) = tx.commit().await {
+        tracing::error!(error = %e, "email platform reservation commit failed");
+        return body_error(
+            "UPSTREAM_ERROR",
+            "email admission unavailable",
+            StatusCode::SERVICE_UNAVAILABLE,
+        );
+    }
+
+    let params = match email::smtp_params(&state.config) {
+        Some(params) => params,
+        None => {
+            return body_error_with_op(
+                "UPSTREAM_ERROR",
+                "email sending is not configured",
+                StatusCode::BAD_GATEWAY,
+                Some(&operation_id),
+            );
+        }
+    };
+    let admitted: Vec<String> = recipients
+        .iter()
+        .map(|recipient| recipient.address.clone())
+        .collect();
+    let outcomes: Vec<email::RecipientOutcome> = match tokio::time::timeout(
+        email::SMTP_TOTAL_DEADLINE,
+        email::smtp_submit(&params, &platform_sender, &admitted, &raw),
+    )
+    .await
+    {
+        Ok(outcomes) => outcomes,
+        Err(_) => admitted
+            .iter()
+            .map(|recipient| email::RecipientOutcome {
+                recipient: recipient.clone(),
+                ok: false,
+                message_id: None,
+                state: Some("outcome_unknown".to_string()),
+                code: Some("OUTCOME_UNKNOWN".to_string()),
+                message: Some("email delivery deadline exceeded; outcome unknown".to_string()),
+            })
+            .collect(),
+    };
+    let by_recipient: HashMap<String, &email::RecipientOutcome> = outcomes
+        .iter()
+        .map(|outcome| (outcome.recipient.clone(), outcome))
+        .collect();
+    let deliveries: Vec<(&Mailbox, Delivery)> = recipients
+        .iter()
+        .map(|recipient| {
+            let delivery = match by_recipient.get(&recipient.address) {
+                Some(outcome) if outcome.ok => Delivery::Accepted {
+                    message_id: outcome.message_id.clone().unwrap_or_default(),
+                },
+                Some(outcome) => {
+                    let code = outcome
+                        .code
+                        .clone()
+                        .unwrap_or_else(|| "UPSTREAM_ERROR".to_string());
+                    let message = outcome
+                        .message
+                        .clone()
+                        .unwrap_or_else(|| "email submission failed".to_string());
+                    if outcome.state.as_deref() == Some("outcome_unknown") {
+                        Delivery::Unknown { code, message }
+                    } else {
+                        Delivery::Failed { code, message }
+                    }
+                }
+                None => Delivery::Unknown {
+                    code: "OUTCOME_UNKNOWN".to_string(),
+                    message: "provider outcome unknown; inspect email logs before retrying"
+                        .to_string(),
+                },
+            };
+            (recipient, delivery)
+        })
+        .collect();
+
+    let body_value = send_outcome_body(&operation_id, &deliveries);
+    store_send_outcome(
+        state,
+        &SendOutcome {
+            app_id: &app.id,
+            operation_key: &operation_key,
+            digest: &digest,
+            operation_id: &operation_id,
+            body: &body_value,
+            now,
+            now_iso: &now_iso,
+        },
+    )
+    .await;
     Json(body_value).into_response()
 }
 
@@ -3982,6 +4368,58 @@ mod tests {
         }
     }
 
+    /// Serializes the verification-mail tests: the platform base override
+    /// is process-global, so the fakes below must never overlap.
+    static PLATFORM_PROXY_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Fake platform proxy for verification-mail tests: serves `/email/send`
+    /// by calling the real [`super::proxy_send_handler`] in-process, so a
+    /// runner-originated send exercises the full platform loop (runner →
+    /// proxy → engine → stub SMTP) without a Cello node. Dropping the
+    /// guard aborts the server and clears the base override. Hold
+    /// [`PLATFORM_PROXY_TEST_LOCK`] for the whole test.
+    struct PlatformProxyGuard {
+        _server: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for PlatformProxyGuard {
+        fn drop(&mut self) {
+            self._server.abort();
+            super::set_test_platform_proxy_url(None);
+        }
+    }
+
+    async fn start_platform_proxy(state: &AppState) -> PlatformProxyGuard {
+        crate::credentials::cache_operator_token_for_test("platform-proxy", "test-platform-token");
+        let handler_state = state.clone();
+        let app = axum::Router::new().route(
+            "/email/send",
+            axum::routing::post(
+                move |headers: axum::http::HeaderMap, body: axum::body::Bytes| async move {
+                    super::proxy_send_handler(State(handler_state.clone()), headers, body).await
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake platform proxy");
+        let addr = listener.local_addr().expect("fake proxy addr");
+        let base = format!("http://{addr}");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        // The bind is done but the accept loop may not be: wait for the
+        // port to answer before the test's first send.
+        for _ in 0..1000 {
+            if tokio::net::TcpStream::connect(addr).await.is_ok() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        super::set_test_platform_proxy_url(Some(base));
+        PlatformProxyGuard { _server: server }
+    }
+
     async fn start_sink() -> Sink {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind sink");
         let port = listener.local_addr().expect("sink addr").port();
@@ -4222,8 +4660,10 @@ mod tests {
 
     #[tokio::test]
     async fn allow_verifies_then_sends_and_creator_fallback_registers_on_first_allow() {
+        let _lock = PLATFORM_PROXY_TEST_LOCK.lock().await;
         let sink = start_sink().await;
         let (state, _) = test_state(Some(sink.port), EmailRecipientsPolicy::Verified).await;
+        let _proxy = start_platform_proxy(&state).await;
         insert_app(&state, "app_1", "app-one").await;
         sqlx::query("INSERT INTO principal (id, kind, display, created_at) VALUES ('owner', 'operator', 'Operator Name', ?)")
             .bind(now_iso())
@@ -4293,8 +4733,10 @@ mod tests {
 
     #[tokio::test]
     async fn creator_display_email_registers_at_project_creation() {
+        let _lock = PLATFORM_PROXY_TEST_LOCK.lock().await;
         let sink = start_sink().await;
         let (state, _) = test_state(Some(sink.port), EmailRecipientsPolicy::Verified).await;
+        let _proxy = start_platform_proxy(&state).await;
         insert_app(&state, "app_1", "app-one").await;
         sqlx::query("INSERT INTO principal (id, kind, display, created_at) VALUES ('owner', 'operator', 'Owner@Example.ORG', ?)")
             .bind(now_iso())
@@ -4777,8 +5219,10 @@ mod tests {
 
     #[tokio::test]
     async fn verification_mail_cooldown_and_fragment_confirm_page() {
+        let _lock = PLATFORM_PROXY_TEST_LOCK.lock().await;
         let sink = start_sink().await;
         let (state, _) = test_state(Some(sink.port), EmailRecipientsPolicy::Verified).await;
+        let _proxy = start_platform_proxy(&state).await;
         insert_app(&state, "app_1", "app-one").await;
         let (status, added) = body_json(
             destinations_add_handler(

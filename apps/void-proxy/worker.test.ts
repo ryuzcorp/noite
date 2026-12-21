@@ -138,6 +138,62 @@ describe("auth", () => {
   });
 });
 
+describe("platform proxy auth", () => {
+  // The platform proxy renders a token with no project pin: the runner's
+  // forward is the trust root, so any project is accepted with the token.
+  const platformEnv = makeEnv({ ISR_CACHE: new FakeKv(), __PROJECT_ID: "" });
+
+  test("accepts any project with the platform token", async () => {
+    // A project the proxy was never rendered for: platform mode pins nothing.
+    const { status, json } = await post(
+      "/revalidate",
+      { all: true, projectId: "proj_other_app" },
+      platformEnv
+    );
+
+    expect(status).toBe(200);
+    expect(json).toEqual({ ok: true, purged: 0 });
+  });
+
+  test("wrong platform token is a 403", async () => {
+    const res = await handleFetch(
+      authed("/revalidate", {
+        aiToken: "wrong-token-value-here!!",
+        projectId: "proj_other_app",
+      }),
+      platformEnv
+    );
+
+    expect(res.status).toBe(403);
+    expect(await res.json()).toEqual({ error: "invalid project token" });
+  });
+
+  test("credential-less body has no env identity to fall back to: 400", async () => {
+    const res = await handleFetch(authed("/revalidate", {}), platformEnv);
+
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({
+      error: "projectId and aiToken required",
+    });
+  });
+
+  test("Cello send_email wire is refused without a fleet identity: 403", async () => {
+    const res = await handleFetch(
+      authed("/send", {
+        from: "app@example.com",
+        raw: "aGVsbG8=",
+        to: ["to@example.com"],
+      }),
+      platformEnv
+    );
+
+    expect(res.status).toBe(403);
+    expect(await res.json()).toEqual({
+      error: "not available on the platform proxy",
+    });
+  });
+});
+
 describe("routing", () => {
   test("GET /health reports configured bindings", async () => {
     const env = makeEnv({
@@ -647,7 +703,6 @@ describe("/revalidate edge purge", () => {
       "src/ai.ts",
       "src/ai-models.ts",
       "src/ai-markdown.ts",
-      "src/bridge.ts",
     ];
 
     const sources = await Promise.all(
