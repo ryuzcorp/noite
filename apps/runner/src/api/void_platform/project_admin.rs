@@ -67,7 +67,9 @@ mod tests {
         chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
     }
 
-    async fn test_state() -> AppState {
+    async fn test_state() -> (AppState, crate::transfer::fakenode::FakeNode) {
+        // Project create/delete publish through the platform node, so the
+        // harness carries the hermetic fake (ports pointed at it).
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
@@ -83,7 +85,10 @@ mod tests {
         super::super::schema::apply_schema(&pool)
             .await
             .expect("void schema");
+        let node = crate::transfer::fakenode::FakeNode::spawn().await;
         let mut cfg = crate::config::config_for_tests();
+        cfg.source_listen_port = node.port();
+        cfg.source_internal_port = node.port();
         cfg.work_dir = std::env::temp_dir()
             .join(format!("void-admin-test-{}", crate::models::new_id()))
             .to_string_lossy()
@@ -115,7 +120,7 @@ mod tests {
         };
         insert_app(&state, "app_1", "void-test").await;
         insert_app(&state, "app_2", "void-other").await;
-        state
+        (state, node)
     }
 
     async fn insert_app(state: &AppState, id: &str, slug: &str) {
@@ -207,7 +212,7 @@ mod tests {
 
     #[tokio::test]
     async fn flag_set_refusal_and_scopes() {
-        let state = test_state().await;
+        let (state, _node) = test_state().await;
         let deployer = mint(
             &state,
             "deployer",
@@ -292,7 +297,7 @@ mod tests {
 
     #[tokio::test]
     async fn project_delete_requires_instance_projects_grant_and_void_marker() {
-        let state = test_state().await;
+        let (state, _node) = test_state().await;
         let project_deployer = mint(
             &state,
             "proj",

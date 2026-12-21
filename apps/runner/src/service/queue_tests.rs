@@ -208,16 +208,22 @@ async fn an_environment_deploy_records_a_redeploy() {
         ],
     )
     .await;
+    let sha = git(&work, &["rev-parse", "pr-9"]).await.trim().to_string();
     git(
-        &work,
+        &bare,
         &[
-            "push",
+            "fetch",
             "-q",
-            bare.to_str().expect("mirror path"),
-            "pr-9:pr-9",
+            work.to_str().expect("work path"),
+            "pr-9:refs/heads/pr-9",
         ],
     )
     .await;
+    // The mirror syncs from the node, so the branch the deploy resolves
+    // must live there.
+    crate::git::forge::publish_refname(&h.state, &app, "refs/heads/pr-9", None, Some(&sha))
+        .await
+        .expect("publish pr-9");
 
     let (deploy_id, sha) =
         crate::service::environments::deploy(&h.state, &app.id, &env.id, Some("push"), None)

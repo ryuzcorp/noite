@@ -175,10 +175,16 @@ mod tests {
         .unwrap_or_else(|e| panic!("git {args:?}: {e:#}"))
     }
 
-    /// A bare push mirror carrying `branch` at a fresh commit, the way a
-    /// native-git push leaves it. Returns the tip SHA.
-    async fn seed_branch(harness: &Harness, slug: &str, branch: &str) -> String {
-        let bare = crate::git::git_http::http_bare(&harness.state.config, slug);
+    /// The branch published to the platform node through the server-side
+    /// CAS path, the way a native-git push leaves it after the proxy. The
+    /// mirror syncs from the node, so a direct mirror write would not
+    /// survive the read. Returns the tip SHA.
+    async fn seed_branch(
+        harness: &Harness,
+        app: &crate::models::App,
+        branch: &str,
+    ) -> String {
+        let bare = crate::git::git_http::http_bare(&harness.state.config, &app.slug);
         let work = harness.dir.join(format!("work-{branch}"));
         std::fs::create_dir_all(&work).expect("worktree");
         std::fs::write(work.join("index.ts"), "export const a = 1;\n").expect("source");
@@ -186,6 +192,10 @@ mod tests {
         git(&work, &["add", "-A"]).await;
         git(&work, &["commit", "-qm", "init"]).await;
         git(&work, &["branch", "-q", branch]).await;
+        let sha = git(&work, &["rev-parse", branch])
+            .await
+            .trim()
+            .to_string();
         std::fs::create_dir_all(bare.parent().expect("mirror parent")).expect("mirror parent");
         git(
             &harness.dir,
@@ -199,19 +209,20 @@ mod tests {
         )
         .await;
         git(
-            &work,
+            &bare,
             &[
-                "push",
+                "fetch",
                 "-q",
-                bare.to_str().expect("mirror path"),
+                work.to_str().expect("work path"),
                 &format!("{branch}:refs/heads/{branch}"),
             ],
         )
         .await;
-        git(&bare, &["rev-parse", &format!("refs/heads/{branch}")])
+        let refname = format!("refs/heads/{branch}");
+        crate::git::forge::publish_refname(&harness.state, app, &refname, None, Some(&sha))
             .await
-            .trim()
-            .to_string()
+            .expect("publish branch");
+        sha
     }
 
     #[tokio::test]
@@ -245,7 +256,7 @@ mod tests {
     async fn create_is_idempotent_and_queues_the_tip() {
         let harness = Harness::new().await;
         let app = harness.seed_app("prev-idem").await;
-        let tip = seed_branch(&harness, &app.slug, "feat").await;
+        let tip = seed_branch(&harness, &app, "feat").await;
         let access = project_access(&app.id);
         // A bare branch name resolves to its refs/heads/ ref.
         let first =
@@ -305,7 +316,7 @@ mod tests {
     async fn concurrent_create_makes_one_environment() {
         let harness = Harness::new().await;
         let app = harness.seed_app("prev-race").await;
-        seed_branch(&harness, &app.slug, "feat").await;
+        seed_branch(&harness, &app, "feat").await;
         let access = project_access(&app.id);
         let (first, second) = tokio::join!(
             crate::service::environments::ensure_preview_environment(
@@ -342,8 +353,8 @@ mod tests {
     async fn recreate_at_the_cap_still_reports_the_tip() {
         let harness = Harness::with_config(|cfg| cfg.max_environments_per_app = 1).await;
         let app = harness.seed_app("prev-cap").await;
-        seed_branch(&harness, &app.slug, "feat").await;
-        seed_branch(&harness, &app.slug, "other").await;
+        seed_branch(&harness, &app, "feat").await;
+        seed_branch(&harness, &app, "other").await;
         let access = project_access(&app.id);
         crate::service::environments::create_preview(&harness.state, &access, &app.id, "feat")
             .await
@@ -406,7 +417,7 @@ mod tests {
     async fn create_rejects_production_and_unknown_refs() {
         let harness = Harness::new().await;
         let app = harness.seed_app("prev-refs").await;
-        seed_branch(&harness, &app.slug, "feat").await;
+        seed_branch(&harness, &app, "feat").await;
         let access = project_access(&app.id);
         for bad in [
             "production",
@@ -459,7 +470,7 @@ mod tests {
         let harness = Harness::new().await;
         let app = harness.seed_app("prev-del-scope").await;
         let other = harness.seed_app("prev-del-other").await;
-        let tip = seed_branch(&harness, &app.slug, "feat").await;
+        let tip = seed_branch(&harness, &app, "feat").await;
         let created = crate::service::environments::create_preview(
             &harness.state,
             &project_access(&app.id),
@@ -550,7 +561,7 @@ mod tests {
         // The create provisioned the environment row itself; the delete
         // tears that row down, then the target row and attempts; a second
         // delete reads 404.
-        let tip = seed_branch(&harness, &app.slug, "feat").await;
+        let tip = seed_branch(&harness, &app, "feat").await;
         let created =
             crate::service::environments::create_preview(&harness.state, &access, &app.id, "feat")
                 .await
@@ -620,7 +631,7 @@ mod tests {
     async fn list_previews_excludes_production() {
         let harness = Harness::new().await;
         let app = harness.seed_app("prev-list").await;
-        seed_branch(&harness, &app.slug, "feat").await;
+        seed_branch(&harness, &app, "feat").await;
         crate::service::environments::create_preview(
             &harness.state,
             &project_access(&app.id),

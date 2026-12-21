@@ -21,7 +21,9 @@ fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
-async fn operator_test_state() -> AppState {
+async fn operator_test_state() -> (AppState, crate::transfer::fakenode::FakeNode) {
+    // Project create/delete publish through the platform node, so the
+    // harness carries the hermetic fake (ports pointed at it).
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
         .connect("sqlite::memory:")
@@ -45,14 +47,17 @@ async fn operator_test_state() -> AppState {
         .execute(&pool)
         .await
         .expect("metrics schema");
+    let node = crate::transfer::fakenode::FakeNode::spawn().await;
     let mut cfg = crate::config::config_for_tests();
+    cfg.source_listen_port = node.port();
+    cfg.source_internal_port = node.port();
     cfg.work_dir = std::env::temp_dir()
         .join(format!("void-operator-test-{}", models::new_id()))
         .to_string_lossy()
         .into_owned();
     let (tip_tx, _tip_rx) = crate::git::tips::channel();
     let (log_notify, _log_rx) = tokio::sync::watch::channel(0u64);
-    AppState {
+    let state = AppState {
         pool,
         config: std::sync::Arc::new(cfg),
         procs: crate::fleet::supervisor::new_procs(),
@@ -74,7 +79,8 @@ async fn operator_test_state() -> AppState {
         ))),
         started_at: chrono::Utc::now(),
         source_maps: Default::default(),
-    }
+    };
+    (state, node)
 }
 
 fn app(state: &AppState) -> Router {
@@ -275,7 +281,7 @@ async fn admin_session(state: &AppState) -> String {
 
 #[tokio::test]
 async fn session_elevation_status_refusals_and_logout() {
-    let state = operator_test_state().await;
+    let (state, _node) = operator_test_state().await;
     seed_principal(&state, "admin", "operator", "root").await;
     seed_entitlement(&state, "admin", vec![Scope::InstanceAdmin]).await;
     let api_token = mint_grant(
@@ -422,7 +428,7 @@ async fn session_elevation_status_refusals_and_logout() {
 
 #[tokio::test]
 async fn bootstrap_grant_with_instance_admin_can_exchange() {
-    let state = operator_test_state().await;
+    let (state, _node) = operator_test_state().await;
     seed_principal(&state, "boot", "operator", "boot").await;
     let bootstrap = mint_labelled_grant(
         &state,
@@ -444,7 +450,7 @@ async fn bootstrap_grant_with_instance_admin_can_exchange() {
 
 #[tokio::test]
 async fn operator_standing_is_rechecked_per_request_and_exchange() {
-    let state = operator_test_state().await;
+    let (state, _node) = operator_test_state().await;
     let token = admin_session(&state).await;
     // Admin-socket `grant revoke` on the entitlement revokes only that row;
     // the elevated operator grant and its session row stay live until expiry.
@@ -494,7 +500,7 @@ async fn operator_standing_is_rechecked_per_request_and_exchange() {
 
 #[tokio::test]
 async fn body_validation_pagination_and_unknown_endpoint() {
-    let state = operator_test_state().await;
+    let (state, _node) = operator_test_state().await;
     let token = admin_session(&state).await;
     seed_principal(&state, "alice", "operator", "alice@example.com").await;
 
@@ -605,7 +611,7 @@ async fn body_validation_pagination_and_unknown_endpoint() {
 
 #[tokio::test]
 async fn users_list_show_role_plan_and_last_admin() {
-    let state = operator_test_state().await;
+    let (state, _node) = operator_test_state().await;
     let token = admin_session(&state).await;
     seed_principal(&state, "alice", "operator", "alice@example.com").await;
     seed_principal(&state, "svc", "service", "svc").await;
@@ -801,7 +807,7 @@ async fn users_list_show_role_plan_and_last_admin() {
 
 #[tokio::test]
 async fn users_suspend_restore_and_delete() {
-    let state = operator_test_state().await;
+    let (state, _node) = operator_test_state().await;
     let token = admin_session(&state).await;
     seed_principal(&state, "bob", "operator", "bob").await;
     let bob_grant = mint_grant(&state, "bob", vec![Scope::ProjectRead], Resource::Instance).await;
@@ -935,7 +941,7 @@ async fn users_suspend_restore_and_delete() {
 
 #[tokio::test]
 async fn user_delete_disables_audits_partial_and_rescans() {
-    let state = operator_test_state().await;
+    let (state, _node) = operator_test_state().await;
     let token = admin_session(&state).await;
     seed_principal(&state, "bob", "operator", "bob").await;
     let bob_grant = mint_grant(&state, "bob", vec![Scope::ProjectRead], Resource::Instance).await;
@@ -1023,7 +1029,7 @@ async fn user_delete_disables_audits_partial_and_rescans() {
 
 #[tokio::test]
 async fn projects_list_show_owner_and_delete_preview() {
-    let state = operator_test_state().await;
+    let (state, _node) = operator_test_state().await;
     let token = admin_session(&state).await;
     seed_principal(&state, "alice", "operator", "alice").await;
     insert_app(&state, "app1", "alpha", "admin").await;
@@ -1261,7 +1267,7 @@ async fn projects_list_show_owner_and_delete_preview() {
 
 #[tokio::test]
 async fn deployments_list_show_cancel_migrate_and_logs() {
-    let state = operator_test_state().await;
+    let (state, _node) = operator_test_state().await;
     let token = admin_session(&state).await;
     insert_app(&state, "app1", "alpha", "admin").await;
     let now_ms = chrono::Utc::now().timestamp_millis();
@@ -1463,7 +1469,7 @@ async fn deployments_list_show_cancel_migrate_and_logs() {
 
 #[tokio::test]
 async fn builds_show_and_logs() {
-    let state = operator_test_state().await;
+    let (state, _node) = operator_test_state().await;
     let token = admin_session(&state).await;
     insert_app(&state, "app1", "alpha", "admin").await;
     let now = now_iso();
@@ -1559,7 +1565,7 @@ async fn builds_show_and_logs() {
 
 #[tokio::test]
 async fn system_overview_health_and_audit_events() {
-    let state = operator_test_state().await;
+    let (state, _node) = operator_test_state().await;
     let token = admin_session(&state).await;
     seed_principal(&state, "alice", "operator", "alice").await;
     insert_app(&state, "app1", "alpha", "admin").await;
@@ -1661,7 +1667,7 @@ async fn system_overview_health_and_audit_events() {
 
 #[tokio::test]
 async fn every_route_requires_an_operator_token_and_extras_mount_in_chain() {
-    let state = operator_test_state().await;
+    let (state, _node) = operator_test_state().await;
     seed_principal(&state, "admin", "operator", "root").await;
     seed_entitlement(&state, "admin", vec![Scope::InstanceAdmin]).await;
     let api_token = mint_grant(
