@@ -767,13 +767,26 @@ async fn web_commit_lands_on_node_and_fires_the_webhook() {
     .await
     .expect("root web commit");
     // The node serves the new tip on `main` (ls-remote, the same read the
-    // CAS below builds on; the control-API `log` shape is the client
-    // slice's to verify — its decode does not match this node build).
+    // CAS below builds on), and the control-API `log` answers the pushed
+    // history newest-first.
     let tip = mirror::node_tip(&config, &node.token, &app.id, "refs/heads/main")
         .await
         .expect("node tip")
         .expect("main on the node");
     assert_eq!(tip, first, "node serves the web commit");
+    let name = super::identity::repo_name(&app.id);
+    let log = node
+        .client
+        .log(super::identity::NAMESPACE, &name, "refs/heads/main", 10)
+        .await
+        .expect("control log decodes the node's bare commit array");
+    assert_eq!(log.len(), 1, "log holds the root commit");
+    assert_eq!(log[0].hash, first);
+    assert!(
+        log[0].message.as_deref().unwrap_or_default().contains("hello from the browser"),
+        "node metadata carries the message: {:?}",
+        log[0].message
+    );
     // The node's webhook batch carries the same tip, and the receiver turns
     // it into the deploy notification (at-least-once: retries dedupe on the
     // delivery key, so the batch that tips is the one the test reads).
@@ -842,6 +855,16 @@ async fn web_commit_lands_on_node_and_fires_the_webhook() {
         .expect("node tip")
         .expect("main on the node");
     assert_eq!(tip, second, "append moved main on the node");
+    let log = node
+        .client
+        .log(super::identity::NAMESPACE, &name, "refs/heads/main", 10)
+        .await
+        .expect("control log after append");
+    assert_eq!(
+        log.iter().map(|e| e.hash.as_str()).collect::<Vec<_>>(),
+        vec![second.as_str(), first.as_str()],
+        "log is newest-first"
+    );
     let _ = std::fs::remove_dir_all(&work);
 }
 

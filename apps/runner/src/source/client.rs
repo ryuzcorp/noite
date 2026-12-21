@@ -211,14 +211,15 @@ impl ArtifactsHost {
         self.read(self.client.get(url)).await
     }
 
-    /// Newest-first first-parent log for one ref.
+    /// Newest-first first-parent log for one ref. The node answers a bare
+    /// JSON array of commit metadata (never an enveloped object).
     pub async fn log(
         &self,
         ns: &str,
         name: &str,
         git_ref: &str,
         limit: usize,
-    ) -> Result<CommitList, ArtifactsError> {
+    ) -> Result<Vec<CommitEntry>, ArtifactsError> {
         let url = format!(
             "{}/log?ref={}&limit={limit}",
             self.url(&Self::repos_path(ns, name)),
@@ -385,17 +386,34 @@ pub struct RefList {
     pub cursor: Option<String>,
 }
 
+/// One commit the node's `log` answers: the binding's `CommitMetadata`
+/// (camelCase), every field but the hash optional so a newer node shape
+/// still decodes.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CommitIdentity {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub email: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct CommitEntry {
     pub hash: String,
     #[serde(default)]
     pub message: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct CommitList {
+    #[serde(default, rename = "treeHash")]
+    pub tree_hash: Option<String>,
     #[serde(default)]
-    pub commits: Vec<CommitEntry>,
+    pub author: Option<CommitIdentity>,
+    #[serde(default)]
+    pub committer: Option<CommitIdentity>,
+    #[serde(default)]
+    pub parents: Vec<String>,
+    #[serde(default, rename = "authoredAt")]
+    pub authored_at: Option<i64>,
+    #[serde(default, rename = "committedAt")]
+    pub committed_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
