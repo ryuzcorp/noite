@@ -455,6 +455,17 @@ async fn instance_send_handler(
         );
     }
 
+    // The ledger lives in the void-platform schema, which other routes
+    // create lazily: an instance whose first void-platform request is this
+    // send must not find the table missing.
+    if let Err(e) = crate::api::void_platform::schema::apply_schema(&state.pool).await {
+        tracing::error!(error = %e, "void schema failed");
+        return refusal(
+            StatusCode::BAD_GATEWAY,
+            "upstream_error",
+            "email store unavailable".to_string(),
+        );
+    }
     let operation_id = crate::models::new_id();
     let now = Utc::now();
     let now_iso = now.to_rfc3339_opts(SecondsFormat::Millis, true);
@@ -765,9 +776,6 @@ mod tests {
             cfg.void_proxy.instance_email_from_domains = instance_domains;
         })
         .await;
-        crate::api::void_platform::schema::apply_schema(&harness.state.pool)
-            .await
-            .expect("void schema");
         let principal = new_id();
         authority::create_principal(&harness.state.pool, &principal, "service", "outer")
             .await
@@ -1112,9 +1120,6 @@ mod tests {
     #[tokio::test]
     async fn unconfigured_relay_answers_mail_not_configured() {
         let harness = Harness::new().await;
-        crate::api::void_platform::schema::apply_schema(&harness.state.pool)
-            .await
-            .expect("void schema");
         let principal = new_id();
         authority::create_principal(&harness.state.pool, &principal, "service", "outer")
             .await
