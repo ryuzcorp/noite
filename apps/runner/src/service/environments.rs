@@ -338,9 +338,20 @@ pub async fn deploy(
     Ok((deploy_id, sha))
 }
 
-/// The ref-isolated head of a bundle written by a push (or a web commit) for
-/// this environment, with the deploy row pre-created so a caller learns its id
-/// immediately: the build itself runs on its own task.
+/// The object key an environment deploy fetches: the sha named the way
+/// receiver tips name it (`artifacts/<repo>/<sha>`), so the fetch resolves
+/// on the platform path (warm deploy mirror, else the node by hash).
+pub(crate) fn env_deploy_key(app_id: &str, sha: &str) -> String {
+    format!(
+        "artifacts/{}/{}",
+        crate::source::identity::repo_name(app_id),
+        sha
+    )
+}
+
+/// Deploy the environment's head sha off the platform path, with the deploy
+/// row pre-created so a caller learns its id immediately: the build itself
+/// runs on its own task.
 async fn spawn_deploy(
     state: &AppState,
     app: &App,
@@ -348,9 +359,12 @@ async fn spawn_deploy(
     sha: &str,
     actor: Option<&str>,
 ) -> Result<String, ApiError> {
-    // Mirror the hidden-ref shape: `git/<slug>/<ref>/<sha>.bundle`, written by
-    // `after_receive` for every ref a write moved.
-    let key = format!("git/{}/{}/{sha}.bundle", app.slug, env.git_ref);
+    // The platform node owns source now and no tip bundle is written for the
+    // ref: fetch the sha off the platform path (see `env_deploy_key`). The
+    // legacy `git/<slug>/<ref>/<sha>.bundle` key would fall back to an S3
+    // download of a bundle nothing writes (`object not found`), leaving the
+    // environment undeployed until the tip sweep heals it.
+    let key = env_deploy_key(&app.id, sha);
     // An environment deploy is the Redeploy action (UI, MCP
     // `deploy_environment`): the row records that trigger.
     let deploy_id = db::queue_deploy(
@@ -1514,4 +1528,26 @@ pub async fn delete_preview(
         target_id: target_id.to_string(),
         deleted: true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An environment deploy fetches off the platform path: its key must
+    /// resolve to the head sha through `fetch::artifact_sha`. A legacy
+    /// `git/<slug>/<ref>/<sha>.bundle` key falls back to an S3 download of
+    /// a bundle nothing writes (`object not found`), leaving the
+    /// environment undeployed until the tip sweep heals it (private preview
+    /// answers 404 instead of the sign-in challenge meanwhile).
+    #[test]
+    fn env_deploy_key_resolves_on_the_platform_path() {
+        let sha = "efd9ba8f240f027d597516e84c6bbd9504536a25";
+        let key = env_deploy_key("app-1", sha);
+        assert_eq!(
+            crate::deploy::fetch::artifact_sha(&key).as_deref(),
+            Some(sha),
+            "env deploy key fetches from the mirror/node, never S3: {key}"
+        );
+    }
 }
