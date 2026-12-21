@@ -468,6 +468,22 @@ pub async fn restore_if_missing(cfg: &Config) -> anyhow::Result<bool> {
     }
 }
 
+/// Wait before the next restore attempt: 3 s per attempt number in
+/// production (3/6/9/12 s across the five attempts). Tests skip the wait —
+/// the attempts still run, only back-to-back — so `restore_if_missing`
+/// settles on real loopback I/O with no paused clock: advancing virtual
+/// time while sockets are in flight used to starve the stub under load and
+/// spuriously expire the requests' own timeouts.
+async fn restore_retry_delay(attempt: u64) {
+    #[cfg(test)]
+    {
+        let _ = attempt;
+        tokio::task::yield_now().await;
+    }
+    #[cfg(not(test))]
+    tokio::time::sleep(Duration::from_secs(attempt * 3)).await;
+}
+
 async fn download_snapshot(cfg: &Config, live: &std::path::Path) -> anyhow::Result<bool> {
     let partial = live.with_extension("sqlite.restoring");
     let mut last_err = None;
@@ -484,7 +500,7 @@ async fn download_snapshot(cfg: &Config, live: &std::path::Path) -> anyhow::Resu
             Err(e) => {
                 tracing::warn!(attempt, error = %e, "runner state restore failed; retrying");
                 last_err = Some(e);
-                tokio::time::sleep(Duration::from_secs(attempt * 3)).await;
+                restore_retry_delay(attempt).await;
             }
         }
     }
@@ -713,14 +729,14 @@ mod tests {
         );
     }
 
-    /// Drive `restore_if_missing` against the stub with paused time and return
-    /// the failure message: the retry backoff is virtual (100 ms steps, below
-    /// every request timeout so no in-flight request times out spuriously)
-    /// while the restore future is polled directly — no wall-clock waiting.
+    /// Drive `restore_if_missing` against the stub and return the failure
+    /// message. No paused clock: the retry backoff is skipped in tests (see
+    /// `restore_retry_delay`), so the five attempts run back-to-back on real
+    /// loopback I/O and the future is awaited directly. The 60 s bound is a
+    /// pure failure deadline, never a wait.
     /// The boot must refuse (never `Ok(false)`), the error names the bucket,
     /// and no local database is created.
     async fn restore_err_against_missing_body(missing: &[u8], bucket: &str) -> String {
-        tokio::time::pause();
         let dir = std::env::temp_dir().join(format!("noite-state-{}", uuid::Uuid::new_v4()));
         let (endpoint, _store, _refuse) = spawn_state_stub_with_missing(missing).await;
         let mut cfg = crate::config::config_for_tests();
@@ -730,22 +746,13 @@ mod tests {
         cfg.s3_bucket = bucket.to_string();
         let live = crate::db::local_db_path(&cfg).expect("file database");
         assert!(!live.exists(), "nothing restored yet");
-        let restore = super::restore_if_missing(&cfg);
-        tokio::pin!(restore);
-        let mut settled = None;
-        for _ in 0..2000 {
-            tokio::select! {
-                biased;
-                result = &mut restore => {
-                    settled = Some(result);
-                    break;
-                }
-                _ = tokio::time::advance(std::time::Duration::from_millis(100)) => {}
-            }
-        }
-        let err = settled
-            .expect("restore settles without wall-clock waiting")
-            .expect_err("a misconfigured store must fail the boot, not start fresh");
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            super::restore_if_missing(&cfg),
+        )
+        .await
+        .expect("restore settles against the stub")
+        .expect_err("a misconfigured store must fail the boot, not start fresh");
         let msg = format!("{err:#}");
         assert!(msg.contains(bucket), "the error names the bucket: {msg}");
         assert!(!live.exists(), "no empty database is created");
