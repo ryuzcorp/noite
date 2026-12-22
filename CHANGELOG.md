@@ -10,6 +10,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 <!-- Pending release notes live in ## [Unreleased] directly; new notes go in changelog.d/<topic>.md and the release PR assembles both with `bun docker/changelog-release.ts`. -->
 
+## [0.3.0-beta.30] - 2026-12-22
+
+### Operator action required
+
+- None.
+
+### Fixed
+
+- `GET /api/v1/usage` no longer times out on installs with many projects or a remote object store. `durable_bytes` and `r2_bytes` now come from a background sample taken about once an hour per project, instead of listing the bucket on every request, and carry `sampledAt`. They are absent for the first few minutes after a boot or a new hour, until the project is sampled. Projects above 100,000 objects are now measured too; they used to be left out.
+
 ## [0.3.0-beta.29] - 2026-12-22
 
 ### Operator action required
