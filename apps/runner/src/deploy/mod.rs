@@ -1428,5 +1428,6 @@ pub mod lifecycle;
 pub mod oidc_identity;
 pub mod package_manager;
 pub mod source;
+pub mod tenant_read;
 pub mod web_commit;
 pub mod worker_vars;

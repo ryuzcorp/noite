@@ -591,9 +591,20 @@ pub async fn merge_void_root(
 ) -> anyhow::Result<Option<(RunnerOwnedStats, String)>> {
     let mut found = None;
     for name in ["wrangler.jsonc", "wrangler.json"] {
-        if let Ok(text) = std::fs::read_to_string(merge.deploy_root.join(name)) {
-            found = Some((name, text));
-            break;
+        // Strict, capped and non-blocking: only a missing config is "no
+        // config". A link, fifo or oversized file fails instead of merging
+        // outside bytes into the deployed config.
+        match crate::deploy::tenant_read::read_tenant_opt_str(
+            merge.deploy_root,
+            name,
+            crate::deploy::tenant_read::MAX_CONFIG_BYTES,
+        ) {
+            Ok(Some(text)) => {
+                found = Some((name, text));
+                break;
+            }
+            Ok(None) => {}
+            Err(e) => return Err(e.into()),
         }
     }
     let Some((label, text)) = found else {

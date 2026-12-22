@@ -309,19 +309,36 @@ pub async fn prepare(
         bail!("build context {} is not a directory", context.display());
     }
     check_context(&context)?;
-    let meta = std::fs::metadata(&dockerfile)?;
-    if !meta.is_file() {
-        bail!("Dockerfile {} is not a regular file", dockerfile.display());
-    }
-    let size = meta.len();
-    if size > MAX_DOCKERFILE_BYTES {
-        bail!(
-            "Dockerfile {} is larger than {MAX_DOCKERFILE_BYTES} bytes",
-            dockerfile.display()
-        );
-    }
-    let text = std::fs::read_to_string(&dockerfile)
-        .with_context(|| format!("read {}", dockerfile.display()))?;
+    // Strict like every other tenant read: `dockerfile` resolved inside
+    // `src` above, so its path below the canonical root opens nothing in
+    // any component. A link anywhere below the root refuses here.
+    let rel = dockerfile
+        .strip_prefix(src)
+        .map_err(|_| anyhow::anyhow!("Dockerfile {} escapes the worktree", dockerfile.display()))?;
+    let rel = rel
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("Dockerfile {} is not valid UTF-8", dockerfile.display()))?;
+    let text = match crate::deploy::tenant_read::read_tenant_bytes(
+        src,
+        rel,
+        MAX_DOCKERFILE_BYTES as usize,
+    ) {
+        Ok(bytes) => {
+            String::from_utf8(bytes).with_context(|| format!("read {}", dockerfile.display()))?
+        }
+        Err(crate::deploy::tenant_read::TenantReadError::TooLarge { .. }) => {
+            bail!(
+                "Dockerfile {} is larger than {MAX_DOCKERFILE_BYTES} bytes",
+                dockerfile.display()
+            );
+        }
+        Err(crate::deploy::tenant_read::TenantReadError::NotRegularFile { .. }) => {
+            bail!("Dockerfile {} is not a regular file", dockerfile.display());
+        }
+        Err(e) => {
+            return Err(e).with_context(|| format!("read {}", dockerfile.display()));
+        }
+    };
     let checked = check(&text).with_context(|| format!("Dockerfile {}", dockerfile.display()))?;
     if checked.images.len() > MAX_IMAGES {
         bail!(

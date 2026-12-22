@@ -326,9 +326,20 @@ pub fn merge_deploy_root(
 ) -> anyhow::Result<Option<MergeStats>> {
     let mut found = None;
     for name in ["wrangler.jsonc", "wrangler.json"] {
-        if let Ok(text) = std::fs::read_to_string(deploy_root.join(name)) {
-            found = Some((name, text));
-            break;
+        // Strict, capped and non-blocking: only a missing config is "no
+        // config". A link, fifo or oversized file fails instead of merging
+        // outside bytes into the deployed config.
+        match crate::deploy::tenant_read::read_tenant_opt_str(
+            deploy_root,
+            name,
+            crate::deploy::tenant_read::MAX_CONFIG_BYTES,
+        ) {
+            Ok(Some(text)) => {
+                found = Some((name, text));
+                break;
+            }
+            Ok(None) => {}
+            Err(e) => return Err(e.into()),
         }
     }
     let Some((label, text)) = found else {
@@ -770,7 +781,7 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn the_merge_never_writes_through_a_planted_link() {
+    fn the_merge_refuses_a_planted_link_unread() {
         let guard_link = scratch("link");
         let dir = guard_link.path().canonicalize().unwrap();
         let guard_link_victim = scratch("link-victim");
@@ -778,14 +789,19 @@ mod tests {
         let victim = victim_dir.join("owned");
         std::fs::write(&victim, r#"{"name":"a","main":"w.js"}"#).unwrap();
         std::os::unix::fs::symlink(&victim, dir.join("wrangler.json")).unwrap();
-        merge_deploy_root(&dir, &settings(&[("N", "v")]), "Settings").unwrap();
-        // The link is replaced by a real file; the outside target is intact.
+        // Refused before any read: the outside bytes never enter the merge,
+        // and nothing is written through the link.
+        let err = merge_deploy_root(&dir, &settings(&[("N", "v")]), "Settings")
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("w.js"), "{err}");
         assert_eq!(
             std::fs::read_to_string(&victim).unwrap(),
             r#"{"name":"a","main":"w.js"}"#
         );
         assert!(std::fs::symlink_metadata(dir.join("wrangler.json"))
             .unwrap()
-            .is_file());
+            .file_type()
+            .is_symlink());
     }
 }

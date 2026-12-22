@@ -56,7 +56,7 @@ use serde::Serialize;
 use sqlx::SqlitePool;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -1101,39 +1101,70 @@ fn kill_tree(child: &mut tokio::process::Child) {
     let _ = child.start_kill();
 }
 
-/// Reject `..`, absolute paths, and anything that is not a plain
-/// relative descent. Returns the joined path on success.
-fn contained_path(root: &Path, rel: &str) -> Option<PathBuf> {
-    let rel = rel.trim();
-    if rel.is_empty() || rel.starts_with('/') {
-        return None;
-    }
-    let mut joined = PathBuf::from(root);
-    for component in Path::new(rel).components() {
-        match component {
-            Component::Normal(part) => joined.push(part),
-            _ => return None,
-        }
-    }
-    Some(joined)
-}
-
-fn dir_size(path: &Path) -> u64 {
+/// Workspace bytes below `root`, walked from held directory descriptors: no
+/// component is followed (a planted link is skipped, never counted into the
+/// quota or diverted through), fifos and sockets contribute nothing, and a
+/// swap past the listing still meets the no-follow open. Skips what it
+/// cannot open, like the path walk before it.
+fn dir_size(root: &Path) -> u64 {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
     let mut total = 0u64;
-    let mut stack = vec![PathBuf::from(path)];
+    let root_c = match CString::new(root.as_os_str().as_bytes()) {
+        Ok(c) => c,
+        Err(_) => return 0,
+    };
+    // SAFETY: `root_c` is a valid NUL-terminated C string; the returned fd
+    // is owned by the File below and closed on drop.
+    let root_fd = unsafe {
+        libc::open(
+            root_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if root_fd < 0 {
+        return 0;
+    }
+    // SAFETY: `root_fd` is a fresh, owned descriptor.
+    let mut stack = vec![unsafe { std::fs::File::from_raw_fd(root_fd) }];
     while let Some(dir) = stack.pop() {
-        let entries = match std::fs::read_dir(&dir) {
+        // The listing names entries; every open below is relative to the
+        // held descriptor with `O_NOFOLLOW`, so only this directory's own
+        // entries are ever stat'ed.
+        let via = format!("/proc/self/fd/{}", dir.as_raw_fd());
+        let entries = match std::fs::read_dir(&via) {
             Ok(entries) => entries,
             Err(_) => continue,
         };
         for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_symlink() {
+            let name = match CString::new(entry.file_name().as_bytes()) {
+                Ok(name) => name,
+                Err(_) => continue,
+            };
+            // SAFETY: `dir` holds an open directory descriptor and `name`
+            // is a single valid NUL-terminated C path component.
+            // `O_NONBLOCK` so a fifo entry cannot hang the walk; `fstat`
+            // below refuses everything but files and directories.
+            let fd = unsafe {
+                libc::openat(
+                    dir.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
                 continue;
             }
-            if path.is_dir() {
-                stack.push(path);
-            } else if let Ok(meta) = entry.metadata() {
+            // SAFETY: `fd` is a fresh, owned descriptor.
+            let file = unsafe { std::fs::File::from_raw_fd(fd) };
+            let meta = match file.metadata() {
+                Ok(meta) => meta,
+                Err(_) => continue,
+            };
+            if meta.is_dir() {
+                stack.push(file);
+            } else if meta.is_file() {
                 total = total.saturating_add(meta.len());
             }
         }
@@ -1171,23 +1202,52 @@ pub async fn write_file(
         )));
     }
     let root = mgr.scratch_path(&row.id);
-    let dest = contained_path(&root, rel).ok_or_else(|| {
-        SandboxError::Bad("file path must be a contained relative path".to_string())
-    })?;
+    // Strict fd-based write (see `write_tenant_file`): parents open without
+    // following links and are created where missing, and the final
+    // component never follows a planted link out of the workspace. A live
+    // exec racing the call meets the same descriptors, not the path.
     let current = dir_size(&root);
     if current.saturating_add(bytes.len() as u64) > SCRATCH_MAX_BYTES {
         return Err(SandboxError::Conflict(
             "workspace is full; close the sandbox or remove files".to_string(),
         ));
     }
-    if let Some(parent) = dest.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| internal("mkdir", e))?;
+    use crate::deploy::tenant_read::TenantReadError;
+    match crate::deploy::tenant_read::write_tenant_file(
+        &root,
+        rel.trim(),
+        bytes,
+        MAX_FILE_BYTES as usize,
+    ) {
+        Ok(()) => {}
+        Err(
+            TenantReadError::Missing { .. }
+            | TenantReadError::EscapesProject { .. }
+            | TenantReadError::InvalidUtf8 { .. },
+        ) => {
+            return Err(SandboxError::Bad(
+                "file path must be a contained relative path".to_string(),
+            ));
+        }
+        Err(TenantReadError::Symlink { .. }) => {
+            return Err(SandboxError::Bad(
+                "file path resolves through a symlink".to_string(),
+            ));
+        }
+        Err(TenantReadError::NotRegularFile { .. }) => {
+            return Err(SandboxError::Bad("path is not a regular file".to_string()));
+        }
+        Err(TenantReadError::TooLarge { .. }) => {
+            return Err(SandboxError::Bad(format!(
+                "file is {} bytes, max is {}",
+                bytes.len(),
+                MAX_FILE_BYTES
+            )));
+        }
+        Err(TenantReadError::Unreadable { .. }) => {
+            return Err(internal("write", "workspace file unreadable"));
+        }
     }
-    tokio::fs::write(&dest, bytes)
-        .await
-        .map_err(|e| internal("write", e))?;
     let _ = record_activity(&mgr.pool, &row.id, None, now).await;
     Ok(bytes.len() as u64)
 }
@@ -1213,25 +1273,32 @@ pub async fn read_file(
         return Err(SandboxError::Conflict(format!("sandbox is {}", row.status)));
     }
     let root = mgr.scratch_path(&row.id);
-    let dest = contained_path(&root, rel).ok_or_else(|| {
-        SandboxError::Bad("file path must be a contained relative path".to_string())
-    })?;
-    if dest.is_symlink() {
-        return Err(SandboxError::Bad(
-            "symlinks are not transferable".to_string(),
-        ));
-    }
-    let bytes = tokio::fs::read(&dest)
-        .await
-        .map_err(|_| SandboxError::NotFound)?;
-    if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Err(SandboxError::Bad(format!(
-            "file is {} bytes, max is {}",
-            bytes.len(),
+    // Strict fd-based read (see `read_tenant_bytes`): no link in any
+    // component is followed, the open never blocks on a fifo, and the
+    // workspace cap bounds the read. A missing file reads as not-found; a
+    // refusal is a visible Bad naming the reason, never file bytes.
+    use crate::deploy::tenant_read::TenantReadError;
+    match crate::deploy::tenant_read::read_tenant_bytes(&root, rel.trim(), MAX_FILE_BYTES as usize)
+    {
+        Ok(bytes) => Ok(bytes),
+        Err(TenantReadError::Missing { .. }) => Err(SandboxError::NotFound),
+        Err(TenantReadError::EscapesProject { .. } | TenantReadError::InvalidUtf8 { .. }) => Err(
+            SandboxError::Bad("file path must be a contained relative path".to_string()),
+        ),
+        Err(TenantReadError::Symlink { .. }) => {
+            Err(SandboxError::Bad("file is a symlink".to_string()))
+        }
+        Err(TenantReadError::NotRegularFile { .. }) => {
+            Err(SandboxError::Bad("file is not a regular file".to_string()))
+        }
+        Err(TenantReadError::TooLarge { .. }) => Err(SandboxError::Bad(format!(
+            "file is over the {} byte limit",
             MAX_FILE_BYTES
-        )));
+        ))),
+        Err(TenantReadError::Unreadable { .. }) => {
+            Err(internal("read", "workspace file unreadable"))
+        }
     }
-    Ok(bytes)
 }
 
 /// Mint an authenticated per-port grant. The bearer is shown once, in the
@@ -2603,5 +2670,111 @@ mod tests {
             .await
             .expect_err("double close");
         assert!(matches!(err, SandboxError::Conflict(_)));
+    }
+
+    /// A checkout symlink out of the workspace redirects neither writes
+    /// nor reads: the write is refused, the read never returns outside
+    /// bytes, and the victim is untouched. Without descriptor-pinned
+    /// opens, both operations would follow the link.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn workspace_links_out_are_neither_followed_nor_read() {
+        use std::os::unix::fs::symlink;
+        let dir = scratch_case("noite-sandbox-links");
+        let pool = test_pool().await;
+        let mgr = test_mgr(pool.clone(), dir.path()).await;
+        let project = seed_app(&pool, "links-app").await;
+        set_project_opt_in(&pool, &project, true)
+            .await
+            .expect("opt in");
+        let now = "2026-12-04T00:00:00.000Z";
+        let view = open(
+            &mgr,
+            &project,
+            "links",
+            open_req(),
+            now,
+            fake_checkout!(&[]),
+        )
+        .await
+        .expect("open");
+        let id = view.id;
+        let repo = mgr.scratch_path(&id).join("repo");
+        let guard_outside = crate::testutil::TempDir::new("noite-sandbox-victim");
+        let outside = guard_outside.path().canonicalize().unwrap();
+        std::fs::write(outside.join("secret"), "runner-only").unwrap();
+        symlink(&outside, repo.join("redir")).unwrap();
+        symlink(outside.join("secret"), repo.join("link.txt")).unwrap();
+        // Write through a parent link: refused.
+        let err = format!(
+            "{:?}",
+            write_file(&mgr, &project, &id, "repo/redir/evil.txt", b"x", now)
+                .await
+                .unwrap_err()
+        );
+        assert!(!outside.join("evil.txt").exists(), "{err}");
+        // Write through a final link: refused, victim intact.
+        let err = format!(
+            "{:?}",
+            write_file(&mgr, &project, &id, "repo/link.txt", b"pwned", now)
+                .await
+                .unwrap_err()
+        );
+        assert!(!err.contains("runner-only"), "{err}");
+        assert_eq!(
+            std::fs::read(outside.join("secret")).unwrap(),
+            b"runner-only"
+        );
+        // Read through either link: never outside bytes.
+        for rel in ["repo/redir/secret", "repo/link.txt"] {
+            let out = read_file(&mgr, &project, &id, rel).await;
+            assert!(
+                out.is_err() || out.map(|b| b != b"runner-only".to_vec()).unwrap_or(true),
+                "{rel} must not read outside bytes"
+            );
+        }
+        // Plain files beside the links still work.
+        write_file(&mgr, &project, &id, "repo/ok.txt", b"hi", now)
+            .await
+            .expect("plain write");
+        assert_eq!(
+            read_file(&mgr, &project, &id, "repo/ok.txt")
+                .await
+                .expect("plain read"),
+            b"hi"
+        );
+    }
+
+    /// A fifo in the workspace cannot hang a file read: the strict open
+    /// refuses it without blocking. Guarded by an async deadline, so a
+    /// regression fails by timeout instead of hanging the suite (the
+    /// abandoned blocking-pool read is dropped with the timed-out future).
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn workspace_fifo_read_never_blocks() {
+        let dir = scratch_case("noite-sandbox-fifo");
+        let pool = test_pool().await;
+        let mgr = test_mgr(pool.clone(), dir.path()).await;
+        let project = seed_app(&pool, "fifo-app").await;
+        set_project_opt_in(&pool, &project, true)
+            .await
+            .expect("opt in");
+        let now = "2026-12-04T00:00:00.000Z";
+        let view = open(&mgr, &project, "fifo", open_req(), now, fake_checkout!(&[]))
+            .await
+            .expect("open");
+        let repo = mgr.scratch_path(&view.id).join("repo");
+        let fifo = repo.join("stuck.txt");
+        let raw = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            read_file(&mgr, &project, &view.id, "repo/stuck.txt"),
+        )
+        .await
+        .expect("workspace read blocked past 10s");
+        let err = format!("{out:?}");
+        assert!(out.is_err(), "a fifo workspace file must fail, not parse");
+        assert!(!err.contains("NotFound"), "{err}");
     }
 }

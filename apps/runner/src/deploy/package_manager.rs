@@ -104,7 +104,9 @@ pub fn detect(src_dir: &Path, package: &Value) -> PackageManager {
         };
     }
     for lock in ["bun.lock", "bun.lockb"] {
-        if src_dir.join(lock).is_file() {
+        // Strict presence: a planted link must not select the manager by
+        // pointing at an outside file.
+        if crate::deploy::tenant_read::regular_file_exists(src_dir, lock) {
             return PackageManager::bun(lock);
         }
     }
@@ -128,7 +130,7 @@ pub fn detect(src_dir: &Path, package: &Value) -> PackageManager {
         return unpinned("yarn", "yarn.lock", version);
     }
     for lock in ["package-lock.json", "npm-shrinkwrap.json"] {
-        if src_dir.join(lock).is_file() {
+        if crate::deploy::tenant_read::regular_file_exists(src_dir, lock) {
             return unpinned("npm", lock, BUNDLED_NPM_VERSION);
         }
     }
@@ -165,11 +167,44 @@ fn pinned(package: &Value) -> Option<(String, String)> {
 }
 
 /// The first lines of a lockfile, enough for its format marker.
+/// Strict, capped and non-blocking: a planted link or fifo reads as
+/// absent (the detect fallback below), never as another manager's marker,
+/// and never hangs the worker.
 fn lockfile_head(path: &Path) -> Option<String> {
-    use std::io::Read;
-    let mut buf = [0u8; 512];
-    let n = std::fs::File::open(path).ok()?.read(&mut buf).ok()?;
-    Some(String::from_utf8_lossy(&buf[..n]).into_owned())
+    let (root, rel) = split_root(path)?;
+    let head = crate::deploy::tenant_read::read_tenant_prefix(root, rel, 512).ok()??;
+    Some(String::from_utf8_lossy(&head).into_owned())
+}
+
+/// `path` as the trusted directory plus the single file below it.
+/// Lockfiles are always read as direct children of the project root.
+fn split_root(path: &Path) -> Option<(&Path, &str)> {
+    let rel = path.file_name()?.to_str()?;
+    let root = path.parent().filter(|root| !root.as_os_str().is_empty())?;
+    Some((root, rel))
+}
+
+/// Lockfiles present but unreadable through the strict read (a planted
+/// link, fifo, or other non-regular file): `detect` ignores them, so the
+/// caller names them in the deploy log instead of silently switching
+/// managers on outside bytes.
+pub(crate) fn ignored_lockfiles(src_dir: &Path) -> Vec<&'static str> {
+    const LOCKS: &[&str] = &[
+        "bun.lock",
+        "bun.lockb",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "package-lock.json",
+        "npm-shrinkwrap.json",
+    ];
+    LOCKS
+        .iter()
+        .copied()
+        .filter(|lock| {
+            std::fs::symlink_metadata(src_dir.join(lock)).is_ok()
+                && !crate::deploy::tenant_read::regular_file_exists(src_dir, lock)
+        })
+        .collect()
 }
 
 /// The pnpm jup should run for a `pnpm-lock.yaml` format: the bundled exact
@@ -245,6 +280,96 @@ mod tests {
             &json!({ "devEngines": { "packageManager": { "name": "pnpm" } } }),
         );
         assert_eq!(pm.name, "bun");
+    }
+
+    /// A planted lockfile link out of the tree selects nothing: the outside
+    /// bytes are never sniffed for a format marker, so the project falls
+    /// back to bun instead of running the attacker's manager.
+    #[test]
+    #[cfg(unix)]
+    fn symlinked_lockfiles_select_nothing() {
+        use std::os::unix::fs::symlink;
+        let guard_outside = project(
+            "lock-outside",
+            &[("marker", "lockfileVersion: '9.0'\n# yarn lockfile v1\n{}")],
+        );
+        let outside = guard_outside.path().join("marker");
+        for lock in ["pnpm-lock.yaml", "yarn.lock", "package-lock.json"] {
+            let guard_link = project("lock-link", &[]);
+            let dir = guard_link.path().canonicalize().unwrap();
+            symlink(&outside, dir.join(lock)).unwrap();
+            let pm = detect(&dir, &json!({}));
+            assert_eq!(pm.name, "bun", "{lock} must not select a manager");
+        }
+        // Even `bun.lock` as a link reads as absent: the fallback default,
+        // not the lockfile, decides.
+        let guard_bun_link = project("bun-link", &[]);
+        let dir = guard_bun_link.path().canonicalize().unwrap();
+        symlink(&outside, dir.join("bun.lock")).unwrap();
+        let pm = detect(&dir, &json!({}));
+        assert_eq!((pm.name.as_str(), pm.reason.as_str()), ("bun", "default"));
+    }
+
+    /// A fifo lockfile cannot hang detection: it reads as absent (off-thread
+    /// with a deadline, so a regression fails by timeout).
+    #[test]
+    #[cfg(unix)]
+    fn fifo_lockfile_never_blocks() {
+        let guard_fifo = project("lock-fifo", &[]);
+        let dir = guard_fifo.path().canonicalize().unwrap();
+        let fifo = dir.join("pnpm-lock.yaml");
+        let raw = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(detect(&dir, &serde_json::json!({})));
+        });
+        let pm = done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("lockfile detect blocked past 10s");
+        assert_eq!(pm.name, "bun");
+    }
+
+    /// In-tree links elsewhere in the tree (node_modules, pnpm stores) do
+    /// not disturb detection: a real `bun.lock` still selects bun.
+    #[test]
+    #[cfg(unix)]
+    fn in_tree_links_elsewhere_are_fine() {
+        use std::os::unix::fs::symlink;
+        let guard_legit = project("lock-legit", &[("bun.lock", "")]);
+        let dir = guard_legit.path().canonicalize().unwrap();
+        std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+        symlink("elsewhere", dir.join("node_modules/.bin")).unwrap();
+        assert_eq!(detect(&dir, &json!({})).name, "bun");
+    }
+
+    /// Present-but-unreadable lockfiles are named for the deploy log: a
+    /// real lockfile and a missing one stay silent, a link or fifo does
+    /// not (detection ignores it, the warning names it).
+    #[test]
+    #[cfg(unix)]
+    fn ignored_lockfiles_names_only_the_unreadable() {
+        use std::os::unix::fs::symlink;
+        let guard_real = project(
+            "lock-ignored-real",
+            &[("pnpm-lock.yaml", "lockfileVersion: '9.0'\n")],
+        );
+        let real = guard_real.path().canonicalize().unwrap();
+        assert!(ignored_lockfiles(&real).is_empty());
+        let guard_missing = project("lock-ignored-missing", &[]);
+        assert!(ignored_lockfiles(&guard_missing.path().canonicalize().unwrap()).is_empty());
+        let guard_outside = project(
+            "lock-ignored-outside",
+            &[("marker", "lockfileVersion: '9.0'\n")],
+        );
+        let outside = guard_outside.path().join("marker");
+        let guard_link = project("lock-ignored-link", &[]);
+        let dir = guard_link.path().canonicalize().unwrap();
+        symlink(&outside, dir.join("yarn.lock")).unwrap();
+        let fifo = dir.join("package-lock.json");
+        let raw = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+        assert_eq!(ignored_lockfiles(&dir), ["yarn.lock", "package-lock.json"]);
     }
 
     #[test]

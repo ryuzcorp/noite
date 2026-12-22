@@ -110,107 +110,119 @@ pub(crate) async fn run_builder_steps<L: BuildLog + ?Sized>(
     // into the same log lines the deploy progress records.
     let mut ci_ran = false;
     if cfg.ci_enabled {
-        match tokio::fs::read_to_string(src_dir.join(CI_CONFIG_NAME)).await {
-            Ok(contents) => {
-                let workflow = ryuz_workflow::parse(&contents)
-                    .with_context(|| format!("{CI_CONFIG_NAME} is invalid"))?;
-                log.step("ci", CI_CONFIG_NAME).await?;
-                let cores = crate::fleet::memory::cores().max(1) as u64;
-                // Effective budgets for this container: it is sized from
-                // these whether or not cgroup containment is active (without
-                // containment the cgroup globals stay unset, so the
-                // globals-based flags would silently vanish here).
-                let (ci_memory_mb, ci_cpu_cores) = ci_container_budgets(cfg.build_memory_mb, cores);
-                let mut ci_env: Vec<(String, String)> = sb
-                    .env
-                    .iter()
-                    .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
-                    .collect();
-                // The runner's own V8 ceiling, like the built-in steps — but
-                // RAM-only: CI containers run with `--memory-swap` equal to
-                // `--memory`, so there is no swap allowance to extend into.
-                // CI config (workflow/job/step) env applies over this default
-                // downstream, so a step may still override it inside its own
-                // memory-capped container; tenant `NODE_OPTIONS` rows are
-                // dropped upstream, so this default is always the runner's.
-                if let Some(flag) = exec::node_heap_flag_for(ci_memory_mb, 0) {
-                    ci_env.push(("NODE_OPTIONS".to_string(), flag));
-                }
-                // The runner's own pnpm worker cap, like the heap ceiling
-                // above (a CI step may likewise override it; tenant
-                // `PNPM_MAX_WORKERS` rows are dropped upstream).
-                if let Some(workers) = exec::pnpm_workers_flag_for(ci_memory_mb, ci_cpu_cores) {
-                    ci_env.push(("PNPM_MAX_WORKERS".to_string(), workers));
-                }
-                let settings = ryuz_workflow::Settings {
-                    docker_bin: cfg.ci_docker_bin.clone(),
-                    default_image: cfg.ci_default_image.clone(),
-                    allowed_images: cfg.ci_allowed_images.clone(),
-                    network: cfg.ci_network.clone(),
-                    memory_mb: ci_memory_mb,
-                    cpus: ci_cpu_cores as f64,
-                    uid: sb.uid.unwrap_or(0),
-                    gid: sb.gid.unwrap_or(0),
-                    cache_volume: Some(ci_cache_volume(cfg, app_id)),
-                    env: ci_env,
-                    container_prefix: "noite-ci".to_string(),
-                    artifact_dir: Some("dist".to_string()),
-                    platform: None,
-                    pull: ryuz_workflow::PullPolicy::Missing,
-                    max_parallel: 1,
-                    run_timeout: None,
-                };
-                // The engine's events begin only after it validated the run
-                // (settings, work dir, image allowlist) and started a job; the
-                // first `StepStarted` is the first real workflow step, so a
-                // pre-run rejection or a container that never starts stays
-                // unknown instead of measuring orchestration as build time.
-                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, bool)>();
-                let running =
-                    ryuz_workflow::run_with_events(&settings, src_dir, &workflow, move |event| {
-                        let step_started =
-                            matches!(&event, ryuz_workflow::Event::StepStarted { .. });
-                        if let Some(line) = ryuz_workflow::format_event(&event) {
-                            let _ = tx.send((line, step_started));
-                        }
-                    });
-                tokio::pin!(running);
-                let outcome = loop {
-                    tokio::select! {
-                        Some((line, step_started)) = rx.recv() => {
-                            if step_started {
-                                clock.start();
-                            }
-                            log
-                                .log(&format!("{line}\n"))
-                                .await?;
-                        }
-                        result = &mut running => break result?,
-                    }
-                };
-                while let Ok((line, step_started)) = rx.try_recv() {
-                    if step_started {
-                        clock.start();
-                    }
-                    log.log(&format!("{line}\n")).await?;
-                }
-                if !outcome.success() {
-                    let failed = outcome
-                        .jobs
-                        .iter()
-                        .filter(|job| !job.success())
-                        .map(|job| job.name.as_str())
-                        .collect::<Vec<_>>();
-                    anyhow::bail!("{CI_CONFIG_NAME} failed: {}", failed.join(", "));
-                }
-                if outcome.artifact_path.is_none() {
-                    anyhow::bail!("{CI_CONFIG_NAME} finished but produced no dist/ to deploy");
-                }
-                exec::check_work_quota(work, cfg.build_max_mb)?;
-                ci_ran = true;
+        // Strict, capped and non-blocking: the tree is a fresh checkout
+        // here, so a committed link or fifo must fail (or be absent),
+        // never hang the worker or read out of the tree.
+        let ci_text = crate::deploy::tenant_read::read_tenant_opt_str(
+            src_dir,
+            CI_CONFIG_NAME,
+            crate::deploy::tenant_read::MAX_CONFIG_BYTES,
+        )
+        .map_err(anyhow::Error::from)
+        .context("read noite.ci.yaml")?;
+        if let Some(contents) = ci_text {
+            // The parser echoes the offending key: bound it, like the
+            // standalone lane does, so a hostile document cannot bloat the
+            // deploy log through the error.
+            let workflow = ryuz_workflow::parse(&contents).map_err(|e| {
+                anyhow::anyhow!(
+                    "{CI_CONFIG_NAME} is invalid: {}",
+                    crate::workflows::spec::bounded_error(&e.to_string())
+                )
+            })?;
+            log.step("ci", CI_CONFIG_NAME).await?;
+            let cores = crate::fleet::memory::cores().max(1) as u64;
+            // Effective budgets for this container: it is sized from
+            // these whether or not cgroup containment is active (without
+            // containment the cgroup globals stay unset, so the
+            // globals-based flags would silently vanish here).
+            let (ci_memory_mb, ci_cpu_cores) = ci_container_budgets(cfg.build_memory_mb, cores);
+            let mut ci_env: Vec<(String, String)> = sb
+                .env
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                .collect();
+            // The runner's own V8 ceiling, like the built-in steps — but
+            // RAM-only: CI containers run with `--memory-swap` equal to
+            // `--memory`, so there is no swap allowance to extend into.
+            // CI config (workflow/job/step) env applies over this default
+            // downstream, so a step may still override it inside its own
+            // memory-capped container; tenant `NODE_OPTIONS` rows are
+            // dropped upstream, so this default is always the runner's.
+            if let Some(flag) = exec::node_heap_flag_for(ci_memory_mb, 0) {
+                ci_env.push(("NODE_OPTIONS".to_string(), flag));
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).context("read noite.ci.yaml"),
+            // The runner's own pnpm worker cap, like the heap ceiling
+            // above (a CI step may likewise override it; tenant
+            // `PNPM_MAX_WORKERS` rows are dropped upstream).
+            if let Some(workers) = exec::pnpm_workers_flag_for(ci_memory_mb, ci_cpu_cores) {
+                ci_env.push(("PNPM_MAX_WORKERS".to_string(), workers));
+            }
+            let settings = ryuz_workflow::Settings {
+                docker_bin: cfg.ci_docker_bin.clone(),
+                default_image: cfg.ci_default_image.clone(),
+                allowed_images: cfg.ci_allowed_images.clone(),
+                network: cfg.ci_network.clone(),
+                memory_mb: ci_memory_mb,
+                cpus: ci_cpu_cores as f64,
+                uid: sb.uid.unwrap_or(0),
+                gid: sb.gid.unwrap_or(0),
+                cache_volume: Some(ci_cache_volume(cfg, app_id)),
+                env: ci_env,
+                container_prefix: "noite-ci".to_string(),
+                artifact_dir: Some("dist".to_string()),
+                platform: None,
+                pull: ryuz_workflow::PullPolicy::Missing,
+                max_parallel: 1,
+                run_timeout: None,
+            };
+            // The engine's events begin only after it validated the run
+            // (settings, work dir, image allowlist) and started a job; the
+            // first `StepStarted` is the first real workflow step, so a
+            // pre-run rejection or a container that never starts stays
+            // unknown instead of measuring orchestration as build time.
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, bool)>();
+            let running =
+                ryuz_workflow::run_with_events(&settings, src_dir, &workflow, move |event| {
+                    let step_started = matches!(&event, ryuz_workflow::Event::StepStarted { .. });
+                    if let Some(line) = ryuz_workflow::format_event(&event) {
+                        let _ = tx.send((line, step_started));
+                    }
+                });
+            tokio::pin!(running);
+            let outcome = loop {
+                tokio::select! {
+                    Some((line, step_started)) = rx.recv() => {
+                        if step_started {
+                            clock.start();
+                        }
+                        log
+                            .log(&format!("{line}\n"))
+                            .await?;
+                    }
+                    result = &mut running => break result?,
+                }
+            };
+            while let Ok((line, step_started)) = rx.try_recv() {
+                if step_started {
+                    clock.start();
+                }
+                log.log(&format!("{line}\n")).await?;
+            }
+            if !outcome.success() {
+                let failed = outcome
+                    .jobs
+                    .iter()
+                    .filter(|job| !job.success())
+                    .map(|job| job.name.as_str())
+                    .collect::<Vec<_>>();
+                anyhow::bail!("{CI_CONFIG_NAME} failed: {}", failed.join(", "));
+            }
+            if outcome.artifact_path.is_none() {
+                anyhow::bail!("{CI_CONFIG_NAME} finished but produced no dist/ to deploy");
+            }
+            exec::check_work_quota(work, cfg.build_max_mb)?;
+            ci_ran = true;
         }
     }
     // CI's `dist/` is the build output: let the build-output selection rank it
@@ -342,6 +354,15 @@ pub(crate) async fn run_build_stage<L: BuildLog + ?Sized>(
     let manager = package
         .as_ref()
         .map(|p| package_manager::detect(src_dir, p));
+    // A lockfile `detect` ignored (a planted link, fifo, or other
+    // non-regular file) is named here instead of silently switching
+    // managers on outside bytes.
+    for lock in package_manager::ignored_lockfiles(src_dir) {
+        log.log(&format!(
+            "warning: {lock} is not a regular file; ignoring it\n"
+        ))
+        .await?;
+    }
     let spec_path = work.join("package-manager.json");
     let spec_env = match manager
         .as_ref()
@@ -530,7 +551,13 @@ pub(crate) async fn run_build_stage<L: BuildLog + ?Sized>(
 /// (`"release": "bun run db:migrate"`), capped at 500 chars.
 pub(crate) async fn release_cmd(src_dir: &Path) -> Option<String> {
     for name in ["wrangler.jsonc", "wrangler.json"] {
-        let Ok(text) = tokio::fs::read_to_string(src_dir.join(name)).await else {
+        // Strict, capped and non-blocking (see the CI read above); an
+        // unreadable config contributes no release command, as before.
+        let Ok(Some(text)) = crate::deploy::tenant_read::read_tenant_opt_str(
+            src_dir,
+            name,
+            crate::deploy::tenant_read::MAX_CONFIG_BYTES,
+        ) else {
             continue;
         };
         let Ok(v) = crate::data::storage::parse_wrangler(&text) else {
@@ -577,7 +604,13 @@ pub(crate) struct WranglerBuild {
 /// A `cwd` must stay inside the project.
 async fn wrangler_build(src_dir: &Path) -> anyhow::Result<Option<WranglerBuild>> {
     for name in ["wrangler.jsonc", "wrangler.json"] {
-        let Ok(text) = tokio::fs::read_to_string(src_dir.join(name)).await else {
+        // Strict, capped and non-blocking (see the CI read above); an
+        // unreadable config contributes no build command, as before.
+        let Ok(Some(text)) = crate::deploy::tenant_read::read_tenant_opt_str(
+            src_dir,
+            name,
+            crate::deploy::tenant_read::MAX_CONFIG_BYTES,
+        ) else {
             continue;
         };
         let Ok(v) = crate::data::storage::parse_wrangler(&text) else {
@@ -615,9 +648,17 @@ pub(crate) fn parse_wrangler_build(
     }))
 }
 
-async fn read_package_json(src_dir: &Path) -> anyhow::Result<Option<serde_json::Value>> {
-    let Ok(text) = tokio::fs::read_to_string(src_dir.join("package.json")).await else {
-        return Ok(None);
+pub(crate) async fn read_package_json(src_dir: &Path) -> anyhow::Result<Option<serde_json::Value>> {
+    // Strict, capped and non-blocking: only a missing manifest is "no
+    // manifest". A link, fifo, oversized or non-UTF-8 file fails the
+    // deploy instead of running the wrong manager on outside bytes.
+    let text = match crate::deploy::tenant_read::read_tenant_opt_str(
+        src_dir,
+        "package.json",
+        crate::deploy::tenant_read::MAX_CONFIG_BYTES,
+    )? {
+        Some(text) => text,
+        None => return Ok(None),
     };
     serde_json::from_str(&text)
         .map(Some)
@@ -802,8 +843,17 @@ pub(crate) async fn strip_runner_keys(dir: &Path) -> anyhow::Result<(Vec<String>
             Ok(_) => {}
             Err(_) => continue,
         }
-        let Ok(text) = tokio::fs::read_to_string(&path).await else {
-            continue;
+        // Strict, capped and non-blocking: the symlink check above is the
+        // admission message; anything the strict read still refuses (a fifo
+        // swapped in, an oversized file) fails the deploy instead of
+        // hanging it or feeding outside bytes to cello.
+        let text = match crate::deploy::tenant_read::read_tenant_opt_str(
+            dir,
+            name,
+            crate::deploy::tenant_read::MAX_CONFIG_BYTES,
+        )? {
+            Some(text) => text,
+            None => continue,
         };
         let Some((stripped, names, added)) = translate_wrangler_config(&text)? else {
             continue;
@@ -814,7 +864,9 @@ pub(crate) async fn strip_runner_keys(dir: &Path) -> anyhow::Result<(Vec<String>
             }
         }
         rules_added |= added;
-        tokio::fs::write(&path, stripped).await?;
+        // Never through a planted link: `write_fresh` removes whatever sits
+        // at the target and creates the file without following anything.
+        crate::deploy::build_output::write_fresh(&path, &stripped)?;
     }
     Ok((dropped, rules_added))
 }
@@ -860,8 +912,14 @@ pub(crate) async fn strip_runner_keys_checked(
         {
             anyhow::bail!("{name} is a symlink; refusing to deploy it");
         }
-        let Ok(text) = tokio::fs::read_to_string(&path).await else {
-            continue;
+        // Strict, capped and non-blocking (see `strip_runner_keys`).
+        let text = match crate::deploy::tenant_read::read_tenant_opt_str(
+            dir,
+            name,
+            crate::deploy::tenant_read::MAX_CONFIG_BYTES,
+        )? {
+            Some(text) => text,
+            None => continue,
         };
         let Ok(value) = crate::data::storage::parse_wrangler(&text) else {
             continue;
@@ -957,8 +1015,14 @@ pub(crate) fn fill_version_metadata(
 ) -> anyhow::Result<bool> {
     for name in ["wrangler.jsonc", "wrangler.json"] {
         let path = deploy_root.join(name);
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
+        // Strict, capped and non-blocking (see `strip_runner_keys`).
+        let text = match crate::deploy::tenant_read::read_tenant_opt_str(
+            deploy_root,
+            name,
+            crate::deploy::tenant_read::MAX_CONFIG_BYTES,
+        )? {
+            Some(text) => text,
+            None => continue,
         };
         let mut value = crate::data::storage::parse_wrangler(&text)?;
         let Some(obj) = value.as_object_mut() else {
@@ -1064,9 +1128,14 @@ pub(crate) async fn prepare_proxy_runtime(
 /// wrangler-style app gets the same proxy script as a Void app.
 pub(crate) fn config_uses_void_proxy(deploy_root: &Path) -> anyhow::Result<bool> {
     for name in ["wrangler.jsonc", "wrangler.json"] {
-        let path = deploy_root.join(name);
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
+        // Strict, capped and non-blocking (see `strip_runner_keys`).
+        let text = match crate::deploy::tenant_read::read_tenant_opt_str(
+            deploy_root,
+            name,
+            crate::deploy::tenant_read::MAX_CONFIG_BYTES,
+        )? {
+            Some(text) => text,
+            None => continue,
         };
         let value = crate::data::storage::parse_wrangler(&text)?;
         let uses = value.get("ai").is_some_and(|ai| {
@@ -1090,7 +1159,13 @@ pub(crate) fn config_uses_void_proxy(deploy_root: &Path) -> anyhow::Result<bool>
 /// generated or built config is not in the pushed source they otherwise read.
 pub(crate) async fn effective_config(deploy_root: &Path) -> Option<String> {
     for name in ["wrangler.jsonc", "wrangler.json"] {
-        let Ok(text) = tokio::fs::read_to_string(deploy_root.join(name)).await else {
+        // Strict, capped and non-blocking (see `strip_runner_keys`); an
+        // unreadable config simply contributes nothing to the stored view.
+        let Ok(Some(text)) = crate::deploy::tenant_read::read_tenant_opt_str(
+            deploy_root,
+            name,
+            crate::deploy::tenant_read::MAX_CONFIG_BYTES,
+        ) else {
             continue;
         };
         let value = crate::data::storage::parse_wrangler(&text).ok()?;

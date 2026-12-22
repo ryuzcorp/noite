@@ -775,8 +775,17 @@ struct DeployWorkerConfig {
 /// TOML `[assets]` table is skipped and matching falls back to full keys).
 fn read_worker_config(deploy_root: &Path) -> anyhow::Result<DeployWorkerConfig> {
     for name in ["wrangler.jsonc", "wrangler.json"] {
-        let Ok(text) = std::fs::read_to_string(deploy_root.join(name)) else {
-            continue;
+        // Strict, capped and non-blocking: a planted link, fifo or
+        // oversized file fails instead of hanging the map store or
+        // mis-resolving the worker entry. The assets-dir call site
+        // swallows this into "unknown" (best-effort, as before).
+        let text = match crate::deploy::tenant_read::read_tenant_opt_str(
+            deploy_root,
+            name,
+            crate::deploy::tenant_read::MAX_CONFIG_BYTES,
+        )? {
+            Some(text) => text,
+            None => continue,
         };
         let Ok(value) = crate::data::storage::parse_wrangler(&text) else {
             continue;
@@ -805,12 +814,19 @@ fn read_worker_config(deploy_root: &Path) -> anyhow::Result<DeployWorkerConfig> 
             .map(|segs| segs.join("/"));
         return Ok(DeployWorkerConfig { main, assets_dir });
     }
-    let toml = deploy_root.join("wrangler.toml");
-    let Ok(text) = std::fs::read_to_string(&toml) else {
-        return Ok(DeployWorkerConfig {
-            main: None,
-            assets_dir: None,
-        });
+    // TOML gets a line scan only (see the struct docs); same strict read.
+    let text = match crate::deploy::tenant_read::read_tenant_opt_str(
+        deploy_root,
+        "wrangler.toml",
+        crate::deploy::tenant_read::MAX_CONFIG_BYTES,
+    )? {
+        Some(text) => text,
+        None => {
+            return Ok(DeployWorkerConfig {
+                main: None,
+                assets_dir: None,
+            });
+        }
     };
     let mut main = None;
     for line in text.lines() {
@@ -1243,16 +1259,24 @@ fn collect_client_maps(deploy_root: &Path, entry_sibling: Option<&Path>) -> Vec<
             if entry_sibling.is_some_and(|s| s == path.as_path()) {
                 continue;
             }
-            let Ok(bytes) = std::fs::read(&path) else {
-                continue;
-            };
-            if bytes.len() as u64 > MAX_MAP_BYTES {
-                continue;
-            }
             let Ok(rel) = path.strip_prefix(deploy_root) else {
                 continue;
             };
-            maps.push((rel.to_string_lossy().replace('\\', "/"), bytes));
+            let Some(rel) = rel.to_str() else {
+                continue;
+            };
+            // Strict, capped and non-blocking: the walk above already
+            // skipped links, and the open re-checks on the descriptor — a
+            // fifo map can neither hang this read nor become a stored map,
+            // and an oversized one is skipped like an unreadable one.
+            let Ok(bytes) = crate::deploy::tenant_read::read_tenant_bytes(
+                deploy_root,
+                rel,
+                MAX_MAP_BYTES as usize,
+            ) else {
+                continue;
+            };
+            maps.push((rel.replace('\\', "/"), bytes));
         }
     }
     maps.sort_by(|a, b| a.0.cmp(&b.0));
@@ -2551,5 +2575,49 @@ mod tests {
                 Some("x.js")
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod hostile_map_tests {
+    use super::*;
+
+    /// A fifo `*.map` in the build output can neither hang the collect nor
+    /// become a stored map: the strict read refuses it without blocking, and
+    /// a planted link is skipped like any other link. Runs off-thread with
+    /// a deadline, so a regression fails by timeout instead of hanging the
+    /// suite.
+    #[test]
+    #[cfg(unix)]
+    fn fifo_and_linked_maps_are_never_stored() {
+        use std::os::unix::fs::symlink;
+        let dir =
+            std::env::temp_dir().join(format!("noite-sourcemap-hostile-{}", uuid::Uuid::new_v4()));
+        let root = dir.join("app");
+        std::fs::create_dir_all(root.join("dist")).expect("dist");
+        std::fs::write(root.join("dist").join("real.map"), "{}").expect("real map");
+        let fifo = root.join("dist").join("stuck.map");
+        let raw = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+        let guard_outside =
+            std::env::temp_dir().join(format!("noite-sourcemap-outside-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&guard_outside).expect("outside");
+        std::fs::write(guard_outside.join("secret.map"), "{\"x\":1}").expect("outside map");
+        symlink(
+            guard_outside.join("secret.map"),
+            root.join("dist").join("leak.map"),
+        )
+        .unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(collect_client_maps(&root, None));
+        });
+        let maps = done_rx
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("map collect blocked past 15s");
+        assert_eq!(maps.len(), 1, "{maps:?}");
+        assert_eq!(maps[0].0, "dist/real.map");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&guard_outside);
     }
 }

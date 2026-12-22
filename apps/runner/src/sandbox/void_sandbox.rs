@@ -146,7 +146,16 @@ pub fn assert_compatible_void_version(
 /// missing, unparseable, or names no `void` — the protocol check refuses
 /// all of those, before `cello deploy`.
 pub fn app_void_spec(src_dir: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(src_dir.join("package.json")).ok()?;
+    // Strict, capped and non-blocking: a planted link, fifo or oversized
+    // manifest reads as absent (the protocol check refuses all of those
+    // before `cello deploy`), never hanging the worker or reading outside
+    // the tree.
+    let text = crate::deploy::tenant_read::read_tenant_str(
+        src_dir,
+        "package.json",
+        crate::deploy::tenant_read::MAX_CONFIG_BYTES,
+    )
+    .ok()?;
     let value: Value = serde_json::from_str(&text).ok()?;
     value
         .get("dependencies")
@@ -272,9 +281,20 @@ pub fn sandbox_entry_index(config: &Value) -> anyhow::Result<Option<usize>> {
 pub fn take_sandbox_entry(deploy_root: &Path) -> anyhow::Result<Option<Value>> {
     let mut found = None;
     for name in ["wrangler.jsonc", "wrangler.json"] {
-        if let Ok(text) = std::fs::read_to_string(deploy_root.join(name)) {
-            found = Some((name, text));
-            break;
+        // Strict, capped and non-blocking: only a missing config is "no
+        // config". A link, fifo or oversized file fails instead of moving
+        // outside bytes into the staged controller.
+        match crate::deploy::tenant_read::read_tenant_opt_str(
+            deploy_root,
+            name,
+            crate::deploy::tenant_read::MAX_CONFIG_BYTES,
+        ) {
+            Ok(Some(text)) => {
+                found = Some((name, text));
+                break;
+            }
+            Ok(None) => {}
+            Err(e) => return Err(e.into()),
         }
     }
     let Some((label, text)) = found else {
@@ -1753,5 +1773,83 @@ mod tests {
         const {
             assert!(SANDBOX_ORDER < crate::void::void_proxy::PROXY_ORDER);
         }
+    }
+}
+
+#[cfg(test)]
+mod hostile_read_tests {
+    use super::*;
+
+    /// A planted `package.json` link out of the tree reads as absent: the
+    /// outside bytes never decide the void spec, and the error names no
+    /// content.
+    #[test]
+    #[cfg(unix)]
+    fn app_spec_link_out_reads_as_absent() {
+        use std::os::unix::fs::symlink;
+        let guard_outside = crate::testutil::TempDir::new("noite-sb-spec-outside");
+        let victim = guard_outside.path().join("package.json");
+        std::fs::write(&victim, r#"{"dependencies": {"void": "^9.9.9"}}"#).unwrap();
+        let guard_link = crate::testutil::TempDir::new("noite-sb-spec-link");
+        let dir = guard_link.path().canonicalize().unwrap();
+        symlink(&victim, dir.join("package.json")).unwrap();
+        assert_eq!(app_void_spec(&dir), None);
+    }
+
+    /// A fifo `package.json` cannot hang the worker: the strict read
+    /// refuses it without blocking (off-thread with a deadline, so a
+    /// regression fails by timeout instead of hanging the suite).
+    #[test]
+    #[cfg(unix)]
+    fn app_spec_fifo_never_blocks() {
+        let guard_fifo = crate::testutil::TempDir::new("noite-sb-spec-fifo");
+        let dir = guard_fifo.path().canonicalize().unwrap();
+        let fifo = dir.join("package.json");
+        let raw = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(app_void_spec(&dir));
+        });
+        let spec = done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("spec read blocked past 10s");
+        assert_eq!(spec, None);
+    }
+
+    /// An oversized `package.json` reads as absent instead of feeding the
+    /// protocol check megabytes to parse.
+    #[test]
+    fn app_spec_oversize_reads_as_absent() {
+        use crate::deploy::tenant_read::MAX_CONFIG_BYTES;
+        let guard_big = crate::testutil::TempDir::new("noite-sb-spec-big");
+        let dir = guard_big.path().canonicalize().unwrap();
+        let pad = "x".repeat(MAX_CONFIG_BYTES);
+        std::fs::write(
+            dir.join("package.json"),
+            format!(r#"{{"dependencies": {{"void": "^1.0.0"}}, "pad": "{pad}"}}"#),
+        )
+        .unwrap();
+        assert_eq!(app_void_spec(&dir), None);
+    }
+
+    /// A planted `wrangler.json` link out of the tree is refused unread:
+    /// the outside bytes never reach the staged controller entry.
+    #[test]
+    #[cfg(unix)]
+    fn take_entry_link_out_is_refused_unread() {
+        use std::os::unix::fs::symlink;
+        let guard_outside = crate::testutil::TempDir::new("noite-sb-take-outside");
+        let victim = guard_outside.path().join("wrangler.json");
+        std::fs::write(
+            &victim,
+            r#"{"name": "stolen", "containers": [{"class_name": "S", "scheduling_policy": "durable_object", "images": {"default": {"image": "i"}}}]}"#,
+        )
+        .unwrap();
+        let guard_link = crate::testutil::TempDir::new("noite-sb-take-link");
+        let dir = guard_link.path().canonicalize().unwrap();
+        symlink(&victim, dir.join("wrangler.json")).unwrap();
+        let err = take_sandbox_entry(&dir).unwrap_err().to_string();
+        assert!(!err.contains("stolen"), "{err}");
     }
 }

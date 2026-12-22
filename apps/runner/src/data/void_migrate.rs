@@ -120,7 +120,7 @@ pub fn collect_migrations(dir: &Path) -> anyhow::Result<Vec<MigrationFile>> {
         if !file_type.is_file() {
             anyhow::bail!("refusing to collect {}: not a regular file", name);
         }
-        let bytes = read_capped_file(&path, &name, MAX_MIGRATION_FILE_BYTES)?;
+        let bytes = read_capped_file(dir, &name, MAX_MIGRATION_FILE_BYTES)?;
         total += bytes.len();
         if total > MAX_MIGRATION_TOTAL_BYTES {
             anyhow::bail!(
@@ -137,24 +137,23 @@ pub fn collect_migrations(dir: &Path) -> anyhow::Result<Vec<MigrationFile>> {
     Ok(files)
 }
 
-/// Read one file with a hard byte cap. `take(limit + 1)` cuts both a plain
-/// oversized file and a stream that never ends (a fifo); the pre-check reads
-/// nothing, so there is no stat-then-read race to win.
-fn read_capped_file(path: &Path, name: &str, limit: usize) -> anyhow::Result<Vec<u8>> {
-    use std::io::Read as _;
-    let file = std::fs::File::open(path).with_context(|| format!("read {}", name))?;
-    let mut bytes = Vec::new();
-    file.take(limit as u64 + 1)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("read {}", name))?;
-    if bytes.len() > limit {
-        anyhow::bail!(
-            "refusing to collect {}: over the {} MiB per-file cap",
-            name,
-            limit / 1024 / 1024
-        );
+/// Read one file with a hard byte cap, without following its final link and
+/// without blocking on it: the listing above already refused anything but a
+/// regular file, and this open re-checks on the descriptor, so a swap past
+/// the pre-check still cannot feed a fifo or an outside file to the hash.
+/// Message shape unchanged (caps and refusals are deploy-log text).
+fn read_capped_file(dir: &Path, name: &str, limit: usize) -> anyhow::Result<Vec<u8>> {
+    match crate::deploy::tenant_read::read_tenant_bytes(dir, name, limit) {
+        Ok(bytes) => Ok(bytes),
+        Err(crate::deploy::tenant_read::TenantReadError::TooLarge { .. }) => {
+            anyhow::bail!(
+                "refusing to collect {}: over the {} MiB per-file cap",
+                name,
+                limit / 1024 / 1024
+            );
+        }
+        Err(e) => Err(e.into()),
     }
-    Ok(bytes)
 }
 
 /// The tree's migrations directory: `<root>/db/migrations`, or under
@@ -191,28 +190,21 @@ pub fn resolve_migrations_dir(src_dir: &Path) -> anyhow::Result<PathBuf> {
     Ok(dir)
 }
 
-/// `void.json`'s text, or `None` when it is missing, unreadable or not
-/// UTF-8 (all fall back to the root, as before). Only an oversized manifest
-/// fails the deploy instead.
+/// `void.json`'s text, or `None` when it is missing, unreadable, a link, or
+/// not UTF-8 (all fall back to the root, as before). Only an oversized
+/// manifest fails the deploy instead. The strict read replaces the old
+/// following open: a symlinked manifest no longer reads outside bytes.
 fn read_void_json(src_dir: &Path) -> anyhow::Result<Option<String>> {
-    use std::io::Read as _;
-    let Ok(file) = std::fs::File::open(src_dir.join("void.json")) else {
-        return Ok(None);
-    };
-    let mut bytes = Vec::new();
-    let Ok(_) = file
-        .take(MAX_VOID_JSON_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-    else {
-        return Ok(None);
-    };
-    if bytes.len() > MAX_VOID_JSON_BYTES {
-        anyhow::bail!(
-            "void.json is over the {} MiB cap; refusing to parse it",
-            MAX_VOID_JSON_BYTES / 1024 / 1024
-        );
+    match crate::deploy::tenant_read::read_tenant_str(src_dir, "void.json", MAX_VOID_JSON_BYTES) {
+        Ok(text) => Ok(Some(text)),
+        Err(crate::deploy::tenant_read::TenantReadError::TooLarge { .. }) => {
+            anyhow::bail!(
+                "void.json is over the {} MiB cap; refusing to parse it",
+                MAX_VOID_JSON_BYTES / 1024 / 1024
+            );
+        }
+        Err(_) => Ok(None),
     }
-    Ok(String::from_utf8(bytes).ok())
 }
 
 /// Refuse a symlink anywhere in `dir` below `src_dir`: following one could

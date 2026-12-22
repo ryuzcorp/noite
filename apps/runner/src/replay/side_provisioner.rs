@@ -501,18 +501,38 @@ impl SideProvisioner for CelloSideProvisioner {
                     provision_error(Some(side), "prepare", "project migration files refused")
                 })?;
             for name in files {
-                let bytes = std::fs::read(dir.join(&name)).map_err(|e| {
-                    tracing::warn!(replay = %replay_id, side = %side.as_str(), file = %name, error = %e, "replay migration unreadable");
-                    provision_error(Some(side), "prepare", "project migration unreadable")
-                })?;
-                if bytes.len() > MAX_MIGRATION_BYTES {
-                    let _ = tokio::fs::remove_dir_all(&state_dir).await;
-                    return Err(provision_error(
-                        Some(side),
-                        "prepare",
-                        "project migration too large",
-                    ));
-                }
+                // Strict, capped and non-blocking: `dir` is canonicalized
+                // inside the tree and `collect_migration_files` admitted
+                // only regular files; the open re-checks on the descriptor
+                // so a swap past the listing still cannot hang this read or
+                // feed it outside bytes. The name travels to the log; bytes
+                // never do.
+                let bytes = match crate::deploy::tenant_read::read_tenant_bytes(
+                    &dir,
+                    &name,
+                    MAX_MIGRATION_BYTES,
+                ) {
+                    Ok(bytes) => bytes,
+                    // The strict read stops one byte past the cap: same
+                    // refusal and teardown as the oversized read before it.
+                    Err(crate::deploy::tenant_read::TenantReadError::TooLarge { .. }) => {
+                        let _ = tokio::fs::remove_dir_all(&state_dir).await;
+                        return Err(provision_error(
+                            Some(side),
+                            "prepare",
+                            "project migration too large",
+                        ));
+                    }
+                    Err(e) => {
+                        tracing::warn!(replay = %replay_id, side = %side.as_str(), file = %name, error = %e, "replay migration unreadable");
+                        return Err(provision_error(
+                            Some(side),
+                            "prepare",
+                            "project migration unreadable",
+                        ));
+                    }
+                };
+                // The total still accumulates here.
                 migration_bytes = migration_bytes.saturating_add(bytes.len());
                 if migration_bytes > MAX_MIGRATIONS_TOTAL_BYTES {
                     let _ = tokio::fs::remove_dir_all(&state_dir).await;

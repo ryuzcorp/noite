@@ -48,16 +48,35 @@ pub(crate) async fn seed_preview_after_migrate(
             .await?;
         return Ok(());
     };
-    let sql = tokio::fs::read(&seed)
-        .await
-        .map_err(|e| anyhow::anyhow!("seed file {} unreadable: {e:#}", seed.display()))?;
-    if sql.len() > PREVIEW_SEED_MAX_BYTES {
-        anyhow::bail!(
-            "seed file {} is {} bytes (limit {PREVIEW_SEED_MAX_BYTES}): split the fixture",
-            seed.display(),
-            sql.len()
-        );
-    }
+    // Strict like every other tenant read: `seed` was pinned inside the
+    // tree by `preview_seed_sql`, and its path below the canonical root
+    // opens nothing in any component. A link anywhere below the root
+    // refuses here instead of feeding outside bytes to the fleet.
+    let root = src_dir
+        .canonicalize()
+        .map_err(|e| anyhow::anyhow!("seed root unreadable: {e:#}"))?;
+    let rel = seed
+        .strip_prefix(&root)
+        .map_err(|_| anyhow::anyhow!("seed file {} escapes the project", seed.display()))?;
+    let rel = rel
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("seed file {} is not valid UTF-8", seed.display()))?;
+    let sql =
+        match crate::deploy::tenant_read::read_tenant_bytes(&root, rel, PREVIEW_SEED_MAX_BYTES) {
+            Ok(bytes) => bytes,
+            Err(crate::deploy::tenant_read::TenantReadError::TooLarge { .. }) => {
+                anyhow::bail!(
+                    "seed file {} is over the limit ({PREVIEW_SEED_MAX_BYTES}): split the fixture",
+                    seed.display()
+                );
+            }
+            Err(e) => {
+                return Err(anyhow::anyhow!(
+                    "seed file {} unreadable: {e}",
+                    seed.display()
+                ));
+            }
+        };
     let sql = String::from_utf8(sql)
         .map_err(|_| anyhow::anyhow!("seed file {} is not UTF-8", seed.display()))?;
     if sql.trim().is_empty() {

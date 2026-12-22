@@ -39,8 +39,12 @@ pub fn parse_ci_yaml(contents: &str) -> Result<StandaloneSpec, String> {
             contents.len()
         ));
     }
-    let workflow =
-        ryuz_workflow::parse(contents).map_err(|e| format!("noite.ci.yaml is invalid: {e}"))?;
+    let workflow = ryuz_workflow::parse(contents).map_err(|e| {
+        format!(
+            "noite.ci.yaml is invalid: {}",
+            bounded_error(&e.to_string())
+        )
+    })?;
     if workflow.jobs.is_empty() {
         return Err("noite.ci.yaml declares no jobs".to_string());
     }
@@ -55,6 +59,25 @@ pub fn parse_ci_yaml(contents: &str) -> Result<StandaloneSpec, String> {
             })
             .collect(),
     })
+}
+
+/// Parse errors name the offending path, but a hostile document can make the
+/// echoed key arbitrarily long: bound what travels into run rows and logs.
+pub(crate) fn bounded_error(raw: &str) -> String {
+    const MAX_PARSE_ERROR_CHARS: usize = 500;
+    let flat: String = raw
+        .chars()
+        .map(|c| match c {
+            '\r' | '\n' | '\u{0b}' | '\u{0c}' | '\u{85}' | '\u{2028}' | '\u{2029}' => ' ',
+            other => other,
+        })
+        .collect();
+    if flat.chars().count() > MAX_PARSE_ERROR_CHARS {
+        let cut: String = flat.chars().take(MAX_PARSE_ERROR_CHARS).collect();
+        format!("{cut}…")
+    } else {
+        flat
+    }
 }
 
 #[cfg(test)]
@@ -125,5 +148,37 @@ mod tests {
             assert_eq!(WorkflowTrigger::parse(trigger.as_str()), Some(trigger));
         }
         assert_eq!(WorkflowTrigger::parse("cron"), None);
+    }
+}
+
+#[cfg(test)]
+mod bounded_error_tests {
+    use super::*;
+
+    /// A hostile unknown key is bounded: the path survives for diagnosis,
+    /// the megabytes of key do not travel into run rows or logs, and no
+    /// raw line break forges extra log lines.
+    #[test]
+    fn unknown_key_echo_is_bounded_and_single_line() {
+        // Long enough to exceed the bound, short enough to stay a valid
+        // YAML key (a 10 KiB key breaks the YAML scan itself).
+        let big_key = "k".repeat(600);
+        let err = parse_ci_yaml(&format!(
+            "jobs:\n  a:\n    steps:\n      - run: x\n    {big_key}: 1\n"
+        ))
+        .unwrap_err();
+        assert!(err.contains("unknown key"), "{err}");
+        assert!(err.len() < 700, "len {}", err.len());
+        assert!(!err.contains(&big_key), "key echoed");
+        assert!(!err.contains('\n'), "multiline");
+    }
+
+    /// A short error passes through intact.
+    #[test]
+    fn short_errors_pass_through() {
+        assert_eq!(
+            bounded_error("noite.ci.yaml declares no jobs"),
+            "noite.ci.yaml declares no jobs"
+        );
     }
 }

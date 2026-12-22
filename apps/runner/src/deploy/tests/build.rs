@@ -545,3 +545,66 @@ fn the_ci_cache_volume_is_keyed_by_app_id_and_install() {
         "another install's namespace is not ours"
     );
 }
+
+/// `package.json` as a link out of the tree is refused unread: the outside
+/// bytes never decide the package manager, and the error names no content.
+#[tokio::test]
+async fn hostile_package_json_link_is_refused_unread() {
+    use std::os::unix::fs::symlink;
+    let guard_outside = crate::testutil::TempDir::new("noite-pkg-outside");
+    let victim = guard_outside.path().join("secret.json");
+    std::fs::write(&victim, r#"{"name":"stolen-outside"}"#).unwrap();
+    let guard_link = crate::testutil::TempDir::new("noite-pkg-link");
+    let dir = guard_link.path().canonicalize().unwrap();
+    symlink(&victim, dir.join("package.json")).unwrap();
+    let err = read_package_json(&dir).await.unwrap_err().to_string();
+    assert!(!err.contains("stolen-outside"), "{err}");
+    // The victim was never opened for parsing: still exactly as planted.
+    assert_eq!(
+        std::fs::read_to_string(&victim).unwrap(),
+        r#"{"name":"stolen-outside"}"#
+    );
+}
+
+/// `package.json` as a fifo cannot hang the worker: the strict read refuses
+/// it without blocking (off-thread with a deadline, so a regression fails
+/// by timeout instead of hanging the suite).
+#[tokio::test]
+async fn fifo_package_json_never_blocks() {
+    let guard_fifo = crate::testutil::TempDir::new("noite-pkg-fifo");
+    let dir = guard_fifo.path().canonicalize().unwrap();
+    let fifo = dir.join("package.json");
+    let raw = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let _ = done_tx.send(runtime.block_on(read_package_json(&dir)));
+    });
+    let result = done_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("package.json read blocked past 10s");
+    assert!(result.is_err(), "a fifo manifest must fail, not parse");
+}
+
+/// An oversized `package.json` fails closed on the cap, never on a parse
+/// of its bytes; a missing one still reads as absent.
+#[tokio::test]
+async fn oversize_and_missing_package_json() {
+    use crate::deploy::tenant_read::MAX_CONFIG_BYTES;
+    let guard_big = crate::testutil::TempDir::new("noite-pkg-big");
+    let dir = guard_big.path().canonicalize().unwrap();
+    std::fs::write(dir.join("package.json"), vec![b'x'; MAX_CONFIG_BYTES + 1]).unwrap();
+    let err = read_package_json(&dir).await.unwrap_err().to_string();
+    assert!(err.contains("over the"), "{err}");
+    let guard_missing = crate::testutil::TempDir::new("noite-pkg-missing");
+    assert!(
+        read_package_json(&guard_missing.path().canonicalize().unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

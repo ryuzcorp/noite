@@ -542,15 +542,7 @@ async fn run_claimed(
     if !extract.status.success() {
         anyhow::bail!("tree extraction failed");
     }
-    let contents = tokio::fs::read_to_string(work.join("noite.ci.yaml"))
-        .await
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                anyhow::anyhow!("noite.ci.yaml not found at {}", claim.sha)
-            } else {
-                anyhow::anyhow!("read noite.ci.yaml: {e:#}")
-            }
-        })?;
+    let contents = read_ci_tree(&work, &claim.sha)?;
     let spec =
         crate::workflows::spec::parse_ci_yaml(&contents).map_err(|e| anyhow::anyhow!("{e}"))?;
     let workflow = ryuz_workflow::parse(&contents).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -656,6 +648,25 @@ async fn run_claimed(
     // The extracted tree is scratch: the mirror stays the source of truth.
     let _ = tokio::fs::remove_dir_all(&work).await;
     Ok(())
+}
+
+/// The extracted tree's `noite.ci.yaml`: strict, capped and non-blocking.
+/// `git archive` recreates committed links in the extraction dir, so a
+/// planted link must fail here rather than read outside the run dir, and a
+/// fifo must not hang the worker. The spec parser bounds the document again
+/// with its own message.
+fn read_ci_tree(work: &std::path::Path, sha: &str) -> anyhow::Result<String> {
+    match crate::deploy::tenant_read::read_tenant_str(
+        work,
+        "noite.ci.yaml",
+        crate::deploy::tenant_read::MAX_CONFIG_BYTES,
+    ) {
+        Ok(contents) => Ok(contents),
+        Err(crate::deploy::tenant_read::TenantReadError::Missing { .. }) => {
+            anyhow::bail!("noite.ci.yaml not found at {sha}")
+        }
+        Err(e) => Err(anyhow::anyhow!("read noite.ci.yaml: {e}")),
+    }
 }
 
 /// Best-effort commit-status delivery for one finished run. Resolves the
@@ -1070,5 +1081,52 @@ mod tests {
             "{advanced:?}"
         );
         let _ = get_deployment(&pool, &dep_a).await.expect("read a");
+    }
+}
+
+#[cfg(test)]
+mod ci_tree_tests {
+    use super::*;
+
+    /// A planted `noite.ci.yaml` link out of the extraction dir is refused
+    /// unread: the outside bytes never reach the parser.
+    #[test]
+    #[cfg(unix)]
+    fn ci_tree_link_out_is_refused_unread() {
+        use std::os::unix::fs::symlink;
+        let guard_outside = crate::testutil::TempDir::new("noite-ci-outside");
+        let victim = guard_outside.path().join("noite.ci.yaml");
+        std::fs::write(&victim, "jobs:\n  evil:\n    steps:\n      - run: id\n").unwrap();
+        let guard_run = crate::testutil::TempDir::new("noite-ci-run");
+        let work = guard_run.path().canonicalize().unwrap();
+        symlink(&victim, work.join("noite.ci.yaml")).unwrap();
+        let err = read_ci_tree(&work, "abc123").unwrap_err().to_string();
+        assert!(!err.contains("evil"), "{err}");
+    }
+
+    /// A fifo `noite.ci.yaml` cannot hang the worker (off-thread with a
+    /// deadline, so a regression fails by timeout instead of hanging the
+    /// suite); a missing file keeps its not-found message.
+    #[test]
+    #[cfg(unix)]
+    fn ci_tree_fifo_never_blocks_and_missing_is_not_found() {
+        let guard_fifo = crate::testutil::TempDir::new("noite-ci-fifo");
+        let work = guard_fifo.path().canonicalize().unwrap();
+        let fifo = work.join("noite.ci.yaml");
+        let raw = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(read_ci_tree(&work, "abc123"));
+        });
+        let result = done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("ci read blocked past 10s");
+        assert!(result.is_err(), "a fifo tree file must fail, not parse");
+        let guard_missing = crate::testutil::TempDir::new("noite-ci-missing");
+        let err = read_ci_tree(&guard_missing.path().canonicalize().unwrap(), "abc123")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not found at abc123"), "{err}");
     }
 }

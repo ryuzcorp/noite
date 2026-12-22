@@ -88,9 +88,19 @@ pub fn plan_containers(
 ) -> anyhow::Result<Option<ContainersPlan>> {
     let mut found = None;
     for name in ["wrangler.jsonc", "wrangler.json"] {
-        if let Ok(text) = std::fs::read_to_string(deploy_root.join(name)) {
-            found = Some((name, text));
-            break;
+        // Strict, capped and non-blocking: a planted symlink, fifo or
+        // oversized file fails the deploy instead of leaking or hanging.
+        match crate::deploy::tenant_read::read_tenant_opt_str(
+            deploy_root,
+            name,
+            crate::deploy::tenant_read::MAX_CONFIG_BYTES,
+        ) {
+            Ok(Some(text)) => {
+                found = Some((name, text));
+                break;
+            }
+            Ok(None) => {}
+            Err(e) => return Err(e.into()),
         }
     }
     let Some((label, text)) = found else {
@@ -271,6 +281,7 @@ impl ContainersPlan {
 /// and `create_new` refuses to follow anything that reappears.
 pub(crate) fn write_fresh(path: &Path, text: &str) -> anyhow::Result<()> {
     use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => bail!("{} is a directory", path.display()),
         Ok(_) => {
@@ -279,9 +290,12 @@ pub(crate) fn write_fresh(path: &Path, text: &str) -> anyhow::Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e).with_context(|| format!("inspect {}", path.display())),
     }
+    // `O_NOFOLLOW` beside `O_EXCL`: the create follows nothing even if a
+    // link reappears between the remove above and this open.
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)
         .with_context(|| format!("create {}", path.display()))?;
     file.write_all(text.as_bytes())
@@ -373,7 +387,7 @@ pub fn built_deploy_root(src_dir: &Path) -> anyhow::Result<Option<BuiltRoot>> {
     if !redirect.is_file() {
         return Ok(None);
     }
-    let config = redirected_config(&src, &redirect)?;
+    let config = redirected_config(&src)?;
     let (dir, required_secrets) = cello_config_from(&src, &config)?;
     Ok(Some(BuiltRoot {
         note: format!(
@@ -388,9 +402,16 @@ pub fn built_deploy_root(src_dir: &Path) -> anyhow::Result<Option<BuiltRoot>> {
 }
 
 /// The built config Wrangler's redirect names, inside the worktree.
-fn redirected_config(src: &Path, redirect: &Path) -> anyhow::Result<PathBuf> {
-    let text =
-        std::fs::read_to_string(redirect).with_context(|| format!("read {DEPLOY_REDIRECT}"))?;
+fn redirected_config(src: &Path) -> anyhow::Result<PathBuf> {
+    // Strict, capped and non-blocking like every other tenant read: a
+    // planted link, fifo or oversized file fails here instead of leaking
+    // or hanging, and nothing outside the tree is ever read.
+    let text = crate::deploy::tenant_read::read_tenant_str(
+        src,
+        DEPLOY_REDIRECT,
+        crate::deploy::tenant_read::MAX_CONFIG_BYTES,
+    )
+    .map_err(|e| anyhow::anyhow!("read {DEPLOY_REDIRECT}: {e}"))?;
     let value: Value =
         serde_json::from_str(&text).with_context(|| format!("parse {DEPLOY_REDIRECT}"))?;
     let aux = value
@@ -404,7 +425,8 @@ fn redirected_config(src: &Path, redirect: &Path) -> anyhow::Result<PathBuf> {
         .get("configPath")
         .and_then(Value::as_str)
         .with_context(|| format!("{DEPLOY_REDIRECT} has no configPath"))?;
-    let base = redirect.parent().unwrap_or(src);
+    let base = src.join(DEPLOY_REDIRECT);
+    let base = base.parent().unwrap_or(src);
     inside(src, &base.join(rel)).with_context(|| format!("{DEPLOY_REDIRECT} configPath {rel}"))
 }
 
@@ -414,7 +436,14 @@ fn redirected_config(src: &Path, redirect: &Path) -> anyhow::Result<PathBuf> {
 /// before `cello deploy`).
 fn cello_config_from(src: &Path, config: &Path) -> anyhow::Result<(PathBuf, Vec<String>)> {
     let label = display_rel(src, config);
-    let text = std::fs::read_to_string(config).with_context(|| format!("read {label}"))?;
+    // Strict like the redirect above: `label` is the config's path below
+    // `src`, so the open follows nothing in any component.
+    let text = crate::deploy::tenant_read::read_tenant_str(
+        src,
+        &label,
+        crate::deploy::tenant_read::MAX_CONFIG_BYTES,
+    )
+    .map_err(|e| anyhow::anyhow!("read {label}: {e}"))?;
     let value =
         crate::data::storage::parse_wrangler(&text).with_context(|| format!("parse {label}"))?;
     // `secrets` goes below (cello refuses the key): capture Void's required
@@ -584,17 +613,31 @@ fn relocate_container_paths(
 
 /// cello has no `.assetsignore`: remove the files it names (plain names only,
 /// as Cloudflare's Vite plugin writes them), then the file itself.
+///
+/// The read is strict, capped and non-blocking: a planted symlink, fifo or
+/// oversized file fails instead of leaking runner-readable bytes or hanging
+/// the worker. A rejected line names its line number only, never its bytes.
 fn apply_assetsignore(assets: &Path) -> anyhow::Result<()> {
     let ignore = assets.join(".assetsignore");
-    let Ok(text) = std::fs::read_to_string(&ignore) else {
+    // Whatever the tree left here, only a missing file is a no-op: a link,
+    // fifo or oversized file fails the deploy, never silently.
+    let text = crate::deploy::tenant_read::read_tenant_opt_str(
+        assets,
+        ".assetsignore",
+        crate::deploy::tenant_read::MAX_ASSETSIGNORE_BYTES,
+    )?;
+    let Some(text) = text else {
         return Ok(());
     };
-    for line in text.lines().map(str::trim) {
+    for (index, line) in text.lines().map(str::trim).enumerate() {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         if line.contains(['*', '?', '[', '/', '\\', '!']) || line == "." || line == ".." {
-            bail!(".assetsignore pattern `{line}` is not supported (plain file names only)");
+            bail!(
+                ".assetsignore line {} is not supported (plain file names only)",
+                index + 1
+            );
         }
         remove_path(&assets.join(line))?;
     }
@@ -839,6 +882,128 @@ mod tests {
         let dir = guard_glob.path().to_path_buf();
         write(&dir.join(".assetsignore"), "*.map\n");
         assert!(apply_assetsignore(&dir).is_err());
+    }
+
+    /// A planted `.assetsignore` link out of the tree is refused, never
+    /// read: the victim keeps its bytes and the error names no content.
+    #[test]
+    #[cfg(unix)]
+    fn assetsignore_symlink_out_is_refused_unread() {
+        use std::os::unix::fs::symlink;
+        let guard_victim = scratch("ignore-victim");
+        let victim = guard_victim.path().join("secret");
+        std::fs::write(&victim, "leaked-secret-value\n").unwrap();
+        let guard_link = scratch("ignore-link");
+        let dir = guard_link.path().canonicalize().unwrap();
+        symlink(&victim, dir.join(".assetsignore")).unwrap();
+        let err = apply_assetsignore(&dir).unwrap_err().to_string();
+        assert!(err.contains("symlink"), "{err}");
+        assert!(!err.contains("leaked-secret-value"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            "leaked-secret-value\n"
+        );
+    }
+
+    /// A fifo `.assetsignore` cannot hang the worker: the strict read
+    /// refuses it without blocking (off-thread with a deadline, so a
+    /// regression fails by timeout instead of hanging the suite).
+    #[test]
+    #[cfg(unix)]
+    fn assetsignore_fifo_never_blocks() {
+        let guard_fifo = scratch("ignore-fifo");
+        let dir = guard_fifo.path().canonicalize().unwrap();
+        let fifo = dir.join(".assetsignore");
+        let raw = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(apply_assetsignore(&dir));
+        });
+        let result = done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("assetsignore read blocked past 10s");
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("not a regular file"), "{err}");
+    }
+
+    /// An oversized `.assetsignore` fails closed instead of deleting by the
+    /// thousand lines of a hostile file.
+    #[test]
+    fn assetsignore_oversize_is_refused() {
+        use crate::deploy::tenant_read::MAX_ASSETSIGNORE_BYTES;
+        let guard_big = scratch("ignore-big");
+        let dir = guard_big.path().canonicalize().unwrap();
+        std::fs::write(
+            dir.join(".assetsignore"),
+            vec![b'x'; MAX_ASSETSIGNORE_BYTES + 1],
+        )
+        .unwrap();
+        let err = apply_assetsignore(&dir).unwrap_err().to_string();
+        assert!(err.contains("over the"), "{err}");
+        assert!(!err.contains('x'), "{err}");
+    }
+
+    /// A rejected line names its line number only: whatever bytes the tree
+    /// held never reach the tenant-visible error.
+    #[test]
+    fn assetsignore_rejection_names_the_line_only() {
+        let guard_line = scratch("ignore-line");
+        let dir = guard_line.path().canonicalize().unwrap();
+        write(&dir.join(".assetsignore"), "ok.txt\n../escape\n");
+        let err = apply_assetsignore(&dir).unwrap_err().to_string();
+        assert!(err.contains("line 2"), "{err}");
+        assert!(!err.contains("escape"), "{err}");
+    }
+
+    /// A planted `wrangler.json` link out of the tree is refused unread:
+    /// the outside bytes never reach the parser, let alone the deploy.
+    #[test]
+    #[cfg(unix)]
+    fn container_config_symlink_out_is_refused_unread() {
+        use std::os::unix::fs::symlink;
+        let guard_victim = scratch("container-victim");
+        let victim = guard_victim.path().join("secret.json");
+        std::fs::write(&victim, r#"{"name":"stolen-outside"}"#).unwrap();
+        let guard_link = scratch("container-link");
+        let dir = guard_link.path().canonicalize().unwrap();
+        symlink(&victim, dir.join("wrangler.json")).unwrap();
+        let err = plan_containers(&dir, false).unwrap_err().to_string();
+        assert!(!err.contains("stolen-outside"), "{err}");
+    }
+
+    /// A fifo `wrangler.json` cannot hang the worker (off-thread with a
+    /// deadline, as above).
+    #[test]
+    #[cfg(unix)]
+    fn container_config_fifo_never_blocks() {
+        let guard_fifo = scratch("container-fifo");
+        let dir = guard_fifo.path().canonicalize().unwrap();
+        let fifo = dir.join("wrangler.json");
+        let raw = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(plan_containers(&dir, false));
+        });
+        let result = done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("container config read blocked past 10s");
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("not a regular file"), "{err}");
+    }
+
+    /// An oversized `wrangler.json` fails closed on the cap, never on a
+    /// parse of its bytes.
+    #[test]
+    fn container_config_oversize_is_refused() {
+        use crate::deploy::tenant_read::MAX_CONFIG_BYTES;
+        let guard_big = scratch("container-big");
+        let dir = guard_big.path().canonicalize().unwrap();
+        std::fs::write(dir.join("wrangler.json"), vec![b'x'; MAX_CONFIG_BYTES + 1]).unwrap();
+        let err = plan_containers(&dir, false).unwrap_err().to_string();
+        assert!(err.contains("over the"), "{err}");
+        assert!(!err.contains('x'), "{err}");
     }
 
     fn deploy_root(name: &str, config: &str) -> crate::testutil::TempDir {

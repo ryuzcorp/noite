@@ -1,0 +1,4 @@
+### Fixed
+
+- Runner reads of tenant-controlled files (Wrangler configs, the deploy redirect, `package.json`, lockfiles, `.assetsignore`, migration SQL, seed SQL, Dockerfiles, worker entries, sandbox workspace files) are now strict, non-blocking and capped: files open relative to the project without following symlinks in any component below it, with a regular-file check on the open descriptor and a byte cap, so a planted link, fifo or oversized file fails the deploy instead of leaking runner-readable bytes or hanging the worker. Writes into tenant trees use the same descriptor-pinned resolution and never follow a planted link out.
+- A rejected `.assetsignore` line now names its line number only, never its bytes. A `package.json` that is a link, fifo, oversized or non-UTF-8 file now fails the deploy instead of selecting a manager on outside bytes; a lockfile `detect` ignores is named in the deploy log as a warning.

@@ -166,8 +166,15 @@ pub fn enforce_cloud_d1_identity_cap(cfg: &Config, deploy_root: &Path) -> anyhow
         return Ok(());
     }
     for name in ["wrangler.jsonc", "wrangler.json"] {
-        let Ok(text) = std::fs::read_to_string(deploy_root.join(name)) else {
-            continue;
+        // Strict, capped and non-blocking: a planted link, fifo or
+        // oversized file fails closed instead of dodging the identity cap.
+        let text = match crate::deploy::tenant_read::read_tenant_opt_str(
+            deploy_root,
+            name,
+            crate::deploy::tenant_read::MAX_CONFIG_BYTES,
+        )? {
+            Some(text) => text,
+            None => continue,
         };
         let Ok(value) = crate::data::storage::parse_wrangler(&text) else {
             continue;
@@ -190,8 +197,15 @@ pub fn enforce_cloud_d1_identity_cap(cfg: &Config, deploy_root: &Path) -> anyhow
 /// there is nothing to migrate here.
 pub fn collect_d1_bindings(deploy_root: &Path) -> anyhow::Result<Vec<TenantD1Binding>> {
     for name in ["wrangler.jsonc", "wrangler.json"] {
-        let Ok(text) = std::fs::read_to_string(deploy_root.join(name)) else {
-            continue;
+        // Strict, capped and non-blocking (see above): only a missing
+        // config is "no bindings".
+        let text = match crate::deploy::tenant_read::read_tenant_opt_str(
+            deploy_root,
+            name,
+            crate::deploy::tenant_read::MAX_CONFIG_BYTES,
+        )? {
+            Some(text) => text,
+            None => continue,
         };
         let value =
             crate::data::storage::parse_wrangler(&text).with_context(|| format!("parse {name}"))?;

@@ -100,7 +100,15 @@ fn looks_like_node_server(source: &str) -> bool {
 pub fn plan(root: &Path, package: Option<&Value>) -> anyhow::Result<Option<Plan>> {
     let assets = static_dir(root);
     if let Some(main) = package_main(root, package)? {
-        let source = std::fs::read_to_string(root.join(&main)).unwrap_or_default();
+        // Strict, capped and non-blocking: a planted fifo entry must not
+        // hang the worker. Any refusal reads as empty (see below), exactly
+        // like an unreadable file before it.
+        let source = crate::deploy::tenant_read::read_tenant_str(
+            root,
+            &main,
+            crate::deploy::tenant_read::MAX_CONFIG_BYTES,
+        )
+        .unwrap_or_default();
         if looks_like_node_server(&source) {
             bail!(
                 "package.json main {main} starts a Node HTTP server; Noite runs Workers, which \
@@ -158,7 +166,13 @@ pub fn write(root: &Path, name: &str, plan: &Plan) -> anyhow::Result<()> {
             config["assets"] = json!({ "directory": dir, "not_found_handling": not_found });
         }
         Plan::Worker { main, assets } => {
-            contained(root, main)?;
+            let entry = contained(root, main)?;
+            // The entry cello will load: a symlink or fifo here would aim
+            // cello's own read outside the project or hang it, so only a
+            // regular file deploys.
+            if !std::fs::symlink_metadata(&entry).is_ok_and(|meta| meta.file_type().is_file()) {
+                anyhow::bail!("{main} is not a regular file; refusing to deploy it");
+            }
             config["main"] = json!(main);
             config["compatibility_flags"] = json!(["nodejs_compat"]);
             if let Some(dir) = assets {
@@ -170,7 +184,9 @@ pub fn write(root: &Path, name: &str, plan: &Plan) -> anyhow::Result<()> {
         }
     }
     let text = serde_json::to_string_pretty(&config)?;
-    std::fs::write(root.join("wrangler.json"), format!("{text}\n"))
+    // Never through a planted link: `write_fresh` removes whatever sits at
+    // the target and creates the file without following anything.
+    crate::deploy::build_output::write_fresh(&root.join("wrangler.json"), &format!("{text}\n"))
         .context("write wrangler.json")?;
     Ok(())
 }
@@ -315,6 +331,58 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("served publicly"), "{err}");
+    }
+
+    /// A worker entry link out of the tree never deploys (refused at
+    /// containment), while a link staying inside the tree deploys exactly
+    /// what it resolves to — cello reads the same resolution, so nothing
+    /// unvetted is handed over.
+    #[test]
+    #[cfg(unix)]
+    fn worker_entry_links_resolve_beneath_only() {
+        use std::os::unix::fs::symlink;
+        let guard_outside = scratch("entry-outside");
+        let outside = guard_outside.path().to_path_buf();
+        write_file(
+            &outside,
+            "real.js",
+            "export default { fetch() { return new Response('hi') } }",
+        );
+        let guard_escape = scratch("entry-escape");
+        let root = guard_escape.path().to_path_buf();
+        symlink(outside.join("real.js"), root.join("server.js")).unwrap();
+        let package = serde_json::json!({ "main": "server.js" });
+        let escaped = plan(&root, Some(&package)).unwrap().unwrap();
+        let err = write(&root, "x", &escaped).unwrap_err().to_string();
+        assert!(err.contains("outside the project"), "{err}");
+        assert!(!root.join("wrangler.json").exists());
+
+        let guard_inner = scratch("entry-inner");
+        let root = guard_inner.path().to_path_buf();
+        write_file(
+            &root,
+            "real.js",
+            "export default { fetch() { return new Response('hi') } }",
+        );
+        symlink(root.join("real.js"), root.join("server.js")).unwrap();
+        let inner = plan(&root, Some(&package)).unwrap().unwrap();
+        write(&root, "x", &inner).unwrap();
+        let config = written(&root);
+        assert_eq!(config["main"], "server.js");
+    }
+
+    /// A fifo worker entry plans nothing and deploys nothing: it is not a
+    /// file, so it is not an entry, and no read ever blocks on it.
+    #[test]
+    #[cfg(unix)]
+    fn fifo_worker_entry_is_not_an_entry() {
+        let guard_fifo = scratch("entry-fifo");
+        let root = guard_fifo.path().to_path_buf();
+        let fifo = root.join("server.js");
+        let raw = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+        let package = serde_json::json!({ "main": "server.js" });
+        assert!(plan(&root, Some(&package)).unwrap().is_none());
     }
 
     #[test]
