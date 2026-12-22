@@ -338,9 +338,12 @@ pub(crate) fn render_grace(grace_s: u64) -> String {
 }
 
 /// Drop the build worktree after a successful deploy. Best-effort by contract:
-/// a failure only leaks the tree until the next deploy replaces it.
+/// a failure only leaks the tree until the next deploy replaces it. Tenant
+/// shapes of any depth go through `rm`, never a recursive removal.
 pub(crate) async fn wipe_worktree(work: PathBuf) {
-    let _ = tokio::fs::remove_dir_all(&work).await;
+    if let Err(e) = exec::remove_tree_rm(work.clone()).await {
+        tracing::warn!(work = %work.display(), error = %format!("{e:#}"), "deploy worktree wipe failed");
+    }
 }
 
 /// Fetch one bundle's sha into the app's bare mirror at `git_ref` and check

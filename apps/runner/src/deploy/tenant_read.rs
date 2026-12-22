@@ -439,9 +439,10 @@ fn check_regular(file: std::fs::File, rel: &str) -> Result<std::fs::File, Tenant
 
 /// Write `bytes` to `root/rel`, creating missing parents: the parents open
 /// strictly (no links, created where missing), and the final component
-/// opens `O_CREAT | O_TRUNC | O_NOFOLLOW` — a planted link is refused, never
-/// followed, and a reappearing link still fails instead of redirecting the
-/// write. Over the cap fails before touching disk.
+/// opens `O_CREAT | O_NONBLOCK | O_NOFOLLOW` with no `O_TRUNC` — a planted
+/// link is refused, never followed, a fifo at the target cannot block the
+/// shared worker, and the truncation below runs only once the open
+/// descriptor proves regular. Over the cap fails before touching disk.
 pub fn write_tenant_file(
     root: &Path,
     rel: &str,
@@ -469,12 +470,16 @@ pub fn write_tenant_file(
         name: rel.to_string(),
     })?;
     // SAFETY: `parent_fd` holds an open directory descriptor and `name`
-    // is a single valid NUL-terminated C path component.
+    // is a single valid NUL-terminated C path component. No `O_TRUNC`: the
+    // type check below runs before any truncation. `O_RDWR` (not `O_WRONLY`):
+    // a fifo with no reader refuses `O_WRONLY` with `ENXIO`, while `O_RDWR`
+    // opens it so the `fstat` below classifies it — either way the worker
+    // never blocks (`O_NONBLOCK`).
     let fd = unsafe {
         libc::openat(
             parent_fd.as_raw_fd(),
             name.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_RDWR | libc::O_CREAT | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             0o666,
         )
     };
@@ -482,7 +487,25 @@ pub fn write_tenant_file(
         return Err(open_error(std::io::Error::last_os_error(), rel));
     }
     // SAFETY: `fd` is a fresh, owned descriptor.
-    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    // A fifo at the target met `O_NONBLOCK`, so the open above never hung
+    // the worker: refuse everything but a regular file before truncating
+    // or writing, so neither a fifo nor a device ever takes the bytes.
+    let meta = file.metadata().map_err(|_| TenantReadError::Unreadable {
+        name: rel.to_string(),
+    })?;
+    if !meta.is_file() {
+        return Err(TenantReadError::NotRegularFile {
+            name: rel.to_string(),
+        });
+    }
+    // SAFETY: `ftruncate` on the checked regular-file descriptor.
+    if unsafe { libc::ftruncate(file.as_raw_fd(), 0) } != 0 {
+        return Err(TenantReadError::Unreadable {
+            name: rel.to_string(),
+        });
+    }
+    let mut file = file;
     file.write_all(bytes)
         .map_err(|_| TenantReadError::Unreadable {
             name: rel.to_string(),
@@ -700,6 +723,34 @@ mod tests {
         let err = write_tenant_file(&root, "big.txt", b"0123456789", 4).unwrap_err();
         assert!(matches!(err, TenantReadError::TooLarge { .. }), "{err}");
         assert!(!root.join("big.txt").exists());
+    }
+    #[test]
+    #[cfg(unix)]
+    fn a_fifo_at_the_target_fails_instead_of_blocking() {
+        let guard = scratch("write-fifo");
+        let root = guard.path().canonicalize().unwrap();
+        let fifo = root.join("pipe.txt");
+        let raw = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+        // On a thread with a deadline: without `O_NONBLOCK` the open would
+        // hang the worker past it instead of failing.
+        let done = std::sync::mpsc::channel();
+        let root_thread = root.clone();
+        std::thread::spawn(move || {
+            let _ = done
+                .0
+                .send(write_tenant_file(&root_thread, "pipe.txt", b"x", 1024));
+        });
+        let err = done
+            .1
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("write to a fifo must not block")
+            .unwrap_err();
+        assert!(
+            matches!(err, TenantReadError::NotRegularFile { .. }),
+            "{err}"
+        );
+        assert!(fifo.exists());
     }
 
     #[test]

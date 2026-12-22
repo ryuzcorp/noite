@@ -441,10 +441,65 @@ async fn cleanup_worktrees(cfg: &Config, older_than: Duration) {
                     .and_then(|at| at.elapsed().ok())
                     .is_some_and(|age| age >= older_than);
                 if stale {
-                    let _ = tokio::fs::remove_dir_all(&path).await;
+                    if let Err(e) = exec::remove_tree_rm(path.clone()).await {
+                        tracing::warn!(path = %path.display(), error = %format!("{e:#}"), "build worker: stale worktree wipe failed");
+                    }
                 }
             }
         }
+    }
+}
+
+/// Boot sweep: leftover deploy worktrees of earlier failures or crashes. A
+/// deploy worktree is `builds/<slug>/<millis>` (a bare epoch-millis name from
+/// the deploy path); build-check dirs carry a `-build-check` suffix plus the
+/// [`WORK_MARKER`] and belong to the age-based [`cleanup_worktrees`] sweep.
+/// Nothing else lives under `builds/` — app data the live version uses sits
+/// beside it (`repos/`, `fleets/`, `cache/`, `envs/`, `git-http/`,
+/// `projects/`), and CI scratch lives in `ci-runs/` — so a bare-digits name
+/// under `builds/<slug>/` is always a dead per-run directory, never live
+/// state. Symlinks never match (the type check does not follow), and the
+/// removal itself refuses a non-runner-owned parent.
+pub(crate) async fn sweep_leftover_deploy_worktrees(cfg: &Config) {
+    sweep_leftover_deploy_worktrees_under(&exec::work_root(cfg).join("builds")).await;
+}
+
+/// [`sweep_leftover_deploy_worktrees`] over an explicit `builds/` dir:
+/// tests point it at scratch instead of the configured work root.
+pub(crate) async fn sweep_leftover_deploy_worktrees_under(root: &Path) {
+    let Ok(mut slugs) = tokio::fs::read_dir(&root).await else {
+        return;
+    };
+    let mut swept = 0u64;
+    while let Ok(Some(slug)) = slugs.next_entry().await {
+        if !slug.file_type().await.is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let Ok(mut runs) = tokio::fs::read_dir(slug.path()).await else {
+            continue;
+        };
+        while let Ok(Some(run)) = runs.next_entry().await {
+            let name = run.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            if !run.file_type().await.is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let path = run.path();
+            match exec::remove_tree_rm(path.clone()).await {
+                Ok(()) => swept += 1,
+                Err(e) => {
+                    tracing::warn!(path = %path.display(), error = %format!("{e:#}"), "boot sweep: deploy worktree wipe failed");
+                }
+            }
+        }
+    }
+    if swept > 0 {
+        tracing::info!(swept, "boot sweep: removed leftover deploy worktrees");
     }
 }
 
@@ -659,8 +714,14 @@ async fn cleanup_after_run(
     row: &BuildRow,
     work: &Path,
 ) {
-    let _ = tokio::fs::remove_dir_all(work).await;
-    exec::prune_build_cache(&exec::build_cache_dir(cfg, &app.slug), cfg.build_cache_mb);
+    if let Err(e) = exec::remove_tree_rm(work.to_path_buf()).await {
+        tracing::warn!(work = %work.display(), error = %format!("{e:#}"), "build worker: worktree wipe failed");
+    }
+    if let Err(e) =
+        exec::prune_build_cache(&exec::build_cache_dir(cfg, &app.slug), cfg.build_cache_mb).await
+    {
+        tracing::warn!(slug = %app.slug, error = %format!("{e:#}"), "build worker: cache prune failed");
+    }
     let key: Option<String> =
         sqlx::query_scalar("SELECT input_key FROM project_build WHERE id = ?")
             .bind(&row.id)
@@ -733,8 +794,8 @@ async fn run_build(
     // Deploy-root parity: the exact containment rule the deploy applies
     // after taking the tree back (canonical root inside the worktree, no
     // symlinked config), so a tree the check calls ok is one the deploy would
-    // also accept.
-    let src_root = src.canonicalize()?;
+    // also accept. The base is the verified pin, never a fresh resolution.
+    let src_root = staged.src.verify()?;
     let root = deploy::contained_deploy_root(&src_root, &staged.deploy_root)?;
     log.log(&format!("✓ build: {}\n", root.display())).await?;
     Ok(())
@@ -1219,6 +1280,67 @@ mod tests {
         })
         .await
         .expect("git task")
+    }
+
+    /// The boot sweep removes only bare per-run deploy worktree names: a
+    /// digits-only dir goes (with tenant-shaped content inside), while a
+    /// build-check dir, a non-digits dir, a symlink and anything outside
+    /// `builds/` survive untouched.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn boot_sweep_removes_only_digit_worktrees() {
+        let root = crate::testutil::TempDir::new("noite-boot-sweep");
+        let builds = root.path().join("builds");
+        let slug = builds.join("app");
+        // A leftover deploy worktree: digits-only, holding tenant content
+        // plus a decoy trash name.
+        let stale = slug.join("1766000000000");
+        let mut deep = stale.clone();
+        for _ in 0..50 {
+            deep = deep.join("d");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("big"), vec![0u8; 1024]).unwrap();
+        std::fs::write(stale.join(".noite-trash-1"), "decoy").unwrap();
+        // A build-check dir: same tree, `-build-check` suffix plus marker.
+        let check = slug.join("1766000000000-build-check");
+        std::fs::create_dir_all(&check).unwrap();
+        std::fs::write(check.join(WORK_MARKER), b"build-check\n").unwrap();
+        // An unrelated dir, a symlink to outside, and app data beside
+        // `builds/` (never candidates).
+        std::fs::create_dir_all(slug.join("keep-me")).unwrap();
+        std::fs::write(slug.join("keep-me").join("f"), "x").unwrap();
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep"), "platform").unwrap();
+        std::os::unix::fs::symlink(&outside, slug.join("999")).unwrap();
+        let cache = root.path().join("cache").join("app");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("data"), "cached").unwrap();
+
+        sweep_leftover_deploy_worktrees_under(&builds).await;
+
+        assert!(!stale.exists(), "the leftover deploy worktree goes");
+        assert!(check.join(WORK_MARKER).is_file(), "build-check dirs stay");
+        assert!(
+            slug.join("keep-me").join("f").is_file(),
+            "unrelated dirs stay"
+        );
+        assert!(
+            slug.join("999").is_symlink(),
+            "symlinks never match, and are never followed"
+        );
+        assert_eq!(
+            std::fs::read(outside.join("keep")).unwrap(),
+            b"platform",
+            "the link target is untouched"
+        );
+        assert!(
+            cache.join("data").is_file(),
+            "app data beside builds/ stays"
+        );
+        // The sweep removed the only deep tree, so the shallow remainder
+        // is safe for the TempDir drop.
     }
 
     #[test]

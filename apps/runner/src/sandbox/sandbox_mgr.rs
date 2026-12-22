@@ -1101,75 +1101,14 @@ fn kill_tree(child: &mut tokio::process::Child) {
     let _ = child.start_kill();
 }
 
-/// Workspace bytes below `root`, walked from held directory descriptors: no
-/// component is followed (a planted link is skipped, never counted into the
-/// quota or diverted through), fifos and sockets contribute nothing, and a
-/// swap past the listing still meets the no-follow open. Skips what it
-/// cannot open, like the path walk before it.
-fn dir_size(root: &Path) -> u64 {
-    use std::ffi::CString;
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::ffi::OsStrExt;
-    let mut total = 0u64;
-    let root_c = match CString::new(root.as_os_str().as_bytes()) {
-        Ok(c) => c,
-        Err(_) => return 0,
-    };
-    // SAFETY: `root_c` is a valid NUL-terminated C string; the returned fd
-    // is owned by the File below and closed on drop.
-    let root_fd = unsafe {
-        libc::open(
-            root_c.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if root_fd < 0 {
-        return 0;
-    }
-    // SAFETY: `root_fd` is a fresh, owned descriptor.
-    let mut stack = vec![unsafe { std::fs::File::from_raw_fd(root_fd) }];
-    while let Some(dir) = stack.pop() {
-        // The listing names entries; every open below is relative to the
-        // held descriptor with `O_NOFOLLOW`, so only this directory's own
-        // entries are ever stat'ed.
-        let via = format!("/proc/self/fd/{}", dir.as_raw_fd());
-        let entries = match std::fs::read_dir(&via) {
-            Ok(entries) => entries,
-            Err(_) => continue,
-        };
-        for entry in entries.flatten() {
-            let name = match CString::new(entry.file_name().as_bytes()) {
-                Ok(name) => name,
-                Err(_) => continue,
-            };
-            // SAFETY: `dir` holds an open directory descriptor and `name`
-            // is a single valid NUL-terminated C path component.
-            // `O_NONBLOCK` so a fifo entry cannot hang the walk; `fstat`
-            // below refuses everything but files and directories.
-            let fd = unsafe {
-                libc::openat(
-                    dir.as_raw_fd(),
-                    name.as_ptr(),
-                    libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                )
-            };
-            if fd < 0 {
-                continue;
-            }
-            // SAFETY: `fd` is a fresh, owned descriptor.
-            let file = unsafe { std::fs::File::from_raw_fd(fd) };
-            let meta = match file.metadata() {
-                Ok(meta) => meta,
-                Err(_) => continue,
-            };
-            if meta.is_dir() {
-                stack.push(file);
-            } else if meta.is_file() {
-                total = total.saturating_add(meta.len());
-            }
-        }
-    }
-    total
+/// Workspace bytes below `root` for the quota check: the shared bounded
+/// walker from [`crate::host::exec::dir_bytes`] — fd-anchored, no-follow,
+/// depth- and entry-bounded, and an error (never a silent zero) when a
+/// level cannot be read, so the quota decision never rests on an unread
+/// tree. The walker's own fd holds the workspace open, so a swap past the
+/// call still meets the no-follow open.
+fn workspace_bytes(root: &Path) -> Result<u64, SandboxError> {
+    crate::host::exec::dir_bytes(root).map_err(|e| internal("quota", e))
 }
 
 /// Write a file into the workspace (`repo/`-relative or any contained
@@ -1205,8 +1144,10 @@ pub async fn write_file(
     // Strict fd-based write (see `write_tenant_file`): parents open without
     // following links and are created where missing, and the final
     // component never follows a planted link out of the workspace. A live
-    // exec racing the call meets the same descriptors, not the path.
-    let current = dir_size(&root);
+    // exec racing the call meets the same descriptors, not the path. The
+    // quota walk fails the write when the tree cannot be read — a number
+    // measured under an unread level would undercount the quota.
+    let current = workspace_bytes(&root)?;
     if current.saturating_add(bytes.len() as u64) > SCRATCH_MAX_BYTES {
         return Err(SandboxError::Conflict(
             "workspace is full; close the sandbox or remove files".to_string(),
@@ -1965,6 +1906,31 @@ mod tests {
         .await
         .expect("count");
         assert_eq!(count, 1);
+    }
+
+    /// An unreadable workspace fails the quota walk instead of undercounting
+    /// it: a number measured under an unread level would let a write past a
+    /// full quota. Skipped for root, which reads through permission bits.
+    #[test]
+    #[cfg(unix)]
+    fn quota_walk_fails_on_an_unreadable_tree() {
+        // SAFETY: geteuid cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("SKIP: quota_walk_fails_on_an_unreadable_tree needs a non-root uid");
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_case("noite-sandbox-quota-unreadable");
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("f"), "x".repeat(16)).unwrap();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let err = workspace_bytes(dir.path()).expect_err("an unreadable level is an error");
+        assert!(
+            matches!(err, SandboxError::Internal(_)),
+            "quota failure is internal, never a silent zero: {err:?}"
+        );
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     /// Quotas bind per project and per install.

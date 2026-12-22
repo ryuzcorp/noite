@@ -314,6 +314,57 @@ pub fn build_oom_kills(dir: &Path) -> Option<u64> {
     parse_oom_kills(&text)
 }
 
+/// A build leaf, and only a build leaf: the `_build-` name prefix, under the
+/// cgroup anchor when one is known, with live interface files. Fleet leaves
+/// can never match the prefix — slugs and environment labels are DNS-shaped,
+/// so `fleet_dir_name` can never emit a leading underscore — and the anchor
+/// check keeps a same-named directory anywhere else out. The step-kill path
+/// refuses anything else, so a misconfigured leaf can never take a fleet or
+/// another app's build down with it.
+pub fn is_build_leaf(dir: &Path) -> bool {
+    let name_ok = dir
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with(BUILD_LEAF_PREFIX));
+    if !name_ok {
+        return false;
+    }
+    if let Some(anchor) = anchor() {
+        if dir.parent() != Some(anchor.as_path()) {
+            return false;
+        }
+    }
+    dir.join("cgroup.procs").is_file()
+}
+
+/// Empty a build leaf and wait until the kernel confirms it: `cgroup.kill`
+/// reaches even the `setsid` survivors a process-group SIGKILL cannot, and
+/// `cgroup.procs` reading empty proves nothing of the step is left to race
+/// the take-back or the next step. `false` when the leaf is not a build
+/// leaf, the kill file is unwritable, or members are still listed past
+/// `timeout` — the caller fails closed on `false` where it must.
+pub async fn kill_and_wait_empty(dir: &Path, timeout: std::time::Duration) -> bool {
+    if !is_build_leaf(dir) {
+        return false;
+    }
+    if std::fs::write(dir.join("cgroup.kill"), "1").is_err() {
+        return false;
+    }
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        // `cgroup.procs` lists live thread-group leaders, never zombies: an
+        // empty read means nothing of the step can act anymore.
+        let empty =
+            std::fs::read_to_string(dir.join("cgroup.procs")).is_ok_and(|p| p.trim().is_empty());
+        if empty {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 /// A build leaf pinned at its `memory.max` while stalling on reclaim is not
 /// going to finish: every allocation evicts file pages the step then has to
 /// re-read, so it burns CPU in the kernel until its timeout (a Vite build

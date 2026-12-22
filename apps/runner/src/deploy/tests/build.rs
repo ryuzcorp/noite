@@ -13,12 +13,13 @@ async fn builder_stage_measures_only_the_tenant_steps() {
     // No CI, no package manager, no build command: no builder step ran,
     // so there is nothing to measure and nothing built.
     let empty = crate::testutil::TempDir::new("noite-stage-empty");
+    let empty_id = crate::host::exec::pin_src_dir(empty.path()).unwrap();
     let mut log = NullLog;
     let mut clock = BuildStageClock::default();
     let built = run_builder_steps(
         &cfg,
         "stage-empty",
-        empty.path(),
+        &empty_id,
         work.path(),
         &builder_sandbox(cache.path()),
         None,
@@ -43,12 +44,13 @@ async fn builder_stage_measures_only_the_tenant_steps() {
         r#"{"name":"a","build":{"command":"exit 7"}}"#,
     )
     .unwrap();
+    let failing_id = crate::host::exec::pin_src_dir(failing.path()).unwrap();
     let mut log = NullLog;
     let mut clock = BuildStageClock::default();
     run_builder_steps(
         &cfg,
         "stage-failing",
-        failing.path(),
+        &failing_id,
         work.path(),
         &builder_sandbox(cache.path()),
         None,
@@ -71,12 +73,13 @@ async fn builder_stage_measures_only_the_tenant_steps() {
         r#"{"name":"a","build":{"command":"true","cwd":"../up"}}"#,
     )
     .unwrap();
+    let rejected_id = crate::host::exec::pin_src_dir(rejected.path()).unwrap();
     let mut log = NullLog;
     let mut clock = BuildStageClock::default();
     run_builder_steps(
         &cfg,
         "stage-rejected",
-        rejected.path(),
+        &rejected_id,
         work.path(),
         &builder_sandbox(cache.path()),
         None,
@@ -125,12 +128,13 @@ async fn ci_measures_a_failed_step_but_not_a_rejected_run() {
         .unwrap();
     let mut cfg = crate::config::config_for_tests();
     cfg.ci_docker_bin = docker.to_string_lossy().into_owned();
+    let run_id = crate::host::exec::pin_src_dir(run.path()).unwrap();
     let mut log = NullLog;
     let mut clock = BuildStageClock::default();
     run_builder_steps(
         &cfg,
         "ci-failed",
-        run.path(),
+        &run_id,
         work.path(),
         &builder_sandbox(cache.path()),
         None,
@@ -153,12 +157,13 @@ async fn ci_measures_a_failed_step_but_not_a_rejected_run() {
         "jobs:\n  build:\n    image: evil:1\n    steps:\n      - name: build\n        run: true\n",
     )
     .unwrap();
+    let ci_rejected_id = crate::host::exec::pin_src_dir(rejected.path()).unwrap();
     let mut clock = BuildStageClock::default();
     let mut log = NullLog;
     run_builder_steps(
         &cfg,
         "ci-rejected",
-        rejected.path(),
+        &ci_rejected_id,
         work.path(),
         &builder_sandbox(cache.path()),
         None,

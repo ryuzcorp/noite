@@ -510,6 +510,11 @@ async fn run_claimed(
         .join("ci-runs")
         .join(&claim.run_id);
     tokio::fs::create_dir_all(&work).await?;
+    // The extracted tree is scratch: every early error below (`?` past this
+    // point) must still remove it, not just the happy path at the end. The
+    // guard fires only on those early exits — the happy path disarms it
+    // after its own awaited removal.
+    let mut work_guard = CiWorkGuard::new(work.clone());
     let archive = crate::host::exec::run_cmd(
         "git",
         &[
@@ -646,8 +651,50 @@ async fn run_claimed(
     // Unbound projects (direct native Git) simply have no statuses to post.
     post_run_statuses(pool, cfg, claim, &job_names, passed).await;
     // The extracted tree is scratch: the mirror stays the source of truth.
-    let _ = tokio::fs::remove_dir_all(&work).await;
+    if let Err(e) = crate::host::exec::remove_tree_rm(work.clone()).await {
+        tracing::warn!(work = %work.display(), error = %format!("{e:#}"), "ci worktree wipe failed");
+    }
+    work_guard.disarm();
     Ok(())
+}
+
+/// Removes a `ci-runs/<id>` scratch dir when its run never reaches the
+/// happy-path removal: early errors (`?` past the extraction dir's creation)
+/// drop the future, and `Drop` is the only cleanup that still runs. The
+/// removal itself cannot await in `Drop`, so it is handed to the blocking
+/// pool (or the calling thread outside a runtime, which only tests hit).
+struct CiWorkGuard {
+    path: Option<std::path::PathBuf>,
+}
+
+impl CiWorkGuard {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for CiWorkGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            // The extracted tree is tenant-shaped: `rm`, never a recursive
+            // removal. The removal cannot await in `Drop`, so it goes to a
+            // detached task under the runtime; without one (only tests hit
+            // that) it falls back to the blocking `rm`.
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    if let Err(e) = crate::host::exec::remove_tree_rm(path.clone()).await {
+                        tracing::warn!(path = %path.display(), error = %format!("{e:#}"), "ci worktree wipe failed");
+                    }
+                });
+            } else if let Err(e) = crate::host::exec::remove_tree_rm_blocking(&path) {
+                tracing::warn!(path = %path.display(), error = %format!("{e:#}"), "ci worktree wipe failed");
+            }
+        }
+    }
 }
 
 /// The extracted tree's `noite.ci.yaml`: strict, capped and non-blocking.
@@ -783,6 +830,34 @@ mod tests {
         for (from, to, allowed) in table() {
             assert_eq!(can_transition(from, to), allowed, "{from:?} -> {to:?}");
         }
+    }
+
+    /// The `ci-runs/<id>` guard removes the scratch dir when the run never
+    /// reaches the happy-path removal (every early `?` drops the future),
+    /// and keeps it once disarmed (the happy path removes it itself).
+    #[test]
+    fn ci_work_guard_cleans_up_only_when_armed() {
+        let scratch = crate::testutil::TempDir::new("noite-ci-guard");
+        let armed = scratch.path().join("armed");
+        let kept = scratch.path().join("kept");
+        std::fs::create_dir_all(&armed).unwrap();
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(armed.join("tree"), "x").unwrap();
+        drop(CiWorkGuard::new(armed.clone()));
+        // Drop hands the removal to the blocking pool: poll the real
+        // condition instead of sleeping a fixed window.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while armed.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the armed guard must remove the scratch dir"
+            );
+            std::thread::yield_now();
+        }
+        let mut guard = CiWorkGuard::new(kept.clone());
+        guard.disarm();
+        drop(guard);
+        assert!(kept.is_dir(), "a disarmed guard removes nothing");
     }
 
     #[test]

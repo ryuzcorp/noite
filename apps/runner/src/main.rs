@@ -239,6 +239,11 @@ async fn main() -> anyhow::Result<()> {
     let _volume_lock = schema_version::lock_volume(&config.database_url)?;
     schema_version::check_existing(&config.database_url).await?;
     tokio::fs::create_dir_all(&config.work_dir).await.ok();
+    // A killed deploy skips every worktree guard: sweep leftover per-run
+    // deploy worktrees before any deploy can start, so they cannot pile up
+    // across crashes. Only bare per-run names under `builds/` match — app
+    // data and live state are never candidates.
+    crate::deploy::builds::sweep_leftover_deploy_worktrees(&config).await;
     // A killed runner skips every spool `Drop`: clear the push-spool
     // leftovers before serving, so they cannot pile up across crashes.
     let swept =

@@ -198,9 +198,11 @@ ARG CLOUDFLARED_SHA256_ARM64
 # `cello-default` profile on Podman hosts with AppArmor enforced.
 # git: the Git smart-HTTP adapter and deploy worktrees. S3 goes through the
 # runner's native client (no awscli, no Python).
+# coreutils: the runner deletes tenant trees with `rm -rf --one-file-system`
+# (Debian rm 9.x, essential in this base — pinned here so it cannot vanish).
 COPY docker/install-sidecars.sh /tmp/install-sidecars.sh
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      tini ca-certificates curl git nftables apparmor iptables unzip xz-utils gnupg \
+      tini ca-certificates coreutils curl git nftables apparmor iptables unzip xz-utils gnupg \
   && install -m 0755 -d /etc/apt/keyrings \
   && curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc \
   && chmod a+r /etc/apt/keyrings/docker.asc \
@@ -244,6 +246,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   && install -m 755 /tmp/cloudflared /usr/local/bin/cloudflared \
   && rm /tmp/cloudflared \
   && cloudflared --version \
+  && rm --version | head -1 \
+  && rm --help | grep -q -- --one-file-system \
   && chmod -R a+rX /opt/jup-bundled
 # The bundled-manager guarantee, checked at build time: a fresh JUP_HOME
 # seeded the way the runner seeds each app, with every network path dead,

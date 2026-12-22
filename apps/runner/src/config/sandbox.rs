@@ -189,4 +189,35 @@ mod tests {
             });
         }
     }
+
+    /// The Farol policy refuses to boot on shared tenancies: project
+    /// sandbox exec still runs as the runner, so multi and cloud must not
+    /// enable it. Single boots with the same policy.
+    #[test]
+    fn farol_policy_refuses_shared_tenancies() {
+        let enabled = [
+            ("NOITE_FAROL_SANDBOX_ENABLE", "1"),
+            (
+                "NOITE_FAROL_SANDBOX_IMAGES",
+                "registry/img@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ),
+        ];
+        for tenancy in ["multi", "cloud"] {
+            let vars: Vec<(&str, &str)> = enabled
+                .iter()
+                .copied()
+                .chain([("NOITE_TENANCY", tenancy)])
+                .collect();
+            with_env(&vars, || {
+                let err = format!("{:#}", Config::from_env().unwrap_err());
+                assert!(
+                    err.contains("NOITE_FAROL_SANDBOX_ENABLE") && err.contains("NOITE_TENANCY"),
+                    "{tenancy}: {err}"
+                );
+            });
+        }
+        with_env(&enabled, || {
+            Config::from_env().expect("single keeps the same policy");
+        });
+    }
 }

@@ -875,4 +875,34 @@ mod tests {
             });
         }
     }
+
+    /// The fleet group must not be a build identity: sharing it would let a
+    /// fleet reach another app's handed-over tree through the group.
+    #[test]
+    fn fleet_gid_inside_the_build_range_refuses_boot() {
+        with_env(
+            &[
+                ("RUNNER_BUILD_UID_BASE", "20000"),
+                ("RUNNER_BUILD_UID_RANGE", "100"),
+                ("RUNNER_FLEET_GID", "20050"),
+            ],
+            || {
+                let err = format!("{:#}", Config::from_env().unwrap_err());
+                assert!(
+                    err.contains("covers the fleet gid 20050"),
+                    "overlapping fleet gid must fail boot: {err}"
+                );
+            },
+        );
+        with_env(
+            &[
+                ("RUNNER_BUILD_UID_BASE", "20000"),
+                ("RUNNER_BUILD_UID_RANGE", "100"),
+                ("RUNNER_FLEET_GID", "20100"),
+            ],
+            || {
+                Config::from_env().expect("a disjoint fleet gid boots");
+            },
+        );
+    }
 }

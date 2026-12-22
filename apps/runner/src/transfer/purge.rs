@@ -607,9 +607,11 @@ pub async fn purge_slug(
             return Ok(Purged::Stopped);
         }
         if path.exists() {
-            tokio::fs::remove_dir_all(&path)
-                .await
-                .with_context(|| format!("remove {}", path.display()))?;
+            // Tenant trees of any depth go through `rm`, never a recursive
+            // removal that a deep chain would overflow.
+            if let Err(e) = crate::host::exec::remove_tree_rm(path.clone()).await {
+                tracing::warn!(path = %path.display(), error = %format!("{e:#}"), "tenant tree wipe failed; the next purge retries");
+            }
         }
     }
     // `move_dir` parks a recreated source as `.<slug>.recreated-<ts>` next to
@@ -708,10 +710,12 @@ async fn remove_recreated_siblings(cfg: &Config, slug: &str) -> anyhow::Result<(
                 continue;
             }
             let path = entry.path();
-            if entry.file_type().await.is_ok_and(|kind| kind.is_dir()) {
-                tokio::fs::remove_dir_all(&path)
+            if entry.file_type().await.is_ok_and(|kind| kind.is_dir())
+                && crate::host::exec::remove_tree_rm(path.clone())
                     .await
-                    .with_context(|| format!("remove recreated rename dir {}", path.display()))?;
+                    .is_err()
+            {
+                tracing::warn!(path = %path.display(), "salvage dir wipe failed; the next purge retries");
             }
         }
     }

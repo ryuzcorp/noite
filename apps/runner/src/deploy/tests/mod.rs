@@ -27,6 +27,7 @@ fn builder_sandbox(cache: &std::path::Path) -> Sandbox<'_> {
         env: &[],
         cache: Some(cache),
         cgroup: None,
+        fail_closed: false,
     }
 }
 

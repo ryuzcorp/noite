@@ -14,6 +14,10 @@ pub(crate) struct BuildStage {
     pub cache: std::path::PathBuf,
     pub cgroup: Option<std::path::PathBuf>,
     pub step_env: Vec<(String, String)>,
+    /// The pinned source identity: the only containment base the deploy
+    /// uses afterwards. The caller verifies it and contains the logical
+    /// deploy root under it before anything runner-owned reads the tree.
+    pub src: exec::SrcId,
     /// The logical deploy root (inside `src_dir`); the caller canonicalizes
     /// and contains it before anything runner-owned reads it.
     pub deploy_root: std::path::PathBuf,
@@ -93,7 +97,7 @@ impl BuildStageClock {
 pub(crate) async fn run_builder_steps<L: BuildLog + ?Sized>(
     cfg: &Config,
     app_id: &str,
-    src_dir: &Path,
+    src_id: &exec::SrcId,
     work: &Path,
     sb: &Sandbox<'_>,
     manager: Option<&package_manager::PackageManager>,
@@ -102,6 +106,10 @@ pub(crate) async fn run_builder_steps<L: BuildLog + ?Sized>(
     clock: &mut BuildStageClock,
 ) -> anyhow::Result<bool> {
     let step_timeout = Duration::from_secs(cfg.build_timeout_s);
+    // The only directory any step below runs in: the verified pin, never a
+    // fresh resolution. A replaced or relinked checkout refuses the stage
+    // before the first step spawns.
+    let src_dir = src_id.verify()?;
     // Noite CI (SPEC): a repo-root `noite.ci.yaml` runs the jobs in
     // containers and replaces the built-in install/build; the workflow must
     // leave a `dist/` for the deploy. A failure here runs no release or
@@ -114,7 +122,7 @@ pub(crate) async fn run_builder_steps<L: BuildLog + ?Sized>(
         // here, so a committed link or fifo must fail (or be absent),
         // never hang the worker or read out of the tree.
         let ci_text = crate::deploy::tenant_read::read_tenant_opt_str(
-            src_dir,
+            &src_dir,
             CI_CONFIG_NAME,
             crate::deploy::tenant_read::MAX_CONFIG_BYTES,
         )
@@ -183,7 +191,7 @@ pub(crate) async fn run_builder_steps<L: BuildLog + ?Sized>(
             // unknown instead of measuring orchestration as build time.
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, bool)>();
             let running =
-                ryuz_workflow::run_with_events(&settings, src_dir, &workflow, move |event| {
+                ryuz_workflow::run_with_events(&settings, &src_dir, &workflow, move |event| {
                     let step_started = matches!(&event, ryuz_workflow::Event::StepStarted { .. });
                     if let Some(line) = ryuz_workflow::format_event(&event) {
                         let _ = tx.send((line, step_started));
@@ -229,13 +237,13 @@ pub(crate) async fn run_builder_steps<L: BuildLog + ?Sized>(
     // above a root Wrangler config, exactly as a built-in build does.
     let mut built = ci_ran;
     if !ci_ran {
-        let wrangler_build = wrangler_build(src_dir).await?;
+        let wrangler_build = wrangler_build(&src_dir).await?;
         if let Some(pm) = manager {
             let (program, args) = pm.install();
             log.step("install", &format!("{} install ({})", pm.name, pm.reason))
                 .await?;
             clock.start();
-            let out = exec::run_sandboxed(program, &args, src_dir, sb, step_timeout).await?;
+            let out = exec::run_sandboxed(program, &args, &src_dir, sb, step_timeout).await?;
             log.output(&out).await?;
             exec::check_work_quota(work, cfg.build_max_mb)?;
         }
@@ -243,7 +251,9 @@ pub(crate) async fn run_builder_steps<L: BuildLog + ?Sized>(
         // wins over the package `build` script, as it does for `wrangler deploy`.
         if let Some(build) = &wrangler_build {
             log.step("build", &build.command).await?;
-            let cwd = src_dir.join(&build.cwd);
+            // `build.cwd` is tenant config: resolve it against the pin and
+            // refuse anything that escapes, before the step spawns.
+            let cwd = exec::contained_step_cwd(src_id, &src_dir.join(&build.cwd))?;
             clock.start();
             let out =
                 exec::run_sandboxed("sh", &["-c", &build.command], &cwd, sb, step_timeout).await?;
@@ -253,7 +263,7 @@ pub(crate) async fn run_builder_steps<L: BuildLog + ?Sized>(
             let (program, args) = pm.run("build");
             log.step("build", &format!("{} run build", pm.name)).await?;
             clock.start();
-            let out = exec::run_sandboxed(program, &args, src_dir, sb, step_timeout).await?;
+            let out = exec::run_sandboxed(program, &args, &src_dir, sb, step_timeout).await?;
             log.output(&out).await?;
             built = true;
         }
@@ -305,6 +315,12 @@ pub(crate) async fn run_build_stage<L: BuildLog + ?Sized>(
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
+
+    // Pin the source checkout before anything below hands it to the tenant
+    // uid: every containment decision after this point (the deploy root, the
+    // generated config, key stripping, `cello deploy --read-root`) derives
+    // from the verified identity, never from a fresh resolution.
+    let src_id = exec::pin_src_dir(src_dir)?;
 
     // Tenancy gate (SPEC, Tenancy mode): multi/cloud-tenant builds require the
     // uid drop. Without CAP_SETUID/CAP_SETGID the runner refuses builds rather
@@ -379,19 +395,84 @@ pub(crate) async fn run_build_stage<L: BuildLog + ?Sized>(
         step_env.push(("JUP_SPEC_FILE", path.as_str()));
     }
 
-    // Hand the worktree to the app's build uid before tenant scripts run;
-    // 0700 (the runner's umask) means no other app's uid can read into it.
+    // One capped leaf per deploy key (production and each preview have
+    // their own): the install, build and release steps enter it before the
+    // build uid drops. `None` when the install has no cgroup containment, in
+    // which case the step runs uncapped, exactly as before. Created before
+    // any handover, cache repair or seeding below, and swept before this
+    // run's first handover: the leaf is reused across runs under the same
+    // deploy key with a stable uid per app, so a crashed run can leave that
+    // uid's processes behind — and no stale tenant process may race the new
+    // tree. Cloud refuses on an unconfirmed leaf; other tenancies warn and
+    // run uncapped-equivalent, exactly as before.
+    let build_cgroup = crate::fleet::cgroups::build_leaf_for(
+        &fleet_label(app, target),
+        cfg.build_memory_mb,
+        cfg.build_swap_mb,
+    )
+    .with_context(|| "prepare the build cgroup")?;
+    if let Some(leaf) = build_cgroup.as_deref() {
+        if !crate::fleet::cgroups::kill_and_wait_empty(leaf, Duration::from_secs(10)).await {
+            if cloud {
+                anyhow::bail!("stale build processes could not be cleared from the build leaf; refusing to build");
+            }
+            tracing::warn!(slug = %app.slug, "stale build leaf still populated; continuing without confirmed containment");
+        }
+    }
+    // The per-run work dir stays runner-owned: the tenant group may traverse
+    // it but never write or rename entries in it, and no other app's uid —
+    // neither root nor in this group — can read into it at all. Only the
+    // source checkout below it (and the step caches) belongs to the tenant
+    // uid. The ownership walks are blocking file I/O, so they run off the
+    // async workers.
+    #[cfg(unix)]
+    if let Some(gid) = sandbox_id {
+        let work_path = work.to_path_buf();
+        if !tokio::task::spawn_blocking(move || exec::confine_work_dir(&work_path, gid))
+            .await
+            .unwrap_or(false)
+        {
+            tracing::warn!(slug = %app.slug, "confine work dir failed; continuing (needs CAP_CHOWN)");
+        }
+    }
+    // The spec beside the tree (not in it) stays runner-owned so the build
+    // uid cannot rewrite what the install step resolves: group-readable for
+    // this app's uid through the confined work dir above. The tenant group
+    // has traverse-only rights on the work dir, so it cannot rename or
+    // replace this path; the name still addresses the file the runner wrote.
+    #[cfg(unix)]
+    if let Some(gid) = sandbox_id {
+        use std::os::unix::fs::PermissionsExt;
+        if tokio::fs::try_exists(&spec_path).await.unwrap_or(false) {
+            let _ = std::os::unix::fs::chown(&spec_path, Some(0), Some(gid));
+            let _ = std::fs::set_permissions(&spec_path, std::fs::Permissions::from_mode(0o640));
+        }
+    }
+    // Hand only the source checkout to the app's build uid before tenant
+    // scripts run. Ordinary modes survive the handover (a `COPY` of the
+    // taken-back tree into a container image stays readable for a non-root
+    // image user); containment rests on the `0750` work dir above, which no
+    // other uid can traverse — not on stripping other-read here.
     if let Some(uid) = sandbox_id {
-        if !exec::lchown_tree(work, uid, uid) {
+        let src_path = src_dir.to_path_buf();
+        if !tokio::task::spawn_blocking(move || {
+            exec::handover_tree(&src_path, uid, uid, Some(0o755))
+        })
+        .await
+        .unwrap_or(false)
+        {
             tracing::warn!(slug = %app.slug, "chown worktree to build uid failed; continuing (needs CAP_CHOWN)");
         }
     }
     // T5.1: persistent per-app build cache (bun, jup's package managers, and
-    // HOME for npm/pnpm/Yarn; exec::base_env). Created root-owned (umask 077,
-    // so the fleet uid can never read it) and handed to the build uid exactly
-    // like the worktree. It outlives the per-deploy worktree wiped below.
+    // HOME for npm/pnpm/Yarn; exec::base_env). The root stays runner-owned
+    // with real subdirectories (a planted link is repaired, never followed);
+    // the tenant owns only what is inside them. It outlives the per-deploy
+    // worktree wiped below.
     let cache = exec::build_cache_dir(cfg, &app.slug);
-    tokio::fs::create_dir_all(&cache).await?;
+    if let Err(e) = exec::ensure_build_cache_dirs(&cache) {
+        anyhow::bail!("build cache {} is unusable: {e:#}", cache.display());
+    }
     // Bundled npm/pnpm (SPEC, Package managers): seed the app's JUP_HOME from
     // the image's read-only store before the handover below, so the install
     // step runs the bundled release with no registry request. A missing seed
@@ -422,27 +503,27 @@ pub(crate) async fn run_build_stage<L: BuildLog + ?Sized>(
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755));
     }
+    // Hand the cache contents (never the root or the subdirs) to the build
+    // uid off the async workers; a repair the seed or a previous deploy left
+    // behind is still real dirs, so this walk stays anchored.
     if let Some(uid) = sandbox_id {
-        if !exec::lchown_tree(&cache, uid, uid) {
+        let cache_path = cache.clone();
+        if !tokio::task::spawn_blocking(move || {
+            exec::handover_cache_contents(&cache_path, uid, uid)
+        })
+        .await
+        .unwrap_or(false)
+        {
             tracing::warn!(slug = %app.slug, "chown build cache to build uid failed; continuing (needs CAP_CHOWN)");
         }
     }
-    // One capped leaf per deploy key (production and each preview have
-    // their own): the install, build and release steps enter it before the
-    // build uid drops. `None` when the install has no cgroup containment, in
-    // which case the step runs uncapped, exactly as before.
-    let build_cgroup = crate::fleet::cgroups::build_leaf_for(
-        &fleet_label(app, target),
-        cfg.build_memory_mb,
-        cfg.build_swap_mb,
-    )
-    .with_context(|| "prepare the build cgroup")?;
     let sb = Sandbox {
         uid: sandbox_id,
         gid: sandbox_id,
         env: &step_env,
         cache: Some(&cache),
         cgroup: build_cgroup.as_deref(),
+        fail_closed: cloud,
     };
 
     exec::check_work_quota(work, cfg.build_max_mb)?;
@@ -455,7 +536,7 @@ pub(crate) async fn run_build_stage<L: BuildLog + ?Sized>(
     let builder = run_builder_steps(
         cfg,
         &app.id,
-        src_dir,
+        &src_id,
         work,
         &sb,
         manager.as_ref(),
@@ -476,10 +557,11 @@ pub(crate) async fn run_build_stage<L: BuildLog + ?Sized>(
     {
         log.step("convert", &format!("{CF_CONFIG} → wrangler.json"))
             .await?;
+        let convert_cwd = exec::contained_step_cwd(&src_id, src_dir)?;
         exec::run_sandboxed(
             "node",
             &["--input-type=module", "-e", CF_CONFIG_CONVERTER, CF_CONFIG],
-            src_dir,
+            &convert_cwd,
             &sb,
             Duration::from_secs(60),
         )
@@ -487,12 +569,22 @@ pub(crate) async fn run_build_stage<L: BuildLog + ?Sized>(
         .map_err(|e| anyhow::anyhow!("{}", convert_failure_detail(&e.to_string())))?;
     }
 
+    // The builder and the converter ran tenant code with the checkout handed
+    // over: refuse a tree that was replaced or relinked under them before
+    // reading anything it produced. Every containment decision below derives
+    // from this identity.
+    src_id.verify()?;
+
     // What the build produced outranks the source config (build_output.rs).
     let built_root = if built {
         build_output::built_deploy_root(src_dir)?
     } else {
         None
     };
+    // The deploy-root resolution and the generated-config plan both walk the
+    // tree the tenant just wrote: re-verify the identity first, so a swap
+    // between the builder and this read is refused rather than deployed.
+    src_id.verify()?;
     // No config anywhere: generate one from what the build left
     // (generated_config.rs). Decided now, so a tree with nothing to deploy
     // fails before its release command; written only once the tree is the
@@ -540,6 +632,7 @@ pub(crate) async fn run_build_stage<L: BuildLog + ?Sized>(
             .into_iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect(),
+        src: src_id,
         deploy_root,
         generated,
         required_secrets,

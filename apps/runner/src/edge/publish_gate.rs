@@ -118,13 +118,33 @@ pub fn build_text_manifest(root: &Path) -> anyhow::Result<TextManifest> {
             .map(|c| c.as_os_str().to_string_lossy())
             .collect::<Vec<_>>()
             .join("/");
-        let bytes = std::fs::metadata(&path)
-            .map_err(|e| anyhow::anyhow!("gate manifest cannot stat {rel}: {e}"))?
-            .len();
-        let content = std::fs::read(&path)
-            .map_err(|e| anyhow::anyhow!("gate manifest cannot read {rel}: {e}"))?;
+        // Bounded like the complete builder's streaming hash: the hash
+        // covers the whole file, but only the excerpt head (one byte past
+        // the excerpt cutoff, so the cutoff decision stays exact) is ever
+        // buffered — a large built file cannot bloat the worker.
         use sha2::Digest;
-        let sha256 = hex_bytes(&Sha256::digest(&content));
+        use std::io::Read as _;
+        let mut file = std::fs::File::open(&path)
+            .map_err(|e| anyhow::anyhow!("gate manifest cannot read {rel}: {e}"))?;
+        let mut hasher = Sha256::new();
+        let mut content = Vec::new();
+        let mut bytes = 0u64;
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = file
+                .read(&mut buf)
+                .map_err(|e| anyhow::anyhow!("gate manifest cannot read {rel}: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            bytes = bytes.saturating_add(n as u64);
+            let room = (MAX_EXCERPT_BYTES as usize + 1).saturating_sub(content.len());
+            if room > 0 {
+                content.extend_from_slice(&buf[..n.min(room)]);
+            }
+        }
+        let sha256 = hex_bytes(&hasher.finalize());
         if bytes < MAX_EXCERPT_BYTES && budget > 0 {
             if let Ok(text) = std::str::from_utf8(&content) {
                 let take = text
@@ -1104,6 +1124,39 @@ mod tests {
             std::fs::create_dir_all(parent).unwrap();
         }
         std::fs::write(&path, content).unwrap();
+    }
+
+    #[test]
+    fn sampled_manifest_bounds_a_large_file() {
+        use sha2::Digest;
+        let dir = crate::testutil::TempDir::new("noite-gate-sampled-large");
+        let root = dir.path();
+        // Past the excerpt cutoff: coordinates and a full-content hash
+        // travel, but only the bounded head is ever buffered.
+        let big: Vec<u8> = (0..262_144u32).map(|i| (i % 251) as u8).collect();
+        write_under(root, "bundle.js", &big);
+        write_under(root, "index.html", "<h1>hi</h1>");
+        let manifest = build_text_manifest(root).expect("sampled manifest builds");
+        let entry = manifest
+            .files
+            .iter()
+            .find(|f| f.path == "bundle.js")
+            .expect("the large file keeps its coordinates");
+        assert_eq!(entry.bytes, big.len() as u64);
+        assert_eq!(
+            entry.sha256,
+            hex_bytes(&Sha256::digest(&big)),
+            "the hash covers the whole file, not just the buffered head"
+        );
+        assert!(
+            !manifest.text.contains_key("bundle.js"),
+            "an over-cutoff file contributes coordinates only, no excerpt"
+        );
+        assert_eq!(
+            manifest.text.get("index.html").map(String::as_str),
+            Some("<h1>hi</h1>"),
+            "small files are still excerpted"
+        );
     }
 
     #[test]

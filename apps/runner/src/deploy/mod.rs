@@ -1026,7 +1026,11 @@ async fn run_pipeline(
     // the cap now, on success and on failure alike. The claim releases when
     // `_claim` drops at the end of this function (or on any early return,
     // cancel or panic above).
-    exec::prune_build_cache(&exec::build_cache_dir(cfg, &app.slug), cfg.build_cache_mb);
+    if let Err(e) =
+        exec::prune_build_cache(&exec::build_cache_dir(cfg, &app.slug), cfg.build_cache_mb).await
+    {
+        tracing::warn!(slug = %app.slug, error = %format!("{e:#}"), "deploy: cache prune failed");
+    }
 }
 
 /// Log label for a target: the slug, or `slug.label` for an environment.

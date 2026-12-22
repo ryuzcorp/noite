@@ -657,7 +657,8 @@ async fn run_grouped(
         match tokio::time::timeout(poll, child.wait()).await {
             Ok(status) => {
                 let status = status.with_context(|| format!("wait for {program}"))?;
-                let bytes = exec::dir_bytes(work_dir);
+                let bytes = exec::dir_bytes(work_dir)
+                    .with_context(|| format!("size the clone at {}", work_dir.display()))?;
                 if bytes > cap {
                     bail!(
                         "repository is over the {}-MiB import cap",
@@ -670,7 +671,10 @@ async fn run_grouped(
                 return Ok(());
             }
             Err(_elapsed) => {
-                if exec::dir_bytes(work_dir) > cap {
+                if exec::dir_bytes(work_dir)
+                    .with_context(|| format!("size the clone at {}", work_dir.display()))?
+                    > cap
+                {
                     kill_group(group);
                     let _ = tokio::time::timeout(REAP, child.wait()).await;
                     bail!(

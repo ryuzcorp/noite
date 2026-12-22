@@ -231,7 +231,7 @@ Project workspaces (Replay/sandbox API and `noite sandbox`) are disabled by defa
 
 | Var | Default | Effect | Owner |
 | --- | --- | --- | --- |
-| `NOITE_FAROL_SANDBOX_ENABLE` | off | Instance kill-switch for commit-bound project sandboxes; enabling requires `NOITE_FAROL_SANDBOX_IMAGES` | runner-owned |
+| `NOITE_FAROL_SANDBOX_ENABLE` | off | Instance kill-switch for commit-bound project sandboxes; enabling requires `NOITE_FAROL_SANDBOX_IMAGES`. Refuses to boot on `multi`/`cloud` (project sandbox exec runs as the runner until it is isolated); single-tenant installs only | runner-owned |
 | `NOITE_FAROL_SANDBOX_IMAGES` | _(empty)_ | Comma-separated allowed digest-pinned images (`name@sha256:<64 hex>`); empty allows nothing | runner-owned |
 | `NOITE_FAROL_SANDBOX_MAX_PER_PROJECT` | `2` | Live sandboxes one project may hold (≥ 1 when enabled) | runner-owned |
 | `NOITE_FAROL_SANDBOX_MAX_TOTAL` | `4` | Live sandboxes the install may hold (≥ 1 when enabled) | runner-owned |

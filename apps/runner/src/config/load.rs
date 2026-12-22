@@ -951,6 +951,18 @@ impl super::Config {
                         .into(),
                 );
             }
+            // Project sandbox exec still runs tenant commands as the runner
+            // itself (no uid drop, no container), so on a shared install it
+            // would hand every opted-in project the master key and the
+            // database: refuse to boot there until exec runs in a real
+            // sandbox. Operators who enabled the policy on multi or cloud
+            // must turn it back off; single-tenant installs are unaffected.
+            if self.tenancy.enforces_isolation() {
+                problems.push(
+                    "NOITE_FAROL_SANDBOX_ENABLE refuses to boot with NOITE_TENANCY=multi or cloud: project sandbox exec runs as the runner with no isolation; only single-tenant installs may enable it"
+                        .into(),
+                );
+            }
         }
         // Every edge-facing domain must be what a Host header can carry: a
         // bare DNS name or IP literal. A scheme/port/path value would key a
@@ -1058,6 +1070,17 @@ impl super::Config {
                 if fleet >= base && fleet < end {
                     problems.push(format!(
                         "RUNNER_BUILD_UID_BASE range {base}..{end} covers the fleet uid {fleet}"
+                    ));
+                }
+            }
+            // The fleet group must not be a build identity: sharing it with
+            // a build uid's primary group would let a fleet read (and, where
+            // group-write survives, write) another app's handed-over tree
+            // through the group.
+            if let Some(gid) = self.fleet_gid {
+                if gid >= base && gid < end {
+                    problems.push(format!(
+                        "RUNNER_BUILD_UID_BASE range {base}..{end} covers the fleet gid {gid}"
                     ));
                 }
             }

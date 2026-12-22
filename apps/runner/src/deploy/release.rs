@@ -80,6 +80,13 @@ pub(crate) async fn deploy_inner_stages(
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(slug_dir, std::fs::Permissions::from_mode(0o755));
     }
+    // The worktree wipes on every exit, not just the happy path below:
+    // every early error past this point drops the future, and `Drop` is the
+    // only cleanup that still runs. The drain is blocking file I/O, so the
+    // guard hands it to the blocking pool under a runtime (or a detached
+    // task), never the async worker it drops on. The success path disarms
+    // the guard and keeps its own detached wipe.
+    let mut work_guard = WorktreeGuard::new(work.clone());
 
     let src_dir = if let Some(sha) = fetch::artifact_sha(object_key) {
         // Platform source: the descriptor is the commit itself (bare sha or
@@ -204,6 +211,7 @@ pub(crate) async fn deploy_inner_stages(
         cache,
         cgroup,
         step_env,
+        src: staged_src,
         deploy_root,
         generated,
         required_secrets,
@@ -221,6 +229,7 @@ pub(crate) async fn deploy_inner_stages(
         env: &step_env_refs,
         cache: Some(&cache),
         cgroup: cgroup.as_deref(),
+        fail_closed: cfg.tenancy.is_cloud(),
     };
 
     if db::get_app(pool, &app.id).await?.is_none() {
@@ -286,11 +295,16 @@ pub(crate) async fn deploy_inner_stages(
                 env: &cmd_env,
                 cache: sb.cache,
                 cgroup: sb.cgroup,
+                fail_closed: sb.fail_closed,
             };
+            // The release command runs with the checkout handed over: resolve
+            // its directory against the pin and refuse anything outside it
+            // before the step spawns, like every other tenant step.
+            let release_cwd = exec::contained_step_cwd(&staged_src, &src_dir)?;
             let out = exec::run_sandboxed(
                 "sh",
                 &["-c", &release],
-                &src_dir,
+                &release_cwd,
                 &sb_release,
                 Duration::from_secs(600),
             )
@@ -299,23 +313,45 @@ pub(crate) async fn deploy_inner_stages(
         }
     }
 
-    // Tenant steps are over: take the tree back from the build uid, so
-    // nothing it left behind can change the bundle `cello deploy` uploads.
+    // The release command ran tenant code with the checkout handed over:
+    // refuse a replaced or relinked tree before taking it back.
+    staged_src.verify()?;
+    // Tenant steps are over, and every one of them killed its own cgroup
+    // leaf and confirmed it empty before returning: take the tree back from
+    // the build uid, fd-anchored end to end with no check-then-reopen by
+    // name, so nothing left behind can change the bundle `cello deploy`
+    // uploads. A hardlinked file owned by the build uid stays with it until
+    // the worktree is wiped — inert with no tenant process left — while one
+    // owned by anyone else, or a walk past its bounds, refuses the run
+    // instead of handing an outside file over. The walk is blocking file
+    // I/O, so it runs off the async workers.
     #[cfg(unix)]
-    if sb.uid.is_some() {
+    if let Some(tenant_uid) = sb.uid {
         // SAFETY: geteuid/getegid cannot fail.
         let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
-        if !exec::lchown_tree(&work, uid, gid) {
+        let work_path = work.to_path_buf();
+        let report = tokio::task::spawn_blocking(move || {
+            exec::take_back_tree(&work_path, uid, gid, tenant_uid)
+        })
+        .await?;
+        if report.failed > 0 || report.limited {
             anyhow::bail!(
                 "could not take the worktree back from the build uid; refusing to deploy it"
             );
         }
+        tracing::debug!(
+            slug = %app.slug,
+            changed = report.changed,
+            skipped_hardlinks = report.skipped_hardlinks,
+            "took the worktree back from the build uid"
+        );
     }
-    // Only now, with no tenant process left to swap it, is the deploy root
-    // final: `cello deploy` runs as the runner, so neither the root nor its
-    // config may lead out of the worktree (a `dist` symlink into /data would
-    // otherwise ship platform files into the tenant's bucket).
-    let src_dir = src_dir.canonicalize()?;
+    // Only now, with the pinned identity re-verified past the take-back and
+    // no tenant process left to swap it, is the deploy root final: `cello
+    // deploy` runs as the runner, so neither the root nor its config may
+    // lead out of the worktree (a `dist` symlink into /data would otherwise
+    // ship platform files into the tenant's bucket).
+    let src_dir = staged_src.verify()?;
     if let Some(plan) = &generated {
         generated_config::write(&src_dir, &app.slug, plan)?;
     }
@@ -1634,6 +1670,46 @@ pub(crate) async fn deploy_inner_stages(
     // It is live: status, fleet and reload are all done above, so the
     // worktree wipe runs detached. Nothing that waits on this deploy — the app
     // lock, the next push, a delete — is held open by it.
+    work_guard.disarm();
     tokio::spawn(wipe_worktree(work));
     Ok(())
+}
+
+/// Removes the deploy worktree when its deploy never reaches the happy-path
+/// wipe: early errors (`?` past the worktree's creation) drop the future,
+/// and `Drop` is the only cleanup that still runs. Removal itself cannot
+/// await in `Drop`, so it goes to a detached task under the runtime (which
+/// is all that exists on this path), with the system `rm` for
+/// tenant-shaped trees.
+struct WorktreeGuard {
+    path: Option<std::path::PathBuf>,
+}
+
+impl WorktreeGuard {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for WorktreeGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            // The removal cannot await in `Drop`, so it goes to a detached
+            // task under the runtime; without one (only tests hit that) it
+            // falls back to the blocking `rm`, never to a blocking walk.
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    if let Err(e) = crate::host::exec::remove_tree_rm(path.clone()).await {
+                        tracing::warn!(path = %path.display(), error = %format!("{e:#}"), "deploy worktree wipe failed");
+                    }
+                });
+            } else if let Err(e) = crate::host::exec::remove_tree_rm_blocking(&path) {
+                tracing::warn!(path = %path.display(), error = %format!("{e:#}"), "deploy worktree wipe failed");
+            }
+        }
+    }
 }
