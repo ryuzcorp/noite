@@ -1320,6 +1320,33 @@ CREATE TABLE IF NOT EXISTS d1_usage_attempt (
   next_attempt_at TEXT NOT NULL
 );
 
+-- Background sampler (`telemetry/storage_usage`) and served as the
+-- `durable_bytes` / `r2_bytes` usage gauges. One row per project holds the
+-- latest COMPLETE prefix walk: R2 bytes under the fleet prefix's `r2/`
+-- segment, every other byte there (D1 SQLite files, journals and the
+-- co-located engine state) as durable bytes, the walk's UTC hour as
+-- `window` and its exact `sampled_at`. The feed serves a row only while its
+-- hour is still current; a failed, timed-out or truncated walk stores
+-- nothing, so the project is absent (unknown, never zero) until a complete
+-- walk lands. Zero is explicit only for a complete walk over an empty
+-- prefix. No key names or credentials ever enter this row.
+CREATE TABLE IF NOT EXISTS storage_usage (
+  app_id TEXT PRIMARY KEY NOT NULL REFERENCES app(id) ON DELETE CASCADE,
+  r2_bytes INTEGER NOT NULL CHECK (r2_bytes >= 0),
+  durable_bytes INTEGER NOT NULL CHECK (durable_bytes >= 0),
+  window TEXT NOT NULL,
+  sampled_at TEXT NOT NULL
+);
+
+-- Fair sampler rotation: one row per project, written after every attempt
+-- (success or failure) so a project that never completes still moves behind
+-- the others. `next_attempt_at` is the durable round-robin key; an app
+-- row's DELETE cascades this row away.
+CREATE TABLE IF NOT EXISTS storage_usage_attempt (
+  app_id TEXT PRIMARY KEY NOT NULL REFERENCES app(id) ON DELETE CASCADE,
+  next_attempt_at TEXT NOT NULL
+);
+
 -- Per-project data policies set through PUT …/limits (stack spec §4.7):
 -- log retention in days and D1 snapshots kept per database. Absent means
 -- the platform defaults (24 h of logs, 7 snapshots per database). A table

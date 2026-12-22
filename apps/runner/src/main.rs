@@ -1179,6 +1179,14 @@ async fn main() -> anyhow::Result<()> {
         pool.clone(),
         config.clone(),
     ));
+    // Storage byte gauges (stack spec §4.7): a bounded sampler walks one S3
+    // prefix per project and stores one complete sample; `GET /api/v1/usage`
+    // serves it as `durable_bytes` / `r2_bytes`. Off the boot path, never
+    // measures on a request.
+    tokio::spawn(crate::telemetry::storage_usage::run_scheduler(
+        pool.clone(),
+        config.clone(),
+    ));
     // Error spike email alerts (Void error-alert-monitor port): every tick,
     // fire due per-project alerts through the operator SMTP relay.
     tokio::spawn(crate::telemetry::error_alerts::run_scheduler(

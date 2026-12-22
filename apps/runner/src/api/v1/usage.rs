@@ -35,18 +35,23 @@
 //!   explicit only when every configured database is proven never
 //!   materialized. `durable_bytes` is a different, coarser gauge (all
 //!   non-R2 fleet-prefix bytes incl. engine state) and is never the D1 meter.
-//! - `durable_bytes` / `r2_bytes`: storage gauges for the current hour, measured
-//!   from the bucket at read time: `r2/` prefix bytes are R2 objects, all
-//!   other bytes under the fleet prefix are D1 durability plus co-located
-//!   engine state (there is no separate DO kind). A storage kind that cannot
-//!   be measured (bucket unreachable, prefix truncated past the page cap) is
-//!   omitted for that project — the page never fails because the bucket is
-//!   slow. Egress is not tracked anywhere, so there is no egress kind.
-//!   `durable_bytes` counts every byte under the fleet prefix that is not an
-//!   R2 object: the D1 SQLite files and journals plus the co-located Cello
-//!   engine state (DO snapshots, lease and fence artefacts) that shares the
-//!   prefix. Backups under `backups/` are outside the fleet prefix and never
-//!   counted. There is no separate DO kind and no per-database split.
+//! - `durable_bytes` / `r2_bytes`: storage gauges for the current hour, read from
+//!   the durable row the bounded background sampler writes
+//!   (`crate::telemetry::storage_usage`), never measured on this request:
+//!   `r2/` prefix bytes are R2 objects, all other bytes under the fleet
+//!   prefix are D1 durability plus co-located engine state (there is no
+//!   separate DO kind). Window and `sampledAt` name the last complete walk;
+//!   a project whose prefix cannot be walked exactly (bucket unreachable,
+//!   prefix truncated past the page cap) or whose sample hour has rolled
+//!   over is omitted for that project — unknown, never zero, and the page
+//!   never fails because the bucket is slow. Zero is explicit only for a
+//!   complete walk over an empty prefix. Egress is not tracked anywhere, so
+//!   there is no egress kind. `durable_bytes` counts every byte under the
+//!   fleet prefix that is not an R2 object: the D1 SQLite files and journals
+//!   plus the co-located Cello engine state (DO snapshots, lease and fence
+//!   artefacts) that shares the prefix. Backups under `backups/` are outside
+//!   the fleet prefix and never counted. There is no separate DO kind and no
+//!   per-database split.
 //! - `void_cas_bytes` / `void_cas_blobs`: the project's current Void upload
 //!   CAS inventory (worker modules, original-source archives and assets),
 //!   as counted by the CAS GC's paginated listing pass (last completed
@@ -126,9 +131,9 @@ mod tests {
     use crate::authority::{Resource, Scope};
     use crate::models::{new_id, now_iso};
     use crate::service::usage::{
-        attempt_id, cell_id, current_hour, minute_of, page_cursor, split_bucket_uri, split_cursor,
-        UsageRecord,
+        attempt_id, cell_id, current_hour, minute_of, page_cursor, split_cursor, UsageRecord,
     };
+    use crate::telemetry::storage_usage::split_bucket_uri;
     use tower::ServiceExt;
 
     /// `minutes` before now, truncated to the minute. Fixtures seeded from it
@@ -1654,6 +1659,522 @@ mod tests {
         seen.sort();
         seen.dedup();
         assert_eq!(seen.len(), 10, "five project-hours, two GC kinds each");
+        h.finish().await;
+    }
+
+    // --- cached storage gauges (background sampler) ------------------------
+
+    /// Seed one mixed prefix directly in the stub store: R2 objects plus
+    /// durability/engine state. Returns the exact `(r2, durable)` sums the
+    /// walk must report.
+    fn seed_storage_prefix(
+        h: &Harness,
+        slug: &str,
+        r2: &[(String, usize)],
+        other: &[(String, usize)],
+    ) -> (i64, i64) {
+        let prefix = format!("fleets/{slug}/");
+        let mut map = h.s3_objects.lock().unwrap();
+        let mut sums = (0_i64, 0_i64);
+        for (name, len) in r2 {
+            map.insert(format!("{prefix}r2/{name}"), "x".repeat(*len));
+            sums.0 += *len as i64;
+        }
+        for (name, len) in other {
+            map.insert(format!("{prefix}{name}"), "x".repeat(*len));
+            sums.1 += *len as i64;
+        }
+        sums
+    }
+
+    async fn storage_records(h: &Harness, token: &str, query: &str) -> serde_json::Value {
+        let (status, page) = http(h, query, Some(token)).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        page
+    }
+
+    /// The sampler's row serves the feed with no bucket access: after the
+    /// tick the page carries both gauges with `sampledAt`, and emptying the
+    /// bucket changes neither the values nor the LIST count.
+    #[tokio::test]
+    async fn storage_gauge_cached_without_bucket_access() {
+        let h = Harness::new().await;
+        let app = h.seed_app("storage-cached").await;
+        let (_, token) = instance_grant(&h.state.pool, &[Scope::InstanceUsage]).await;
+        let (want_r2, want_other) = seed_storage_prefix(
+            &h,
+            &app.slug,
+            &[("a.bin".to_string(), 100), ("b.bin".to_string(), 300)],
+            &[
+                ("d1/db.sqlite".to_string(), 1000),
+                ("lease/fence".to_string(), 50),
+            ],
+        );
+        let report =
+            crate::telemetry::storage_usage::sample_tick(&h.state.pool, &h.state.config).await;
+        assert_eq!((report.sampled, report.omitted), (1, 0));
+        let lists_before = crate::testutil::stub_s3_op_count(&h.s3_objects, "LIST");
+
+        let page = storage_records(
+            &h,
+            &token,
+            &format!("/api/v1/usage?project={}&kind=durable_bytes", app.id),
+        )
+        .await;
+        assert_eq!(page["feedVersion"], 3);
+        let records = page["records"].as_array().expect("records");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["kind"], "durable_bytes");
+        assert_eq!(records[0]["value"], want_other);
+        assert_eq!(records[0]["project"], app.id);
+        assert!(records[0]["sampledAt"].as_str().is_some());
+        assert!(records[0]["recordId"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("durable_bytes:")));
+        assert!(
+            page["resumeCursor"].as_str().is_some(),
+            "final page resumes"
+        );
+
+        let page = storage_records(
+            &h,
+            &token,
+            &format!("/api/v1/usage?project={}&kind=r2_bytes", app.id),
+        )
+        .await;
+        assert_eq!(page["records"][0]["value"], want_r2);
+
+        // The bucket is gone (emptied below the sampler): the feed still
+        // serves the cached sample and issues no new LISTs.
+        h.s3_objects.lock().unwrap().clear();
+        let page = storage_records(&h, &token, "/api/v1/usage?kind=durable_bytes").await;
+        let records = page["records"].as_array().expect("records");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["value"], want_other);
+        let page = storage_records(&h, &token, "/api/v1/usage?kind=r2_bytes").await;
+        assert_eq!(page["records"][0]["value"], want_r2);
+        assert_eq!(
+            crate::testutil::stub_s3_op_count(&h.s3_objects, "LIST"),
+            lists_before,
+            "reads never list the bucket"
+        );
+        h.finish().await;
+    }
+
+    /// An hour rollover makes the stored sample stale: the gauge is absent
+    /// (unknown, never zero) until the next tick walks the new hour.
+    #[tokio::test]
+    async fn storage_gauge_hour_rollover_is_unknown_until_resampled() {
+        let h = Harness::new().await;
+        let app = h.seed_app("storage-roll").await;
+        let (_, token) = instance_grant(&h.state.pool, &[Scope::InstanceUsage]).await;
+        seed_storage_prefix(
+            &h,
+            &app.slug,
+            &[("a.bin".to_string(), 8)],
+            &[("d1/db.sqlite".to_string(), 16)],
+        );
+        crate::telemetry::storage_usage::sample_tick(&h.state.pool, &h.state.config).await;
+        let page = storage_records(
+            &h,
+            &token,
+            &format!("/api/v1/usage?project={}&kind=durable_bytes", app.id),
+        )
+        .await;
+        assert_eq!(page["records"].as_array().map(Vec::len), Some(1));
+
+        // Two hours back: outside the current hour, so the gauge goes absent.
+        let stale = (chrono::Utc::now() - chrono::Duration::hours(2))
+            .format("%Y-%m-%dT%H:00:00Z")
+            .to_string();
+        sqlx::query("UPDATE storage_usage SET window = ? WHERE app_id = ?")
+            .bind(&stale)
+            .bind(&app.id)
+            .execute(&h.state.pool)
+            .await
+            .expect("age the sample");
+        for kind in ["durable_bytes", "r2_bytes"] {
+            let page = storage_records(
+                &h,
+                &token,
+                &format!("/api/v1/usage?project={}&kind={kind}", app.id),
+            )
+            .await;
+            assert_eq!(
+                page["records"].as_array().map(Vec::len),
+                Some(0),
+                "{kind} after rollover is unknown, never zero"
+            );
+        }
+
+        // The next tick re-walks the new hour and the gauge serves again.
+        crate::telemetry::storage_usage::sample_tick(&h.state.pool, &h.state.config).await;
+        let page = storage_records(
+            &h,
+            &token,
+            &format!("/api/v1/usage?project={}&kind=durable_bytes", app.id),
+        )
+        .await;
+        assert_eq!(page["records"][0]["value"], 16);
+        assert_eq!(
+            page["records"][0]["window"].as_str(),
+            Some(current_hour().as_str())
+        );
+        h.finish().await;
+    }
+
+    /// A walk that cannot finish exactly stores nothing: a truncated prefix
+    /// is absent (never a partial sum) and the failed attempt still advances
+    /// the round-robin key. A fleet bucket that is not an `s3://` URI is
+    /// never attempted and reads as unknown, never zero.
+    #[tokio::test]
+    async fn storage_gauge_failed_sample_stays_absent() {
+        let h = Harness::new().await;
+        let big = h.seed_app("storage-truncated").await;
+        let small = h.seed_app("storage-relative").await;
+        let (_, token) = instance_grant(&h.state.pool, &[Scope::InstanceUsage]).await;
+        // Past the sampler's page cap: 101 pages of 1000 keys.
+        {
+            let prefix = format!("fleets/{}/", big.slug);
+            let mut map = h.s3_objects.lock().unwrap();
+            for i in 0..101_000 {
+                map.insert(format!("{prefix}k-{i:06}"), "x".to_string());
+            }
+        }
+        sqlx::query("UPDATE app SET fleet_bucket = 'relative/no-scheme' WHERE id = ?")
+            .bind(&small.id)
+            .execute(&h.state.pool)
+            .await
+            .expect("relative bucket");
+        let report =
+            crate::telemetry::storage_usage::sample_tick(&h.state.pool, &h.state.config).await;
+        assert_eq!((report.sampled, report.omitted), (0, 1));
+        assert_eq!(
+            report.considered, 1,
+            "the relative bucket is never attempted"
+        );
+        for (id, kind) in [(&big.id, "durable_bytes"), (&big.id, "r2_bytes")] {
+            let page = storage_records(
+                &h,
+                &token,
+                &format!("/api/v1/usage?project={id}&kind={kind}"),
+            )
+            .await;
+            assert_eq!(
+                page["records"].as_array().map(Vec::len),
+                Some(0),
+                "truncated walk is unknown, never partial"
+            );
+        }
+        let rows: Vec<String> =
+            sqlx::query_scalar("SELECT app_id FROM storage_usage WHERE app_id = ?")
+                .bind(&big.id)
+                .fetch_all(&h.state.pool)
+                .await
+                .expect("no stored row");
+        assert!(rows.is_empty());
+        let attempt: Option<String> = sqlx::query_scalar(
+            "SELECT next_attempt_at FROM storage_usage_attempt WHERE app_id = ?",
+        )
+        .bind(&big.id)
+        .fetch_optional(&h.state.pool)
+        .await
+        .expect("attempt key");
+        assert!(
+            attempt.is_some(),
+            "a failed walk still moves behind the queue"
+        );
+        h.finish().await;
+    }
+
+    /// The timeout case is gone: with many projects holding multi-page
+    /// prefixes the page completes fast and issues no LISTs at all (every
+    /// walk happened in the sampler, off the request).
+    #[tokio::test]
+    async fn storage_page_completes_fast_with_many_projects() {
+        let h = Harness::new().await;
+        let (_, token) = instance_grant(&h.state.pool, &[Scope::InstanceUsage]).await;
+        let mut ids = Vec::new();
+        for i in 0..12 {
+            let app = h.seed_app(&format!("storage-many-{i}")).await;
+            // 2,500 one-byte keys: three LIST pages per walk under the old
+            // read path, zero on the new one.
+            let prefix = format!("fleets/{}/", app.slug);
+            let mut map = h.s3_objects.lock().unwrap();
+            for j in 0..2_500 {
+                let key = if j % 2 == 0 {
+                    format!("{prefix}r2/{j:04}")
+                } else {
+                    format!("{prefix}d1/{j:04}")
+                };
+                map.insert(key, "x".to_string());
+            }
+            ids.push(app.id);
+        }
+        // Twelve projects rotate through two ticks of eight.
+        for _ in 0..2 {
+            let report =
+                crate::telemetry::storage_usage::sample_tick(&h.state.pool, &h.state.config).await;
+            assert_eq!(report.omitted, 0);
+        }
+        let lists_before = crate::testutil::stub_s3_op_count(&h.s3_objects, "LIST");
+        let start = std::time::Instant::now();
+        // Every storage record on one page: the old path re-walked all
+        // twelve prefixes here; the new path reads twelve rows.
+        let (status, page) = http(
+            &h,
+            "/api/v1/usage?kind=durable_bytes&limit=1000",
+            Some(&token),
+        )
+        .await;
+        let (rstatus, rpage) =
+            http(&h, "/api/v1/usage?kind=r2_bytes&limit=1000", Some(&token)).await;
+        let elapsed = start.elapsed();
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(rstatus, axum::http::StatusCode::OK);
+        assert_eq!(page["feedVersion"], 3);
+        assert_eq!(page["records"].as_array().map(Vec::len), Some(12));
+        assert_eq!(rpage["records"].as_array().map(Vec::len), Some(12));
+        for record in page["records"]
+            .as_array()
+            .expect("records")
+            .iter()
+            .chain(rpage["records"].as_array().expect("records"))
+        {
+            assert_eq!(record["value"], 1250);
+            assert!(record["sampledAt"].as_str().is_some());
+        }
+        assert_eq!(
+            crate::testutil::stub_s3_op_count(&h.s3_objects, "LIST"),
+            lists_before,
+            "the page never lists the bucket"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "twelve cached projects read in {elapsed:?}"
+        );
+        let _ = ids;
+        h.finish().await;
+    }
+
+    /// An S3 stand-in that answers empty listings until armed, then hangs on
+    /// every connection. Returns the endpoint, the arm flag, and a counter
+    /// of connections seen while armed.
+    async fn spawn_hang_on_arm_s3_stub() -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind hang stub");
+        let addr = listener.local_addr().expect("hang stub addr");
+        let hang: std::sync::Arc<AtomicBool> = Default::default();
+        let armed_hits: std::sync::Arc<AtomicU64> = Default::default();
+        let flag = hang.clone();
+        let hits = armed_hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let flag = flag.clone();
+                let hits = hits.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let read = sock.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..read]);
+                    let target = request.split_whitespace().nth(1).unwrap_or_default();
+                    if flag.load(Ordering::SeqCst) {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        // Hang past every test bound (no clock sleep: a
+                        // pending future never resolves): a request-path LIST
+                        // here would stall the page, not fail it.
+                        std::future::pending::<()>().await;
+                        return;
+                    }
+                    let is_delete = target.contains("delete") || request.starts_with("POST ");
+                    let (status, body) = if target.contains("list-type") {
+                        (
+                            "200 OK",
+                            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                             <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+                             <Name>noite</Name><MaxKeys>1000</MaxKeys>\
+                             <IsTruncated>false</IsTruncated></ListBucketResult>"
+                                .to_string(),
+                        )
+                    } else if is_delete {
+                        (
+                            "200 OK",
+                            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                             <DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+                             </DeleteResult>"
+                                .to_string(),
+                        )
+                    } else if request.starts_with("PUT ") || request.starts_with("DELETE ") {
+                        ("200 OK", String::new())
+                    } else {
+                        (
+                            "404 Not Found",
+                            "<?xml version=\"1.0\"?><Error><Code>NoSuchKey</Code>\
+                             <Message>missing</Message></Error>"
+                                .to_string(),
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), hang, armed_hits)
+    }
+
+    /// Past-hour samples read as absent, so the tick refreshes stale
+    /// projects first: with nine projects and an eight-project tick, the one
+    /// stale gauge is re-walked while the freshest-by-id project waits for
+    /// the next tick.
+    #[tokio::test]
+    async fn storage_tick_refreshes_stale_hours_first() {
+        let h = Harness::new().await;
+        let (_, token) = instance_grant(&h.state.pool, &[Scope::InstanceUsage]).await;
+        let mut ids: Vec<String> = Vec::new();
+        for i in 0..9 {
+            ids.push(h.seed_app(&format!("storage-stale-{i}")).await.id);
+        }
+        ids.sort();
+        let hour = current_hour();
+        let stale_hour = (chrono::Utc::now() - chrono::Duration::hours(2))
+            .format("%Y-%m-%dT%H:00:00Z")
+            .to_string();
+        let sentinel = "2020-01-01T00:00:00.000Z".to_string();
+        for id in &ids {
+            let window = if *id == ids[0] { &stale_hour } else { &hour };
+            sqlx::query(
+                "INSERT INTO storage_usage (app_id, r2_bytes, durable_bytes, window, sampled_at) \
+                 VALUES (?, 0, 0, ?, ?)",
+            )
+            .bind(id)
+            .bind(window)
+            .bind(&sentinel)
+            .execute(&h.state.pool)
+            .await
+            .expect("seed sample row");
+        }
+        let report =
+            crate::telemetry::storage_usage::sample_tick(&h.state.pool, &h.state.config).await;
+        assert_eq!((report.sampled, report.omitted), (8, 0));
+        // The stale gauge (smallest id, so id order alone would not prefer
+        // it) was re-walked into the current hour.
+        let refreshed: Vec<(String, String)> =
+            sqlx::query_as("SELECT window, sampled_at FROM storage_usage WHERE app_id = ?")
+                .bind(&ids[0])
+                .fetch_all(&h.state.pool)
+                .await
+                .expect("stale row");
+        assert_eq!(refreshed.len(), 1);
+        assert_eq!(refreshed[0].0, hour);
+        assert_ne!(refreshed[0].1, sentinel);
+        // The largest fresh id waited: its row is untouched.
+        let waiting: Vec<(String, String)> =
+            sqlx::query_as("SELECT window, sampled_at FROM storage_usage WHERE app_id = ?")
+                .bind(&ids[8])
+                .fetch_all(&h.state.pool)
+                .await
+                .expect("waiting row");
+        assert_eq!(
+            waiting,
+            vec![(hour.clone(), sentinel.clone())],
+            "freshest project waits for the next tick"
+        );
+        // And the feed serves the refreshed gauge again.
+        let page = storage_records(
+            &h,
+            &token,
+            &format!("/api/v1/usage?project={}&kind=durable_bytes", ids[0]),
+        )
+        .await;
+        assert_eq!(page["records"].as_array().map(Vec::len), Some(1));
+        h.finish().await;
+    }
+
+    /// The request path makes zero object-store calls: with 25 cached
+    /// projects and a store that hangs on every connection, the full
+    /// Outer-style page walk over both storage kinds returns immediately.
+    /// Under the old read path each page re-walked every prefix serially and
+    /// a single hung prefix stalled the page past the 15 s deadline.
+    #[tokio::test]
+    async fn storage_page_returns_immediately_when_store_hangs() {
+        use std::sync::atomic::Ordering;
+
+        let (endpoint, hang, armed_hits) = spawn_hang_on_arm_s3_stub().await;
+        let h = Harness::with_config(|cfg| {
+            cfg.s3_endpoint = endpoint.clone();
+            cfg.s3_public_endpoint = endpoint;
+        })
+        .await;
+        let (_, token) = instance_grant(&h.state.pool, &[Scope::InstanceUsage]).await;
+        let hour = current_hour();
+        let now = now_iso();
+        for i in 0..25 {
+            let app = h.seed_app(&format!("storage-hang-{i}")).await;
+            sqlx::query(
+                "INSERT INTO storage_usage (app_id, r2_bytes, durable_bytes, window, sampled_at) \
+                 VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(&app.id)
+            .bind(100 + i)
+            .bind(200 + i)
+            .bind(&hour)
+            .bind(&now)
+            .execute(&h.state.pool)
+            .await
+            .expect("seed cached sample");
+        }
+        hang.store(true, Ordering::SeqCst);
+        let start = std::time::Instant::now();
+        for kind in ["r2_bytes", "durable_bytes"] {
+            let base = if kind == "r2_bytes" { 100 } else { 200 };
+            let mut cursor: Option<String> = None;
+            let mut values: Vec<i64> = Vec::new();
+            for _ in 0..10 {
+                let uri = match &cursor {
+                    Some(c) => format!("/api/v1/usage?kind={kind}&limit=5&cursor={c}"),
+                    None => format!("/api/v1/usage?kind={kind}&limit=5"),
+                };
+                let (status, page) = http(&h, &uri, Some(&token)).await;
+                assert_eq!(status, axum::http::StatusCode::OK, "{page}");
+                assert_eq!(page["feedVersion"], 3);
+                for record in page["records"].as_array().expect("records") {
+                    assert_eq!(record["kind"], kind);
+                    assert_eq!(record["window"].as_str(), Some(hour.as_str()));
+                    assert!(record["sampledAt"].as_str().is_some());
+                    values.push(record["value"].as_i64().expect("value"));
+                }
+                match page["nextCursor"].as_str() {
+                    Some(next) => cursor = Some(next.to_string()),
+                    None => break,
+                }
+            }
+            values.sort();
+            let want: Vec<i64> = (0..25).map(|i| base + i).collect();
+            assert_eq!(values, want, "every cached gauge exactly once");
+        }
+        let elapsed = start.elapsed();
+        assert_eq!(
+            armed_hits.load(Ordering::SeqCst),
+            0,
+            "the page never touches the store"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "25 cached projects over small pages read in {elapsed:?}"
+        );
         h.finish().await;
     }
 }

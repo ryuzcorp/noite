@@ -255,6 +255,8 @@ jobs:
           project_token
           project_write_embargo
           scoped_credential
+          storage_usage
+          storage_usage_attempt
           telemetry_replay
           transfer_export
           transfer_import

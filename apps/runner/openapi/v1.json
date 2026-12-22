@@ -7517,7 +7517,7 @@
             "type": "string"
           },
           "sampledAt": {
-            "description": "Exact sample time (`d1_bytes` only); absent for live-measured kinds.",
+            "description": "Exact sample time (the sampler-backed gauges, `d1_bytes` and the\nstorage gauges); absent for live-measured kinds.",
             "type": [
               "string",
               "null"

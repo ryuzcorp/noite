@@ -79,6 +79,14 @@ pub(crate) const EMPTY_SQL: &[(&str, &str)] = &[
         "SELECT 1 FROM d1_usage_attempt WHERE app_id = ? LIMIT 1",
     ),
     (
+        "Storage usage",
+        "SELECT 1 FROM storage_usage WHERE app_id = ? LIMIT 1",
+    ),
+    (
+        "Storage usage attempts",
+        "SELECT 1 FROM storage_usage_attempt WHERE app_id = ? LIMIT 1",
+    ),
+    (
         "armed data intents",
         "SELECT 1 FROM project_data_intent WHERE app_id = ? LIMIT 1",
     ),

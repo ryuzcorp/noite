@@ -2,15 +2,14 @@
 //! records for per-project metering.
 //!
 //! One implementation behind `GET /api/v1/usage`: per-source fan-out over
-//! the persisted counters, the durable D1 sampler rows, live storage
-//! gauges, and the Void CAS inventory. Callers need `instance:usage`; the
+//! the persisted counters, the durable D1 and storage sampler rows, and
+//! the Void CAS inventory. Callers need `instance:usage`; the
 //! read itself is audited (`usage.read`). Moved out of the REST layer so
 //! the read path is a plain service call: decode (query) happens in the
 //! handler, everything here takes plain values.
 
 use crate::api_error::ApiError;
 use crate::authority::{self, Access, Scope};
-use crate::host::s3;
 use crate::models::parse_time;
 use crate::AppState;
 
@@ -24,16 +23,6 @@ const MAX_LIMIT: u16 = 1000;
 /// reads the last day only. Older windows are still reachable with an
 /// explicit `since`.
 const DEFAULT_SINCE_HOURS: i64 = 24;
-/// S3 LIST pages per project for the storage gauges: 100 pages of 1000
-/// keys. Past the cap the kind is omitted for that project (never partial:
-/// a partial sum would read as an exact one downstream).
-const STORAGE_MAX_PAGES: usize = 100;
-const STORAGE_PAGE_KEYS: usize = 1000;
-/// One S3 LIST deadline for the storage gauges: a hung store omits the kind
-/// for that project (warned) instead of stalling the whole page. The native
-/// call already carries its own 20 s transport timeout; this is the
-/// per-request budget above it.
-const STORAGE_GAUGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
 
 /// One metering record.
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
@@ -54,7 +43,8 @@ pub struct UsageRecord {
     /// persisted receipt (`build_ms:deploy:<id>` / `build_ms:build:<id>`);
     /// every other kind is `<kind>:<project>:<window>`.
     pub record_id: String,
-    /// Exact sample time (`d1_bytes` only); absent for live-measured kinds.
+    /// Exact sample time (the sampler-backed gauges, `d1_bytes` and the
+    /// storage gauges); absent for live-measured kinds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sampled_at: Option<String>,
     /// `build_ms` only: which persisted receipt the wall-clock value came
@@ -935,10 +925,15 @@ async fn d1_gauges(
     records
 }
 
-/// Storage gauges for the current hour: `r2_bytes` under the fleet prefix's
-/// `r2/` segment, `durable_bytes` everything else there. Measured live at read
-/// time; a project whose prefix cannot be listed exactly is omitted (warned),
-/// never estimated.
+/// Storage gauges for the current hour from the durable sampler rows
+/// (`crate::telemetry::storage_usage`): `r2_bytes` under the fleet prefix's
+/// `r2/` segment, `durable_bytes` everything else there. Only a sample whose
+/// hour is still current is served — the gauge re-emits while its hour is
+/// current and goes absent at rollover until the next tick samples the new
+/// hour. A missing or stale row omits the kind (unknown), never zero; the
+/// requested window still bounds how old a served sample may be, and
+/// `sampledAt` names its exact sample time. Nothing is measured here, so a
+/// page never touches the bucket.
 async fn storage_gauges(
     state: &AppState,
     project: Option<&str>,
@@ -946,32 +941,30 @@ async fn storage_gauges(
     floor: &str,
     kinds: &[&str],
 ) -> Vec<UsageRecord> {
-    let window = current_hour();
-    if window.as_str() < since || window.as_str() < floor {
+    let gauges = crate::telemetry::storage_usage::stored_gauges(&state.pool, project).await;
+    if gauges.is_empty() {
         return Vec::new();
     }
-    let apps: Vec<crate::models::App> = match project {
-        Some(id) => match crate::db::get_app(&state.pool, id).await {
-            Ok(Some(app)) => vec![app],
-            _ => Vec::new(),
-        },
-        None => crate::db::list_apps(&state.pool).await.unwrap_or_default(),
-    };
+    let hour = current_hour();
     let mut records = Vec::new();
-    for app in apps {
-        let (r2, d1) = match measure_storage(state, &app).await {
-            Some(sizes) => sizes,
-            None => continue,
-        };
+    for gauge in gauges {
+        // The sample belongs to the hour it was walked: serve it only while
+        // that hour is current, like the live gauge it replaces.
+        if gauge.window != hour {
+            continue;
+        }
+        if gauge.window.as_str() < since || gauge.window.as_str() < floor {
+            continue;
+        }
         if kinds.contains(&"r2_bytes") {
             records.push(UsageRecord {
-                record_id: cell_id("r2_bytes", &app.id, &window),
-                project: app.id.clone(),
+                record_id: cell_id("r2_bytes", &gauge.app_id, &gauge.window),
+                project: gauge.app_id.clone(),
                 kind: "r2_bytes".to_string(),
-                window: window.clone(),
-                value: r2,
+                window: gauge.window.clone(),
+                value: gauge.r2_bytes.max(0),
                 pos: String::new(),
-                sampled_at: None,
+                sampled_at: Some(gauge.sampled_at.clone()),
                 source: None,
                 gap_ms: None,
                 builder_ms: None,
@@ -979,13 +972,13 @@ async fn storage_gauges(
         }
         if kinds.contains(&"durable_bytes") {
             records.push(UsageRecord {
-                record_id: cell_id("durable_bytes", &app.id, &window),
-                project: app.id.clone(),
+                record_id: cell_id("durable_bytes", &gauge.app_id, &gauge.window),
+                project: gauge.app_id.clone(),
                 kind: "durable_bytes".to_string(),
-                window: window.clone(),
-                value: d1,
+                window: gauge.window.clone(),
+                value: gauge.durable_bytes.max(0),
                 pos: String::new(),
-                sampled_at: None,
+                sampled_at: Some(gauge.sampled_at.clone()),
                 source: None,
                 gap_ms: None,
                 builder_ms: None,
@@ -1132,76 +1125,4 @@ async fn void_cas_gc_after(
         }
     }
     Ok(records)
-}
-
-/// `(r2_bytes, durable_bytes)` for one project, or `None` when the prefix cannot
-/// be listed exactly (truncated past the page cap, bucket unreachable): the
-/// caller omits the kind rather than guessing.
-async fn measure_storage(state: &AppState, app: &crate::models::App) -> Option<(i64, i64)> {
-    let (bucket, prefix) = split_bucket_uri(&app.fleet_bucket)?;
-    let mut r2_bytes: u64 = 0;
-    let mut other_bytes: u64 = 0;
-    let mut continuation: Option<String> = None;
-    for _ in 0..STORAGE_MAX_PAGES {
-        // One bounded LIST per project: a hung store must not stall the
-        // whole page. A timeout omits the kind for this project (warned),
-        // like any other listing failure — never a partial sum.
-        let listed = tokio::time::timeout(
-            STORAGE_GAUGE_TIMEOUT,
-            s3::s3_list_page(
-                &state.config,
-                &bucket,
-                &prefix,
-                None,
-                STORAGE_PAGE_KEYS,
-                continuation.as_deref(),
-            ),
-        )
-        .await;
-        let page = match listed {
-            Ok(Ok(page)) => page,
-            Ok(Err(e)) => {
-                tracing::warn!(project = %app.id, error = %format!("{e:#}"), "storage gauge list failed; omitting");
-                return None;
-            }
-            Err(_) => {
-                tracing::warn!(project = %app.id, "storage gauge list timed out; omitting");
-                return None;
-            }
-        };
-        for object in &page.objects {
-            if object
-                .key
-                .strip_prefix(&prefix)
-                .is_some_and(|rest| rest.starts_with("r2/"))
-            {
-                r2_bytes += object.size;
-            } else {
-                other_bytes += object.size;
-            }
-        }
-        continuation = page.next;
-        if continuation.is_none() {
-            return Some((
-                r2_bytes.min(i64::MAX as u64) as i64,
-                other_bytes.min(i64::MAX as u64) as i64,
-            ));
-        }
-    }
-    tracing::warn!(project = %app.id, "storage gauge truncated past the page cap; omitting");
-    None
-}
-
-/// `s3://bucket/prefix` → `(bucket, prefix)`. Relative or malformed fleet
-/// buckets (tests, dev) measure nothing instead of mismeasuring.
-pub(crate) fn split_bucket_uri(uri: &str) -> Option<(String, String)> {
-    let rest = uri.strip_prefix("s3://")?;
-    let (bucket, prefix) = match rest.split_once('/') {
-        Some((bucket, prefix)) => (bucket, prefix),
-        None => (rest, ""),
-    };
-    if bucket.is_empty() || prefix.is_empty() {
-        return None;
-    }
-    Some((bucket.to_string(), format!("{prefix}/").replace("//", "/")))
 }
