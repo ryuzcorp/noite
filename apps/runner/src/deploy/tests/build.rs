@@ -595,6 +595,24 @@ async fn fifo_package_json_never_blocks() {
     assert!(result.is_err(), "a fifo manifest must fail, not parse");
 }
 
+/// A named check script exists only when `scripts.<name>` is a non-empty
+/// string: a missing or blank entry is `missing`, never a failure.
+#[test]
+fn has_script_needs_a_non_empty_entry() {
+    let package = serde_json::json!({
+        "scripts": { "verify": "node scripts/verify.mjs", "blank": "  ", "build": "vite build" }
+    });
+    assert!(crate::deploy::has_script(&package, "verify"));
+    assert!(crate::deploy::has_script(&package, "build"));
+    assert!(!crate::deploy::has_script(&package, "lint"));
+    assert!(!crate::deploy::has_script(&package, "blank"));
+    assert!(!crate::deploy::has_script(&serde_json::json!({}), "verify"));
+    assert!(!crate::deploy::has_script(
+        &serde_json::json!({"scripts": {"verify": 7}}),
+        "verify"
+    ));
+}
+
 /// An oversized `package.json` fails closed on the cap, never on a parse
 /// of its bytes; a missing one still reads as absent.
 #[tokio::test]

@@ -24,6 +24,10 @@ interface Build {
   status: "queued" | "running" | "success" | "failed" | "stale";
   error?: string;
   logTruncated: boolean;
+  script?: {
+    name: string;
+    status: "pending" | "passed" | "failed" | "missing";
+  };
 }
 
 interface BuildLog {
@@ -80,10 +84,14 @@ const startBuild = async (
   request: APIRequestContext,
   appId: string,
   ref: string,
-  key: string
+  key: string,
+  script?: string
 ): Promise<{ status: number; build: Build }> => {
   const res = await request.post(`${apiBase}/api/v1/projects/${appId}/builds`, {
-    data: { idempotencyKey: key, ref },
+    data:
+      script === undefined
+        ? { idempotencyKey: key, ref }
+        : { idempotencyKey: key, ref, script },
     headers: auth(),
   });
 
@@ -129,6 +137,9 @@ const waitForBuild = async (
 
   return latest;
 };
+
+const manifest = (scripts: Record<string, string>): string =>
+  JSON.stringify({ name: "bs", private: true, scripts }, null, 2);
 
 const buildLog = async (
   request: APIRequestContext,
@@ -262,6 +273,213 @@ test(
       expect(v2.servingSha ?? null).toBeNull();
       expect(app.status).not.toBe("running");
       expect(deploys).toHaveLength(0);
+    } finally {
+      await deleteApp(request, slug);
+    }
+  }
+);
+
+test(
+  "build checks run an optional check script in the build sandbox",
+  { tag: "@isolation" },
+  async ({ request }) => {
+    const slug = "e2e-build-script";
+
+    const { appId } = await createApp(request, {
+      name: "Build Script",
+      slug,
+    });
+
+    try {
+      const wrangler = JSON.stringify(
+        { compatibility_date: "2026-01-01", main: "index.js", name: "bs" },
+        null,
+        2
+      );
+
+      // A passing script keeps the success the build earned: the receipt is
+      // `success` with the script `passed`, and its output joins the log.
+      const okDraft = await commitDraft(request, appId, "bs-ok", null, [
+        {
+          content: manifest({ verify: "echo SCRIPT-E2E-OK" }),
+          path: "package.json",
+        },
+        { content: wrangler, path: "wrangler.json" },
+      ]);
+
+      const okAdmission = await startBuild(
+        request,
+        appId,
+        okDraft.ref,
+        "bs-ok-1",
+        "verify"
+      );
+
+      expect(okAdmission.status).toBe(202);
+      expect(okAdmission.build.script).toEqual({
+        name: "verify",
+        status: "pending",
+      });
+
+      const ok = await waitForBuild(request, appId, okAdmission.build.id);
+
+      expect(ok.status).toBe("success");
+      expect(ok.script).toEqual({ name: "verify", status: "passed" });
+
+      const okLog = await buildLog(request, appId, okAdmission.build.id);
+
+      expect(okLog.log).toContain("SCRIPT-E2E-OK");
+
+      // A failing script fails the check with it: the error summary is
+      // exactly `<name> failed`, and the script's own output closes the log.
+      const badDraft = await commitDraft(request, appId, "bs-bad", null, [
+        {
+          content: manifest({
+            verify: "echo SCRIPT-E2E-FAIL && exit 3",
+          }),
+          path: "package.json",
+        },
+        { content: wrangler, path: "wrangler.json" },
+      ]);
+
+      const badAdmission = await startBuild(
+        request,
+        appId,
+        badDraft.ref,
+        "bs-bad-1",
+        "verify"
+      );
+
+      const bad = await waitForBuild(request, appId, badAdmission.build.id);
+
+      expect(bad.status).toBe("failed");
+      expect(bad.error).toBe("verify failed");
+      expect(bad.script).toEqual({ name: "verify", status: "failed" });
+
+      const badLog = await buildLog(request, appId, badAdmission.build.id);
+      const errorAt = badLog.log.indexOf("ERROR: verify failed");
+
+      expect(errorAt).toBeGreaterThanOrEqual(0);
+      expect(badLog.log.indexOf("SCRIPT-E2E-FAIL")).toBeGreaterThan(errorAt);
+
+      // A name the manifest does not carry is `missing`: the build alone
+      // decides, with a log line saying why.
+      const missingDraft = await commitDraft(
+        request,
+        appId,
+        "bs-missing",
+        null,
+        [
+          {
+            content: manifest({ build: "echo built" }),
+            path: "package.json",
+          },
+          { content: wrangler, path: "wrangler.json" },
+        ]
+      );
+
+      const missingAdmission = await startBuild(
+        request,
+        appId,
+        missingDraft.ref,
+        "bs-missing-1",
+        "verify"
+      );
+
+      const missing = await waitForBuild(
+        request,
+        appId,
+        missingAdmission.build.id
+      );
+
+      expect(missing.status).toBe("success");
+      expect(missing.script).toEqual({ name: "verify", status: "missing" });
+
+      // A script is a name, never a command: anything else is a 400 that
+      // admits nothing.
+      const badName = await request.post(
+        `${apiBase}/api/v1/projects/${appId}/builds`,
+        {
+          data: {
+            idempotencyKey: "bs-bad-name-1",
+            ref: okDraft.ref,
+            script: "verify; rm -rf /",
+          },
+          headers: auth(),
+        }
+      );
+
+      expect(badName.status()).toBe(400);
+
+      // The same key with a different script is a 409.
+      const clash = await request.post(
+        `${apiBase}/api/v1/projects/${appId}/builds`,
+        {
+          data: {
+            idempotencyKey: "bs-ok-1",
+            ref: okDraft.ref,
+            script: "lint",
+          },
+          headers: auth(),
+        }
+      );
+
+      expect(clash.status()).toBe(409);
+
+      // A script cannot change what the receipt says about the build: one
+      // that deletes `dist/` fails the check with it.
+      const rmDraft = await commitDraft(request, appId, "bs-rm", null, [
+        {
+          content: manifest({ verify: "rm -rf dist" }),
+          path: "package.json",
+        },
+        { content: wrangler, path: "dist/wrangler.json" },
+      ]);
+
+      const rmAdmission = await startBuild(
+        request,
+        appId,
+        rmDraft.ref,
+        "bs-rm-1",
+        "verify"
+      );
+
+      const rm = await waitForBuild(request, appId, rmAdmission.build.id);
+
+      expect(rm.status).toBe("failed");
+      expect(rm.error).toBe("verify failed");
+      expect(rm.script).toEqual({ name: "verify", status: "failed" });
+
+      // A build that plants a FIFO lockfile cannot hang the worker: the
+      // manager and manifest come from the pre-build snapshot, so the
+      // check still succeeds with the script `passed`.
+      const fifoDraft = await commitDraft(request, appId, "bs-fifo", null, [
+        {
+          content: manifest({
+            build: "mkfifo pnpm-lock.yaml",
+            verify: "echo SCRIPT-E2E-FIFO",
+          }),
+          path: "package.json",
+        },
+        { content: wrangler, path: "wrangler.json" },
+      ]);
+
+      const fifoAdmission = await startBuild(
+        request,
+        appId,
+        fifoDraft.ref,
+        "bs-fifo-1",
+        "verify"
+      );
+
+      const fifo = await waitForBuild(request, appId, fifoAdmission.build.id);
+
+      expect(fifo.status).toBe("success");
+      expect(fifo.script).toEqual({ name: "verify", status: "passed" });
+
+      const fifoLog = await buildLog(request, appId, fifoAdmission.build.id);
+
+      expect(fifoLog.log).toContain("SCRIPT-E2E-FIFO");
     } finally {
       await deleteApp(request, slug);
     }

@@ -79,6 +79,10 @@ pub async fn run(conn: &mut SqliteConnection, from: i64, latest: i64) -> anyhow:
                 step_311_to_312(conn).await?;
                 version = 312;
             }
+            312 => {
+                step_312_to_313(conn).await?;
+                version = 313;
+            }
             other => bail!("no migration step from schema version {other}"),
         }
     }
@@ -822,6 +826,26 @@ pub(crate) async fn step_310_to_311(conn: &mut SqliteConnection) -> anyhow::Resu
         }
     }
     tracing::info!("migrated deploy to schema 311 (workload identity columns)");
+    Ok(())
+}
+
+/// 312 → 313: add the optional post-build check script to `project_build`
+/// (`POST .../builds` `script`): the requested package.json script name and
+/// its outcome (`pending`, `passed`, `failed`, `missing`). Both nullable, so
+/// pre-313 rows and script-less checks read as no script. Additive `ALTER
+/// TABLE ADD COLUMN` guarded by `pragma_table_info` so a crash before the
+/// stamp re-runs cleanly; a database without the table skips it (the fresh
+/// schema carries the columns).
+pub(crate) async fn step_312_to_313(conn: &mut SqliteConnection) -> anyhow::Result<()> {
+    add_column_if_missing_309_to_310(conn, "project_build", "script_name", "TEXT").await?;
+    add_column_if_missing_309_to_310(
+        conn,
+        "project_build",
+        "script_status",
+        "TEXT CHECK (script_status IN ('pending', 'passed', 'failed', 'missing'))",
+    )
+    .await?;
+    tracing::info!("migrated project_build to schema 313 (check script columns)");
     Ok(())
 }
 
@@ -1596,9 +1620,9 @@ mod tests {
     #[tokio::test]
     async fn migrate_rejects_a_newer_version_with_no_step() {
         let mut conn = memory_300().await;
-        let err = run(&mut conn, 312, 313)
+        let err = run(&mut conn, 313, 314)
             .await
-            .expect_err("no 312->313 step");
+            .expect_err("no 313->314 step");
         assert!(err.to_string().contains("no migration step"), "{err:#}");
         assert_eq!(counts(&mut conn).await.4, 300);
     }
@@ -1909,6 +1933,43 @@ mod tests {
                 "void_deployment_blob".to_string(),
             ]
         );
+    }
+
+    /// 312 → 313 adds the nullable check-script columns to `project_build`:
+    /// pre-313 rows keep their values and read as no script (both NULL), and
+    /// a crash between the ALTER and the stamp re-runs cleanly.
+    #[tokio::test]
+    async fn migrate_312_to_313_adds_check_script_columns_and_is_rerunnable() {
+        let mut conn = memory_300().await;
+        sqlx::raw_sql(
+            "CREATE TABLE project_build (
+               id TEXT PRIMARY KEY NOT NULL,
+               status TEXT NOT NULL,
+               log TEXT NOT NULL DEFAULT ''
+             );
+             INSERT INTO project_build (id, status, log) VALUES ('build-1', 'success', 'ok');
+             PRAGMA main.user_version = 312;",
+        )
+        .execute(&mut conn)
+        .await
+        .expect("312 build fixture");
+        step_312_to_313(&mut conn).await.expect("first step");
+        step_312_to_313(&mut conn).await.expect("re-run is a no-op");
+        let (name, status): (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT script_name, script_status FROM project_build WHERE id = 'build-1'",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .expect("old row kept with NULL script columns");
+        assert_eq!((name, status), (None, None));
+        // The fresh-schema CHECK still rejects an unknown outcome.
+        let bad = sqlx::query(
+            "INSERT INTO project_build (id, status, script_name, script_status) \
+             VALUES ('build-2', 'success', 'verify', 'bogus')",
+        )
+        .execute(&mut conn)
+        .await;
+        assert!(bad.is_err(), "unknown script_status must fail the CHECK");
     }
 
     #[tokio::test]

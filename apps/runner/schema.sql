@@ -94,7 +94,14 @@ CREATE TABLE IF NOT EXISTS project_build (
   -- its future was cut mid-stage, or the row was already terminal. A
   -- measured sub-millisecond stage is `0`; an unknown one is never `0`.
   -- Schema version 303 added it (ALTER, preserving existing rows).
-  build_stage_ms INTEGER
+  build_stage_ms INTEGER,
+  -- Optional post-build check script (`POST .../builds` `script`): the
+  -- package.json script name the worker ran after the build stage validated,
+  -- and its outcome (`pending`, `passed`, `failed`, `missing`). Both NULL
+  -- when no script was requested (and on every pre-313 row): no script ran.
+  -- Schema version 313 added them (ALTER, preserving existing rows).
+  script_name TEXT,
+  script_status TEXT CHECK (script_status IN ('pending', 'passed', 'failed', 'missing'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_project_build_queue ON project_build(status, created_at);

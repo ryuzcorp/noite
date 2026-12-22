@@ -45,8 +45,10 @@ use sqlx::{sqlite::SqliteConnectOptions, ConnectOptions, SqliteConnection};
 /// and 311 adds the workload identity columns (`workload_issuer`,
 /// `workload_federated_issuer`, `workload_subject`) to `deploy`, and 312
 /// adds the `workload` principal kind plus the workload trust tables
-/// (`workload_policies`, `workload_jti`) (see `migrate.rs`).
-pub const SCHEMA_VERSION: i64 = 312;
+/// (`workload_policies`, `workload_jti`), and 313 adds the optional
+/// post-build check script columns (`script_name`, `script_status`) to
+/// `project_build` (see `migrate.rs`).
+pub const SCHEMA_VERSION: i64 = 313;
 
 /// The first stamp with a forward step: anything populated at or above it
 /// (but below this build) migrates; anything populated below it is pre-0.3

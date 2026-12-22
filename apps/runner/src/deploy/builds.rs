@@ -111,6 +111,14 @@ pub struct BuildRow {
     pub updated_at: String,
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
+    /// Requested post-build check script (`POST .../builds` `script`): the
+    /// package.json script name. `None` when no script was requested (and on
+    /// every pre-313 row): no script runs.
+    pub script_name: Option<String>,
+    /// That script's outcome. `None` matches `script_name`; `pending` while
+    /// it never ran (queued, the build failed first, or the run was
+    /// interrupted) — never a substituted result.
+    pub script_status: Option<String>,
 }
 
 impl BuildRow {
@@ -277,6 +285,44 @@ pub(crate) async fn set_build_stage_ms(pool: &SqlitePool, id: &str, ms: i64) -> 
         .await?;
     Ok(())
 }
+
+/// Record one check script's outcome on a running row: `Applied` (`true`)
+/// when the row was still `running`, `Refused` (`false`) when a sweep or
+/// restart already closed it — a refused write leaves `pending` (no result)
+/// instead of attaching an outcome to an abandoned attempt.
+pub(crate) async fn set_script_status(
+    pool: &SqlitePool,
+    id: &str,
+    status: &str,
+) -> sqlx::Result<bool> {
+    let done = sqlx::query(
+        "UPDATE project_build SET script_status = ? WHERE id = ? AND status = 'running'",
+    )
+    .bind(status)
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+/// Cap on one failing script's carried output: the worker tails the whole
+/// terminal detail to 24 KiB, so a bounded script tail keeps the `<name>
+/// failed` head — and the exact error summary — intact no matter how chatty
+/// the script was. The output still closes the log.
+const SCRIPT_DETAIL_CAP: usize = 20 * 1024;
+
+/// The `script_status` vocabulary. `pending` means the script has no result:
+/// the row never reached it (queued, the build failed first), the run was
+/// interrupted, or the run's time budget ran out around it (restart,
+/// lifetime cut) — never a substituted result.
+pub const SCRIPT_PENDING: &str = "pending";
+/// The script exited zero after the build validated.
+pub const SCRIPT_PASSED: &str = "passed";
+/// The script ran and failed (or left the validated deploy root unusable):
+/// the build fails with it.
+pub const SCRIPT_FAILED: &str = "failed";
+/// `package.json` names no such script: the build alone decides.
+pub const SCRIPT_MISSING: &str = "missing";
 
 /// The oldest queued rows this tick may consider (a busy app's row must not
 /// starve another project's build).
@@ -790,15 +836,200 @@ async fn run_build(
             );
         }
     }
-    let staged = staged_res?;
+    let staged = match staged_res {
+        Ok(staged) => staged,
+        // The build failed before any script could run: the script stays
+        // `pending` (no result) and the build fails on its own merit. A
+        // script must never rescue a failed build, so it never runs here.
+        Err(e) => {
+            persist_stage_ms(pool, row, stage_ms).await;
+            return Err(e);
+        }
+    };
     // Deploy-root parity: the exact containment rule the deploy applies
     // after taking the tree back (canonical root inside the worktree, no
     // symlinked config), so a tree the check calls ok is one the deploy would
     // also accept. The base is the verified pin, never a fresh resolution.
     let src_root = staged.src.verify()?;
-    let root = deploy::contained_deploy_root(&src_root, &staged.deploy_root)?;
+    let root = match deploy::contained_deploy_root(&src_root, &staged.deploy_root) {
+        Ok(root) => root,
+        Err(e) => {
+            persist_stage_ms(pool, row, stage_ms).await;
+            return Err(e);
+        }
+    };
+    if let Some(name) = row.script_name.as_deref() {
+        // The build's own time persists before the script runs: a cut keeps
+        // the earned measurement, and the total below covers every observed
+        // outcome (passed, missing, quota, error).
+        persist_stage_ms(pool, row, stage_ms).await;
+        // The script runs after the build validated, through the pinned
+        // source and the same guards as the build steps (per-app uid,
+        // build cgroup, filtered env, step timeout, work quota, cache
+        // rules): tenant code with no new privileges. Its time counts as
+        // build time. A lifetime cut drops this future like any other
+        // step — the step guard reaps it — and the receipt stays `stale`.
+        let script_start = std::time::Instant::now();
+        let outcome = run_check_script(cfg, work, &staged, &mut log, name).await;
+        let script_ms: i64 = script_start
+            .elapsed()
+            .as_millis()
+            .try_into()
+            .unwrap_or(i64::MAX);
+        stage_ms = Some(stage_ms.unwrap_or(0).saturating_add(script_ms));
+        persist_stage_ms(pool, row, stage_ms).await;
+        let outcome = outcome?;
+        match outcome {
+            ScriptOutcome::Passed(out) => {
+                set_script_status(pool, &row.id, SCRIPT_PASSED).await?;
+                log.output(&out).await?;
+            }
+            ScriptOutcome::Missing(reason) => {
+                set_script_status(pool, &row.id, SCRIPT_MISSING).await?;
+                log.log(&format!("{reason}\n")).await?;
+            }
+            ScriptOutcome::Failed(detail) => {
+                set_script_status(pool, &row.id, SCRIPT_FAILED).await?;
+                let tail =
+                    crate::deploy::lifecycle::tail_utf8(detail.trim_end(), SCRIPT_DETAIL_CAP);
+                return Err(anyhow::anyhow!("{name} failed\n{tail}"));
+            }
+        }
+        // The script must not change what the receipt says about the build:
+        // the pinned source must still verify afterwards, over the same
+        // validated root. A script that deleted or smuggled out the deploy
+        // root fails the check with it, exactly like a failing script.
+        if let Err(e) = staged.src.verify().and_then(|_| {
+            deploy::contained_deploy_root(&src_root, &root)?;
+            Ok(())
+        }) {
+            set_script_status(pool, &row.id, SCRIPT_FAILED).await?;
+            return Err(anyhow::anyhow!(
+                "{name} failed\nscript {name} left the deploy root unusable: {e:#}"
+            ));
+        }
+    } else {
+        persist_stage_ms(pool, row, stage_ms).await;
+    }
     log.log(&format!("✓ build: {}\n", root.display())).await?;
     Ok(())
+}
+
+/// Record the measured tenant builder stage (now including any check script
+/// time) on the running row before the worker closes it. Guarded to an
+/// in-flight row: a sweep that already closed it (or a restart) leaves NULL
+/// (unknown) instead of 0.
+async fn persist_stage_ms(pool: &SqlitePool, row: &BuildRow, stage_ms: Option<i64>) {
+    if let Some(ms) = stage_ms {
+        if let Err(e) = set_build_stage_ms(pool, &row.id, ms).await {
+            tracing::warn!(
+                build_id = %row.id,
+                error = %format!("{e:#}"),
+                "build check: stage measurement not persisted"
+            );
+        }
+    }
+}
+
+/// What a requested check script resolved to. The output rides along so the
+/// caller decides where it lands: a passed script's output joins the running
+/// log under the step caps, while a failed script's output is returned for
+/// the terminal close — last in the log, so the bounded tail keeps it.
+enum ScriptOutcome {
+    Passed(String),
+    Missing(String),
+    Failed(String),
+}
+
+/// Run one requested check script through the pinned source and the same
+/// guards as the build steps: the manifest is read through `tenant_read`
+/// (regular files only, capped, never blocking — a symlink, fifo or huge
+/// file fails the read instead of hanging the worker), the manager is
+/// detected from that manifest (lockfile sniffing reads capped prefixes,
+/// never follows links), and the step runs in the pinned checkout through
+/// `contained_step_cwd` in the build step's own sandbox (per-app uid/gid,
+/// build cgroup, filtered env, persistent cache). `name` is a validated
+/// script *name* passed as an argv element, never through a shell; deploys
+/// never call this (only a build check that asked for a script does).
+///
+/// With `noite.ci.yaml` the script runs the same way: the CI workflow
+/// replaced install/build but left the same sandbox, manager and worktree,
+/// so the named script runs under the same containment. `missing` is only
+/// for a tree whose manifest names no such script (or no manifest at all)
+/// — then the build alone decides, with a log line saying why.
+async fn run_check_script<L: deploy::BuildLog + ?Sized>(
+    cfg: &Config,
+    work: &Path,
+    staged: &deploy::BuildStage,
+    log: &mut L,
+    name: &str,
+) -> anyhow::Result<ScriptOutcome> {
+    // The pinned base, re-verified: a tree replaced or relinked under the
+    // build refuses here, before anything reads from it.
+    let src_root = staged.src.verify()?;
+    // The manifest read is the runner's own capped regular-file read: a
+    // symlink, fifo, oversized or non-UTF-8 file fails it instead of hanging
+    // the worker or misdirecting the manager. Only a missing file is
+    // `missing`; anything else fails the check like a failed build.
+    let package = match deploy::read_package_json(&src_root).await? {
+        Some(package) if deploy::has_script(&package, name) => package,
+        Some(_) => {
+            return Ok(ScriptOutcome::Missing(format!(
+                "script {name} is missing from package.json; skipping"
+            )));
+        }
+        None => {
+            return Ok(ScriptOutcome::Missing(format!(
+                "script {name} is missing: no package.json names it; skipping"
+            )));
+        }
+    };
+    let manager = deploy::package_manager::detect(&src_root, &package);
+    let (program, args) = manager.run(name);
+    log.step("script", &format!("{} run {name}", manager.name))
+        .await?;
+    let step_env: Vec<(&str, &str)> = staged
+        .step_env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let sb = crate::host::exec::Sandbox {
+        uid: staged.uid,
+        gid: staged.gid,
+        env: &step_env,
+        cache: Some(&staged.cache),
+        cgroup: staged.cgroup.as_deref(),
+        fail_closed: cfg.tenancy.is_cloud(),
+    };
+    // The step's working directory resolves against the pin and refuses
+    // anything outside the checkout, like every build step.
+    let cwd = crate::host::exec::contained_step_cwd(&staged.src, &src_root)?;
+    match crate::host::exec::run_sandboxed(
+        program,
+        &args,
+        &cwd,
+        &sb,
+        std::time::Duration::from_secs(cfg.build_timeout_s),
+    )
+    .await
+    {
+        Ok(out) => {
+            // A script that exits 0 but blows the work quota still fails
+            // the check with it (`failed`, never `pending`): its writes
+            // are as much its outcome as its own exit code.
+            if let Err(e) = crate::host::exec::check_work_quota(work, cfg.build_max_mb) {
+                return Ok(ScriptOutcome::Failed(format!(
+                    "script {name} exceeded the work quota: {e:#}"
+                )));
+            }
+            Ok(ScriptOutcome::Passed(out))
+        }
+        // The script failed: carry its own output (stdout first, then
+        // stderr, as the step reports) for the terminal close. The close
+        // puts it last in the log, so the bounded tail preserves it instead
+        // of truncating it away.
+        Err(e) => Ok(ScriptOutcome::Failed(format!("{e:#}"))),
+    }
 }
 
 /// Fetch the pinned sha from the platform node into a private bare mirror
@@ -1040,6 +1271,108 @@ mod tests {
     use crate::api::tests::Harness;
     use crate::transfer::fakenode::FakeNode;
 
+    /// Whether the build sandbox can reach a package manager: sandboxed
+    /// steps run with the runner's explicit `PATH`
+    /// (`/usr/local/bin:/usr/bin:/bin`), so only a manager installed there
+    /// — as in the image — can run. Workstations (and CI's cargo lane) keep
+    /// their managers elsewhere; execution tests skip there and the e2e
+    /// image lane (`e2e/specs/build-checks.spec.ts`) carries the coverage.
+    fn sandbox_manager_available() -> bool {
+        ["/usr/local/bin/bun", "/usr/bin/bun", "/bin/bun"]
+            .iter()
+            .any(|p| std::path::Path::new(p).is_file())
+    }
+
+    macro_rules! require_sandbox_manager {
+        () => {
+            if !sandbox_manager_available() {
+                eprintln!(
+                    "SKIP: no bun in the build sandbox PATH; see e2e/specs/build-checks.spec.ts"
+                );
+                return;
+            }
+        };
+    }
+
+    /// A worktree fixture: `package.json` plus `files` (relative paths,
+    /// parents created), standing in for the worker's fetched source. A
+    /// `None` manifest writes no `package.json` at all (a tree with nothing
+    /// to install or build).
+    fn write_tree(src: &std::path::Path, package_json: Option<&str>, files: &[(&str, &str)]) {
+        std::fs::create_dir_all(src).expect("src dir");
+        if let Some(manifest) = package_json {
+            std::fs::write(src.join("package.json"), manifest).expect("package.json");
+        }
+        for (name, text) in files {
+            let path = src.join(name);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("fixture parent");
+            }
+            std::fs::write(&path, text).expect("fixture file");
+        }
+    }
+
+    /// Insert a `running` build row carrying `script`, for direct `run_build`
+    /// tests (no fetch, no worker): the row `run_build` reads and writes.
+    async fn insert_running_row(
+        h: &Harness,
+        app: &App,
+        id: &str,
+        script: Option<&str>,
+    ) -> BuildRow {
+        let now = now_iso();
+        let status = script.map(|_| SCRIPT_PENDING);
+        sqlx::query(
+            "INSERT INTO project_build \
+             (id, project_id, source_ref, sha, input_key, status, log, log_truncated, \
+              created_at, updated_at, started_at, script_name, script_status) \
+             VALUES (?, ?, 'refs/drafts/d1', ?, '', 'running', '', 0, ?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(&app.id)
+        .bind("a".repeat(40))
+        .bind(&now)
+        .bind(&now)
+        .bind(&now)
+        .bind(script)
+        .bind(status)
+        .execute(&h.state.pool)
+        .await
+        .expect("running row");
+        BuildRow {
+            id: id.to_string(),
+            project_id: app.id.clone(),
+            source_ref: "refs/drafts/d1".to_string(),
+            sha: "a".repeat(40),
+            input_key: String::new(),
+            status: "running".to_string(),
+            error: None,
+            log: String::new(),
+            log_truncated: 0,
+            log_seq_base: 0,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            started_at: Some(now),
+            finished_at: None,
+            script_name: script.map(str::to_string),
+            script_status: status.map(str::to_string),
+        }
+    }
+
+    async fn row_state(
+        h: &Harness,
+        id: &str,
+    ) -> (String, Option<String>, Option<String>, Option<i64>, String) {
+        sqlx::query_as(
+            "SELECT status, script_name, script_status, build_stage_ms, log \
+             FROM project_build WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&h.state.pool)
+        .await
+        .expect("row state")
+    }
+
     /// Pin, fetch and unpin through the hermetic fake node: the admission
     /// push lands a hidden ref carrying the exact sha (with the admin
     /// policy), the worker fetches that sha into a private mirror, and the
@@ -1121,6 +1454,8 @@ mod tests {
             updated_at: now_iso(),
             started_at: None,
             finished_at: None,
+            script_name: None,
+            script_status: None,
         };
         let fetch_work = work.join("fetch");
         std::fs::create_dir_all(&fetch_work).unwrap();
@@ -1231,6 +1566,8 @@ mod tests {
             updated_at: now_iso(),
             started_at: None,
             finished_at: None,
+            script_name: None,
+            script_status: None,
         };
         let fetch_work = work.join("fetch");
         std::fs::create_dir_all(&fetch_work).unwrap();
@@ -1364,5 +1701,579 @@ mod tests {
             .map(|(i, _)| base2 + i as i64 + 1)
             .collect();
         assert_eq!(seqs.last().copied(), Some(5));
+    }
+
+    /// A passing script keeps the success the build earned: the receipt is
+    /// `success`/`passed`, the script's output joins the log under the step
+    /// caps, and the stage measurement covers build plus script.
+    #[tokio::test]
+    async fn check_script_passed_keeps_success() {
+        require_sandbox_manager!();
+        let h = Harness::new().await;
+        let app = h.seed_app("builds-script-pass").await;
+        let work = h.dir.join("script-pass");
+        let src = work.join("src");
+        write_tree(
+            &src,
+            Some(r#"{"scripts": {"verify": "node -e \"console.log('SCRIPT-PASS-OUT')\""}}"#),
+            &[("wrangler.json", r#"{"name": "t"}"#)],
+        );
+        let row = insert_running_row(&h, &app, &crate::models::new_id(), Some("verify")).await;
+        run_build(&h.state.pool, &h.state.config, &app, &row, &work, src)
+            .await
+            .expect("passing script keeps success");
+        let (status, name, script, ms, log) = row_state(&h, &row.id).await;
+        assert_eq!(status, "running");
+        assert_eq!(name.as_deref(), Some("verify"));
+        assert_eq!(script.as_deref(), Some(SCRIPT_PASSED));
+        assert!(ms.is_some(), "script time counts as build time");
+        assert!(log.contains("▸ script: bun run verify"), "{log}");
+        assert!(log.contains("SCRIPT-PASS-OUT"), "{log}");
+    }
+
+    /// A failing script fails the check with it: the error summary is exactly
+    /// `<name> failed`, and the script's own output is preserved for the
+    /// terminal close.
+    #[tokio::test]
+    async fn check_script_failed_fails_the_build() {
+        require_sandbox_manager!();
+        let h = Harness::new().await;
+        let app = h.seed_app("builds-script-fail").await;
+        let work = h.dir.join("script-fail");
+        let src = work.join("src");
+        write_tree(
+            &src,
+            Some(
+                r#"{"scripts": {"verify": "node -e \"console.log('SCRIPT-FAIL-OUT');process.exit(1)\""}}"#,
+            ),
+            &[("wrangler.json", r#"{"name": "t"}"#)],
+        );
+        let row = insert_running_row(&h, &app, &crate::models::new_id(), Some("verify")).await;
+        let err = run_build(&h.state.pool, &h.state.config, &app, &row, &work, src)
+            .await
+            .expect_err("failing script fails the build");
+        let detail = format!("{err:#}");
+        assert!(
+            detail.starts_with("verify failed\n"),
+            "the summary is exactly `<name> failed`: {detail}"
+        );
+        assert!(detail.contains("SCRIPT-FAIL-OUT"), "{detail}");
+        let (_, _, script, ms, _) = row_state(&h, &row.id).await;
+        assert_eq!(script.as_deref(), Some(SCRIPT_FAILED));
+        assert!(ms.is_some(), "script time counts as build time");
+    }
+
+    /// A chatty failing script keeps the exact summary: the carried output
+    /// is bounded, so the `<name> failed` head survives the worker's detail
+    /// tail, and the output's end still closes the log.
+    #[tokio::test]
+    async fn check_script_failed_chatty_keeps_summary() {
+        require_sandbox_manager!();
+        let h = Harness::new().await;
+        let app = h.seed_app("builds-script-chatty").await;
+        let work = h.dir.join("script-chatty");
+        let src = work.join("src");
+        write_tree(
+            &src,
+            Some(
+                r#"{"scripts": {"verify": "node -e \"console.log('X'.repeat(100000));console.log('CHATTY-END');process.exit(1)\""}}"#,
+            ),
+            &[("wrangler.json", r#"{"name": "t"}"#)],
+        );
+        let row = insert_running_row(&h, &app, &crate::models::new_id(), Some("verify")).await;
+        let err = run_build(&h.state.pool, &h.state.config, &app, &row, &work, src)
+            .await
+            .expect_err("a failing script fails the build");
+        let detail = format!("{err:#}");
+        assert!(
+            detail.starts_with("verify failed\n"),
+            "the summary stays exact past the detail caps"
+        );
+        assert!(
+            detail.len() < 24 * 1024,
+            "the whole detail survives the worker's 24 KiB tail"
+        );
+        assert!(detail.contains("CHATTY-END"), "{detail}");
+    }
+
+    /// A name no manifest carries is `missing`, never a failure: the build
+    /// alone decides, with a log line saying why. Needs no executor — a
+    /// tree with no `package.json` installs nothing — so it runs everywhere.
+    #[tokio::test]
+    async fn check_script_missing_keeps_success() {
+        let h = Harness::new().await;
+        let app = h.seed_app("builds-script-missing").await;
+        let work = h.dir.join("script-missing");
+        let src = work.join("src");
+        write_tree(&src, None, &[("wrangler.json", r#"{"name": "t"}"#)]);
+        let row = insert_running_row(&h, &app, &crate::models::new_id(), Some("verify")).await;
+        run_build(&h.state.pool, &h.state.config, &app, &row, &work, src)
+            .await
+            .expect("missing script keeps success");
+        let (_, _, script, _, log) = row_state(&h, &row.id).await;
+        assert_eq!(script.as_deref(), Some(SCRIPT_MISSING));
+        assert!(log.contains("no package.json"), "{log}");
+        assert!(log.contains("verify"), "{log}");
+    }
+
+    /// Omitting the script runs nothing at all: the same success path as
+    /// before scripts existed, with no script columns touched. Needs no
+    /// executor, so it runs everywhere.
+    #[tokio::test]
+    async fn omitted_script_runs_nothing() {
+        let h = Harness::new().await;
+        let app = h.seed_app("builds-script-omitted").await;
+        let work = h.dir.join("script-omitted");
+        let src = work.join("src");
+        write_tree(&src, None, &[("wrangler.json", r#"{"name": "t"}"#)]);
+        let row = insert_running_row(&h, &app, &crate::models::new_id(), None).await;
+        run_build(&h.state.pool, &h.state.config, &app, &row, &work, src)
+            .await
+            .expect("omitted script succeeds like before");
+        let (_, name, script, _, log) = row_state(&h, &row.id).await;
+        assert_eq!(name, None);
+        assert_eq!(script, None);
+        assert!(!log.contains("▸ script:"), "{log}");
+    }
+
+    /// A script that deletes `dist/` cannot change what the receipt says
+    /// about the build: the pinned source no longer verifies over the
+    /// validated root, so the check fails with the script.
+    #[tokio::test]
+    async fn check_script_deleting_dist_fails() {
+        require_sandbox_manager!();
+        let h = Harness::new().await;
+        let app = h.seed_app("builds-script-rm").await;
+        let work = h.dir.join("script-rm");
+        let src = work.join("src");
+        write_tree(
+            &src,
+            Some(
+                r#"{"scripts": {"verify": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\""}}"#,
+            ),
+            &[("dist/wrangler.json", r#"{"name": "t"}"#)],
+        );
+        let row = insert_running_row(&h, &app, &crate::models::new_id(), Some("verify")).await;
+        let err = run_build(
+            &h.state.pool,
+            &h.state.config,
+            &app,
+            &row,
+            &work,
+            src.clone(),
+        )
+        .await
+        .expect_err("a script that deletes dist/ fails the check");
+        let detail = format!("{err:#}");
+        assert!(detail.starts_with("verify failed\n"), "{detail}");
+        assert!(
+            !src.join("dist").exists(),
+            "the script really deleted dist/"
+        );
+        let (_, _, script, ms, _) = row_state(&h, &row.id).await;
+        assert_eq!(script.as_deref(), Some(SCRIPT_FAILED));
+        assert!(ms.is_some(), "the time persists on the root-broken path");
+    }
+
+    /// A script cannot rescue a failed build: when the build stage (or the
+    /// pre-script deploy-root validation) fails, the script never runs —
+    /// still `pending` — and its rescue never lands on disk.
+    #[tokio::test]
+    async fn failed_build_never_runs_its_script() {
+        require_sandbox_manager!();
+        let h = Harness::new().await;
+        let app = h.seed_app("builds-script-rescue").await;
+        let work = h.dir.join("script-rescue");
+        let src = work.join("src");
+        write_tree(
+            &src,
+            Some(
+                r#"{"scripts": {"verify": "node -e \"require('fs').mkdirSync('dist',{recursive:true});require('fs').writeFileSync('dist/wrangler.json','{}')\""}}"#,
+            ),
+            &[],
+        );
+        let row = insert_running_row(&h, &app, &crate::models::new_id(), Some("verify")).await;
+        let err = run_build(
+            &h.state.pool,
+            &h.state.config,
+            &app,
+            &row,
+            &work,
+            src.clone(),
+        )
+        .await
+        .expect_err("a rootless tree fails before any script");
+        assert!(format!("{err:#}").contains("nothing to deploy"), "{err:#}");
+        assert!(!src.join("dist").exists(), "the rescue script never ran");
+        let (_, _, script, ms, log) = row_state(&h, &row.id).await;
+        assert_eq!(script.as_deref(), Some(SCRIPT_PENDING));
+        assert!(ms.is_some(), "the build's own time persists on failure");
+        assert!(!log.contains("▸ script:"), "{log}");
+    }
+
+    /// A build that plants a FIFO lockfile cannot hang the worker: the
+    /// manifest read and the manager detection both go through the
+    /// runner's capped regular-file reads, so the post-tenant FIFO is
+    /// never opened. The body runs on a thread of its own with an outer
+    /// std timeout: on a regression the blocking open parks that thread
+    /// while this one fails the test instead of hanging the suite.
+    #[tokio::test]
+    async fn build_planted_fifo_lockfile_cannot_hang_the_worker() {
+        require_sandbox_manager!();
+        let h = Harness::new().await;
+        let app = h.seed_app("builds-script-fifo").await;
+        let work = h.dir.join("script-fifo");
+        let src = work.join("src");
+        write_tree(
+            &src,
+            Some(r#"{"scripts": {"build": "mkfifo pnpm-lock.yaml", "verify": "echo FIFO-OK"}}"#),
+            &[("wrangler.json", r#"{"name": "t"}"#)],
+        );
+        let row = insert_running_row(&h, &app, &crate::models::new_id(), Some("verify")).await;
+        let id = row.id.clone();
+        let pool = h.state.pool.clone();
+        let config = h.state.config.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime");
+            tx.send(rt.block_on(run_build(&pool, &config, &app, &row, &work, src)))
+                .ok();
+        });
+        rx.recv_timeout(Duration::from_secs(60))
+            .expect("a planted FIFO must not hang the worker")
+            .expect("the script runs from the guarded reads");
+        let (_, _, script, _, log) = row_state(&h, &id).await;
+        assert_eq!(script.as_deref(), Some(SCRIPT_PASSED));
+        assert!(log.contains("FIFO-OK"), "{log}");
+    }
+
+    /// A build that swaps `package.json` for a symlink to `/dev/zero`
+    /// fails the read instead of hanging or exhausting the worker: the
+    /// manifest read refuses links, so the check fails closed with the
+    /// script still `pending`. Without the guarded read this never ends.
+    #[tokio::test]
+    async fn build_swapped_manifest_symlink_fails_closed() {
+        require_sandbox_manager!();
+        let h = Harness::new().await;
+        let app = h.seed_app("builds-script-devzero").await;
+        let work = h.dir.join("script-devzero");
+        let src = work.join("src");
+        write_tree(
+            &src,
+            Some(
+                r#"{"scripts": {"build": "ln -sf /dev/zero package.json", "verify": "echo SYMLINK-OK"}}"#,
+            ),
+            &[("wrangler.json", r#"{"name": "t"}"#)],
+        );
+        let row = insert_running_row(&h, &app, &crate::models::new_id(), Some("verify")).await;
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(60),
+            run_build(&h.state.pool, &h.state.config, &app, &row, &work, src),
+        )
+        .await
+        .expect("a swapped manifest symlink must not hang the worker");
+        let err = outcome.expect_err("a refused manifest read fails the check");
+        assert!(!format!("{err:#}").starts_with("verify failed"), "{err:#}");
+        let (_, _, script, ms, _) = row_state(&h, &row.id).await;
+        assert_eq!(script.as_deref(), Some(SCRIPT_PENDING));
+        assert!(ms.is_some(), "the build's own time persists");
+    }
+
+    /// A build that replaces `package.json` with a huge invalid manifest
+    /// fails the capped read instead of parsing unbounded bytes: the
+    /// check fails closed with the script still `pending`.
+    #[tokio::test]
+    async fn build_replaced_manifest_fails_closed() {
+        require_sandbox_manager!();
+        let h = Harness::new().await;
+        let app = h.seed_app("builds-script-huge").await;
+        let work = h.dir.join("script-huge");
+        let src = work.join("src");
+        write_tree(
+            &src,
+            Some(
+                r#"{"scripts": {"build": "node -e \"require('fs').writeFileSync('package.json','x'.repeat(8*1024*1024))\"", "verify": "echo HUGE-OK"}}"#,
+            ),
+            &[("wrangler.json", r#"{"name": "t"}"#)],
+        );
+        let row = insert_running_row(&h, &app, &crate::models::new_id(), Some("verify")).await;
+        let err = run_build(&h.state.pool, &h.state.config, &app, &row, &work, src)
+            .await
+            .expect_err("an oversized manifest fails the check");
+        assert!(!format!("{err:#}").starts_with("verify failed"), "{err:#}");
+        let (_, _, script, _, _) = row_state(&h, &row.id).await;
+        assert_eq!(script.as_deref(), Some(SCRIPT_PENDING));
+    }
+
+    /// A script that exits 0 but blows the work quota still fails the check
+    /// with it: `failed`, never `pending` — and the time is still metered.
+    #[tokio::test]
+    async fn script_blowing_the_work_quota_fails() {
+        require_sandbox_manager!();
+        let h = Harness::with_config(|cfg| cfg.build_max_mb = 1).await;
+        let app = h.seed_app("builds-script-quota").await;
+        let work = h.dir.join("script-quota");
+        let src = work.join("src");
+        write_tree(
+            &src,
+            Some(
+                r#"{"scripts": {"verify": "node -e \"require('fs').writeFileSync('big.bin',Buffer.alloc(3*1024*1024))\""}}"#,
+            ),
+            &[("wrangler.json", r#"{"name": "t"}"#)],
+        );
+        let row = insert_running_row(&h, &app, &crate::models::new_id(), Some("verify")).await;
+        let err = run_build(&h.state.pool, &h.state.config, &app, &row, &work, src)
+            .await
+            .expect_err("a script blowing the quota fails the check");
+        let detail = format!("{err:#}");
+        assert!(detail.starts_with("verify failed\n"), "{detail}");
+        assert!(detail.contains("exceeds"), "{detail}");
+        let (_, _, script, ms, _) = row_state(&h, &row.id).await;
+        assert_eq!(script.as_deref(), Some(SCRIPT_FAILED));
+        assert!(ms.is_some(), "the time is metered on the quota path too");
+    }
+
+    /// A script that replaces the worktree with a symlink cannot move the
+    /// containment fence: the pinned source no longer verifies, so the
+    /// check fails with the script — never `success`.
+    #[tokio::test]
+    async fn script_replacing_the_worktree_is_refused() {
+        require_sandbox_manager!();
+        let h = Harness::new().await;
+        let app = h.seed_app("builds-script-symlink").await;
+        let work = h.dir.join("script-symlink");
+        let src = work.join("src");
+        write_tree(
+            &src,
+            Some(
+                r#"{"scripts": {"verify": "node -e \"process.chdir('..');require('fs').renameSync('src','src-real');require('fs').symlinkSync('/tmp','src')\""}}"#,
+            ),
+            &[("wrangler.json", r#"{"name": "t"}"#)],
+        );
+        let row = insert_running_row(&h, &app, &crate::models::new_id(), Some("verify")).await;
+        let err = run_build(&h.state.pool, &h.state.config, &app, &row, &work, src)
+            .await
+            .expect_err("a worktree symlink escape is refused");
+        let detail = format!("{err:#}");
+        assert!(detail.starts_with("verify failed\n"), "{detail}");
+        assert!(detail.contains("changed under the build"), "{detail}");
+        let (_, _, script, ms, _) = row_state(&h, &row.id).await;
+        assert_eq!(script.as_deref(), Some(SCRIPT_FAILED));
+        assert!(ms.is_some(), "the build's own time persists");
+    }
+
+    /// The script-status writer reports `Applied` on a running row and
+    /// `Refused` once the row is terminal: an abandoned attempt keeps
+    /// `pending`, never a late outcome. Needs no executor.
+    #[tokio::test]
+    async fn script_status_writer_reports_applied_and_refused() {
+        let h = Harness::new().await;
+        let app = h.seed_app("builds-script-status").await;
+        let id = crate::models::new_id();
+        insert_running_row(&h, &app, &id, Some("verify")).await;
+        assert!(
+            set_script_status(&h.state.pool, &id, SCRIPT_PASSED)
+                .await
+                .expect("status write"),
+            "a running row applies"
+        );
+        close(&h.state.pool, &id, SUCCESS, None, "ok")
+            .await
+            .expect("close");
+        assert!(
+            !set_script_status(&h.state.pool, &id, SCRIPT_FAILED)
+                .await
+                .expect("status write"),
+            "a terminal row refuses"
+        );
+        let (_, _, script, _, _) = row_state(&h, &id).await;
+        assert_eq!(script.as_deref(), Some(SCRIPT_PASSED));
+    }
+
+    /// Deploys never run check scripts: the deploy's own build stage ignores
+    /// a failing `verify` and still stages the root.
+    #[tokio::test]
+    async fn deploy_stage_ignores_check_scripts() {
+        require_sandbox_manager!();
+        let h = Harness::new().await;
+        let app = h.seed_app("builds-deploy-ignores").await;
+        let work = h.dir.join("deploy-ignores");
+        let src = work.join("src");
+        write_tree(
+            &src,
+            Some(r#"{"scripts": {"verify": "node -e \"process.exit(1)\""}}"#),
+            &[("wrangler.json", r#"{"name": "t"}"#)],
+        );
+        let id = crate::models::new_id();
+        insert_running_row(&h, &app, &id, Some("verify")).await;
+        let mut log = RowLog {
+            pool: &h.state.pool,
+            id: id.clone(),
+        };
+        let mut stage_ms = None;
+        deploy::run_build_stage(
+            &h.state.pool,
+            &h.state.config,
+            &app,
+            &DeployTarget::Production,
+            &work,
+            &src,
+            &mut log,
+            &mut stage_ms,
+        )
+        .await
+        .expect("the deploy stage ignores check scripts");
+        let (_, _, script, _, log) = row_state(&h, &id).await;
+        assert_eq!(script.as_deref(), Some(SCRIPT_PENDING));
+        assert!(!log.contains("▸ script:"), "{log}");
+    }
+
+    /// A tree committed on `refs/drafts/d1` through the same publish path a
+    /// server-side commit uses, so the worker's fetch finds its sha on the
+    /// fake node.
+    async fn seed_draft_tree(h: &Harness, slug: &str, files: &[(&str, &str)]) -> (App, String) {
+        let app = h.seed_app(slug).await;
+        let work = h.dir.join(format!("work-{slug}"));
+        std::fs::create_dir_all(&work).expect("worktree");
+        write_tree(&work, Some(r#"{"scripts": {"verify": "true"}}"#), files);
+        blocking_git(&work, &["init", "-q", "--initial-branch=main", "."]).await;
+        blocking_git(&work, &["add", "-A"]).await;
+        blocking_git(&work, &["commit", "-qm", "seed"]).await;
+        let sha = blocking_git(&work, &["rev-parse", "HEAD"]).await;
+        let bare = crate::git::forge::read_mirror(&h.state, &app.slug)
+            .await
+            .expect("mirror");
+        blocking_git(
+            &bare,
+            &[
+                "fetch",
+                "--quiet",
+                work.to_str().expect("work path"),
+                "+refs/heads/main:refs/heads/main",
+            ],
+        )
+        .await;
+        crate::git::forge::publish_refname(&h.state, &app, "refs/drafts/d1", None, Some(&sha))
+            .await
+            .expect("publish draft");
+        // The worker runs the tree's own `verify`, not the seed's.
+        std::fs::remove_file(work.join("package.json")).ok();
+        (app, sha)
+    }
+
+    /// Queue one build exactly as admission leaves it: the worker (not the
+    /// test) owns everything after.
+    async fn queue_script_build(h: &Harness, app: &App, sha: &str, script: &str) -> String {
+        let id = crate::models::new_id();
+        let now = now_iso();
+        sqlx::query(
+            "INSERT INTO project_build \
+             (id, project_id, source_ref, sha, input_key, status, log, log_truncated, \
+              created_at, updated_at, script_name, script_status) \
+             VALUES (?, ?, 'refs/drafts/d1', ?, ?, 'queued', '▸ queued\n', 0, ?, ?, ?, 'pending')",
+        )
+        .bind(&id)
+        .bind(&app.id)
+        .bind(sha)
+        .bind(pin_ref(&id))
+        .bind(&now)
+        .bind(&now)
+        .bind(script)
+        .execute(&h.state.pool)
+        .await
+        .expect("queued row");
+        id
+    }
+
+    /// End to end through the worker: admission's queued row becomes a
+    /// `success` receipt with the script `passed`, and the script's output
+    /// joins the log.
+    #[tokio::test]
+    async fn worker_runs_requested_script_to_success() {
+        require_sandbox_manager!();
+        let h = Harness::new().await;
+        let (app, sha) = seed_draft_tree(
+            &h,
+            "builds-worker-pass",
+            &[
+                (
+                    "package.json",
+                    r#"{"scripts": {"verify": "node -e \"console.log('WORKER-PASS-OUT')\""}}"#,
+                ),
+                ("wrangler.json", r#"{"name": "t"}"#),
+            ],
+        )
+        .await;
+        let id = queue_script_build(&h, &app, &sha, "verify").await;
+        let gate = crate::deploy::HeavyGate::new(1);
+        drive_one(&h.state.pool, &h.state.config, &h.state.deploying, &gate)
+            .await
+            .expect("drive one build");
+        let (status, name, script, _, log): (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            String,
+        ) = row_state(&h, &id).await;
+        assert_eq!(status, SUCCESS);
+        assert_eq!(name.as_deref(), Some("verify"));
+        assert_eq!(script.as_deref(), Some(SCRIPT_PASSED));
+        assert!(log.contains("WORKER-PASS-OUT"), "{log}");
+    }
+
+    /// End to end through the worker: a failing script fails the build with
+    /// it — the receipt is `failed`, the error is exactly `<name> failed`,
+    /// and the script's own output closes the log.
+    #[tokio::test]
+    async fn worker_failing_script_fails_the_build() {
+        require_sandbox_manager!();
+        let h = Harness::new().await;
+        let (app, sha) = seed_draft_tree(
+            &h,
+            "builds-worker-fail",
+            &[
+                (
+                    "package.json",
+                    r#"{"scripts": {"verify": "node -e \"console.log('WORKER-FAIL-OUT');process.exit(1)\""}}"#,
+                ),
+                ("wrangler.json", r#"{"name": "t"}"#),
+            ],
+        )
+        .await;
+        let id = queue_script_build(&h, &app, &sha, "verify").await;
+        let gate = crate::deploy::HeavyGate::new(1);
+        drive_one(&h.state.pool, &h.state.config, &h.state.deploying, &gate)
+            .await
+            .expect("drive one build");
+        let (status, _, script, _, log): (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            String,
+        ) = row_state(&h, &id).await;
+        let (error,): (Option<String>,) =
+            sqlx::query_as("SELECT error FROM project_build WHERE id = ?")
+                .bind(&id)
+                .fetch_one(&h.state.pool)
+                .await
+                .expect("error");
+        assert_eq!(status, FAILED);
+        assert_eq!(error.as_deref(), Some("verify failed"));
+        assert_eq!(script.as_deref(), Some(SCRIPT_FAILED));
+        // The failing script's own output closes the log: after the
+        // `ERROR: verify failed` line, never before it (where the bounded
+        // tail could truncate it away).
+        let error_at = log
+            .find("ERROR: verify failed")
+            .unwrap_or_else(|| panic!("no error line: {log}"));
+        let out_at = log
+            .find("WORKER-FAIL-OUT")
+            .unwrap_or_else(|| panic!("no script output: {log}"));
+        assert!(error_at < out_at, "{log}");
     }
 }

@@ -760,9 +760,16 @@ pub(crate) async fn read_package_json(src_dir: &Path) -> anyhow::Result<Option<s
 
 /// A non-empty `scripts.build`.
 pub(crate) fn has_build_script(package: &serde_json::Value) -> bool {
+    has_script(package, "build")
+}
+
+/// A non-empty `scripts.<name>`: the named check script exists and runs
+/// something. A missing or blank entry is `missing`, never a failure — the
+/// check passes on the build alone.
+pub(crate) fn has_script(package: &serde_json::Value, name: &str) -> bool {
     package
         .get("scripts")
-        .and_then(|s| s.get("build"))
+        .and_then(|s| s.get(name))
         .and_then(|b| b.as_str())
         .is_some_and(|b| !b.trim().is_empty())
 }

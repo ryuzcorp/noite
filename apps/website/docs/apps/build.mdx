@@ -33,6 +33,12 @@ With `CI=1`, pnpm installs with `--frozen-lockfile` and Yarn 2+ with `--immutabl
 
 The **Deployments** tab logs each step as `▸ step: command`, followed by its output tail. A failed deploy names the step (`ERROR: build failed`), and the app panel shows the step and the first error line.
 
+## Build checks
+
+`POST /api/v1/projects/{id}/builds` builds a named draft (`refs/drafts/<id>`) exactly as a deploy would — same sandbox, same install/build steps, same deploy-root validation — without deploying anything. It answers `202` with a receipt (`queued`, then `success`, `failed` or `stale`); `GET …/builds/{build_id}` reads the receipt and `GET …/log` its bounded log. Repeating a request with the same `idempotencyKey` and body replays the first build; a different body is a `409`.
+
+Passing `{"script": "<name>"}` also runs that `package.json` script after the build validates, in the build step's own sandbox. The name must match `^[a-z0-9][a-z0-9:_-]{0,63}$` — a name, never a command. A failing script fails the check (the error is `<name> failed`); a name the manifest does not carry reports `missing` and the build alone decides. The receipt carries `script: {name, status}` (`pending`, `passed`, `failed`, `missing`), and the script's time counts as build time. Deploys never run the script. With `noite.ci.yaml` the script runs the same way after CI's `dist/` validates, and is `missing` only when `package.json` names no such script.
+
 ## `wrangler.jsonc` or `cloudflare.config.ts`
 
 Either declares the Worker; pick one per app.

@@ -510,6 +510,17 @@
             "description": "The draft ref that was built (`refs/drafts/<id>`).",
             "type": "string"
           },
+          "script": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/BuildScript",
+                "description": "The requested check script and its outcome. Absent when no script\nwas requested (and on every pre-313 receipt): no script ran."
+              }
+            ]
+          },
           "sha": {
             "description": "The exact commit pinned at admission.",
             "type": "string"
@@ -580,6 +591,24 @@
           "nextOffset",
           "eof",
           "truncated"
+        ],
+        "type": "object"
+      },
+      "BuildScript": {
+        "description": "One check script's outcome on a build receipt.",
+        "properties": {
+          "name": {
+            "description": "The requested `package.json` script name.",
+            "type": "string"
+          },
+          "status": {
+            "description": "`pending` (no result: never ran, interrupted, or cut by the run's\ntime budget), `passed`, `failed` or `missing`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "status"
         ],
         "type": "object"
       },
@@ -6164,6 +6193,13 @@
           "ref": {
             "description": "Named draft ref to build: `refs/drafts/<id>`. Only a draft ref is\naccepted — a branch or bare sha names serving intent, which is a\ndeploy, not a check.",
             "type": "string"
+          },
+          "script": {
+            "description": "Optional post-build check script: a `package.json` script *name* the\nworker runs after the build stage validates, in the build step's own\nsandbox (`^[a-z0-9][a-z0-9:_-]{0,63}$`, else 400). A failing script\nfails the build; a name `package.json` does not carry is `missing`\nand the build alone decides. Omitted runs no script at all.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [

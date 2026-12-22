@@ -33,7 +33,7 @@ use axum::{
 
 use crate::api_error::ApiError;
 use crate::authority::Access;
-use crate::service::builds::{Build, BuildLog, BuildLogQuery, StartBuildBody};
+use crate::service::builds::{Build, BuildLog, BuildLogQuery, BuildScript, StartBuildBody};
 use crate::AppState;
 
 /// Route table for this module (parent merges it under the scoped-grant
@@ -56,7 +56,7 @@ pub fn router() -> Router<AppState> {
 #[derive(utoipa::OpenApi)]
 #[openapi(
     paths(start_build_handler, build_status_handler, build_log_handler),
-    components(schemas(StartBuildBody, Build, BuildLog))
+    components(schemas(StartBuildBody, Build, BuildLog, BuildScript))
 )]
 pub(super) struct BuildsApi;
 
@@ -265,6 +265,10 @@ mod tests {
 
     fn start_body(draft: &str, key: &str) -> Value {
         json!({ "ref": format!("refs/drafts/{draft}"), "idempotencyKey": key })
+    }
+
+    fn start_body_script(draft: &str, key: &str, script: &str) -> Value {
+        json!({ "ref": format!("refs/drafts/{draft}"), "idempotencyKey": key, "script": script })
     }
 
     #[tokio::test]
@@ -696,6 +700,242 @@ mod tests {
             assert_eq!(status, "queued");
             assert_eq!(key, builds::pin_ref(id));
         }
+    }
+
+    /// A requested script is stored `pending` and served on the receipt; a
+    /// replay with the same body replays it, and omitting `script` serves no
+    /// script object at all.
+    #[tokio::test]
+    async fn script_admission_stores_pending_and_replays() {
+        let h = Harness::new().await;
+        let (app, _sha) = seed_draft(&h, "builds-script", "d1").await;
+        let token = grant_token(&h, r#"["project:deploy"]"#, &app.id).await;
+        let base = format!("/api/v1/projects/{}/builds", app.id);
+
+        let (status, body) = req(
+            &h,
+            "POST",
+            &base,
+            &token,
+            Some(start_body_script("d1", "script-1", "verify")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["script"]["name"], "verify");
+        assert_eq!(body["script"]["status"], "pending");
+        let build_id = body["id"].as_str().unwrap().to_string();
+
+        // The stored row carries the request: `pending` until the worker
+        // reaches it.
+        let row = builds::get(&h.state.pool, &app.id, &build_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.script_name.as_deref(), Some("verify"));
+        assert_eq!(row.script_status.as_deref(), Some(builds::SCRIPT_PENDING));
+
+        // The receipt read serves the same script object.
+        let (status, got) = req(&h, "GET", &format!("{base}/{build_id}"), &token, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(got["script"]["name"], "verify");
+        assert_eq!(got["script"]["status"], "pending");
+
+        // Same key + same body (script included) replays the first build.
+        let (status, again) = req(
+            &h,
+            "POST",
+            &base,
+            &token,
+            Some(start_body_script("d1", "script-1", "verify")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{again}");
+        assert_eq!(again["id"], build_id);
+
+        // Without `script` the receipt carries no script object at all.
+        let (status, plain) =
+            req(&h, "POST", &base, &token, Some(start_body("d1", "plain-1"))).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{plain}");
+        assert!(plain.get("script").is_none(), "{plain}");
+        let plain_id = plain["id"].as_str().unwrap();
+        let row = builds::get(&h.state.pool, &app.id, plain_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.script_name, None);
+        assert_eq!(row.script_status, None);
+    }
+
+    /// `script` is a name, never a command: anything outside
+    /// `^[a-z0-9][a-z0-9:_-]{0,63}$` is a 400 that admits nothing.
+    #[tokio::test]
+    async fn script_name_validation_rejects_non_names() {
+        let h = Harness::new().await;
+        let (app, _) = seed_draft(&h, "builds-script-bad", "d1").await;
+        let token = grant_token(&h, r#"["project:deploy"]"#, &app.id).await;
+        let base = format!("/api/v1/projects/{}/builds", app.id);
+        let long = "a".repeat(65);
+        let exact = "a".repeat(64);
+        let cases: Vec<(&str, StatusCode)> = vec![
+            ("", StatusCode::BAD_REQUEST),
+            ("Verify", StatusCode::BAD_REQUEST),
+            ("verify test", StatusCode::BAD_REQUEST),
+            ("verify;rm -rf /", StatusCode::BAD_REQUEST),
+            ("../escape", StatusCode::BAD_REQUEST),
+            ("-lead", StatusCode::BAD_REQUEST),
+            ("_lead", StatusCode::BAD_REQUEST),
+            (":lead", StatusCode::BAD_REQUEST),
+            (&long, StatusCode::BAD_REQUEST),
+            ("verify", StatusCode::ACCEPTED),
+            ("a", StatusCode::ACCEPTED),
+            (&exact, StatusCode::ACCEPTED),
+            ("lint:check_all-9", StatusCode::ACCEPTED),
+        ];
+        for (index, (script, want)) in cases.iter().enumerate() {
+            let key = format!("bad-script-{index}");
+            let (status, body) = req(
+                &h,
+                "POST",
+                &base,
+                &token,
+                Some(start_body_script("d1", &key, script)),
+            )
+            .await;
+            assert_eq!(status, *want, "script {script:?}: {body}");
+        }
+        // Rejected names admit nothing: no rows name those keys.
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM project_build")
+            .fetch_one(&h.state.pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 4, "only the four valid names admitted builds");
+    }
+
+    /// Omitting `script` hashes exactly as before (byte for byte): the
+    /// stored body hash is still `sha256(ref)`, so old receipts replay
+    /// unchanged and any script joins the hash instead.
+    #[tokio::test]
+    async fn omitted_script_hash_is_unchanged() {
+        let h = Harness::new().await;
+        let (app, _) = seed_draft(&h, "builds-hash", "d1").await;
+        let token = grant_token(&h, r#"["project:deploy"]"#, &app.id).await;
+        let base = format!("/api/v1/projects/{}/builds", app.id);
+
+        let (status, body) = req(&h, "POST", &base, &token, Some(start_body("d1", "hash-1"))).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let stored: String = sqlx::query_scalar(
+            "SELECT body_hash FROM build_idempotency WHERE project_id = ? AND idem_key = 'hash-1'",
+        )
+        .bind(&app.id)
+        .fetch_one(&h.state.pool)
+        .await
+        .unwrap();
+        // Pinned byte-for-byte: sha256("refs/drafts/d1") hex.
+        assert_eq!(
+            stored,
+            "a140e9d68445bca43385457e1f4efae19825ad0606c1f49e63ddb6301a22d91b"
+        );
+    }
+
+    /// The same key with a different script is a 409 — in both directions —
+    /// while the same script replays.
+    #[tokio::test]
+    async fn same_key_with_different_script_is_a_typed_conflict() {
+        let h = Harness::new().await;
+        let (app, _) = seed_draft(&h, "builds-script-key", "d1").await;
+        let token = grant_token(&h, r#"["project:deploy"]"#, &app.id).await;
+        let base = format!("/api/v1/projects/{}/builds", app.id);
+
+        let (status, _) = req(
+            &h,
+            "POST",
+            &base,
+            &token,
+            Some(start_body_script("d1", "shared", "verify")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        // Same key, different script: conflict.
+        let (status, body) = req(
+            &h,
+            "POST",
+            &base,
+            &token,
+            Some(start_body_script("d1", "shared", "lint")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], "idempotency_key_mismatch");
+        // Same key, script added where none was: also a conflict.
+        let (status, _) = req(
+            &h,
+            "POST",
+            &base,
+            &token,
+            Some(start_body("d1", "plain-key")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let (status, body) = req(
+            &h,
+            "POST",
+            &base,
+            &token,
+            Some(start_body_script("d1", "plain-key", "verify")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "idempotency_key_mismatch");
+        // Same key, script dropped: conflict the other way.
+        let (status, _) = req(
+            &h,
+            "POST",
+            &base,
+            &token,
+            Some(start_body_script("d1", "drop-key", "verify")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let (status, body) = req(
+            &h,
+            "POST",
+            &base,
+            &token,
+            Some(start_body("d1", "drop-key")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "idempotency_key_mismatch");
+    }
+
+    /// A receipt written before the script columns existed reads as no
+    /// script: the receipt carries no `script` object.
+    #[tokio::test]
+    async fn pre_script_rows_read_as_no_script() {
+        let h = Harness::new().await;
+        let (app, sha) = seed_draft(&h, "builds-old-row", "d1").await;
+        let token = grant_token(&h, r#"["project:deploy"]"#, &app.id).await;
+        let now = crate::models::now_iso();
+        // An old-schema write: the row names only the pre-313 columns.
+        sqlx::query(
+            "INSERT INTO project_build \
+             (id, project_id, source_ref, sha, input_key, status, log, log_truncated, \
+              created_at, updated_at, started_at, finished_at) \
+             VALUES ('old-1', ?, 'refs/drafts/d1', ?, '', 'success', 'ok', 0, ?, ?, ?, ?)",
+        )
+        .bind(&app.id)
+        .bind(&sha)
+        .bind(&now)
+        .bind(&now)
+        .bind(&now)
+        .bind(&now)
+        .execute(&h.state.pool)
+        .await
+        .unwrap();
+        let base = format!("/api/v1/projects/{}/builds", app.id);
+        let (status, got) = req(&h, "GET", &format!("{base}/old-1"), &token, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(got.get("script").is_none(), "{got}");
     }
 
     /// A replay past the receipt horizon is a typed 410, not a forever-200

@@ -46,6 +46,24 @@ pub struct StartBuildBody {
     /// it with the same body replays the first build; a different body is a
     /// 409. The field is required; an empty value is a 400 on the same route.
     pub idempotency_key: String,
+    /// Optional post-build check script: a `package.json` script *name* the
+    /// worker runs after the build stage validates, in the build step's own
+    /// sandbox (`^[a-z0-9][a-z0-9:_-]{0,63}$`, else 400). A failing script
+    /// fails the build; a name `package.json` does not carry is `missing`
+    /// and the build alone decides. Omitted runs no script at all.
+    #[serde(default)]
+    pub script: Option<String>,
+}
+
+/// One check script's outcome on a build receipt.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildScript {
+    /// The requested `package.json` script name.
+    pub name: String,
+    /// `pending` (no result: never ran, interrupted, or cut by the run's
+    /// time budget), `passed`, `failed` or `missing`.
+    pub status: String,
 }
 
 /// One build receipt/status.
@@ -79,11 +97,19 @@ pub struct Build {
     /// End of the documented receipt read horizon (terminal rows only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub receipt_expires_at: Option<String>,
+    /// The requested check script and its outcome. Absent when no script
+    /// was requested (and on every pre-313 receipt): no script ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub script: Option<BuildScript>,
 }
 
 impl Build {
     fn from_row(row: builds::BuildRow) -> Self {
         let receipt_expires_at = row.receipt_expires_at();
+        let script = match (row.script_name, row.script_status) {
+            (Some(name), Some(status)) => Some(BuildScript { name, status }),
+            _ => None,
+        };
         Self {
             id: row.id,
             project_id: row.project_id,
@@ -97,6 +123,7 @@ impl Build {
             started_at: row.started_at,
             finished_at: row.finished_at,
             receipt_expires_at,
+            script,
         }
     }
 }
@@ -179,9 +206,31 @@ fn idem_key(raw: &str) -> Result<String, ApiError> {
     Ok(key.to_string())
 }
 
-fn body_hash(source_ref: &str) -> String {
+/// Whether `name` is a valid check script *name*
+/// (`^[a-z0-9][a-z0-9:_-]{0,63}$`): a name, never a command. ASCII-only, so
+/// byte indexing is exact.
+pub(crate) fn valid_script_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9')
+        && bytes[1..]
+            .iter()
+            .all(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b':' | b'_' | b'-'))
+}
+
+fn body_hash(source_ref: &str, script: Option<&str>) -> String {
     let mut hasher = Sha256::new();
     hasher.update(source_ref.as_bytes());
+    // A request without `script` hashes exactly as before (byte for byte),
+    // so old receipts replay unchanged; any script joins the hash, so the
+    // same key with a different script is a 409.
+    if let Some(name) = script {
+        hasher.update([0u8]);
+        hasher.update(b"script");
+        hasher.update([0u8]);
+        hasher.update(name.as_bytes());
+    }
     hasher
         .finalize()
         .iter()
@@ -267,6 +316,16 @@ pub async fn start_build(
         ));
     }
     let key = idem_key(&body.idempotency_key)?;
+    let script = match body.script.as_deref() {
+        None => None,
+        Some(name) if valid_script_name(name) => Some(name.to_string()),
+        Some(_) => {
+            audit_start(&state.pool, access, Some(&app.id), None, "denied").await;
+            return Err(ApiError::bad(
+                "script must be a package.json script name: 1-64 characters, lowercase letters, digits, ':' '_' '-'",
+            ));
+        }
+    };
     // Same principal+project keying as the commit-mutation budget: one
     // service principal fronting many projects gets a full budget per
     // project. The app id (not the path value) is canonical here because
@@ -281,7 +340,7 @@ pub async fn start_build(
     }
     // Replay first: an accepted build is pinned, so the ref may have moved
     // or been deleted since — the retry still names the attempt it created.
-    let hash = body_hash(&source_ref);
+    let hash = body_hash(&source_ref, script.as_deref());
     if let Some((row, stored)) = receipt_build(&state.pool, &app.id, &key).await? {
         if stored != hash {
             audit_start(&state.pool, access, Some(&app.id), None, "denied").await;
@@ -372,6 +431,7 @@ pub async fn start_build(
         &hash,
         &build_id,
         &input_key,
+        script.as_deref(),
     )
     .await;
     match admission {
@@ -421,6 +481,7 @@ async fn admit(
     hash: &str,
     build_id: &str,
     input_key: &str,
+    script: Option<&str>,
 ) -> Result<Option<builds::BuildRow>, ApiError> {
     let mut tx = authority::begin_immediate(&state.pool)
         .await
@@ -466,16 +527,22 @@ async fn admit(
         ));
     }
     let now = now_iso();
+    // A requested script starts `pending` (never ran): the worker moves it
+    // to its outcome, and an interrupted run leaves it there.
+    let script_status = script.map(|_| builds::SCRIPT_PENDING);
     sqlx::query(
         "INSERT INTO project_build \
-         (id, project_id, source_ref, sha, input_key, status, log, log_truncated, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, 'queued', '▸ queued\n', 0, ?, ?)",
+         (id, project_id, source_ref, sha, input_key, status, log, log_truncated, \
+          script_name, script_status, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, 'queued', '▸ queued\n', 0, ?, ?, ?, ?)",
     )
     .bind(build_id)
     .bind(&app.id)
     .bind(source_ref)
     .bind(sha)
     .bind(input_key)
+    .bind(script)
+    .bind(script_status)
     .bind(&now)
     .bind(&now)
     .execute(&mut *tx)
@@ -513,6 +580,8 @@ async fn admit(
         updated_at: now,
         started_at: None,
         finished_at: None,
+        script_name: script.map(str::to_string),
+        script_status: script_status.map(str::to_string),
     }))
 }
 
@@ -591,4 +660,53 @@ pub async fn get_build_log(
         eof,
         truncated: row.log_truncated != 0,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The script-name gate is a name, never a command: the contract's
+    /// `^[a-z0-9][a-z0-9:_-]{0,63}$`, byte-exact.
+    #[test]
+    fn script_name_validation_matches_the_contract() {
+        for valid in ["a", "0", "verify", "lint:check_all-9", &"a".repeat(64)] {
+            assert!(valid_script_name(valid), "{valid:?}");
+        }
+        for invalid in [
+            "",
+            "Verify",
+            "VERIFY",
+            "verify test",
+            "verify;rm -rf /",
+            "../escape",
+            "-lead",
+            "_lead",
+            ":lead",
+            "a:b;c",
+            &"a".repeat(65),
+            "é",
+        ] {
+            assert!(!valid_script_name(invalid), "{invalid:?}");
+        }
+    }
+
+    /// The idempotency hash: omitting `script` hashes exactly as before
+    /// (`sha256(ref)`, byte for byte), and any script joins the hash so the
+    /// same key with a different script is a 409.
+    #[test]
+    fn body_hash_pins_omitted_and_scripts() {
+        assert_eq!(
+            body_hash("refs/drafts/d1", None),
+            "a140e9d68445bca43385457e1f4efae19825ad0606c1f49e63ddb6301a22d91b"
+        );
+        assert_eq!(
+            body_hash("refs/drafts/d1", Some("verify")),
+            "ee31dcad663e17052300719e5fa8a0bee3544bf6f6d9b7d6634b2d64cf96a474"
+        );
+        assert_ne!(
+            body_hash("refs/drafts/d1", Some("verify")),
+            body_hash("refs/drafts/d1", Some("lint"))
+        );
+    }
 }
