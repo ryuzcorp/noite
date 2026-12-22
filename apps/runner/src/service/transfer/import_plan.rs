@@ -37,6 +37,8 @@ use crate::service::transfer::artifact::{ArtifactSource, ExpectedTransfer, Verif
 /// Everything the destination must be empty of before a fresh import. The
 /// labels/limits rows are metadata the import overwrites and are deliberately
 /// not here; these are the rows a deployed or used project would carry.
+/// Neither are the `storage_usage` rows: the background sampler measures
+/// every project, an untouched destination included.
 pub(crate) const EMPTY_SQL: &[(&str, &str)] = &[
     (
         "deployments",
@@ -77,14 +79,6 @@ pub(crate) const EMPTY_SQL: &[(&str, &str)] = &[
     (
         "D1 usage attempts",
         "SELECT 1 FROM d1_usage_attempt WHERE app_id = ? LIMIT 1",
-    ),
-    (
-        "Storage usage",
-        "SELECT 1 FROM storage_usage WHERE app_id = ? LIMIT 1",
-    ),
-    (
-        "Storage usage attempts",
-        "SELECT 1 FROM storage_usage_attempt WHERE app_id = ? LIMIT 1",
     ),
     (
         "armed data intents",

@@ -1278,6 +1278,28 @@ mod tests {
         assert_eq!(rows, 0, "the refused claim left no row");
     }
 
+    /// The storage sampler measures every project, so a destination that
+    /// waited a few minutes for its import carries sampler rows. They are
+    /// measurements, not project data, and must not make it "not empty".
+    #[tokio::test]
+    async fn a_sampled_destination_still_imports() {
+        let (h, endpoint, artifacts, _node) = artifact_harness().await;
+        let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
+        for sql in [
+            "INSERT INTO storage_usage VALUES (?, 0, 0, '2026-12-22T09:00:00Z', '2026-12-22T09:01:00Z')",
+            "INSERT INTO storage_usage_attempt VALUES (?, '2026-12-22T09:01:00Z')",
+        ] {
+            sqlx::query(sql)
+                .bind(&dest.id)
+                .execute(&h.state.pool)
+                .await
+                .unwrap();
+        }
+        let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
+        let (status, body) = call_import(&h, &token, &dest, import_body(&endpoint, &receipt)).await;
+        assert!(status.is_success(), "{status}: {body}");
+    }
+
     #[tokio::test]
     async fn an_import_for_another_operation_is_refused_before_any_effect() {
         let (h, endpoint, artifacts, _node) = artifact_harness().await;
