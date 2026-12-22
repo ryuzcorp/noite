@@ -10,6 +10,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 <!-- Pending release notes live in ## [Unreleased] directly; new notes go in changelog.d/<topic>.md and the release PR assembles both with `bun docker/changelog-release.ts`. -->
 
+## [0.3.0-beta.31] - 2026-12-22
+
+### Operator action required
+
+- None.
+
+### Fixed
+
+- These runner reads of project files (Wrangler configs, the deploy redirect, `package.json`, lockfiles, `.assetsignore`, migration SQL, seed SQL, Dockerfiles, worker entries, sandbox workspace files) accept regular files only, stay inside the project and are capped in size; anything else fails the deploy. Sandbox workspace writes use the same resolution.
+- A rejected `.assetsignore` line is now reported by line number. A `package.json` that is a link, fifo, oversized or non-UTF-8 file now fails the deploy; a lockfile that isn't a regular file is ignored with a warning in the deploy log.
+
 ## [0.3.0-beta.30] - 2026-12-22
 
 ### Operator action required
