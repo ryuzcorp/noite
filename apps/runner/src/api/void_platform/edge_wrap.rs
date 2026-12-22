@@ -488,9 +488,11 @@ mod tests {
             dir.join("run.js"),
             r#"import wrapper from "./wrapper.js";
 const path = "/" + Array.from({ length: 400 }, () => "a").join("/");
-const started = performance.now();
+await wrapper.fetch(new Request("https://example.com/warm-up"), {}, {});
+const started = process.cpuUsage();
 const response = await wrapper.fetch(new Request("https://example.com" + path), {}, {});
-console.log(JSON.stringify({ elapsed: performance.now() - started, status: response.status }));
+const used = process.cpuUsage(started);
+console.log(JSON.stringify({ cpuMs: (used.user + used.system) / 1000, status: response.status }));
 "#,
         )
         .expect("run.js");
@@ -504,8 +506,8 @@ console.log(JSON.stringify({ elapsed: performance.now() - started, status: respo
                     .is_ok_and(|out| out.status.success())
             })
             .expect("edge wrapper pathological test needs node or bun on PATH");
-        // Safety timeout only; the algorithmic bound is the in-process
-        // elapsed measurement below, never process startup wall time.
+        // Safety timeout only; the algorithmic bound is the CPU time of the
+        // match itself, which neither startup nor a busy host can inflate.
         let output = tokio::time::timeout(
             Duration::from_secs(30),
             tokio::process::Command::new(runtime)
@@ -526,10 +528,10 @@ console.log(JSON.stringify({ elapsed: performance.now() - started, status: respo
         let report: serde_json::Value =
             serde_json::from_slice(&output.stdout).expect("JSON report");
         assert_eq!(report["status"], 200, "pattern must not match: {report}");
-        let elapsed = report["elapsed"].as_f64().expect("elapsed ms");
+        let cpu_ms = report["cpuMs"].as_f64().expect("CPU ms");
         assert!(
-            elapsed < 500.0,
-            "pathological match took {elapsed:.1}ms (bound 500ms)"
+            cpu_ms < 500.0,
+            "pathological match used {cpu_ms:.1}ms of CPU (bound 500ms)"
         );
     }
 }
