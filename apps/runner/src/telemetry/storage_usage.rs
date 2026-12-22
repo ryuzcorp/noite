@@ -11,25 +11,33 @@
 //! Contract:
 //! - **Unknown, never zero.** A complete walk over an empty prefix stores
 //!   an explicit zero. Any failure (unreachable bucket, a timed-out LIST,
-//!   malformed fleet bucket) or a truncated walk (past the page cap) stores
+//!   malformed fleet bucket) or a walk cut off by its deadline stores
 //!   nothing: the previous complete row stays until a newer complete one
 //!   lands, and a project with no stored row is absent from the feed.
-//!   A partial sum must never read as an exact one downstream.
-//! - **A sample belongs to the hour it was walked.** The row's `window` is
-//!   the walk's UTC hour and the feed serves a row only while that hour is
-//!   still current — the gauge re-emits while its hour is current and goes
-//!   absent at rollover until the next tick samples the new hour. `window`
-//!   and `sampledAt` name the last complete sample.
+//!   A partial sum must never read as an exact one downstream. A walk that
+//!   still cannot finish is warned by app id, so an unmeasurable project is
+//!   visible instead of silently absent.
+//! - **A sample belongs to the hour its walk started.** The row's `window`
+//!   is the walk-start UTC hour and the feed serves a row only while that
+//!   hour is still current — the gauge re-emits while its hour is current
+//!   and goes absent at rollover until the next tick samples the new hour.
+//!   A walk that crosses the hour boundary is still attributed to its start
+//!   hour, so it may serve briefly or arrive already stale (absent until
+//!   the next tick); `window` and `sampledAt` always name the last complete
+//!   walk.
 //! - **No locks across I/O.** The SQLite write is one short upsert after all
 //!   LISTs for the project finish. No transaction spans a listing.
-//! - **Bounded.** At most [`MAX_PROJECTS_PER_TICK`] least-recently-attempted
-//!   (stale hours first) projects per tick, at most
-//!   [`MAX_CONCURRENT_WALKS`] walks in flight, a [`TICK_BUDGET`]
-//!   wall-clock budget every walk ends at, and [`LIST_TIMEOUT`] per LIST. A
-//!   slow or failing prefix occupies one slot for at most the tick budget
-//!   and can never starve the others: an attempt advances a durable
-//!   round-robin key even on failure, and a project cut off mid-walk is
-//!   omitted, never published partially.
+//! - **Bounded.** Every tick walks every project with no sample for the
+//!   current hour (least-recently-attempted first; already-sampled projects
+//!   are skipped, so each is walked about once per hour), at most
+//!   [`MAX_CONCURRENT_WALKS`] walks in flight, every walk ending at its own
+//!   [`WALK_BUDGET`] deadline (and the tick at [`TICK_BUDGET`]), with
+//!   [`LIST_TIMEOUT`] per LIST. There is no page cap: the deadline is the
+//!   bound, so arbitrarily large prefixes are measured. A slow, huge or
+//!   failing prefix occupies one slot for at most its walk budget and can
+//!   never starve the others: an attempt advances a durable round-robin key
+//!   (with backoff on failure) even on failure, and a project cut off
+//!   mid-walk is omitted, never published partially.
 //!
 //! Sampling uses the same scoped store credentials as the deploy/data plane;
 //! the durable row carries only numbers, never credentials or key names.
@@ -47,28 +55,27 @@ use crate::models::{now_iso, App};
 /// First sample after boot (fleets are still starting before this).
 const FIRST_SAMPLE_DELAY: Duration = Duration::from_secs(120);
 /// Steady-state cadence between the end of one tick and the start of the
-/// next. The gauge re-emits from the database while its hour is current, so
-/// a ten-minute cadence keeps every hour freshly sampled.
-const SAMPLE_INTERVAL: Duration = Duration::from_secs(600);
-/// A project whose attempt failed is retried after twice the cadence, so a
-/// permanently failing project rotates behind every project that can still
-/// be walked.
+/// next. An all-fresh tick costs only two database reads, so a short
+/// cadence keeps the post-rollover refresh prompt without store load.
+const SAMPLE_INTERVAL: Duration = Duration::from_secs(180);
+/// A project whose attempt failed is not retried until this much later, so
+/// a permanently failing project does not burn a walk slot every tick.
 const FAILED_ATTEMPT_BACKOFF: Duration = Duration::from_secs(1200);
-/// Projects walked per tick (least recently attempted first).
-const MAX_PROJECTS_PER_TICK: usize = 8;
 /// Prefix walks in flight at once: enough to overlap a remote store's round
 /// trips, few enough to bound its load. A slow project occupies one slot;
 /// the others keep rotating through the remaining candidates.
 const MAX_CONCURRENT_WALKS: usize = 4;
-/// S3 LIST pages per project walk: 100 pages of 1000 keys. Past the cap the
-/// walk is truncated and the project is omitted (a partial sum must never
-/// read as an exact total).
-const STORAGE_MAX_PAGES: usize = 100;
+/// Keys per S3 LIST page. There is deliberately no page cap: the walk
+/// deadline is the bound, so arbitrarily large prefixes are measured.
 const STORAGE_PAGE_KEYS: usize = 1000;
-/// Wall-clock budget for one tick. Every walk ends at this deadline, so one
-/// slow prefix can hold a slot but never extend the tick past one LIST
-/// timeout; stale hours sort first, so the post-rollover refresh is prompt.
+/// Wall-clock budget for one tick: an outer bound the whole pass ends at.
+/// Stale hours sort first, so the post-rollover refresh is prompt.
 const TICK_BUDGET: Duration = Duration::from_secs(10 * 60);
+/// Wall-clock budget for one walk, counted from the moment it leaves the
+/// concurrency queue. One huge or hung project holds a slot for at most
+/// this long per tick — never the whole tick, tick after tick — and is
+/// warned by app id when it cannot finish.
+const WALK_BUDGET: Duration = Duration::from_secs(5 * 60);
 /// One S3 LIST: the native call already carries its own 20 s transport
 /// timeout; this is the per-request budget above it, clamped by the walk's
 /// remaining tick budget.
@@ -115,6 +122,23 @@ pub fn current_hour() -> String {
     chrono::Utc::now().format("%Y-%m-%dT%H:00:00Z").to_string()
 }
 
+/// Tick budgets, so tests can shrink the wall-clock bounds without
+/// changing production cadence.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TickBudgets {
+    pub(crate) tick: Duration,
+    pub(crate) walk: Duration,
+}
+
+impl Default for TickBudgets {
+    fn default() -> Self {
+        Self {
+            tick: TICK_BUDGET,
+            walk: WALK_BUDGET,
+        }
+    }
+}
+
 /// `s3://bucket/prefix` → `(bucket, prefix)`. Relative or malformed fleet
 /// buckets (tests, dev) walk nothing instead of mismeasuring.
 pub(crate) fn split_bucket_uri(uri: &str) -> Option<(String, String)> {
@@ -130,11 +154,14 @@ pub(crate) fn split_bucket_uri(uri: &str) -> Option<(String, String)> {
 }
 
 /// One bounded prefix walk. `(r2_bytes, durable_bytes)` for the project, or
-/// `None` when the prefix cannot be listed exactly (truncated past the page
-/// cap, unreachable bucket, lapsed project deadline): the caller omits the
-/// project rather than guessing. `pages` counts the LISTs the walk issued.
+/// `None` when the prefix cannot be listed exactly (unreachable bucket, a
+/// LIST that errors or times out, or the lapsed walk deadline): the caller
+/// omits the project rather than guessing. There is no page cap — the walk
+/// deadline is the bound — so a partial sum never reads as an exact total.
+/// `pages` counts the LISTs the walk issued.
 async fn measure(
     cfg: &Config,
+    app: &App,
     bucket: &str,
     prefix: &str,
     deadline: Instant,
@@ -143,11 +170,12 @@ async fn measure(
     let mut other_bytes: u64 = 0;
     let mut continuation: Option<String> = None;
     let mut pages = 0;
-    for _ in 0..STORAGE_MAX_PAGES {
+    loop {
         if Instant::now() >= deadline {
+            tracing::warn!(project = %app.id, slug = %app.slug, pages, "storage gauge walk cut off by its deadline; omitting");
             return (None, pages);
         }
-        // The remaining tick budget bounds every LIST: a hung store omits
+        // The remaining walk budget bounds every LIST: a hung store omits
         // the project instead of stalling the tick.
         let remaining = deadline.saturating_duration_since(Instant::now());
         let listed = tokio::time::timeout(
@@ -165,11 +193,11 @@ async fn measure(
         let page = match listed {
             Ok(Ok(page)) => page,
             Ok(Err(e)) => {
-                tracing::warn!(error = %format!("{e:#}"), "storage gauge list failed; omitting");
+                tracing::warn!(project = %app.id, slug = %app.slug, pages, error = %format!("{e:#}"), "storage gauge list failed; omitting");
                 return (None, pages);
             }
             Err(_) => {
-                tracing::warn!("storage gauge list timed out; omitting");
+                tracing::warn!(project = %app.id, slug = %app.slug, pages, "storage gauge list timed out; omitting");
                 return (None, pages);
             }
         };
@@ -196,8 +224,6 @@ async fn measure(
             );
         }
     }
-    tracing::warn!("storage gauge truncated past the page cap; omitting");
-    (None, pages)
 }
 
 /// Store one complete sample. One upsert, no surrounding transaction: the
@@ -224,8 +250,9 @@ async fn store(pool: &SqlitePool, sample: &ProjectSample, app_id: &str) -> anyho
 }
 
 /// The durable round-robin key per project: when its next attempt is due.
-/// Written for every attempt, success or failure, so a project that never
-/// completes still moves behind the others.
+/// A success key marks the attempt time (ordering only — the fresh sample
+/// itself gates re-walks); a failure key carries the backoff, and the tick
+/// skips the project until it lapses.
 async fn attempt_keys(pool: &SqlitePool) -> HashMap<String, String> {
     match sqlx::query_as::<_, (String, String)>(
         "SELECT app_id, next_attempt_at FROM storage_usage_attempt",
@@ -242,13 +269,12 @@ async fn attempt_keys(pool: &SqlitePool) -> HashMap<String, String> {
 }
 
 async fn note_attempt(pool: &SqlitePool, app_id: &str, success: bool) {
-    let delay = if success {
-        SAMPLE_INTERVAL
+    let next = if success {
+        chrono::Utc::now()
     } else {
-        FAILED_ATTEMPT_BACKOFF
-    };
-    let next = (chrono::Utc::now() + chrono::Duration::from_std(delay).unwrap_or_default())
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        chrono::Utc::now() + chrono::Duration::from_std(FAILED_ATTEMPT_BACKOFF).unwrap_or_default()
+    }
+    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     if let Err(error) = sqlx::query(
         "INSERT INTO storage_usage_attempt (app_id, next_attempt_at) VALUES (?, ?) \
          ON CONFLICT(app_id) DO UPDATE SET next_attempt_at = excluded.next_attempt_at",
@@ -271,14 +297,28 @@ struct WalkOutcome {
     pages: usize,
 }
 
-/// One bounded measurement pass. Least-recently-attempted projects go first,
-/// so a fleet larger than [`MAX_PROJECTS_PER_TICK`] still rotates; at most
-/// [`MAX_CONCURRENT_WALKS`] walks are in flight, every walk ends at the tick
-/// deadline, and an attempt key advances even on failure — so one slow or
-/// failing prefix occupies a single slot for at most the tick budget and can
-/// never starve the others or extend the tick past one LIST timeout.
+/// One bounded measurement pass with production budgets.
 pub async fn sample_tick(pool: &SqlitePool, cfg: &Config) -> TickReport {
-    let deadline = Instant::now() + TICK_BUDGET;
+    sample_tick_with(pool, cfg, &TickBudgets::default()).await
+}
+
+/// One bounded measurement pass. Every project with no sample for the
+/// current hour is walked, least-recently-attempted first; already-sampled
+/// projects are skipped (about one walk per project per hour), and so is a
+/// project whose failure backoff has not lapsed. At most
+/// [`MAX_CONCURRENT_WALKS`] walks are in flight, every walk ends at its own
+/// walk deadline (and the tick at the tick deadline), and an attempt key
+/// advances even on failure — so one slow, huge or failing prefix occupies
+/// a single slot for at most its walk budget and can never starve the
+/// others or extend the tick past one LIST timeout. An all-fresh tick walks
+/// nothing and costs only the two reads that prove it.
+pub(crate) async fn sample_tick_with(
+    pool: &SqlitePool,
+    cfg: &Config,
+    budgets: &TickBudgets,
+) -> TickReport {
+    let tick_start = Instant::now();
+    let tick_deadline = tick_start + budgets.tick;
     let apps = match db::list_apps(pool).await {
         Ok(apps) => apps,
         Err(error) => {
@@ -288,18 +328,15 @@ pub async fn sample_tick(pool: &SqlitePool, cfg: &Config) -> TickReport {
     };
     // Only real fleet prefixes are walkable; anything else is unknown and
     // never sampled (and never stored as a zero).
-    let mut candidates: Vec<(App, String, String)> = apps
+    let candidates: Vec<(App, String, String)> = apps
         .into_iter()
         .filter_map(|app| {
             let (bucket, prefix) = split_bucket_uri(&app.fleet_bucket)?;
             Some((app, bucket, prefix))
         })
         .collect();
-    let attempts = attempt_keys(pool).await;
-    // A sample belongs to the hour it was walked: rows from a past hour (or
-    // no row at all) read as absent until the new hour is walked, so stale
-    // projects sort ahead of fresh ones and the first tick after a rollover
-    // refreshes the stalest gauges first.
+    // A sample belongs to the hour its walk started: rows from a past hour
+    // (or no row at all) read as absent until the new hour is walked.
     let hour = current_hour();
     let windows: HashMap<String, String> =
         match sqlx::query_as::<_, (String, String)>("SELECT app_id, window FROM storage_usage")
@@ -312,47 +349,60 @@ pub async fn sample_tick(pool: &SqlitePool, cfg: &Config) -> TickReport {
                 HashMap::new()
             }
         };
-    candidates.sort_by(|(a, _, _), (b, _, _)| {
-        let a_fresh = windows.get(&a.id).is_some_and(|w| w == &hour);
-        let b_fresh = windows.get(&b.id).is_some_and(|w| w == &hour);
-        (
-            a_fresh,
-            attempts.get(&a.id).map(String::as_str).unwrap_or(""),
-            &a.id,
-        )
-            .cmp(&(
-                b_fresh,
-                attempts.get(&b.id).map(String::as_str).unwrap_or(""),
-                &b.id,
-            ))
+    let mut stale: Vec<(App, String, String)> = candidates
+        .into_iter()
+        .filter(|(app, _, _)| !windows.get(&app.id).is_some_and(|w| w == &hour))
+        .collect();
+    if stale.is_empty() {
+        return TickReport::default();
+    }
+    // A failed attempt backs off: a permanently failing project does not
+    // burn a walk slot every tick.
+    let now = now_iso();
+    let attempts = attempt_keys(pool).await;
+    stale.retain(|(app, _, _)| {
+        !attempts
+            .get(&app.id)
+            .is_some_and(|next| next.as_str() > now.as_str())
     });
-    let selected: Vec<(App, String, String)> =
-        candidates.into_iter().take(MAX_PROJECTS_PER_TICK).collect();
+    stale.sort_by(|(a, _, _), (b, _, _)| {
+        (attempts.get(&a.id).map(String::as_str).unwrap_or(""), &a.id)
+            .cmp(&(attempts.get(&b.id).map(String::as_str).unwrap_or(""), &b.id))
+    });
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_WALKS));
-    let walks = selected.into_iter().map(|(app, bucket, prefix)| {
+    let walks = stale.into_iter().map(|(app, bucket, prefix)| {
         let semaphore = semaphore.clone();
         async move {
             let _permit = semaphore.acquire_owned().await.expect("walk semaphore");
-            if Instant::now() >= deadline {
+            if Instant::now() >= tick_deadline {
                 return WalkOutcome {
                     attempted: false,
                     sampled: false,
                     pages: 0,
                 };
             }
-            let (measured, pages) = measure(cfg, &bucket, &prefix, deadline).await;
+            // The walk's own budget starts when it leaves the queue, so a
+            // queued walk is not short-changed by earlier ones; the tick
+            // deadline still bounds stragglers.
+            let walk_deadline =
+                (Instant::now() + budgets.walk).min(tick_deadline);
+            // The sample belongs to the hour this walk starts, even if the
+            // walk crosses the hour boundary (then it may serve briefly or
+            // arrive already stale).
+            let window = current_hour();
+            let (measured, pages) = measure(cfg, &app, &bucket, &prefix, walk_deadline).await;
             let success = match measured {
                 Some((r2_bytes, durable_bytes)) => {
                     let sample = ProjectSample {
                         r2_bytes,
                         durable_bytes,
                         sampled_at: now_iso(),
-                        window: current_hour(),
+                        window,
                     };
                     match store(pool, &sample, &app.id).await {
                         Ok(()) => true,
                         Err(error) => {
-                            tracing::warn!(project = %app.slug, error = %format!("{error:#}"), "storage usage store failed");
+                            tracing::warn!(project = %app.id, slug = %app.slug, error = %format!("{error:#}"), "storage usage store failed");
                             false
                         }
                     }

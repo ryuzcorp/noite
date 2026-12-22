@@ -40,12 +40,14 @@
 //!   (`crate::telemetry::storage_usage`), never measured on this request:
 //!   `r2/` prefix bytes are R2 objects, all other bytes under the fleet
 //!   prefix are D1 durability plus co-located engine state (there is no
-//!   separate DO kind). Window and `sampledAt` name the last complete walk;
-//!   a project whose prefix cannot be walked exactly (bucket unreachable,
-//!   prefix truncated past the page cap) or whose sample hour has rolled
-//!   over is omitted for that project — unknown, never zero, and the page
-//!   never fails because the bucket is slow. Zero is explicit only for a
-//!   complete walk over an empty prefix. Egress is not tracked anywhere, so
+//!   separate DO kind). Window names the hour the walk started (a walk that
+//!   crosses the hour boundary still belongs to its start hour, so it may
+//!   serve briefly or arrive already stale) and `sampledAt` names its exact
+//!   sample time. A project whose prefix cannot be walked exactly (bucket
+//!   unreachable, a walk cut off by its deadline) or whose sample hour has
+//!   rolled over is omitted for that project — unknown, never zero, and the
+//!   page never fails because the bucket is slow. Zero is explicit only for
+//!   a complete walk over an empty prefix. Egress is not tracked anywhere, so
 //!   there is no egress kind. `durable_bytes` counts every byte under the
 //!   fleet prefix that is not an R2 object: the D1 SQLite files and journals
 //!   plus the co-located Cello engine state (DO snapshots, lease and fence
@@ -1823,52 +1825,44 @@ mod tests {
         h.finish().await;
     }
 
-    /// A walk that cannot finish exactly stores nothing: a truncated prefix
-    /// is absent (never a partial sum) and the failed attempt still advances
-    /// the round-robin key. A fleet bucket that is not an `s3://` URI is
-    /// never attempted and reads as unknown, never zero.
+    /// A fleet bucket that is not an `s3://` URI is never attempted: no row
+    /// is stored (unknown, never zero) and no attempt key is written. A walk
+    /// that starts but cannot finish exactly stores nothing either (a
+    /// partial sum must never read as an exact total) while still advancing
+    /// the round-robin key — see the hung-project tick test.
     #[tokio::test]
     async fn storage_gauge_failed_sample_stays_absent() {
         let h = Harness::new().await;
-        let big = h.seed_app("storage-truncated").await;
-        let small = h.seed_app("storage-relative").await;
+        let app = h.seed_app("storage-relative").await;
         let (_, token) = instance_grant(&h.state.pool, &[Scope::InstanceUsage]).await;
-        // Past the sampler's page cap: 101 pages of 1000 keys.
-        {
-            let prefix = format!("fleets/{}/", big.slug);
-            let mut map = h.s3_objects.lock().unwrap();
-            for i in 0..101_000 {
-                map.insert(format!("{prefix}k-{i:06}"), "x".to_string());
-            }
-        }
         sqlx::query("UPDATE app SET fleet_bucket = 'relative/no-scheme' WHERE id = ?")
-            .bind(&small.id)
+            .bind(&app.id)
             .execute(&h.state.pool)
             .await
             .expect("relative bucket");
         let report =
             crate::telemetry::storage_usage::sample_tick(&h.state.pool, &h.state.config).await;
-        assert_eq!((report.sampled, report.omitted), (0, 1));
         assert_eq!(
-            report.considered, 1,
+            (report.considered, report.sampled, report.omitted),
+            (0, 0, 0),
             "the relative bucket is never attempted"
         );
-        for (id, kind) in [(&big.id, "durable_bytes"), (&big.id, "r2_bytes")] {
+        for kind in ["durable_bytes", "r2_bytes"] {
             let page = storage_records(
                 &h,
                 &token,
-                &format!("/api/v1/usage?project={id}&kind={kind}"),
+                &format!("/api/v1/usage?project={}&kind={kind}", app.id),
             )
             .await;
             assert_eq!(
                 page["records"].as_array().map(Vec::len),
                 Some(0),
-                "truncated walk is unknown, never partial"
+                "unwalkable bucket is unknown, never zero"
             );
         }
         let rows: Vec<String> =
             sqlx::query_scalar("SELECT app_id FROM storage_usage WHERE app_id = ?")
-                .bind(&big.id)
+                .bind(&app.id)
                 .fetch_all(&h.state.pool)
                 .await
                 .expect("no stored row");
@@ -1876,14 +1870,11 @@ mod tests {
         let attempt: Option<String> = sqlx::query_scalar(
             "SELECT next_attempt_at FROM storage_usage_attempt WHERE app_id = ?",
         )
-        .bind(&big.id)
+        .bind(&app.id)
         .fetch_optional(&h.state.pool)
         .await
         .expect("attempt key");
-        assert!(
-            attempt.is_some(),
-            "a failed walk still moves behind the queue"
-        );
+        assert!(attempt.is_none(), "never attempted, never keyed");
         h.finish().await;
     }
 
@@ -1958,9 +1949,12 @@ mod tests {
     }
 
     /// An S3 stand-in that answers empty listings until armed, then hangs on
-    /// every connection. Returns the endpoint, the arm flag, and a counter
-    /// of connections seen while armed.
-    async fn spawn_hang_on_arm_s3_stub() -> (
+    /// every connection whose request target contains `hang_filter` (`None`
+    /// hangs on all of them). Returns the endpoint, the arm flag, and a
+    /// counter of connections seen while armed.
+    async fn spawn_hang_on_arm_s3_stub(
+        hang_filter: Option<&str>,
+    ) -> (
         String,
         std::sync::Arc<std::sync::atomic::AtomicBool>,
         std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -1976,6 +1970,7 @@ mod tests {
         let armed_hits: std::sync::Arc<AtomicU64> = Default::default();
         let flag = hang.clone();
         let hits = armed_hits.clone();
+        let filter = hang_filter.map(str::to_string);
         tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else {
@@ -1983,12 +1978,14 @@ mod tests {
                 };
                 let flag = flag.clone();
                 let hits = hits.clone();
+                let filter = filter.clone();
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 8192];
                     let read = sock.read(&mut buf).await.unwrap_or(0);
                     let request = String::from_utf8_lossy(&buf[..read]);
                     let target = request.split_whitespace().nth(1).unwrap_or_default();
-                    if flag.load(Ordering::SeqCst) {
+                    let filtered = filter.as_deref().is_none_or(|f| target.contains(f));
+                    if filtered && flag.load(Ordering::SeqCst) {
                         hits.fetch_add(1, Ordering::SeqCst);
                         // Hang past every test bound (no clock sleep: a
                         // pending future never resolves): a request-path LIST
@@ -2035,10 +2032,9 @@ mod tests {
         (format!("http://{addr}"), hang, armed_hits)
     }
 
-    /// Past-hour samples read as absent, so the tick refreshes stale
-    /// projects first: with nine projects and an eight-project tick, the one
-    /// stale gauge is re-walked while the freshest-by-id project waits for
-    /// the next tick.
+    /// Past-hour samples read as absent, so the tick walks stale projects
+    /// and skips fresh ones: with nine projects holding samples, only the
+    /// one stale gauge is re-walked while every fresh row stays untouched.
     #[tokio::test]
     async fn storage_tick_refreshes_stale_hours_first() {
         let h = Harness::new().await;
@@ -2068,7 +2064,11 @@ mod tests {
         }
         let report =
             crate::telemetry::storage_usage::sample_tick(&h.state.pool, &h.state.config).await;
-        assert_eq!((report.sampled, report.omitted), (8, 0));
+        assert_eq!(
+            (report.considered, report.sampled, report.omitted),
+            (1, 1, 0),
+            "only the stale project is walked"
+        );
         // The stale gauge (smallest id, so id order alone would not prefer
         // it) was re-walked into the current hour.
         let refreshed: Vec<(String, String)> =
@@ -2080,18 +2080,20 @@ mod tests {
         assert_eq!(refreshed.len(), 1);
         assert_eq!(refreshed[0].0, hour);
         assert_ne!(refreshed[0].1, sentinel);
-        // The largest fresh id waited: its row is untouched.
-        let waiting: Vec<(String, String)> =
-            sqlx::query_as("SELECT window, sampled_at FROM storage_usage WHERE app_id = ?")
-                .bind(&ids[8])
-                .fetch_all(&h.state.pool)
-                .await
-                .expect("waiting row");
-        assert_eq!(
-            waiting,
-            vec![(hour.clone(), sentinel.clone())],
-            "freshest project waits for the next tick"
-        );
+        // Every fresh project kept its row untouched: no re-walk.
+        for id in ids.iter().skip(1) {
+            let waiting: Vec<(String, String)> =
+                sqlx::query_as("SELECT window, sampled_at FROM storage_usage WHERE app_id = ?")
+                    .bind(id)
+                    .fetch_all(&h.state.pool)
+                    .await
+                    .expect("waiting row");
+            assert_eq!(
+                waiting,
+                vec![(hour.clone(), sentinel.clone())],
+                "fresh project {id} is not re-walked"
+            );
+        }
         // And the feed serves the refreshed gauge again.
         let page = storage_records(
             &h,
@@ -2112,7 +2114,7 @@ mod tests {
     async fn storage_page_returns_immediately_when_store_hangs() {
         use std::sync::atomic::Ordering;
 
-        let (endpoint, hang, armed_hits) = spawn_hang_on_arm_s3_stub().await;
+        let (endpoint, hang, armed_hits) = spawn_hang_on_arm_s3_stub(None).await;
         let h = Harness::with_config(|cfg| {
             cfg.s3_endpoint = endpoint.clone();
             cfg.s3_public_endpoint = endpoint;
@@ -2174,6 +2176,149 @@ mod tests {
         assert!(
             elapsed < std::time::Duration::from_secs(10),
             "25 cached projects over small pages read in {elapsed:?}"
+        );
+        h.finish().await;
+    }
+
+    /// No per-tick project cap: one tick walks all sixty stale projects and
+    /// samples every one for the current hour. The tick after walks nothing:
+    /// fresh projects are skipped, so each is walked about once per hour and
+    /// an all-fresh tick costs no LISTs at all.
+    #[tokio::test]
+    async fn storage_tick_samples_sixty_projects_in_one_tick() {
+        let h = Harness::new().await;
+        for i in 0..60 {
+            h.seed_app(&format!("storage-rot-{i:02}")).await;
+        }
+        let report =
+            crate::telemetry::storage_usage::sample_tick(&h.state.pool, &h.state.config).await;
+        assert_eq!(
+            (report.considered, report.sampled, report.omitted),
+            (60, 60, 0)
+        );
+        let hour = current_hour();
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT app_id, window FROM storage_usage WHERE window = ?")
+                .bind(&hour)
+                .fetch_all(&h.state.pool)
+                .await
+                .expect("sample rows");
+        assert_eq!(rows.len(), 60, "every project sampled this hour");
+        let lists_before = crate::testutil::stub_s3_op_count(&h.s3_objects, "LIST");
+        let again =
+            crate::telemetry::storage_usage::sample_tick(&h.state.pool, &h.state.config).await;
+        assert_eq!(
+            (again.considered, again.sampled, again.omitted),
+            (0, 0, 0),
+            "fresh projects are not re-walked"
+        );
+        assert_eq!(
+            crate::testutil::stub_s3_op_count(&h.s3_objects, "LIST"),
+            lists_before,
+            "an all-fresh tick lists nothing"
+        );
+        h.finish().await;
+    }
+
+    /// There is no page cap: a 120k-key prefix (past the old 100-page cap)
+    /// is walked to completion and its exact sums stored.
+    #[tokio::test]
+    async fn storage_tick_measures_beyond_the_old_page_cap() {
+        let h = Harness::new().await;
+        let app = h.seed_app("storage-huge").await;
+        let prefix = format!("fleets/{}/", app.slug);
+        let mut want = (0_i64, 0_i64);
+        {
+            let mut map = h.s3_objects.lock().unwrap();
+            for i in 0..120_000 {
+                if i % 2 == 0 {
+                    map.insert(format!("{prefix}r2/k-{i:06}"), "xx".to_string());
+                    want.0 += 2;
+                } else {
+                    map.insert(format!("{prefix}d1/k-{i:06}"), "yyy".to_string());
+                    want.1 += 3;
+                }
+            }
+        }
+        let report =
+            crate::telemetry::storage_usage::sample_tick(&h.state.pool, &h.state.config).await;
+        assert_eq!((report.sampled, report.omitted), (1, 0));
+        assert_eq!(report.pages, 120, "every LIST page walked");
+        let row: (i64, i64, String) = sqlx::query_as(
+            "SELECT r2_bytes, durable_bytes, window FROM storage_usage WHERE app_id = ?",
+        )
+        .bind(&app.id)
+        .fetch_one(&h.state.pool)
+        .await
+        .expect("stored sample");
+        assert_eq!((row.0, row.1), want, "exact sums, never partial");
+        assert_eq!(row.2, current_hour());
+        h.finish().await;
+    }
+
+    /// One hung prefix does not stop the others: with a stuck walk holding
+    /// a slot, the remaining projects still sample on the same tick while
+    /// the stuck one is omitted (and keyed for backoff, never a zero row).
+    #[tokio::test]
+    async fn storage_tick_hung_project_does_not_stop_the_others() {
+        use std::sync::atomic::Ordering;
+
+        let (endpoint, hang, _) = spawn_hang_on_arm_s3_stub(Some("stuck")).await;
+        let h = Harness::with_config(|cfg| {
+            cfg.s3_endpoint = endpoint.clone();
+            cfg.s3_public_endpoint = endpoint;
+        })
+        .await;
+        let stuck = h.seed_app("storage-stuck-0").await;
+        let mut others = Vec::new();
+        for i in 0..4 {
+            others.push(h.seed_app(&format!("storage-hang-ok-{i}")).await);
+        }
+        hang.store(true, Ordering::SeqCst);
+        let budgets = crate::telemetry::storage_usage::TickBudgets {
+            tick: std::time::Duration::from_secs(60),
+            walk: std::time::Duration::from_secs(3),
+        };
+        let start = std::time::Instant::now();
+        let report = crate::telemetry::storage_usage::sample_tick_with(
+            &h.state.pool,
+            &h.state.config,
+            &budgets,
+        )
+        .await;
+        let elapsed = start.elapsed();
+        assert_eq!(
+            (report.considered, report.sampled, report.omitted),
+            (5, 4, 1)
+        );
+        let hour = current_hour();
+        for app in &others {
+            let window: Option<String> =
+                sqlx::query_scalar("SELECT window FROM storage_usage WHERE app_id = ?")
+                    .bind(&app.id)
+                    .fetch_optional(&h.state.pool)
+                    .await
+                    .expect("other row");
+            assert_eq!(window.as_deref(), Some(hour.as_str()));
+        }
+        let stuck_row: Option<String> =
+            sqlx::query_scalar("SELECT window FROM storage_usage WHERE app_id = ?")
+                .bind(&stuck.id)
+                .fetch_optional(&h.state.pool)
+                .await
+                .expect("stuck row");
+        assert!(stuck_row.is_none(), "hung walk stores nothing");
+        let attempt: Option<String> = sqlx::query_scalar(
+            "SELECT next_attempt_at FROM storage_usage_attempt WHERE app_id = ?",
+        )
+        .bind(&stuck.id)
+        .fetch_optional(&h.state.pool)
+        .await
+        .expect("attempt key");
+        assert!(attempt.is_some(), "failed walk backs off");
+        assert!(
+            elapsed < std::time::Duration::from_secs(30),
+            "the tick ends at the walk budget, not the tick budget: {elapsed:?}"
         );
         h.finish().await;
     }

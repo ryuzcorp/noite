@@ -928,12 +928,12 @@ async fn d1_gauges(
 /// Storage gauges for the current hour from the durable sampler rows
 /// (`crate::telemetry::storage_usage`): `r2_bytes` under the fleet prefix's
 /// `r2/` segment, `durable_bytes` everything else there. Only a sample whose
-/// hour is still current is served — the gauge re-emits while its hour is
-/// current and goes absent at rollover until the next tick samples the new
-/// hour. A missing or stale row omits the kind (unknown), never zero; the
-/// requested window still bounds how old a served sample may be, and
-/// `sampledAt` names its exact sample time. Nothing is measured here, so a
-/// page never touches the bucket.
+/// walk-start hour is still current is served — the gauge re-emits while
+/// its hour is current and goes absent at rollover until the next tick
+/// samples the new hour. A missing or stale row omits the kind (unknown),
+/// never zero; the requested window still bounds how old a served sample
+/// may be, and `sampledAt` names its exact sample time. Nothing is measured
+/// here, so a page never touches the bucket.
 async fn storage_gauges(
     state: &AppState,
     project: Option<&str>,
