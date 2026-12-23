@@ -2041,6 +2041,21 @@ struct StreamTail {
     heap_oom: bool,
 }
 
+/// The two pipe drains, owned together: dropping them (timeout, operator
+/// stop, a cut future) aborts both, so no drain outlives the step's own
+/// cleanup and a hung pipe never wedges the worker.
+struct DrainGuard {
+    stdout: tokio::task::JoinHandle<std::io::Result<StreamTail>>,
+    stderr: tokio::task::JoinHandle<std::io::Result<StreamTail>>,
+}
+
+impl Drop for DrainGuard {
+    fn drop(&mut self) {
+        self.stdout.abort();
+        self.stderr.abort();
+    }
+}
+
 /// Drain `pipe` to EOF keeping only the last `STEP_STREAM_TAIL` bytes.
 /// Bytes accumulate raw — a multi-byte glyph may split across reads — and
 /// decode once at the end after advancing the cut to a char boundary, so
@@ -2344,24 +2359,43 @@ pub async fn run_sandboxed(
     // than the bounded tail per stream no matter how chatty the step is.
     let stdout_pipe = child.stdout.take().context("stdout pipe")?;
     let stderr_pipe = child.stderr.take().context("stderr pipe")?;
-    let mut stdout_task = tokio::spawn(drain_to_tail(stdout_pipe));
-    let mut stderr_task = tokio::spawn(drain_to_tail(stderr_pipe));
+    let mut drains = DrainGuard {
+        stdout: tokio::spawn(drain_to_tail(stdout_pipe)),
+        stderr: tokio::spawn(drain_to_tail(stderr_pipe)),
+    };
     let deadline = tokio::time::Instant::now() + timeout;
-    // An operator stop must not wait out the step: race the token against
-    // the child, kill its whole group, and let the pipeline record the
-    // failure. `kill_on_drop` alone only reaches the leader. The stop is
-    // carried out of the select as a value, never as a `bail!`, so the
-    // shared cleanup below still kills the leaf and confirms it empty — and
-    // the dropped guard repeats the kills when the future never resumes.
-    let (result, stopped) = match crate::deploy::cancel::current() {
+    // The step ends at the child's exit plus both pipes' EOF, under the one
+    // deadline and the operator stop: a background child the leader left
+    // behind (`build-css & build-js`) keeps its pipes open, so killing at
+    // the leader's exit would murder it mid-write and still report success.
+    // The stop is carried out of the select as a value, never as a `bail!`,
+    // so the shared cleanup below still kills the leaf and confirms it
+    // empty — and the dropped guards repeat the kills and the drain aborts
+    // when the future never resumes.
+    let collect = async {
+        let status = child.wait().await.context("wait output")?;
+        let out = (&mut drains.stdout)
+            .await
+            .context("stdout drain")?
+            .context("stdout drain")?;
+        let err = (&mut drains.stderr)
+            .await
+            .context("stderr drain")?
+            .context("stderr drain")?;
+        anyhow::Ok((status, out, err))
+    };
+    let (finished, cancelled) = match crate::deploy::cancel::current() {
         Some(token) => tokio::select! {
-            r = tokio::time::timeout_at(deadline, child.wait()) => (r, false),
-            () = token.cancelled() => (
-                Ok(Err(std::io::Error::from(std::io::ErrorKind::Interrupted))),
-                true,
-            ),
+            r = tokio::time::timeout_at(deadline, collect) => match r {
+                Ok(r) => (Some(r?), false),
+                Err(_) => (None, false),
+            },
+            () = token.cancelled() => (None, true),
         },
-        None => (tokio::time::timeout_at(deadline, child.wait()).await, false),
+        None => match tokio::time::timeout_at(deadline, collect).await {
+            Ok(r) => (Some(r?), false),
+            Err(_) => (None, false),
+        },
     };
     #[cfg(not(unix))]
     if let Some(watchdog) = watchdog {
@@ -2414,58 +2448,18 @@ pub async fn run_sandboxed(
             "build step leaf still populated after cgroup.kill; continuing (no cloud fail-closed)"
         );
     }
-    if stopped {
-        stdout_task.abort();
-        stderr_task.abort();
+    // An operator stop ends here, after the shared cleanup above killed
+    // everything the step started; the drains abort on the guard's drop.
+    if cancelled {
         bail!("cancelled by the operator");
     }
-    // The wait is over and the cleanup above killed everything the step
-    // started: the pipes read EOF, so the drains finish under the same
-    // deadline. A grandchild that kept a pipe past the kills fails the step
-    // like the old hung `wait_with_output` did — same timeout text — never
-    // the runner.
     let timed_out = || anyhow::anyhow!("{program} {args:?} timed out after {timeout:?}");
-    let collect = async {
-        let out = (&mut stdout_task)
-            .await
-            .context("stdout drain")?
-            .context("stdout drain")?;
-        let err = (&mut stderr_task)
-            .await
-            .context("stderr drain")?
-            .context("stderr drain")?;
-        anyhow::Ok((out, err))
-    };
-    let (out_tail, err_tail) = match crate::deploy::cancel::current() {
-        Some(token) => tokio::select! {
-            r = tokio::time::timeout_at(deadline, collect) => match r {
-                Ok(r) => r?,
-                Err(_) => {
-                    stdout_task.abort();
-                    stderr_task.abort();
-                    return Err(timed_out());
-                }
-            },
-            () = token.cancelled() => {
-                stdout_task.abort();
-                stderr_task.abort();
-                bail!("cancelled by the operator");
-            }
-        },
-        None => match tokio::time::timeout_at(deadline, collect).await {
-            Ok(r) => r?,
-            Err(_) => {
-                stdout_task.abort();
-                stderr_task.abort();
-                return Err(timed_out());
-            }
-        },
-    };
-    // The watchdog's kill is the build failing to make progress at its cap,
-    // not a crash: name the budget and the two ways out, like the OOM case.
-    if thrash.load(std::sync::atomic::Ordering::SeqCst)
-        && !matches!(&result, Ok(Ok(status)) if status.success())
-    {
+    // The thrash and OOM kills win over a plain timeout, as before: a step
+    // the watchdog or the kernel already reaped for its budget reports the
+    // budget and the way out, never a bare deadline. A step that merely ran
+    // out of time keeps the timeout text.
+    let succeeded = matches!(&finished, Some((status, _, _)) if status.success());
+    if thrash.load(std::sync::atomic::Ordering::SeqCst) && !succeeded {
         let swap = crate::fleet::cgroups::build_swap_mb().unwrap_or(0);
         let swap_note = if swap > 0 {
             format!(" and {swap} MiB swap (RUNNER_BUILD_SWAP_MB)")
@@ -2508,8 +2502,8 @@ pub async fn run_sandboxed(
             );
         }
     }
-    match result {
-        Ok(Ok(status)) => {
+    match finished {
+        Some((status, out_tail, err_tail)) => {
             let truncated = out_tail.truncated || err_tail.truncated;
             if !status.success() {
                 // stdout first: a build's progress goes there and its error
@@ -2549,8 +2543,10 @@ pub async fn run_sandboxed(
                 truncated,
             })
         }
-        Ok(Err(e)) => Err(e).context("wait output"),
-        Err(_) => Err(timed_out()),
+        // Neither the exit nor both pipes' EOF arrived in time (or the
+        // collect itself failed): the thrash and OOM checks above already
+        // had their say, so this is a plain deadline.
+        None => Err(timed_out()),
     }
 }
 
@@ -3375,6 +3371,96 @@ mod tests {
             message.len()
         );
         assert!(step_truncated(&err), "the failure marks its truncation");
+    }
+
+    /// A background child the leader left behind keeps the step alive: the
+    /// wait covers the child's exit plus both pipes' EOF, so a
+    /// `"build": "build-css & build-js"` shape is never killed mid-write
+    /// and reported success. The file proves the child lived past its
+    /// sleep; the line proves the drain waited for its pipe.
+    #[tokio::test]
+    async fn run_sandboxed_waits_for_a_background_childs_output() {
+        let dir = crate::testutil::TempDir::new("noite-bg-child");
+        let file = dir.path().join("bg-wrote");
+        let sb = Sandbox {
+            uid: None,
+            gid: None,
+            env: &[],
+            cache: None,
+            cgroup: None,
+            fail_closed: false,
+        };
+        let out = run_sandboxed(
+            "sh",
+            &[
+                "-c",
+                &format!(
+                    "(sleep 1; echo BG-WROTE > {}; echo BG-LINE) &",
+                    file.display()
+                ),
+            ],
+            dir.path(),
+            &sb,
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("the step succeeds once its background child finishes");
+        assert_eq!(
+            std::fs::read_to_string(&file)
+                .expect("the background child wrote")
+                .trim_end(),
+            "BG-WROTE",
+            "the background child was not killed mid-write"
+        );
+        assert!(
+            out.stdout.contains("BG-LINE"),
+            "the drain waited for the background child's line: {out:?}"
+        );
+        assert!(!out.truncated, "a short step marks nothing");
+    }
+
+    /// A background child holding a pipe past the deadline ends the step
+    /// with the timeout error — and is dead afterwards. The leader already
+    /// exited; only the pipe holder kept the step alive. The holder is a
+    /// uniquely-named wrapper script, so its absence from the process table
+    /// proves the cleanup killed it.
+    #[tokio::test]
+    async fn run_sandboxed_times_out_a_pipe_holding_background_child() {
+        let dir = crate::testutil::TempDir::new("noite-bg-hold");
+        let script = dir
+            .path()
+            .join(format!("bg-hold-{}.sh", std::process::id()));
+        std::fs::write(&script, "exec sleep 300\n").expect("holder script");
+        let marker = script
+            .file_name()
+            .expect("script name")
+            .to_string_lossy()
+            .into_owned();
+        let sb = Sandbox {
+            uid: None,
+            gid: None,
+            env: &[],
+            cache: None,
+            cgroup: None,
+            fail_closed: false,
+        };
+        let err = run_sandboxed(
+            "sh",
+            &["-c", &format!("(exec sh {}) &", script.display())],
+            dir.path(),
+            &sb,
+            Duration::from_secs(10),
+        )
+        .await
+        .expect_err("a pipe held past the deadline is a timeout");
+        assert!(
+            err.to_string().contains("timed out after"),
+            "the deadline reports a timeout, got {err:?}"
+        );
+        assert!(
+            crate::testutil::wait_for_cmdline_gone(&marker, Duration::from_secs(15)).await,
+            "the pipe holder is dead after the timeout"
+        );
     }
 
     /// A cut landing inside a multi-byte glyph advances to the char
