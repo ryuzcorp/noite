@@ -210,8 +210,16 @@ fn bounded_log(log: &str, seq_base: i64, text: &str) -> (String, i64, bool) {
 /// Append one log line to a running row, keeping the bounded tail. `false`
 /// when the row is no longer running (another writer closed it) — the run
 /// must stop rather than keep working for a receipt that already closed.
-pub async fn append_log(pool: &SqlitePool, id: &str, text: &str) -> sqlx::Result<bool> {
-    let Some((log, truncated, seq_base)): Option<(String, i64, i64)> =
+/// `truncated` marks step output that already dropped head bytes, so the
+/// row's truncation flag survives even when the kept tail plus the lines
+/// before it stay under the row cap.
+pub async fn append_log(
+    pool: &SqlitePool,
+    id: &str,
+    text: &str,
+    truncated: bool,
+) -> sqlx::Result<bool> {
+    let Some((log, was_truncated, seq_base)): Option<(String, i64, i64)> =
         sqlx::query_as("SELECT log, log_truncated, log_seq_base FROM project_build WHERE id = ?")
             .bind(id)
             .fetch_optional(pool)
@@ -225,7 +233,7 @@ pub async fn append_log(pool: &SqlitePool, id: &str, text: &str) -> sqlx::Result
          WHERE id = ? AND status = 'running'",
     )
     .bind(&tail)
-    .bind(if over { 1 } else { truncated })
+    .bind(if over || truncated { 1 } else { was_truncated })
     .bind(seq_base)
     .bind(now_iso())
     .bind(id)
@@ -237,15 +245,18 @@ pub async fn append_log(pool: &SqlitePool, id: &str, text: &str) -> sqlx::Result
 /// Close a `queued`/`running` row with a terminal status, appending the final
 /// log text. Returns whether this call closed it (a concurrent sweep wins
 /// exactly once). `input_key` is cleared by the caller after the object is
-/// deleted.
+/// deleted. `truncated` marks a terminal text that already dropped head
+/// bytes (a failed step's bounded tail), so the flag survives even when the
+/// kept tail stays under the row cap.
 pub async fn close(
     pool: &SqlitePool,
     id: &str,
     status: &str,
     error: Option<&str>,
     text: &str,
+    truncated: bool,
 ) -> sqlx::Result<bool> {
-    let Some((log, truncated, seq_base)): Option<(String, i64, i64)> =
+    let Some((log, was_truncated, seq_base)): Option<(String, i64, i64)> =
         sqlx::query_as("SELECT log, log_truncated, log_seq_base FROM project_build WHERE id = ?")
             .bind(id)
             .fetch_optional(pool)
@@ -263,7 +274,7 @@ pub async fn close(
     .bind(status)
     .bind(error)
     .bind(&tail)
-    .bind(if over { 1 } else { truncated })
+    .bind(if over || truncated { 1 } else { was_truncated })
     .bind(seq_base)
     .bind(&now)
     .bind(&now)
@@ -612,6 +623,7 @@ pub(crate) async fn drive_one(
                 STALE,
                 Some("project deleted before the build started"),
                 "ERROR: project deleted before the build started\n",
+                false,
             )
             .await?;
             continue;
@@ -677,6 +689,7 @@ async fn run_one(pool: &SqlitePool, cfg: &Config, app: App, row: BuildRow) {
                 FAILED,
                 Some(&reason),
                 &format!("ERROR: {reason}\n"),
+                false,
             )
             .await;
             return;
@@ -701,6 +714,7 @@ async fn run_one(pool: &SqlitePool, cfg: &Config, app: App, row: BuildRow) {
                 STALE,
                 Some(&summary),
                 &format!("ERROR: {summary}\n"),
+                false,
             )
             .await;
             cleanup_after_run(pool, cfg, &app, &row, &work.path).await;
@@ -715,7 +729,7 @@ async fn run_one(pool: &SqlitePool, cfg: &Config, app: App, row: BuildRow) {
     match build {
         Ok(Ok(())) => {
             let text = "✓ build ok: the tree produces a deployable root\n";
-            let _ = close(pool, &row.id, SUCCESS, None, text).await;
+            let _ = close(pool, &row.id, SUCCESS, None, text, false).await;
         }
         Ok(Err(e)) => {
             let detail = crate::deploy::lifecycle::strip_ansi(&format!("{e:#}")).into_owned();
@@ -733,6 +747,7 @@ async fn run_one(pool: &SqlitePool, cfg: &Config, app: App, row: BuildRow) {
                 FAILED,
                 Some(&summary),
                 &format!("ERROR: {summary}\n{detail}\n"),
+                crate::host::exec::step_truncated(&e),
             )
             .await;
         }
@@ -744,6 +759,7 @@ async fn run_one(pool: &SqlitePool, cfg: &Config, app: App, row: BuildRow) {
                 STALE,
                 Some(&reason),
                 &format!("ERROR: {reason}\n"),
+                false,
             )
             .await;
         }
@@ -824,18 +840,9 @@ async fn run_build(
         &mut stage_ms,
     )
     .await;
-    // Record the measured builder stage on the running row before the worker
-    // closes it. Guarded to an in-flight row: a sweep that already closed it
-    // (or a restart) leaves NULL (unknown) instead of 0.
-    if let Some(ms) = stage_ms {
-        if let Err(e) = set_build_stage_ms(pool, &row.id, ms).await {
-            tracing::warn!(
-                build_id = %row.id,
-                error = %format!("{e:#}"),
-                "build check: stage measurement not persisted"
-            );
-        }
-    }
+    // Every branch below persists the measurement through `persist_stage_ms`
+    // (the stage alone on early exits, stage plus script time once a script
+    // ran), so no write happens here: one write per outcome, never two.
     let staged = match staged_res {
         Ok(staged) => staged,
         // The build failed before any script could run: the script stays
@@ -880,19 +887,26 @@ async fn run_build(
         persist_stage_ms(pool, row, stage_ms).await;
         let outcome = outcome?;
         match outcome {
-            ScriptOutcome::Passed(out) => {
+            ScriptOutcome::Passed { out, truncated } => {
                 set_script_status(pool, &row.id, SCRIPT_PASSED).await?;
-                log.output(&out).await?;
+                log.output(&out, truncated).await?;
             }
             ScriptOutcome::Missing(reason) => {
                 set_script_status(pool, &row.id, SCRIPT_MISSING).await?;
                 log.log(&format!("{reason}\n")).await?;
             }
-            ScriptOutcome::Failed(detail) => {
+            ScriptOutcome::Failed { detail, truncated } => {
                 set_script_status(pool, &row.id, SCRIPT_FAILED).await?;
                 let tail =
                     crate::deploy::lifecycle::tail_utf8(detail.trim_end(), SCRIPT_DETAIL_CAP);
-                return Err(anyhow::anyhow!("{name} failed\n{tail}"));
+                // Carried as a step error so the terminal close still marks
+                // the row truncated: the detail above is already a bounded
+                // tail of a bounded tail.
+                return Err(crate::host::exec::StepError {
+                    message: format!("{name} failed\n{tail}"),
+                    truncated,
+                }
+                .into());
             }
         }
         // The script must not change what the receipt says about the build:
@@ -936,9 +950,9 @@ async fn persist_stage_ms(pool: &SqlitePool, row: &BuildRow, stage_ms: Option<i6
 /// log under the step caps, while a failed script's output is returned for
 /// the terminal close — last in the log, so the bounded tail keeps it.
 enum ScriptOutcome {
-    Passed(String),
+    Passed { out: String, truncated: bool },
     Missing(String),
-    Failed(String),
+    Failed { detail: String, truncated: bool },
 }
 
 /// Run one requested check script through the pinned source and the same
@@ -1018,17 +1032,25 @@ async fn run_check_script<L: deploy::BuildLog + ?Sized>(
             // the check with it (`failed`, never `pending`): its writes
             // are as much its outcome as its own exit code.
             if let Err(e) = crate::host::exec::check_work_quota(work, cfg.build_max_mb) {
-                return Ok(ScriptOutcome::Failed(format!(
-                    "script {name} exceeded the work quota: {e:#}"
-                )));
+                return Ok(ScriptOutcome::Failed {
+                    detail: format!("script {name} exceeded the work quota: {e:#}"),
+                    truncated: out.truncated,
+                });
             }
-            Ok(ScriptOutcome::Passed(out))
+            Ok(ScriptOutcome::Passed {
+                out: out.stdout,
+                truncated: out.truncated,
+            })
         }
         // The script failed: carry its own output (stdout first, then
         // stderr, as the step reports) for the terminal close. The close
         // puts it last in the log, so the bounded tail preserves it instead
-        // of truncating it away.
-        Err(e) => Ok(ScriptOutcome::Failed(format!("{e:#}"))),
+        // of truncating it away. The truncation flag rides along so the
+        // terminal close still marks the row.
+        Err(e) => Ok(ScriptOutcome::Failed {
+            detail: format!("{e:#}"),
+            truncated: crate::host::exec::step_truncated(&e),
+        }),
     }
 }
 
@@ -1248,20 +1270,32 @@ impl BuildLog for RowLog<'_> {
     }
 
     async fn log(&mut self, text: &str) -> anyhow::Result<()> {
-        if append_log(self.pool, &self.id, text).await? {
+        if append_log(self.pool, &self.id, text, false).await? {
             Ok(())
         } else {
             anyhow::bail!("build row {} was closed by another writer", self.id)
         }
     }
 
-    async fn output(&mut self, out: &str) -> anyhow::Result<()> {
+    async fn output(&mut self, out: &str, truncated: bool) -> anyhow::Result<()> {
         let out = crate::deploy::lifecycle::strip_ansi(out);
         let tail = crate::deploy::lifecycle::tail_utf8(out.trim_end(), STEP_OUTPUT_TAIL);
-        if tail.is_empty() {
-            return Ok(());
+        // A step whose output trims to nothing still lands the flag when it
+        // dropped head bytes (whitespace floods): the empty append changes
+        // no bytes but marks the row truncated.
+        let text = if tail.is_empty() {
+            if !truncated {
+                return Ok(());
+            }
+            String::new()
+        } else {
+            format!("{tail}\n")
+        };
+        if append_log(self.pool, &self.id, &text, truncated).await? {
+            Ok(())
+        } else {
+            anyhow::bail!("build row {} was closed by another writer", self.id)
         }
-        self.log(&format!("{tail}\n")).await
     }
 }
 
@@ -2080,7 +2114,7 @@ mod tests {
                 .expect("status write"),
             "a running row applies"
         );
-        close(&h.state.pool, &id, SUCCESS, None, "ok")
+        close(&h.state.pool, &id, SUCCESS, None, "ok", false)
             .await
             .expect("close");
         assert!(
@@ -2275,5 +2309,93 @@ mod tests {
             .find("WORKER-FAIL-OUT")
             .unwrap_or_else(|| panic!("no script output: {log}"));
         assert!(error_at < out_at, "{log}");
+    }
+
+    /// A run cut during its script (lifetime timeout, operator stop,
+    /// restart) never resolves the script: the receipt is `stale` with the
+    /// script still `pending`. Proved by driving the worker until the
+    /// script starts, aborting the run mid-script, and running the boot
+    /// recovery that owns abandoned rows.
+    #[tokio::test]
+    async fn cut_during_script_leaves_stale_with_pending_script() {
+        require_sandbox_manager!();
+        let h = Harness::new().await;
+        let (app, sha) = seed_draft_tree(
+            &h,
+            "builds-worker-cut",
+            &[
+                (
+                    "package.json",
+                    r#"{"scripts": {"verify": "node -e \"setInterval(()=>{},1000)\""}}"#,
+                ),
+                ("wrangler.json", r#"{"name": "t"}"#),
+            ],
+        )
+        .await;
+        let id = queue_script_build(&h, &app, &sha, "verify").await;
+        let gate = crate::deploy::HeavyGate::new(1);
+        let pool = h.state.pool.clone();
+        let config = h.state.config.clone();
+        let deploying = h.state.deploying.clone();
+        let drive = tokio::spawn(async move {
+            drive_one(&pool, &config, &deploying, &gate)
+                .await
+                .expect("drive one build")
+        });
+        // Wait for the script to start: the log line proves the run is
+        // inside the script, not merely queued behind it. No sleeps — poll
+        // the row and yield, with a deadline that fails loudly instead of
+        // wedging the suite.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        loop {
+            let (_, _, _, _, log) = row_state(&h, &id).await;
+            if log.contains("▸ script:") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the script never started: {log}"
+            );
+            tokio::task::yield_now().await;
+        }
+        drive.abort();
+        let _ = drive.await;
+        recover_running(&h.state.pool).await;
+        let (status, name, script, _, log) = row_state(&h, &id).await;
+        assert!(log.contains("▸ script:"), "cut landed mid-script: {log}");
+        assert_eq!(status, STALE);
+        assert_eq!(name.as_deref(), Some("verify"));
+        assert_eq!(script.as_deref(), Some(SCRIPT_PENDING));
+    }
+
+    /// Step output that already dropped head bytes marks the row truncated
+    /// even when the kept tail is short: the flag records the drop, not the
+    /// length.
+    #[tokio::test]
+    async fn truncated_step_output_marks_the_row() {
+        let h = Harness::new().await;
+        let app = h.seed_app("builds-truncated-flag").await;
+        let id = crate::models::new_id();
+        insert_running_row(&h, &app, &id, None).await;
+        let mut log = RowLog {
+            pool: &h.state.pool,
+            id: id.clone(),
+        };
+        log.output("short", true)
+            .await
+            .expect("flagged output appends");
+        let (log,): (String,) = sqlx::query_as("SELECT log FROM project_build WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&h.state.pool)
+            .await
+            .expect("log");
+        let (flag,): (i64,) =
+            sqlx::query_as("SELECT log_truncated FROM project_build WHERE id = ?")
+                .bind(&id)
+                .fetch_one(&h.state.pool)
+                .await
+                .expect("flag");
+        assert_eq!(log, "short\n");
+        assert_eq!(flag, 1, "the drop is recorded");
     }
 }

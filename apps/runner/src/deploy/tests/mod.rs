@@ -15,7 +15,7 @@ impl BuildLog for NullLog {
     async fn log(&mut self, _text: &str) -> anyhow::Result<()> {
         Ok(())
     }
-    async fn output(&mut self, _out: &str) -> anyhow::Result<()> {
+    async fn output(&mut self, _out: &str, _truncated: bool) -> anyhow::Result<()> {
         Ok(())
     }
 }

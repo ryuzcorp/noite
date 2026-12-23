@@ -309,7 +309,7 @@ pub(crate) async fn deploy_inner_stages(
                 Duration::from_secs(600),
             )
             .await?;
-            progress.output(&out).await?;
+            progress.output(&out.stdout, out.truncated).await?;
         }
     }
 

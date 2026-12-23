@@ -999,9 +999,16 @@ mod tests {
 
         // The terminal close keeps the measured value; a late write is a
         // no-op because the row is no longer running.
-        builds::close(&h.state.pool, &id, builds::SUCCESS, None, "✓ build ok\n")
-            .await
-            .expect("close");
+        builds::close(
+            &h.state.pool,
+            &id,
+            builds::SUCCESS,
+            None,
+            "✓ build ok\n",
+            false,
+        )
+        .await
+        .expect("close");
         builds::set_build_stage_ms(&h.state.pool, &id, 999)
             .await
             .expect("late write is a no-op");

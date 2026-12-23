@@ -1188,7 +1188,9 @@ impl Progress<'_> {
     }
 
     /// A step's output tail, for the log of a step that succeeded.
-    pub(crate) async fn output(&mut self, out: &str) -> anyhow::Result<()> {
+    /// `truncated` is ignored: deploy rows keep an unflagged 64 KiB tail
+    /// (`upsert_deploy`), so only the check path records step truncation.
+    pub(crate) async fn output(&mut self, out: &str, _truncated: bool) -> anyhow::Result<()> {
         self.check_cancel()?;
         let out = lifecycle::strip_ansi(out);
         let tail = lifecycle::tail_utf8(out.trim_end(), STEP_OUTPUT_TAIL);

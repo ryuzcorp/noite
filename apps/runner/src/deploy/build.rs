@@ -32,7 +32,10 @@ pub(crate) struct BuildStage {
 pub(crate) trait BuildLog: Send {
     async fn step(&mut self, step: &'static str, detail: &str) -> anyhow::Result<()>;
     async fn log(&mut self, text: &str) -> anyhow::Result<()>;
-    async fn output(&mut self, out: &str) -> anyhow::Result<()>;
+    /// A step's bounded output tail. `truncated` marks a step that dropped
+    /// head bytes, so the log's truncation flag survives even when the kept
+    /// tail plus the lines before it stay under the row cap.
+    async fn output(&mut self, out: &str, truncated: bool) -> anyhow::Result<()>;
 }
 
 pub(crate) struct DeployBuildLog<'a, 'b>(pub(crate) &'a mut Progress<'b>);
@@ -47,8 +50,8 @@ impl BuildLog for DeployBuildLog<'_, '_> {
         self.0.log(DeployStatus::Building, text).await
     }
 
-    async fn output(&mut self, out: &str) -> anyhow::Result<()> {
-        self.0.output(out).await
+    async fn output(&mut self, out: &str, truncated: bool) -> anyhow::Result<()> {
+        self.0.output(out, truncated).await
     }
 }
 
@@ -244,7 +247,7 @@ pub(crate) async fn run_builder_steps<L: BuildLog + ?Sized>(
                 .await?;
             clock.start();
             let out = exec::run_sandboxed(program, &args, &src_dir, sb, step_timeout).await?;
-            log.output(&out).await?;
+            log.output(&out.stdout, out.truncated).await?;
             exec::check_work_quota(work, cfg.build_max_mb)?;
         }
         // Wrangler's own custom build (`build.command`, run from `build.cwd`)
@@ -257,14 +260,14 @@ pub(crate) async fn run_builder_steps<L: BuildLog + ?Sized>(
             clock.start();
             let out =
                 exec::run_sandboxed("sh", &["-c", &build.command], &cwd, sb, step_timeout).await?;
-            log.output(&out).await?;
+            log.output(&out.stdout, out.truncated).await?;
             built = true;
         } else if let Some(pm) = manager.filter(|_| package.is_some_and(has_build_script)) {
             let (program, args) = pm.run("build");
             log.step("build", &format!("{} run build", pm.name)).await?;
             clock.start();
             let out = exec::run_sandboxed(program, &args, &src_dir, sb, step_timeout).await?;
-            log.output(&out).await?;
+            log.output(&out.stdout, out.truncated).await?;
             built = true;
         }
         if built {

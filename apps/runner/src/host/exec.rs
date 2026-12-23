@@ -148,14 +148,13 @@ pub(crate) fn pnpm_workers_flag_for(memory_mb: u64, cpu_cores: u64) -> Option<St
 }
 
 /// A V8 heap abort in a step's output: Node SIGABRTs, so the status has no
-/// code (`exit None`) and the raw dump names no knob. Matched against the
-/// step's combined output to turn it into the budget error below instead.
-fn v8_heap_oom(out: &str, err: &str) -> bool {
-    const MARKERS: &[&str] = &["JavaScript heap out of memory", "Reached heap limit"];
-    MARKERS
-        .iter()
-        .any(|marker| out.contains(marker) || err.contains(marker))
-}
+/// code (`exit None`) and the raw dump names no knob. The signature (Ember's
+/// deploy log, beta.4: `FATAL ERROR: Reached heap limit`) is scanned
+/// incrementally while the step's pipes drain, so a marker above the bounded
+/// tail still earns the budget error instead of a raw dump. Matched as ASCII
+/// bytes, so the stream scan and a whole-string scan agree exactly — a
+/// replacement character can never create or destroy pure-ASCII markers.
+const V8_OOM_MARKERS: &[&[u8]] = &[b"JavaScript heap out of memory", b"Reached heap limit"];
 
 /// Subdirectories of a per-app build cache root.
 const CACHE_BUN: &str = "bun";
@@ -1987,6 +1986,116 @@ impl Drop for StepGuard {
     }
 }
 
+/// Bytes kept per tenant-step stream: covers the largest log consumer
+/// (`deploy::FAILURE_TAIL`, 24 KiB), so every downstream re-tail keeps
+/// today's visible bytes while runner memory stays bounded no matter how
+/// chatty the step is. Both pipes drain to EOF concurrently — a step that
+/// floods one stream can never wedge the other — and the cut is
+/// line-agnostic but char-boundary safe (like `lifecycle::tail_utf8`).
+pub(crate) const STEP_STREAM_TAIL: usize = 24 * 1024;
+
+/// What a finished tenant step leaves behind: the bounded tail of its
+/// stdout (what the log keeps) plus whether either stream dropped head
+/// bytes. The row's truncation flag — what `void build logs -f` reads as
+/// `logsComplete` — comes from this, never from the tail's length: a short
+/// tail of a chatty step is still a truncated log.
+#[derive(Debug)]
+pub(crate) struct StepOutput {
+    pub stdout: String,
+    pub truncated: bool,
+}
+
+/// A failed tenant step, carried as the error (not the message) so closers
+/// can still mark the row's truncation flag without parsing text. `Display`
+/// is today's message text — invocation, budget header, bounded stream
+/// tails — so every existing reader (`to_string`, `{e:#}`, the
+/// first-line strippers) sees byte-identical output.
+#[derive(Debug)]
+pub(crate) struct StepError {
+    pub message: String,
+    pub truncated: bool,
+}
+
+impl std::fmt::Display for StepError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.message.fmt(f)
+    }
+}
+
+impl std::error::Error for StepError {}
+
+/// Whether `e` (through any context wrapper) is a failed tenant step that
+/// dropped head bytes from either stream.
+pub(crate) fn step_truncated(e: &anyhow::Error) -> bool {
+    e.chain()
+        .any(|c| c.downcast_ref::<StepError>().is_some_and(|s| s.truncated))
+}
+
+/// One drained tenant-step stream: the bounded tail, whether head bytes were
+/// dropped, and whether the V8 heap marker appeared anywhere in the full
+/// stream (scanned incrementally, so a marker above the tail still names the
+/// budget instead of a raw dump).
+struct StreamTail {
+    text: String,
+    truncated: bool,
+    heap_oom: bool,
+}
+
+/// Drain `pipe` to EOF keeping only the last `STEP_STREAM_TAIL` bytes.
+/// Bytes accumulate raw — a multi-byte glyph may split across reads — and
+/// decode once at the end after advancing the cut to a char boundary, so
+/// the tail never opens with a replacement character; `from_utf8_lossy` past
+/// that is belt-and-braces for garbage the step printed mid-stream.
+async fn drain_to_tail<R>(mut pipe: R) -> std::io::Result<StreamTail>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    const SCAN_CARRY: usize = 32;
+    let mut data: Vec<u8> = Vec::new();
+    let mut truncated = false;
+    let mut heap_oom = false;
+    let mut carry: Vec<u8> = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let n = pipe.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        let bytes = &chunk[..n];
+        // Marker scan over the carry + chunk window: every marker fits in
+        // it, so a marker split across reads still matches, exactly like a
+        // scan of the whole stream.
+        let mut window = std::mem::take(&mut carry);
+        window.extend_from_slice(bytes);
+        heap_oom |= V8_OOM_MARKERS
+            .iter()
+            .any(|m| window.len() >= m.len() && window.windows(m.len()).any(|w| w == *m));
+        carry = window[window.len().saturating_sub(SCAN_CARRY)..].to_vec();
+        data.extend_from_slice(bytes);
+        if data.len() > STEP_STREAM_TAIL {
+            truncated = true;
+            let excess = data.len() - STEP_STREAM_TAIL;
+            data.drain(..excess);
+        }
+    }
+    // Drop a head-split glyph: advance to the first char boundary so the
+    // tail never opens with a replacement character.
+    let mut start = 0;
+    while start < data.len() {
+        match std::str::from_utf8(&data[start..]) {
+            Ok(_) => break,
+            Err(e) if e.valid_up_to() > 0 => break,
+            Err(_) => start += 1,
+        }
+    }
+    Ok(StreamTail {
+        text: String::from_utf8_lossy(&data[start..]).into_owned(),
+        truncated,
+        heap_oom,
+    })
+}
+
 /// Tenant build/release sandbox: `env_clear`, BASE_ENV + tenant vars, uid/gid
 /// drop, new process group, rlimits (NPROC, FSIZE), and the step's own
 /// cgroup leaf when one is configured. After the wait — success, timeout,
@@ -2002,7 +2111,7 @@ pub async fn run_sandboxed(
     cwd: &Path,
     sb: &Sandbox<'_>,
     timeout: Duration,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<StepOutput> {
     crate::telemetry::stats::count_spawn(program);
     // Fail closed before spawning: a cloud step without a usable, verified
     // build leaf has nothing that can confirm its processes dead afterwards,
@@ -2176,7 +2285,7 @@ pub async fn run_sandboxed(
             });
         }
     }
-    let child = cmd.spawn().with_context(|| format!("spawn {program}"))?;
+    let mut child = cmd.spawn().with_context(|| format!("spawn {program}"))?;
     let pid = child.id();
     // The step's cleanup, owned from spawn to return: the async path below
     // kills and confirms, and the guard repeats the kills when the future is
@@ -2230,6 +2339,14 @@ pub async fn run_sandboxed(
     }
     #[cfg(not(unix))]
     let watchdog: Option<tokio::task::JoinHandle<()>> = None;
+    // Both pipes drain to EOF concurrently from spawn: a step flooding one
+    // stream never wedges the other, and runner memory never holds more
+    // than the bounded tail per stream no matter how chatty the step is.
+    let stdout_pipe = child.stdout.take().context("stdout pipe")?;
+    let stderr_pipe = child.stderr.take().context("stderr pipe")?;
+    let mut stdout_task = tokio::spawn(drain_to_tail(stdout_pipe));
+    let mut stderr_task = tokio::spawn(drain_to_tail(stderr_pipe));
+    let deadline = tokio::time::Instant::now() + timeout;
     // An operator stop must not wait out the step: race the token against
     // the child, kill its whole group, and let the pipeline record the
     // failure. `kill_on_drop` alone only reaches the leader. The stop is
@@ -2238,16 +2355,13 @@ pub async fn run_sandboxed(
     // the dropped guard repeats the kills when the future never resumes.
     let (result, stopped) = match crate::deploy::cancel::current() {
         Some(token) => tokio::select! {
-            r = tokio::time::timeout(timeout, child.wait_with_output()) => (r, false),
+            r = tokio::time::timeout_at(deadline, child.wait()) => (r, false),
             () = token.cancelled() => (
                 Ok(Err(std::io::Error::from(std::io::ErrorKind::Interrupted))),
                 true,
             ),
         },
-        None => (
-            tokio::time::timeout(timeout, child.wait_with_output()).await,
-            false,
-        ),
+        None => (tokio::time::timeout_at(deadline, child.wait()).await, false),
     };
     #[cfg(not(unix))]
     if let Some(watchdog) = watchdog {
@@ -2301,12 +2415,56 @@ pub async fn run_sandboxed(
         );
     }
     if stopped {
+        stdout_task.abort();
+        stderr_task.abort();
         bail!("cancelled by the operator");
     }
+    // The wait is over and the cleanup above killed everything the step
+    // started: the pipes read EOF, so the drains finish under the same
+    // deadline. A grandchild that kept a pipe past the kills fails the step
+    // like the old hung `wait_with_output` did — same timeout text — never
+    // the runner.
+    let timed_out = || anyhow::anyhow!("{program} {args:?} timed out after {timeout:?}");
+    let collect = async {
+        let out = (&mut stdout_task)
+            .await
+            .context("stdout drain")?
+            .context("stdout drain")?;
+        let err = (&mut stderr_task)
+            .await
+            .context("stderr drain")?
+            .context("stderr drain")?;
+        anyhow::Ok((out, err))
+    };
+    let (out_tail, err_tail) = match crate::deploy::cancel::current() {
+        Some(token) => tokio::select! {
+            r = tokio::time::timeout_at(deadline, collect) => match r {
+                Ok(r) => r?,
+                Err(_) => {
+                    stdout_task.abort();
+                    stderr_task.abort();
+                    return Err(timed_out());
+                }
+            },
+            () = token.cancelled() => {
+                stdout_task.abort();
+                stderr_task.abort();
+                bail!("cancelled by the operator");
+            }
+        },
+        None => match tokio::time::timeout_at(deadline, collect).await {
+            Ok(r) => r?,
+            Err(_) => {
+                stdout_task.abort();
+                stderr_task.abort();
+                return Err(timed_out());
+            }
+        },
+    };
     // The watchdog's kill is the build failing to make progress at its cap,
     // not a crash: name the budget and the two ways out, like the OOM case.
     if thrash.load(std::sync::atomic::Ordering::SeqCst)
-        && !matches!(&result, Ok(Ok(output)) if output.status.success())
+        && !matches!(&result, Ok(Ok(status)) if status.success())
     {
         let swap = crate::fleet::cgroups::build_swap_mb().unwrap_or(0);
         let swap_note = if swap > 0 {
@@ -2351,45 +2509,48 @@ pub async fn run_sandboxed(
         }
     }
     match result {
-        Ok(Ok(output)) => {
-            if !output.status.success() {
-                let err = String::from_utf8_lossy(&output.stderr);
-                let out = String::from_utf8_lossy(&output.stdout);
+        Ok(Ok(status)) => {
+            let truncated = out_tail.truncated || err_tail.truncated;
+            if !status.success() {
+                // stdout first: a build's progress goes there and its error
+                // to stderr, and the deploy log keeps the tail.
+                let mut message = format!(
+                    "{program} {args:?} exit {:?}\n{}{}",
+                    status.code(),
+                    out_tail.text,
+                    err_tail.text
+                );
                 // A V8 heap abort (SIGABRT, `exit None`) is the step
                 // outgrowing its JavaScript heap, not the leaf: name the
-                // ceiling and the two budgets instead of the raw dump alone.
-                // The invocation line stays first, like the generic bail
-                // below: the convert step strips it (its argv carries the
-                // whole converter script), and the header must survive that.
-                if v8_heap_oom(&out, &err) {
+                // ceiling and the two budgets instead of the raw dump
+                // alone. The invocation line stays first, like the generic
+                // message below: the convert step strips it (its argv
+                // carries the whole converter script), and the header must
+                // survive that. The marker was scanned incrementally, so a
+                // marker above the bounded tail still matches.
+                if out_tail.heap_oom || err_tail.heap_oom {
                     let memory = crate::fleet::cgroups::build_memory_mb().unwrap_or(0);
                     let swap = crate::fleet::cgroups::build_swap_mb().unwrap_or(0);
                     let heap = match build_node_heap_max_mb(memory, swap) {
                         Some(heap) => format!("{heap} MiB"),
                         None => "unset".to_string(),
                     };
-                    bail!(
-                        "{program} {:?} exit {:?}\nthe build step ran out of JavaScript heap (Node aborted with `FATAL ERROR: Reached heap limit`; the V8 ceiling is {heap} from a {memory} MiB RAM budget, RUNNER_BUILD_MEMORY_MB, plus {swap} MiB swap, RUNNER_BUILD_SWAP_MB). Raise the budget (if the box has the RAM for it) or deploy a prebuilt dist from CI; the runner and the apps kept serving\n{out}{err}",
-                        args,
-                        output.status.code()
+                    message = format!(
+                        "{program} {args:?} exit {:?}\nthe build step ran out of JavaScript heap (Node aborted with `FATAL ERROR: Reached heap limit`; the V8 ceiling is {heap} from a {memory} MiB RAM budget, RUNNER_BUILD_MEMORY_MB, plus {swap} MiB swap, RUNNER_BUILD_SWAP_MB). Raise the budget (if the box has the RAM for it) or deploy a prebuilt dist from CI; the runner and the apps kept serving\n{}{}",
+                        status.code(),
+                        out_tail.text,
+                        err_tail.text
                     );
                 }
-                // stdout first: a build's progress goes there and its error to
-                // stderr, and the deploy log keeps the tail.
-                bail!(
-                    "{program} {:?} exit {:?}\n{out}{err}",
-                    args,
-                    output.status.code()
-                );
+                return Err(StepError { message, truncated }.into());
             }
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+            Ok(StepOutput {
+                stdout: out_tail.text,
+                truncated,
+            })
         }
         Ok(Err(e)) => Err(e).context("wait output"),
-        Err(_) => Err(anyhow::anyhow!(
-            "{program} {:?} timed out after {:?}",
-            args,
-            timeout
-        )),
+        Err(_) => Err(timed_out()),
     }
 }
 
@@ -2964,20 +3125,51 @@ mod tests {
     /// The V8 signature matches the real abort (Ember's deploy log, beta.4:
     /// `jup ["install"] exit None` over a `FATAL ERROR: Reached heap limit`
     /// dump) and not an ordinary step failure, so only a heap abort earns
-    /// the budget error.
-    #[test]
-    fn the_heap_signature_matches_only_a_v8_abort() {
-        let out = "Progress: resolved 397, reused 397, downloaded 0, added 397, done\n";
+    /// the budget error. Proved at the drain seam, where the scan really
+    /// runs — including a marker split across reads.
+    #[tokio::test]
+    async fn the_heap_signature_matches_only_a_v8_abort() {
+        async fn drain(bytes: &[u8]) -> StreamTail {
+            drain_to_tail(bytes).await.expect("drain")
+        }
         let err = "<--- Last few GCs --->\n\
              [22:0x26912000] 1288 ms: Mark-Compact 307.1 (436.4) -> 302.7 (433.1) MB, \
              pooled: 3 MB, 15.83 / 0.00 ms allocation failure\n\
              FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory\n";
-        assert!(v8_heap_oom(out, err));
-        assert!(!v8_heap_oom(
-            "Progress: resolved 397, reused 397, downloaded 0, added 397, done\n",
-            "ERR_PNPM_NO_MATCHING_VERSION No matching version found for foo@^99\n"
-        ));
-        assert!(!v8_heap_oom("", ""));
+        assert!(drain(err.as_bytes()).await.heap_oom);
+        assert!(
+            !drain(b"ERR_PNPM_NO_MATCHING_VERSION No matching version found for foo@^99\n")
+                .await
+                .heap_oom
+        );
+        assert!(!drain(b"").await.heap_oom);
+        // A marker split across 1-byte reads still matches, exactly like a
+        // whole-stream scan.
+        struct OneByte<'a> {
+            rest: &'a [u8],
+        }
+        impl tokio::io::AsyncRead for OneByte<'_> {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                if self.rest.is_empty() {
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                let n = 1.min(buf.remaining());
+                buf.put_slice(&self.rest[..n]);
+                self.rest = &self.rest[n..];
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        let split = drain_to_tail(OneByte {
+            rest: b"xxJavaScript heap out of memory",
+        })
+        .await
+        .expect("drain");
+        assert!(split.heap_oom, "split marker matches");
+        assert_eq!(split.text, "xxJavaScript heap out of memory");
     }
 
     /// The runner's own V8 ceiling reaches the step: with a 613 MiB build
@@ -3006,7 +3198,7 @@ mod tests {
         .await
         .expect("echo the step env");
         assert!(
-            out.trim_end().ends_with("--max-old-space-size=459"),
+            out.stdout.trim_end().ends_with("--max-old-space-size=459"),
             "the runner's ceiling wins, got {out:?}"
         );
     }
@@ -3049,7 +3241,11 @@ mod tests {
         )
         .await
         .expect("echo the step env");
-        assert_eq!(out.trim_end(), "1", "the runner's cap wins, got {out:?}");
+        assert_eq!(
+            out.stdout.trim_end(),
+            "1",
+            "the runner's cap wins, got {out:?}"
+        );
     }
 
     /// A heap abort keeps the invocation line first: the convert step strips
@@ -3090,6 +3286,113 @@ mod tests {
             message.contains("the build step ran out of JavaScript heap"),
             "header survives, got {message:?}"
         );
+    }
+
+    /// A step flooding both pipes (250 MiB each) keeps runner memory
+    /// bounded: only the tail per stream is kept, the step still succeeds,
+    /// and the tail ends at the step's own last line.
+    #[tokio::test]
+    async fn run_sandboxed_bounds_a_flooded_step_to_its_tail() {
+        let dir = crate::testutil::TempDir::new("noite-flood");
+        let sb = Sandbox {
+            uid: None,
+            gid: None,
+            env: &[],
+            cache: None,
+            cgroup: None,
+            fail_closed: false,
+        };
+        let out = run_sandboxed(
+            "sh",
+            &[
+                "-c",
+                "yes FLOOD-OUT-LINE-0123456789 | head -c 250000000; \
+                 yes FLOOD-ERR-LINE-0123456789 | head -c 250000000 >&2; \
+                 echo FINAL-MARKER-7f3a",
+            ],
+            dir.path(),
+            &sb,
+            Duration::from_secs(180),
+        )
+        .await
+        .expect("a chatty step still succeeds");
+        assert!(out.truncated, "half a gigabyte of output truncates");
+        assert!(
+            out.stdout.len() <= STEP_STREAM_TAIL,
+            "the kept tail stays capped, got {}",
+            out.stdout.len()
+        );
+        assert!(
+            out.stdout.ends_with("FINAL-MARKER-7f3a\n"),
+            "the tail ends at the last line, got {:?}",
+            out.stdout[out.stdout.len().saturating_sub(64)..].to_string()
+        );
+        assert!(
+            out.stdout.contains("FLOOD-OUT-LINE"),
+            "the tail is still real output"
+        );
+    }
+
+    /// A failing flooded step stays bounded too: the error carries the tail
+    /// (never the half gigabyte), still names the exit code and the last
+    /// line, and still marks the truncation.
+    #[tokio::test]
+    async fn run_sandboxed_bounds_a_flooded_failure() {
+        let dir = crate::testutil::TempDir::new("noite-flood-fail");
+        let sb = Sandbox {
+            uid: None,
+            gid: None,
+            env: &[],
+            cache: None,
+            cgroup: None,
+            fail_closed: false,
+        };
+        let err = run_sandboxed(
+            "sh",
+            &[
+                "-c",
+                "yes FAIL-LINE-0123456789 | head -c 30000000; echo LAST-WORD-9e1c; exit 3",
+            ],
+            dir.path(),
+            &sb,
+            Duration::from_secs(120),
+        )
+        .await
+        .expect_err("exit 3 is an error");
+        let message = err.to_string();
+        assert!(
+            message.contains("exit Some(3)"),
+            "the exit code survives, got {message:?}"
+        );
+        assert!(
+            message.contains("LAST-WORD-9e1c"),
+            "the last line survives, got {}",
+            &message[message.len().saturating_sub(64)..]
+        );
+        assert!(
+            message.len() <= 2 * STEP_STREAM_TAIL + 1024,
+            "the error stays bounded, got {}",
+            message.len()
+        );
+        assert!(step_truncated(&err), "the failure marks its truncation");
+    }
+
+    /// A cut landing inside a multi-byte glyph advances to the char
+    /// boundary: the tail never opens with a replacement character.
+    #[tokio::test]
+    async fn drain_to_tail_never_splits_a_glyph() {
+        // 20000 `✓` (60000 bytes) plus one byte: the tail cut lands one
+        // byte past a glyph start.
+        let mut bytes = "✓".repeat(20_000).into_bytes();
+        bytes.push(b'x');
+        let tail = drain_to_tail(&bytes[..]).await.expect("drain");
+        assert!(tail.truncated);
+        assert!(
+            !tail.text.contains('�'),
+            "no replacement character, got {:?}",
+            &tail.text[..32.min(tail.text.len())]
+        );
+        assert_eq!(tail.text, format!("{}{}", "✓".repeat(8191), "x"));
     }
 
     /// The tests below prove the containment invariants. Most run anywhere.
@@ -3788,7 +4091,7 @@ mod tests {
         .await
         .expect("the step itself succeeds");
         assert_eq!(
-            out.trim(),
+            out.stdout.trim(),
             "65534",
             "no_new_privs holds: the setuid-root binary cannot raise the step"
         );
