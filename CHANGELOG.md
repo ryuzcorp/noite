@@ -10,6 +10,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 <!-- Pending release notes live in ## [Unreleased] directly; new notes go in changelog.d/<topic>.md and the release PR assembles both with `bun docker/changelog-release.ts`. -->
 
+## [0.3.0-beta.34] - 2026-12-29
+
+### Operator action required
+
+- The first start deletes audit rows older than 90 days, and routine ones older than 7. Read `GET /api/v1/audit` first if you need to keep them longer.
+
+### Fixed
+
+- `GET /api/v1/usage?kind=requests` counts the requests of every app again. Apps without a monthly cap or a rate limit were left out. Limits work as before.
+- The runner's database no longer grows without bound. Grants that expired or were revoked more than a day ago are deleted, and audit rows are kept for 90 days. Successful `usage.read` rows and successful mints of read-only project grants are kept for 7 days. Per-minute request counts are kept for 90 days.
+- Copying the runner's database to the bucket no longer stalls requests.
+- `/ready` runs its checks at the same time and gives the source plane two seconds to answer.
+- `PATCH /api/v1/projects/{id}/labels` writes nothing, and adds no audit row, when no label changes.
+
 ## [0.3.0-beta.33] - 2026-12-23
 
 ### Operator action required
