@@ -124,15 +124,46 @@ pub async fn replace_labels(
     Ok(())
 }
 
-/// Merge a label patch: `set` upserts, `unset` deletes. Returns the final
-/// map. The 16-entry cap applies to the merged result.
-pub async fn merge_labels(
-    pool: &SqlitePool,
+/// Merge outcome: the final map plus whether any row changed. Lets the
+/// caller skip its own writes (audit rows, `data_version` bumps) when a
+/// patch is a no-op, while the compare and the write still share one
+/// transaction.
+pub struct MergeOutcome {
+    /// The project's labels after the patch.
+    pub labels: BTreeMap<String, String>,
+    /// False when the patch changed nothing: no row was written.
+    pub changed: bool,
+}
+
+/// Merge a label patch inside the caller's transaction: read the current
+/// map, fold the patch over it in memory, and write only when the result
+/// differs — an upsert of identical values would otherwise dirty the
+/// database (and the snapshotter) on every no-op call.
+pub async fn merge_labels_in(
+    tx: &mut sqlx::SqliteConnection,
     project_id: &str,
     set: &BTreeMap<String, String>,
     unset: &[String],
-) -> Result<BTreeMap<String, String>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+) -> Result<MergeOutcome, sqlx::Error> {
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT key, value FROM project_label WHERE project_id = ? ORDER BY key")
+            .bind(project_id)
+            .fetch_all(&mut *tx)
+            .await?;
+    let current: BTreeMap<String, String> = rows.into_iter().collect();
+    let mut merged = current.clone();
+    for key in unset {
+        merged.remove(key);
+    }
+    for (key, value) in set {
+        merged.insert(key.clone(), value.clone());
+    }
+    if merged == current {
+        return Ok(MergeOutcome {
+            labels: merged,
+            changed: false,
+        });
+    }
     for key in unset {
         sqlx::query("DELETE FROM project_label WHERE project_id = ? AND key = ?")
             .bind(project_id)
@@ -151,13 +182,10 @@ pub async fn merge_labels(
         .execute(&mut *tx)
         .await?;
     }
-    let rows: Vec<(String, String)> =
-        sqlx::query_as("SELECT key, value FROM project_label WHERE project_id = ? ORDER BY key")
-            .bind(project_id)
-            .fetch_all(&mut *tx)
-            .await?;
-    tx.commit().await?;
-    Ok(rows.into_iter().collect())
+    Ok(MergeOutcome {
+        labels: merged,
+        changed: true,
+    })
 }
 
 /// Project ids (of the given id set) carrying `key = value`. Used by the
@@ -234,13 +262,69 @@ mod tests {
         // Merge: one upsert, one delete.
         let mut set = BTreeMap::new();
         set.insert("outer.owner".to_string(), "u-2".to_string());
-        let merged = merge_labels(&pool, &id, &set, &["outer.app".to_string()])
+        let mut tx = pool.begin().await.expect("tx");
+        let merged = merge_labels_in(&mut tx, &id, &set, &["outer.app".to_string()])
             .await
-            .expect("merge");
+            .expect("merge")
+            .labels;
+        tx.commit().await.expect("commit");
         assert_eq!(merged.len(), 1);
         assert_eq!(merged.get("outer.owner").map(String::as_str), Some("u-2"));
         // The app delete cascades: no orphan rows survive.
         crate::db::delete_app(&pool, &id).await.expect("delete");
         assert!(list_labels(&pool, &id).await.expect("list").is_empty());
+    }
+
+    async fn data_version(pool: &SqlitePool) -> i64 {
+        sqlx::query_scalar("PRAGMA data_version")
+            .fetch_one(pool)
+            .await
+            .expect("data version")
+    }
+
+    /// A patch that changes nothing writes nothing: `changed` is false and
+    /// the database version does not move, so the snapshotter stays idle.
+    /// A real change still writes and reports the merged map.
+    #[tokio::test]
+    async fn noop_merge_writes_nothing() {
+        let (pool, _guard) = pool().await;
+        let id = seed_app(&pool, "noop").await;
+        let mut first = BTreeMap::new();
+        first.insert("outer.owner".to_string(), "u-1".to_string());
+        replace_labels(&pool, &id, &first).await.expect("replace");
+
+        let version = data_version(&pool).await;
+        let mut tx = pool.begin().await.expect("tx");
+        let outcome = merge_labels_in(&mut tx, &id, &first, &[])
+            .await
+            .expect("noop merge");
+        assert!(!outcome.changed);
+        assert_eq!(outcome.labels, first);
+        tx.rollback().await.expect("rollback");
+        assert_eq!(data_version(&pool).await, version);
+
+        // Unsetting an unknown key is a no-op too.
+        let mut tx = pool.begin().await.expect("tx");
+        let outcome = merge_labels_in(&mut tx, &id, &BTreeMap::new(), &["no.such".to_string()])
+            .await
+            .expect("noop unset");
+        assert!(!outcome.changed);
+        tx.rollback().await.expect("rollback");
+        assert_eq!(data_version(&pool).await, version);
+
+        // A real change writes.
+        let mut set = BTreeMap::new();
+        set.insert("outer.owner".to_string(), "u-2".to_string());
+        let mut tx = pool.begin().await.expect("tx");
+        let outcome = merge_labels_in(&mut tx, &id, &set, &[])
+            .await
+            .expect("merge");
+        assert!(outcome.changed);
+        tx.commit().await.expect("commit");
+        assert!(data_version(&pool).await > version);
+        assert_eq!(
+            list_labels(&pool, &id).await.expect("list")["outer.owner"],
+            "u-2"
+        );
     }
 }

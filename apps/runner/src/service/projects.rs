@@ -5174,10 +5174,15 @@ pub async fn patch_project_labels(
             return Err(ApiError::bad(format!("invalid labels: {detail}")));
         }
     }
-    let merged = project_labels::merge_labels(&state.pool, &row.id, &body.set, &body.unset)
+    // One transaction for compare and write: a patch that changes nothing
+    // writes nothing — no label UPDATE, no audit row, no `data_version`
+    // bump — while answering exactly as a write would.
+    let mut tx = state.pool.begin().await.map_err(internal)?;
+    let outcome = project_labels::merge_labels_in(&mut tx, &row.id, &body.set, &body.unset)
         .await
         .map_err(internal)?;
-    if let Err(detail) = project_labels::validate_labels(&merged) {
+    if let Err(detail) = project_labels::validate_labels(&outcome.labels) {
+        tx.rollback().await.ok();
         audit_service_step(
             &state.pool,
             access,
@@ -5188,8 +5193,33 @@ pub async fn patch_project_labels(
         .await;
         return Err(ApiError::bad(format!("invalid labels: {detail}")));
     }
-    audit_service_step(&state.pool, access, "project.labels", Some(&row.id), "ok").await;
-    Ok(ProjectLabels { labels: merged })
+    if outcome.changed {
+        // Best-effort, like every audit write: a failed append warns and
+        // the labels still commit — the audit trail must not fail the call.
+        if let Err(e) = crate::authority::write_audit(
+            &mut *tx,
+            &crate::authority::AuditEntry {
+                actor_id: access.principal_id.clone(),
+                grant_id: access.grant_id.clone(),
+                action: "project.labels".to_string(),
+                project_id: Some(row.id.clone()),
+                target_id: None,
+                sha: None,
+                scopes: access.scopes.clone(),
+                outcome: "ok".to_string(),
+            },
+        )
+        .await
+        {
+            tracing::warn!(action = "project.labels", error = %format!("{e:#}"), "audit append failed");
+        }
+        tx.commit().await.map_err(internal)?;
+    } else {
+        tx.rollback().await.ok();
+    }
+    Ok(ProjectLabels {
+        labels: outcome.labels,
+    })
 }
 
 /// MCP/HTTP shared mutation: delete a project through the same path as the

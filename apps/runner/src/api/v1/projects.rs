@@ -5039,4 +5039,95 @@ mod tests {
             "https://git.noite.example:8443"
         );
     }
+
+    async fn audit_count(pool: &sqlx::SqlitePool) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM audit_log")
+            .fetch_one(pool)
+            .await
+            .expect("count audit")
+    }
+
+    async fn data_version(pool: &sqlx::SqlitePool) -> i64 {
+        sqlx::query_scalar("PRAGMA data_version")
+            .fetch_one(pool)
+            .await
+            .expect("data version")
+    }
+
+    /// A label patch that changes nothing writes nothing: no label UPDATE,
+    /// no audit row, no `data_version` bump — while answering exactly as a
+    /// write would. A real change writes all three.
+    #[tokio::test]
+    async fn noop_label_patch_writes_nothing() {
+        let h = Harness::new().await;
+        let access = grant_access(
+            &h.state.pool,
+            &[Scope::InstanceProjects],
+            Resource::Instance,
+        )
+        .await;
+        let app = seed_app(&h.state.pool, "noop-labels", 30510).await;
+
+        let mut set = BTreeMap::new();
+        set.insert("outer.owner".to_string(), "u-1".to_string());
+        let body = crate::service::projects::PatchLabelsBody {
+            set: set.clone(),
+            unset: Vec::new(),
+        };
+        let first =
+            crate::service::projects::patch_project_labels(&h.state, &access, &app.id, body)
+                .await
+                .expect("initial patch");
+        assert_eq!(first.labels, set);
+
+        let version = data_version(&h.state.pool).await;
+        let audits = audit_count(&h.state.pool).await;
+        // Same patch again: identical map, zero writes.
+        let repeat = crate::service::projects::patch_project_labels(
+            &h.state,
+            &access,
+            &app.id,
+            crate::service::projects::PatchLabelsBody {
+                set: set.clone(),
+                unset: Vec::new(),
+            },
+        )
+        .await
+        .expect("repeat patch");
+        assert_eq!(repeat.labels, set);
+        assert_eq!(data_version(&h.state.pool).await, version);
+        assert_eq!(audit_count(&h.state.pool).await, audits);
+        // Unsetting an unknown key: identical map, zero writes.
+        let unset_missing = crate::service::projects::patch_project_labels(
+            &h.state,
+            &access,
+            &app.id,
+            crate::service::projects::PatchLabelsBody {
+                set: BTreeMap::new(),
+                unset: vec!["no.such".to_string()],
+            },
+        )
+        .await
+        .expect("unset missing");
+        assert_eq!(unset_missing.labels, set);
+        assert_eq!(data_version(&h.state.pool).await, version);
+        assert_eq!(audit_count(&h.state.pool).await, audits);
+        // A real change writes: version moves and one audit row lands.
+        let mut changed = BTreeMap::new();
+        changed.insert("outer.owner".to_string(), "u-2".to_string());
+        let updated = crate::service::projects::patch_project_labels(
+            &h.state,
+            &access,
+            &app.id,
+            crate::service::projects::PatchLabelsBody {
+                set: changed.clone(),
+                unset: Vec::new(),
+            },
+        )
+        .await
+        .expect("changed patch");
+        assert_eq!(updated.labels, changed);
+        assert!(data_version(&h.state.pool).await > version);
+        assert_eq!(audit_count(&h.state.pool).await, audits + 1);
+    }
 }
