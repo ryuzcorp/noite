@@ -397,11 +397,10 @@ fn fleet_route(
         upload_rpm: 0,
         upload_zone: String::new(),
         app_rpm,
-        app_zone: if app_rpm > 0 || monthly_cap > 0 {
-            app_zone(&ctx.app.slug, "all")
-        } else {
-            String::new()
-        },
+        // Every admitted request is counted in this zone, limits or not:
+        // the usage feed reads it. Enforcement reads the budgets, so a zone
+        // alone never refuses anything.
+        app_zone: app_zone(&ctx.app.slug, "all"),
         asleep: asleep || state == "sleeping",
         gated,
         state,
@@ -2941,6 +2940,21 @@ mod tests {
         assert!(
             t.wildcards.iter().all(|w| !w.suffix.contains(".preview.")),
             "no preview wildcard is left"
+        );
+    }
+
+    /// An app without a cap or a rate is still counted.
+    #[test]
+    fn serving_app_routes_always_carry_a_metering_zone() {
+        let cfg = config_for_tests();
+        let app = test_app("myapp");
+        let t = build_table(&cfg, std::slice::from_ref(&app), &[], &[], &[]);
+        let tenant = &t.exact["myapp.localhost"];
+        assert_eq!(tenant.app_rpm, 0);
+        assert_eq!(tenant.monthly_cap, 0);
+        assert_eq!(
+            tenant.app_zone, "app:myapp:all",
+            "an uncapped, unthrottled app must still be metered"
         );
     }
 

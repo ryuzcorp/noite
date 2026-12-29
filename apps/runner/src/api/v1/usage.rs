@@ -9,6 +9,9 @@
 //!
 //! - `requests`: exact per-minute counts from `edge_minute` (the edge's
 //!   exact counters, persisted by the runner). Window is the UTC minute.
+//!   Every admitted app request is stamped, whether or not the project sets
+//!   a monthly cap or a per-app rate limit: metering is not gated on
+//!   enforcement config.
 //! - `build_ms`: one record per terminal deploy **and** per terminal
 //!   non-serving build check (`POST .../builds`), the wall time from row
 //!   creation to close. Window is the completion minute. Every terminal

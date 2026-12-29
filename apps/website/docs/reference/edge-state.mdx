@@ -71,9 +71,11 @@ Per-project `monthlyCap` (requests per calendar month, `null` = none), set
 through the same limits routes. The edge counts every admitted request per
 app zone, per minute and per month; the runner persists the buckets
 (`edge_minute`) for the usage feed and carries the month total back as the
-next push's baseline. Enforcement lags at most one table push. The counter
-survives edge restarts (the runner keeps the max it has seen), and a push
-that raises the baseline never double-counts.
+next push's baseline. Metering is not gated on the cap: every app route
+carries a zone whether or not a cap or per-app rate is set, so uncapped
+apps are counted exactly the same. Enforcement lags at most one table push.
+The counter survives edge restarts (the runner keeps the max it has seen),
+and a push that raises the baseline never double-counts.
 
 ## Cookie isolation
 
