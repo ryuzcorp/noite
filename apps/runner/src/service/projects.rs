@@ -5177,7 +5177,10 @@ pub async fn patch_project_labels(
     // One transaction for compare and write: a patch that changes nothing
     // writes nothing — no label UPDATE, no audit row, no `data_version`
     // bump — while answering exactly as a write would.
-    let mut tx = state.pool.begin().await.map_err(internal)?;
+    // Immediate: it reads before it writes.
+    let mut tx = crate::authority::begin_immediate(&state.pool)
+        .await
+        .map_err(internal)?;
     let outcome = project_labels::merge_labels_in(&mut tx, &row.id, &body.set, &body.unset)
         .await
         .map_err(internal)?;

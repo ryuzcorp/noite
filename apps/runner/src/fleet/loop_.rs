@@ -85,7 +85,7 @@ pub async fn run_forever(
     // the first tick, then every ten minutes — a full listing on every
     // tick would hammer the store's IAM.
     let mut last_orphan_sweep: Option<Instant> = None;
-    // Dead grants and old audit rows: at boot, then hourly.
+    // Dead grants, old audit rows and request counts: at boot, then hourly.
     let mut last_retention_sweep: Option<Instant> = None;
     // Durable app-purge tombstones (`app_purge`): a delete whose wipe never
     // finished — a crash, a restart, an S3 failure, a wipe a create stopped

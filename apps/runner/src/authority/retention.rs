@@ -1,4 +1,5 @@
-//! Deletes what nobody can read any more: dead grants and old audit rows.
+//! Deletes what nobody needs any more: dead grants, old audit rows and old
+//! request counts.
 //!
 //! Every grant reader filters on live rows, so a missing grant refuses
 //! exactly like an expired one, and the audit listing shows its rows
@@ -22,31 +23,28 @@ const AUDIT_KEEP_DAYS: i64 = 90;
 /// table and name no change anyone made.
 const AUDIT_ROUTINE_KEEP_DAYS: i64 = 7;
 
+/// How long per-minute request counts stay in the usage feed.
+const REQUEST_MINUTES_KEEP_DAYS: i64 = 90;
+
 /// Rows per delete, so no transaction holds the write lock for long.
 const SWEEP_BATCH_ROWS: i64 = 5_000;
 
 /// The sweep runs at boot and then this often.
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(3_600);
 
-/// Run one pass and return how many grants and audit rows went. A failure
-/// warns; the next pass tries again.
-pub async fn retention_sweep(pool: &SqlitePool) -> (u64, u64) {
-    let grants_deleted = sweep_grants(pool).await.unwrap_or_else(|e| {
-        tracing::warn!(error = %format!("{e:#}"), "grant retention sweep failed");
-        0
-    });
-    let audit_deleted = sweep_audit(pool).await.unwrap_or_else(|e| {
-        tracing::warn!(error = %format!("{e:#}"), "audit retention sweep failed");
-        0
-    });
-    if grants_deleted > 0 || audit_deleted > 0 {
-        tracing::info!(
-            grants_deleted,
-            audit_deleted,
-            "retention sweep pruned dead grants and old audit rows"
-        );
+/// Run one pass. A failure warns; the next pass tries again.
+pub async fn retention_sweep(pool: &SqlitePool) {
+    for (what, swept) in [
+        ("dead grants", sweep_grants(pool).await),
+        ("audit rows", sweep_audit(pool).await),
+        ("request minutes", sweep_request_minutes(pool).await),
+    ] {
+        match swept {
+            Ok(0) => {}
+            Ok(rows) => tracing::info!(what, rows, "retention sweep"),
+            Err(e) => tracing::warn!(what, error = %format!("{e:#}"), "retention sweep failed"),
+        }
     }
-    (grants_deleted, audit_deleted)
 }
 
 /// The timestamp `age` ago, in the format every table stores.
@@ -109,6 +107,31 @@ async fn sweep_audit(pool: &SqlitePool) -> Result<u64, sqlx::Error> {
         )
         .bind(&keep)
         .bind(&routine_keep)
+        .bind(SWEEP_BATCH_ROWS)
+        .execute(pool)
+        .await?
+        .rows_affected();
+        deleted += done;
+        if done < SWEEP_BATCH_ROWS as u64 {
+            return Ok(deleted);
+        }
+    }
+}
+
+/// Delete old request counts. Each project keeps its newest minute, which
+/// says when it was last visited.
+async fn sweep_request_minutes(pool: &SqlitePool) -> Result<u64, sqlx::Error> {
+    let cutoff = cutoff(chrono::Duration::days(REQUEST_MINUTES_KEEP_DAYS));
+    let mut deleted = 0u64;
+    loop {
+        let done = sqlx::query(
+            "DELETE FROM edge_minute WHERE rowid IN ( \
+               SELECT m.rowid FROM edge_minute m WHERE m.minute_ts < ? \
+                 AND EXISTS (SELECT 1 FROM edge_minute n \
+                             WHERE n.app_id = m.app_id AND n.minute_ts > m.minute_ts) \
+               LIMIT ?)",
+        )
+        .bind(&cutoff)
         .bind(SWEEP_BATCH_ROWS)
         .execute(pool)
         .await?
@@ -223,8 +246,7 @@ mod tests {
         let (kept_rev, _) = seed_grant(&pool, "recent-rev", Some(&live), Some(&days_ago(0))).await;
         seed_grant(&pool, "old-exp", Some(&days_ago(2)), None).await;
         seed_grant(&pool, "old-rev", Some(&live), Some(&days_ago(2))).await;
-        let (grants_deleted, _) = retention_sweep(&pool).await;
-        assert_eq!(grants_deleted, 2);
+        assert_eq!(sweep_grants(&pool).await.expect("sweep"), 2);
         assert_eq!(grant_count(&pool).await, 3);
         for id in [kept_live, kept_exp, kept_rev] {
             let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM `grant` WHERE id = ?")
@@ -261,8 +283,7 @@ mod tests {
         .execute(&pool)
         .await
         .expect("seed session");
-        let (grants_deleted, _) = retention_sweep(&pool).await;
-        assert_eq!(grants_deleted, 1);
+        assert_eq!(sweep_grants(&pool).await.expect("sweep"), 1);
         assert!(!authority::grants::is_project_token(&pool, &dead)
             .await
             .expect("token check"));
@@ -373,8 +394,48 @@ mod tests {
         // keep). Kept: the recent routine row, the 89-day-old project
         // row, the two 8-day-old denials, and both deploy-scope mints
         // inside the 90-day window.
-        let (_, audit_deleted) = retention_sweep(&pool).await;
-        assert_eq!(audit_deleted, 6);
+        assert_eq!(sweep_audit(&pool).await.expect("sweep"), 6);
         assert_eq!(audit_count(&pool).await, 6);
+    }
+
+    /// Old minutes go, but a project nobody visited since keeps its last one.
+    #[tokio::test]
+    async fn sweep_keeps_the_last_visit() {
+        let (pool, _guard) = pool().await;
+        let minute = |days: i64| format!("{}Z", &days_ago(days)[..16]);
+        let mut apps = Vec::new();
+        for (slug, latest) in [("quiet", minute(100)), ("busy", minute(1))] {
+            let app = crate::db::create_app(
+                &pool,
+                &crate::config::config_for_tests(),
+                crate::db::NewApp {
+                    name: slug,
+                    slug,
+                    user_id: "local",
+                    subdomain: &format!("{slug}.localhost"),
+                    listen: 30000,
+                    internal: 30001,
+                },
+            )
+            .await
+            .expect("seed app");
+            crate::db::record_edge_minutes(
+                &pool,
+                &app.id,
+                &[(minute(200), 1), (latest.clone(), 1)],
+            )
+            .await
+            .expect("seed minutes");
+            apps.push((app.id, latest));
+        }
+        assert_eq!(sweep_request_minutes(&pool).await.expect("sweep"), 2);
+        for (app, latest) in apps {
+            assert_eq!(
+                crate::db::last_edge_minute(&pool, &app)
+                    .await
+                    .expect("last"),
+                Some(latest)
+            );
+        }
     }
 }

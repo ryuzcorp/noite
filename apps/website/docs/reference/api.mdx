@@ -284,7 +284,7 @@ Per-project data, metering and the event feed behind scoped grants (`project:dat
 
 | Kind | Window | Definition |
 | --- | --- | --- |
-| `requests` | UTC minute | Exact per-minute edge counts, persisted by the runner |
+| `requests` | UTC minute | Exact per-minute edge counts, persisted by the runner and kept for 90 days |
 | `build_ms` | Completion minute | Wall time per terminal deploy (success, failed, cancelled, stalled all count) |
 | `cpu_ms` | Project-hour | Fleet CPU summed over the project's environments from the hourly rollups |
 | `memory_bytes` | Project-hour | Peak fleet memory: the max of the hourly peaks across environments |
