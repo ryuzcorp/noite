@@ -146,70 +146,6 @@ pub(crate) async fn materialize_sha(
     Ok(src_dir)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::api::tests::Harness;
-
-    /// The platform fetch must leave the deploy worktree 0700: the build
-    /// stage hands it to the app's build uid next, and any other app's uid
-    /// must fail to traverse it. An opened mode leaks every live worktree
-    /// to every other app's build (hostile `read:sibling-build-cache`).
-    #[tokio::test]
-    async fn platform_fetch_keeps_the_worktree_private() {
-        let h = Harness::new().await;
-        let app = h.seed_app("closedbrew").await;
-        let cfg = &h.state.config;
-        // Seed the deploy mirror with one commit so the fetch never dials
-        // the platform node.
-        let bare = crate::source::mirror::bare_repo(cfg, &app.slug);
-        let seed = h.dir.join("seed");
-        std::fs::create_dir_all(&seed).expect("seed dir");
-        crate::source::tests::git(&seed, &["init", "-q", "-b", "main", "."]).await;
-        std::fs::write(seed.join("app.js"), "main\n").expect("app.js");
-        crate::source::tests::git(&seed, &["add", "-A"]).await;
-        crate::source::tests::git(&seed, &["commit", "-qm", "main"]).await;
-        crate::source::tests::git(
-            &seed,
-            &["init", "-q", "--bare", bare.to_str().expect("utf8")],
-        )
-        .await;
-        crate::source::tests::git(&seed, &["push", "-q", bare.to_str().expect("utf8"), "main"])
-            .await;
-        let sha = String::from_utf8(crate::source::tests::git(&seed, &["rev-parse", "HEAD"]).await)
-            .expect("utf8")
-            .trim()
-            .to_string();
-        let work = h.dir.join("work");
-        tokio::fs::create_dir_all(&work).await.expect("work");
-        // Production preconditions: the runner boots with umask 077, so the
-        // worktree starts private (the test harness inherits umask 022).
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o700))
-                .expect("private work");
-        }
-        let src = materialize_sha(&h.state.pool, cfg, &app, &work, &sha)
-            .await
-            .expect("materialize");
-        assert!(src.join("app.js").is_file(), "the sha checks out");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                std::fs::metadata(&work)
-                    .expect("stat work")
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o700,
-                "the deploy worktree stays private to the app's build uid"
-            );
-        }
-    }
-}
-
 /// The commit sha a fetch descriptor names, when it names one without the
 /// store: the bare hex sha (the artifacts driver descriptor), the
 /// `artifacts/<repo>/<sha>` tip key the webhook receiver mints, or the
@@ -399,4 +335,68 @@ pub(crate) async fn materialize_bundle(
     tokio::fs::create_dir_all(&src_dir).await?;
     source::checkout_into(&bare, git_ref, &src_dir).await?;
     Ok(src_dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::tests::Harness;
+
+    /// The platform fetch must leave the deploy worktree 0700: the build
+    /// stage hands it to the app's build uid next, and any other app's uid
+    /// must fail to traverse it. An opened mode leaks every live worktree
+    /// to every other app's build (hostile `read:sibling-build-cache`).
+    #[tokio::test]
+    async fn platform_fetch_keeps_the_worktree_private() {
+        let h = Harness::new().await;
+        let app = h.seed_app("closedbrew").await;
+        let cfg = &h.state.config;
+        // Seed the deploy mirror with one commit so the fetch never dials
+        // the platform node.
+        let bare = crate::source::mirror::bare_repo(cfg, &app.slug);
+        let seed = h.dir.join("seed");
+        std::fs::create_dir_all(&seed).expect("seed dir");
+        crate::source::tests::git(&seed, &["init", "-q", "-b", "main", "."]).await;
+        std::fs::write(seed.join("app.js"), "main\n").expect("app.js");
+        crate::source::tests::git(&seed, &["add", "-A"]).await;
+        crate::source::tests::git(&seed, &["commit", "-qm", "main"]).await;
+        crate::source::tests::git(
+            &seed,
+            &["init", "-q", "--bare", bare.to_str().expect("utf8")],
+        )
+        .await;
+        crate::source::tests::git(&seed, &["push", "-q", bare.to_str().expect("utf8"), "main"])
+            .await;
+        let sha = String::from_utf8(crate::source::tests::git(&seed, &["rev-parse", "HEAD"]).await)
+            .expect("utf8")
+            .trim()
+            .to_string();
+        let work = h.dir.join("work");
+        tokio::fs::create_dir_all(&work).await.expect("work");
+        // Production preconditions: the runner boots with umask 077, so the
+        // worktree starts private (the test harness inherits umask 022).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o700))
+                .expect("private work");
+        }
+        let src = materialize_sha(&h.state.pool, cfg, &app, &work, &sha)
+            .await
+            .expect("materialize");
+        assert!(src.join("app.js").is_file(), "the sha checks out");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&work)
+                    .expect("stat work")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700,
+                "the deploy worktree stays private to the app's build uid"
+            );
+        }
+    }
 }
