@@ -12,10 +12,10 @@ use futures::future::BoxFuture;
 use super::{
     cached_operator_token, decrypt, delete_app_operator_tokens, delete_environment,
     delete_operator_token, encrypt, ensure, ensure_operator_token_row, fleet_credentials,
-    mint_operator_token, operator_token, orphan_sweep, orphan_sweep_due, prefix_policy,
-    release_transfer_scratch, revoke_app, sweep, tenant_process_credentials,
-    transfer_scratch_credentials, AppCredentials, CredentialProvider, Credentials, MintedKey,
-    ProviderSetting, Scope, StoreAccess,
+    mint_operator_token, operator_token, orphan_sweep, prefix_policy, release_transfer_scratch,
+    revoke_app, sweep, sweep_due, tenant_process_credentials, transfer_scratch_credentials,
+    AppCredentials, CredentialProvider, Credentials, MintedKey, ProviderSetting, Scope,
+    StoreAccess,
 };
 use crate::config::{config_for_tests, Config, Tenancy, TransferScratch};
 use crate::credentials::master_key::MasterKey;
@@ -1293,14 +1293,14 @@ fn orphan_sweep_runs_at_boot_then_every_ten_minutes() {
     use std::time::{Duration, Instant};
     let interval = Duration::from_secs(10 * 60);
     let boot = Instant::now();
-    assert!(orphan_sweep_due(None, boot, interval));
-    assert!(!orphan_sweep_due(Some(boot), boot, interval));
-    assert!(!orphan_sweep_due(
+    assert!(sweep_due(None, boot, interval));
+    assert!(!sweep_due(Some(boot), boot, interval));
+    assert!(!sweep_due(
         Some(boot),
         boot + Duration::from_secs(9 * 60 + 59),
         interval
     ));
-    assert!(orphan_sweep_due(
+    assert!(sweep_due(
         Some(boot),
         boot + Duration::from_secs(10 * 60),
         interval

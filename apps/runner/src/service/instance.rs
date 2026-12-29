@@ -67,62 +67,24 @@ pub async fn health(state: &AppState) -> serde_json::Value {
 /// Compose, Railway, Coolify and Fly.
 pub async fn readiness(state: &AppState) -> (bool, serde_json::Value) {
     let reconciled = state.ready.load(std::sync::atomic::Ordering::Relaxed);
+    // The slow probes run side by side, so none delays the others.
+    let (bucket, isolation, (ingress, edge_ingress), (cgroups_active, cgroups_detail), source) = tokio::join!(
+        bucket_probe(state),
+        isolation_probe(state),
+        ingress_probe(state),
+        async { crate::fleet::cgroups::status() },
+        source_probe(state),
+    );
     let mut failures: Vec<ReadyFailure> = Vec::new();
-    // Bucket reachable (HEAD on runner/state/, 2 s timeout, cached 5 s).
-    {
-        let now = std::time::Instant::now();
-        let (ok, detail, at) = state.bucket_ok.read().await.clone();
-        if now.duration_since(at).as_secs() >= 5 || !ok {
-            // One head-bucket per 5 s: it errors only on transport/auth, which
-            // is exactly "unreachable".
-            let reachable = bucket_reachable(&state.config).await;
-            *state.bucket_ok.write().await = (reachable.0, reachable.1.clone(), now);
-            if !reachable.0 {
-                failures.push(ReadyFailure::Bucket(reachable.1));
-            }
-        } else if !ok {
-            failures.push(ReadyFailure::Bucket(detail));
-        }
-    }
-    // Isolation first, in the pre-machine order of the `failing` array; the
-    // state itself is terminal when it trips.
-    {
-        let iso = state.isolation.read().await;
-        // The live probe, not the boot snapshot: a capability that failed
-        // after boot blocks here exactly like a boot-time failure. Only an
-        // enforcing install (`multi`, `cloud`) blocks; single runs the
-        // checks and warns.
-        let iso_failures = iso.failures();
-        if iso.blocked() {
-            failures.push(ReadyFailure::Isolation(iso_failures.join("; ")));
-        }
-    }
-    // External ingress: the loopback edge must still carry the strict nft
-    // OUTPUT allowlist. A missing, widened or reordered live chain means a
-    // tenant uid could spoof the visitor address, so `/ready` fails even if
-    // every other probe is green. `edge_ingress` is the machine-readable
-    // proof the co-located authority preflights (policy is `owner-match`
-    // only after the live chain parsed, never just because a table applied).
-    let mut edge_ingress = serde_json::Value::Null;
-    if state.config.external_ingress {
-        let uids = &state.config.external_ingress_uids;
-        let (ok, detail) = if uids.is_empty() {
-            (false, "NOITE_EXTERNAL_INGRESS_UID is not set".to_string())
-        } else {
-            crate::host::netisolation::ingress_status(uids, &state.config.tunnel_edge_bind).await
-        };
-        if !ok {
-            failures.push(ReadyFailure::Ingress(detail));
-        }
-        edge_ingress = edge_ingress_value(uids, &state.config.tunnel_edge_bind, ok);
-    }
+    failures.extend(bucket);
+    failures.extend(isolation);
+    failures.extend(ingress);
     // Per-fleet cgroups (SPEC, Tenant isolation): the live status, not the
     // boot snapshot — a fleet limit refused after boot trips install-wide
     // containment, and `multi` refuses exactly like a boot-time failure
     // while `single` keeps warning. Reported on both answers so
     // `make doctor` and the e2e lane can assert containment is live, not
     // just "not failing".
-    let (cgroups_active, cgroups_detail) = crate::fleet::cgroups::status();
     if let Some(failure) = cgroup_readiness(&state.config.tenancy, cgroups_active, &cgroups_detail)
     {
         failures.push(failure);
@@ -133,18 +95,7 @@ pub async fn readiness(state: &AppState) -> (bool, serde_json::Value) {
             failures.push(ReadyFailure::Caddy(detail));
         }
     }
-    // Project source plane: the supervised platform node answers its control
-    // API while up. A stopped or unreachable node fails readiness so the
-    // edge stops routing pushes to a runner that cannot store them; git
-    // routes answer 502 until the node is back.
-    match crate::source::platform::host_client(&state.pool, &state.config).await {
-        Ok(client) => {
-            if let Err(detail) = crate::source::platform::probe(&client).await {
-                failures.push(ReadyFailure::Source(detail));
-            }
-        }
-        Err(e) => failures.push(ReadyFailure::Source(format!("no operator token: {e:#}"))),
-    }
+    failures.extend(source);
     // Fleet nodes are spawned with `--require-drain-proof`, the strict exit
     // status a migration quiesce trusts. The engine-manifest pin cannot prove
     // a CLI flag, so boot probes the binary's `--help`; an unproven flag
@@ -193,6 +144,89 @@ pub async fn readiness(state: &AppState) -> (bool, serde_json::Value) {
         "build": crate::fleet::cgroups::build_status(),
         "failing": failing });
     (readiness.ok(), body)
+}
+
+/// Bucket HEAD for `/ready`, cached 5 s: one head-bucket per 5 s. It
+/// errors only on transport/auth, which is exactly "unreachable".
+async fn bucket_probe(state: &AppState) -> Option<ReadyFailure> {
+    let now = std::time::Instant::now();
+    let (ok, detail, at) = state.bucket_ok.read().await.clone();
+    if now.duration_since(at).as_secs() >= 5 || !ok {
+        let reachable = bucket_reachable(&state.config).await;
+        *state.bucket_ok.write().await = (reachable.0, reachable.1.clone(), now);
+        if !reachable.0 {
+            return Some(ReadyFailure::Bucket(reachable.1));
+        }
+        return None;
+    }
+    if !ok {
+        Some(ReadyFailure::Bucket(detail))
+    } else {
+        None
+    }
+}
+
+/// Live isolation verdict: a capability that failed after boot blocks here
+/// exactly like a boot-time failure. Only an enforcing install (`multi`,
+/// `cloud`) blocks; single runs the checks and warns.
+async fn isolation_probe(state: &AppState) -> Option<ReadyFailure> {
+    let iso = state.isolation.read().await;
+    let iso_failures = iso.failures();
+    if iso.blocked() {
+        Some(ReadyFailure::Isolation(iso_failures.join("; ")))
+    } else {
+        None
+    }
+}
+
+/// External ingress: the loopback edge must still carry the strict nft
+/// OUTPUT allowlist. A missing, widened or reordered live chain means a
+/// tenant uid could spoof the visitor address, so `/ready` fails even if
+/// every other probe is green. `edge_ingress` is the machine-readable
+/// proof the co-located authority preflights (policy is `owner-match`
+/// only after the live chain parsed, never just because a table applied).
+///
+/// SECURITY: this stays a live `nft` read on every request — never a cache.
+/// A cached proof would keep reporting "owner-match" after the chain was
+/// widened, and the gate would fail open.
+async fn ingress_probe(state: &AppState) -> (Option<ReadyFailure>, serde_json::Value) {
+    if !state.config.external_ingress {
+        return (None, serde_json::Value::Null);
+    }
+    let uids = &state.config.external_ingress_uids;
+    let (ok, detail) = if uids.is_empty() {
+        (false, "NOITE_EXTERNAL_INGRESS_UID is not set".to_string())
+    } else {
+        crate::host::netisolation::ingress_status(uids, &state.config.tunnel_edge_bind).await
+    };
+    let failure = (!ok).then_some(ReadyFailure::Ingress(detail));
+    (
+        failure,
+        edge_ingress_value(uids, &state.config.tunnel_edge_bind, ok),
+    )
+}
+
+/// Project source plane: the supervised platform node answers its control
+/// API while up. A stopped or unreachable node fails readiness so the
+/// edge stops routing pushes to a runner that cannot store them; git
+/// routes answer 502 until the node is back.
+///
+/// Bounded: the operator-token read waits on the pool and the control probe
+/// waits on HTTP with no timeout of its own, so neither may hold `/ready`
+/// past this. A timeout fails closed, like an unreachable node.
+async fn source_probe(state: &AppState) -> Option<ReadyFailure> {
+    let probed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        match crate::source::platform::host_client(&state.pool, &state.config).await {
+            Ok(client) => crate::source::platform::probe(&client).await.err(),
+            Err(e) => Some(format!("no operator token: {e:#}")),
+        }
+    })
+    .await;
+    match probed {
+        Ok(None) => None,
+        Ok(Some(detail)) => Some(ReadyFailure::Source(detail)),
+        Err(_) => Some(ReadyFailure::Source("source probe timed out".to_string())),
+    }
 }
 
 pub(crate) async fn bucket_reachable(cfg: &crate::config::Config) -> (bool, String) {

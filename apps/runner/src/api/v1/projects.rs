@@ -5047,9 +5047,10 @@ mod tests {
             .expect("count audit")
     }
 
-    async fn data_version(pool: &sqlx::SqlitePool) -> i64 {
+    /// Moves when another connection writes, so every read uses `conn`.
+    async fn data_version(conn: &mut sqlx::SqliteConnection) -> i64 {
         sqlx::query_scalar("PRAGMA data_version")
-            .fetch_one(pool)
+            .fetch_one(conn)
             .await
             .expect("data version")
     }
@@ -5080,7 +5081,8 @@ mod tests {
                 .expect("initial patch");
         assert_eq!(first.labels, set);
 
-        let version = data_version(&h.state.pool).await;
+        let mut watcher = h.state.pool.acquire().await.expect("watcher");
+        let version = data_version(&mut watcher).await;
         let audits = audit_count(&h.state.pool).await;
         // Same patch again: identical map, zero writes.
         let repeat = crate::service::projects::patch_project_labels(
@@ -5095,7 +5097,7 @@ mod tests {
         .await
         .expect("repeat patch");
         assert_eq!(repeat.labels, set);
-        assert_eq!(data_version(&h.state.pool).await, version);
+        assert_eq!(data_version(&mut watcher).await, version);
         assert_eq!(audit_count(&h.state.pool).await, audits);
         // Unsetting an unknown key: identical map, zero writes.
         let unset_missing = crate::service::projects::patch_project_labels(
@@ -5110,7 +5112,7 @@ mod tests {
         .await
         .expect("unset missing");
         assert_eq!(unset_missing.labels, set);
-        assert_eq!(data_version(&h.state.pool).await, version);
+        assert_eq!(data_version(&mut watcher).await, version);
         assert_eq!(audit_count(&h.state.pool).await, audits);
         // A real change writes: version moves and one audit row lands.
         let mut changed = BTreeMap::new();
@@ -5127,7 +5129,7 @@ mod tests {
         .await
         .expect("changed patch");
         assert_eq!(updated.labels, changed);
-        assert!(data_version(&h.state.pool).await > version);
+        assert!(data_version(&mut watcher).await > version);
         assert_eq!(audit_count(&h.state.pool).await, audits + 1);
     }
 }

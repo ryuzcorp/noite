@@ -47,11 +47,7 @@ pub async fn snapshot(State(state): State<AppState>) -> impl IntoResponse {
     tracing::info!(path = %path.display(), bytes, "runner db snapshot written");
     // Bucket upload (best-effort surfaced in the response, not a failure:
     // the local file is what `backup.sh` tars today).
-    let uploaded = state
-        .state_sync
-        .snapshot_now(&state.pool, &state.config)
-        .await
-        .ok();
+    let uploaded = state.state_sync.snapshot_now(&state.config).await.ok();
     Json(json!({ "bytes": bytes, "ok": true, "path": target, "bucket_bytes": uploaded }))
         .into_response()
 }

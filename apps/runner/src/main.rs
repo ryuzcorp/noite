@@ -1288,7 +1288,7 @@ async fn main() -> anyhow::Result<()> {
         tunnel.stop(std::time::Duration::from_secs(5)).await;
     }
     caddy_child.stop(std::time::Duration::from_secs(5)).await;
-    host::state::final_snapshot(&state_sync, &pool, &config).await;
+    host::state::final_snapshot(&state_sync, &config).await;
     Ok(())
 }
 

@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use sqlx::SqlitePool;
+use sqlx::{ConnectOptions, SqlitePool};
 
 use crate::config::Config;
 use crate::db;
@@ -265,7 +265,7 @@ impl StateSync {
     /// by `snapshot_lock`: the sync tick, the admin endpoint and the shutdown
     /// path share this runner, and overlapping runs used to interleave on one
     /// fixed temp path and upload each other's partial bytes (R-08).
-    pub async fn snapshot_now(&self, pool: &SqlitePool, cfg: &Config) -> anyhow::Result<u64> {
+    pub async fn snapshot_now(&self, cfg: &Config) -> anyhow::Result<u64> {
         let _snapshot = self.snapshot_lock.lock().await;
         // The latch first: once another runner's claim was seen, this process
         // never uploads again — not even if a later `owner.json` read fails
@@ -287,7 +287,7 @@ impl StateSync {
                 dirty_during: false,
             },
         );
-        let result = self.upload_snapshot(pool, cfg).await;
+        let result = self.upload_snapshot(cfg).await;
         match &result {
             // An upload landed: the bucket now holds this state and its meta.
             Ok(bytes) if *bytes > 0 => {
@@ -335,7 +335,7 @@ impl StateSync {
         }
     }
 
-    async fn upload_snapshot(&self, pool: &SqlitePool, cfg: &Config) -> anyhow::Result<u64> {
+    async fn upload_snapshot(&self, cfg: &Config) -> anyhow::Result<u64> {
         let live = db::local_db_path(cfg)
             .unwrap_or_else(|| std::path::PathBuf::from("/data/noite.sqlite"));
         let dir = live.parent().map(|p| p.to_path_buf()).unwrap_or_default();
@@ -348,28 +348,43 @@ impl StateSync {
             anyhow::bail!("snapshot path is not valid UTF-8");
         };
         // `VACUUM INTO` copies only the main database: metrics.sqlite rides
-        // along on the volume but is never snapshotted (spec T4.1).
+        // along on the volume but is never snapshotted (spec T4.1). It runs
+        // on its own connection: the copy takes seconds on a large database,
+        // and the pool's few slots belong to requests. `busy_timeout`
+        // matches the pool.
+        let mut vacuum = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&live)
+            .busy_timeout(std::time::Duration::from_secs(5))
+            .connect()
+            .await?;
         let sql = format!("VACUUM INTO '{}'", target.replace('\'', "''"));
-        if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(sql)).execute(pool).await {
+        if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&mut vacuum)
+            .await
+        {
             let _ = tokio::fs::remove_file(&tmp).await;
             return Err(e.into());
         }
-        let raw = match tokio::fs::read(&tmp).await {
-            Ok(raw) => raw,
-            Err(e) => {
-                let _ = tokio::fs::remove_file(&tmp).await;
-                return Err(e.into());
+        drop(vacuum);
+        // Hashing and compressing a large database is seconds of CPU: off
+        // the runtime, or every other task waits for it.
+        let packed_path = src.clone();
+        let packed = tokio::task::spawn_blocking(move || {
+            let packed = compress_snapshot(&tmp, &packed_path);
+            let _ = std::fs::remove_file(&tmp);
+            if packed.is_err() {
+                let _ = std::fs::remove_file(&packed_path);
             }
-        };
-        let _ = tokio::fs::remove_file(&tmp).await;
+            packed
+        })
+        .await??;
+        let PackedSnapshot {
+            hash,
+            raw_len,
+            packed_len,
+        } = packed;
         // Skip identical snapshots (spec T4.3): writes that don't change
-        // bytes (e.g. an upsert of the same row) upload nothing.
-        let hash: String = {
-            use sha2::Digest;
-            let mut h = sha2::Sha256::new();
-            h.update(&raw);
-            h.finalize().iter().map(|b| format!("{b:02x}")).collect()
-        };
+        // bytes upload nothing.
         let unchanged = self
             .last_hash
             .lock()
@@ -378,15 +393,9 @@ impl StateSync {
             .as_deref()
             == Some(hash.as_str());
         if unchanged {
+            let _ = tokio::fs::remove_file(&src).await;
             tracing::debug!(hash = %hash, "runner state unchanged; skipping snapshot upload");
             return Ok(0);
-        }
-        // zstd level 3 (spec T4.2): saves bucket storage and upload bytes.
-        let packed = zstd::encode_all(&raw[..], 3)?;
-        let packed_len = packed.len() as u64;
-        if let Err(e) = tokio::fs::write(&src, &packed).await {
-            let _ = tokio::fs::remove_file(&src).await;
-            return Err(e.into());
         }
         let uploaded = s3::s3_cp_upload(cfg, &src, STATE_KEY).await;
         let _ = tokio::fs::remove_file(&src).await;
@@ -399,7 +408,7 @@ impl StateSync {
             "codec": "zstd",
             "sha256": hash.as_str(),
             "bytes": packed_len,
-            "raw_bytes": raw.len(),
+            "raw_bytes": raw_len,
             "instance": self.instance.as_str(),
         });
         upload_text(cfg, META_KEY, &serde_json::to_string_pretty(&meta)?).await?;
@@ -409,12 +418,54 @@ impl StateSync {
         *self.last_hash.lock().unwrap_or_else(|e| e.into_inner()) = Some(hash);
         tracing::info!(
             bytes = packed_len,
-            raw_bytes = raw.len(),
+            raw_bytes = raw_len,
             generation,
             "runner state snapshot uploaded"
         );
         Ok(packed_len)
     }
+}
+
+/// What [`compress_snapshot`] learned: the raw database's sha256 (hex) and
+/// both sizes.
+struct PackedSnapshot {
+    hash: String,
+    raw_len: u64,
+    packed_len: u64,
+}
+
+/// Hash and zstd-compress (level 3, spec T4.2) `raw` into `packed` in one
+/// streaming pass.
+fn compress_snapshot(
+    raw: &std::path::Path,
+    packed: &std::path::Path,
+) -> std::io::Result<PackedSnapshot> {
+    use sha2::Digest;
+    use std::io::{Read, Write};
+    let mut input = std::fs::File::open(raw)?;
+    let mut encoder = zstd::stream::Encoder::new(std::fs::File::create(packed)?, 3)?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut raw_len = 0u64;
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        encoder.write_all(&buf[..n])?;
+        raw_len += n as u64;
+    }
+    let packed_len = encoder.finish()?.metadata()?.len();
+    Ok(PackedSnapshot {
+        hash: hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+        raw_len,
+        packed_len,
+    })
 }
 
 /// Unique temp paths for one snapshot run (R-08): the sqlite dump and its
@@ -564,7 +615,7 @@ pub fn spawn_sync_task(sync: StateSync, pool: SqlitePool, cfg: Config) {
             if !should_upload(true, Some(since), last_upload, Instant::now()) {
                 continue;
             }
-            match sync.snapshot_now(&pool, &cfg).await {
+            match sync.snapshot_now(&cfg).await {
                 Ok(_) => last_upload = Instant::now(),
                 Err(e) => tracing::warn!(error = %e, "state snapshot failed"),
             }
@@ -586,8 +637,8 @@ fn should_upload(
 }
 
 /// Final snapshot on graceful shutdown (2.1).
-pub async fn final_snapshot(sync: &StateSync, pool: &SqlitePool, cfg: &Config) {
-    if let Err(e) = sync.snapshot_now(pool, cfg).await {
+pub async fn final_snapshot(sync: &StateSync, cfg: &Config) {
+    if let Err(e) = sync.snapshot_now(cfg).await {
         tracing::warn!(error = %e, "final state snapshot failed");
     }
 }
@@ -959,14 +1010,14 @@ mod tests {
             .expect("seed app");
         let sync = super::StateSync::new();
         sync.claim(&cfg).await.expect("claim against stub");
-        let bytes = sync.snapshot_now(&pool, &cfg).await.expect("snapshot");
+        let bytes = sync.snapshot_now(&cfg).await.expect("snapshot");
         assert!(bytes > 0, "a seeded database uploads bytes");
         let status = sync.snapshot_status();
         assert!(status.owner, "stub answers the fence with our claim");
         assert!(status.last_upload_secs_ago.is_some());
         assert!(status.last_error.is_none());
         // Unchanged bytes upload nothing (T4.3 identical-skip).
-        let skipped = sync.snapshot_now(&pool, &cfg).await.expect("resnapshot");
+        let skipped = sync.snapshot_now(&cfg).await.expect("resnapshot");
         assert_eq!(skipped, 0);
         // The meta object carries generation 1 with this run's hash.
         let meta_key = store
@@ -1013,7 +1064,7 @@ mod tests {
         sync.claim(&cfg).await.expect("claim against stub");
 
         *refuse.lock().expect("refuse lock") = Some(super::META_KEY.to_string());
-        sync.snapshot_now(&pool, &cfg)
+        sync.snapshot_now(&cfg)
             .await
             .expect_err("the refused meta PUT fails the snapshot");
         let failed = sync.snapshot_status();
@@ -1024,7 +1075,7 @@ mod tests {
         );
 
         // Same database bytes: the retry must upload again, not skip.
-        let bytes = sync.snapshot_now(&pool, &cfg).await.expect("retry");
+        let bytes = sync.snapshot_now(&cfg).await.expect("retry");
         assert!(
             bytes > 0,
             "the retry re-uploads instead of skipping as identical"
@@ -1044,8 +1095,139 @@ mod tests {
 
         // Now the skip is honest: unchanged bytes upload nothing and keep
         // the real upload age.
-        assert_eq!(sync.snapshot_now(&pool, &cfg).await.expect("skip"), 0);
+        assert_eq!(sync.snapshot_now(&cfg).await.expect("skip"), 0);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Restore parity: what the snapshot uploads decodes to the live rows —
+    /// the meta hash matches the dump, `integrity_check` passes, and every
+    /// table's row count matches. A write after the snapshot is picked up by
+    /// the next pass (the hash moves, so nothing skips) and the dump then
+    /// carries the new row.
+    #[tokio::test]
+    async fn snapshot_restores_live_rows_and_picks_up_writes() {
+        let dir = std::env::temp_dir().join(format!("noite-state-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let (endpoint, store, _refuse) = spawn_state_stub().await;
+        let mut cfg = crate::config::config_for_tests();
+        cfg.database_url = format!("sqlite:{}?mode=rwc", dir.join("noite.sqlite").display());
+        cfg.s3_endpoint = endpoint.clone();
+        cfg.s3_public_endpoint = endpoint;
+        let pool = crate::db::connect(&cfg.database_url)
+            .await
+            .expect("test database");
+        sqlx::query("INSERT INTO principal (id, kind, display, created_at) VALUES ('op-1', 'operator', 'o', 't')")
+            .execute(&pool)
+            .await
+            .expect("seed principal");
+        sqlx::query(
+            "INSERT INTO `grant` (id, principal_id, label, token_digest, scopes, resource_type, created_at)              VALUES ('g-1', 'op-1', 'l', 'aa', '[\"project:read\"]', 'instance', 't')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed grant");
+        sqlx::query(
+            "INSERT INTO audit_log (ts, actor_id, grant_id, action, scopes, outcome)              VALUES ('t', 'op-1', 'g-1', 'grant.mint', '[\"project:read\"]', 'ok')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed audit");
+        let sync = super::StateSync::new();
+        sync.claim(&cfg).await.expect("claim against stub");
+        let bytes = sync.snapshot_now(&cfg).await.expect("snapshot");
+        assert!(bytes > 0);
+
+        let dumped = restore_snapshot_dump(&store, &dir, "first").await;
+        assert_eq!(row_counts(&dumped).await, (1, 1, 1));
+
+        sqlx::query(
+            "INSERT INTO audit_log (ts, actor_id, grant_id, action, scopes, outcome)              VALUES ('t2', 'op-1', 'g-1', 'usage.read', '[]', 'ok')",
+        )
+        .execute(&pool)
+        .await
+        .expect("second write");
+        // The change must not skip: the next pass uploads again and the new
+        // dump carries the new row.
+        let bytes = sync.snapshot_now(&cfg).await.expect("resnapshot");
+        assert!(bytes > 0, "a write after the snapshot uploads again");
+        let dumped = restore_snapshot_dump(&store, &dir, "second").await;
+        assert_eq!(row_counts(&dumped).await, (1, 1, 2));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `(principals, grants, audit rows)` in a decoded snapshot dump.
+    async fn row_counts(dumped: &std::path::Path) -> (i64, i64, i64) {
+        // Raw pool: `db::connect` would apply the schema (writes) and
+        // refuse the read-only file.
+        let url = format!("sqlite:{}?mode=ro", dumped.display());
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .expect("open dump");
+        let principals: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM principal")
+            .fetch_one(&pool)
+            .await
+            .expect("count principals");
+        let grants: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM main.`grant`")
+            .fetch_one(&pool)
+            .await
+            .expect("count grants");
+        let audit: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_log")
+            .fetch_one(&pool)
+            .await
+            .expect("count audit");
+        // `connect` refuses a corrupt file before any query runs; the
+        // explicit check pins the restore contract anyway.
+        let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
+            .fetch_one(&pool)
+            .await
+            .expect("integrity check");
+        assert_eq!(integrity, "ok");
+        (principals, grants, audit)
+    }
+
+    /// Decode the stub's stored snapshot object to `dir` (`name` tag) and
+    /// check it against the stored meta hash. Returns the dump path.
+    async fn restore_snapshot_dump(
+        store: &Mutex<HashMap<String, Vec<u8>>>,
+        dir: &std::path::Path,
+        name: &str,
+    ) -> std::path::PathBuf {
+        let guard = store.lock().expect("store lock");
+        let packed = guard
+            .values()
+            .find(|v| v.len() > 16 && v[0] == 0x28 && v[1] == 0xB5)
+            .expect("a zstd snapshot object was uploaded")
+            .clone();
+        let meta_raw = guard
+            .iter()
+            .find(|(k, _)| k.ends_with(super::META_KEY))
+            .map(|(_, v)| v.clone())
+            .expect("meta uploaded");
+        drop(guard);
+        let meta: serde_json::Value = serde_json::from_slice(&meta_raw).expect("meta is JSON");
+        assert_eq!(meta["codec"], "zstd");
+        let raw = zstd::decode_all(&packed[..]).expect("snapshot decodes");
+        assert_eq!(
+            meta["raw_bytes"].as_u64(),
+            Some(raw.len() as u64),
+            "meta raw_bytes matches the dump"
+        );
+        let digest: String = {
+            use sha2::Digest;
+            let mut h = sha2::Sha256::new();
+            h.update(&raw);
+            h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+        };
+        assert_eq!(
+            meta["sha256"].as_str(),
+            Some(digest.as_str()),
+            "meta sha256 matches the dump"
+        );
+        let dumped = dir.join(format!("restored-{name}.sqlite"));
+        std::fs::write(&dumped, &raw).expect("write dump");
+        dumped
     }
 
     /// A failed upload records the error for `/ready` and stays dirty, so
@@ -1058,12 +1240,9 @@ mod tests {
         cfg.database_url = format!("sqlite:{}?mode=rwc", dir.join("noite.sqlite").display());
         cfg.s3_endpoint = "http://127.0.0.1:1".to_string();
         cfg.s3_public_endpoint = "http://127.0.0.1:1".to_string();
-        let pool = crate::db::connect(&cfg.database_url)
-            .await
-            .expect("test database");
         let sync = super::StateSync::new();
         sync.mark_dirty();
-        sync.snapshot_now(&pool, &cfg)
+        sync.snapshot_now(&cfg)
             .await
             .expect_err("closed-port store must fail the upload");
         assert!(

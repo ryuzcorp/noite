@@ -1867,9 +1867,9 @@ pub fn orphan_sweep_status() -> serde_json::Value {
     })
 }
 
-/// The orphan pass runs at boot (no pass yet) and then every `interval`.
+/// A sweep runs at boot (no pass yet) and then every `interval`.
 /// `now` is a parameter so tests inject the clock instead of sleeping.
-pub fn orphan_sweep_due(
+pub fn sweep_due(
     last: Option<std::time::Instant>,
     now: std::time::Instant,
     interval: std::time::Duration,

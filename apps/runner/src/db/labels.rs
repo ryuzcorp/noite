@@ -275,9 +275,10 @@ mod tests {
         assert!(list_labels(&pool, &id).await.expect("list").is_empty());
     }
 
-    async fn data_version(pool: &SqlitePool) -> i64 {
+    /// Moves when another connection writes, so every read uses `conn`.
+    async fn data_version(conn: &mut sqlx::SqliteConnection) -> i64 {
         sqlx::query_scalar("PRAGMA data_version")
-            .fetch_one(pool)
+            .fetch_one(conn)
             .await
             .expect("data version")
     }
@@ -293,7 +294,8 @@ mod tests {
         first.insert("outer.owner".to_string(), "u-1".to_string());
         replace_labels(&pool, &id, &first).await.expect("replace");
 
-        let version = data_version(&pool).await;
+        let mut watcher = pool.acquire().await.expect("watcher");
+        let version = data_version(&mut watcher).await;
         let mut tx = pool.begin().await.expect("tx");
         let outcome = merge_labels_in(&mut tx, &id, &first, &[])
             .await
@@ -301,7 +303,7 @@ mod tests {
         assert!(!outcome.changed);
         assert_eq!(outcome.labels, first);
         tx.rollback().await.expect("rollback");
-        assert_eq!(data_version(&pool).await, version);
+        assert_eq!(data_version(&mut watcher).await, version);
 
         // Unsetting an unknown key is a no-op too.
         let mut tx = pool.begin().await.expect("tx");
@@ -310,7 +312,7 @@ mod tests {
             .expect("noop unset");
         assert!(!outcome.changed);
         tx.rollback().await.expect("rollback");
-        assert_eq!(data_version(&pool).await, version);
+        assert_eq!(data_version(&mut watcher).await, version);
 
         // A real change writes.
         let mut set = BTreeMap::new();
@@ -321,7 +323,7 @@ mod tests {
             .expect("merge");
         assert!(outcome.changed);
         tx.commit().await.expect("commit");
-        assert!(data_version(&pool).await > version);
+        assert!(data_version(&mut watcher).await > version);
         assert_eq!(
             list_labels(&pool, &id).await.expect("list")["outer.owner"],
             "u-2"

@@ -20,6 +20,7 @@ pub mod grants;
 pub mod oauth;
 pub mod oidc;
 pub mod operator;
+pub mod retention;
 pub mod session;
 pub mod webauthn;
 
